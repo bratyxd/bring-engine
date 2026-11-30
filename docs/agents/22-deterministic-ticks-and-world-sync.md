@@ -1,6 +1,6 @@
 # Agent Guide 22 — Deterministic Ticks, Prediction/Rollback & Big-World World Sync
 
-> **Scope**: Game-side multiplayer architecture selection, concrete server/client wiring playbooks, edge-case hardening, and API reference for Bring Engine's Zero-OOP, Zero-GC deterministic simulation & world-sync primitives (`Fix64`, `WorldChunkCoord`/`WorldPosition`, `SimClock`, `TickInputLatch`, `SimStateSlab` + LZ4 snapshots, `SimSnapshotRing`, `SimSyncTestSystem`, `SimPredictionBuffer`, `SpatialChunkGrid`, `NetChunkStreamTracker`, `NetInputWireSystem`/`NetInputQueue`, and `NetReplicationSystem`).
+> **Scope**: Game-side multiplayer architecture selection, concrete server/client wiring playbooks, edge-case hardening, and API reference for Bring Engine's Zero-OOP, Zero-GC deterministic simulation & world-sync primitives (`Fix64`, `WorldChunkCoord`/`WorldPosition`, `FloatingOriginTracker`/`FloatingOriginSystem`, `EngineWorldSystem.ShiftRenderOrigin`, `SimClock`, `TickInputLatch`, `SimStateSlab` + LZ4 snapshots, `SimSnapshotRing`, `SimSyncTestSystem`, `SimPredictionBuffer`, `SpatialChunkGrid`, `NetChunkStreamTracker`, `NetInputWireSystem`/`NetInputQueue`, and `NetReplicationSystem`).
 > **Zero SDL3 / GPU / extra NuGet dependencies** — 100% headless-testable across `win-x64`, `linux-x64`, and `osx-arm64`.
 
 ---
@@ -192,10 +192,14 @@ for (int i = 0; i < ticks; i++)
     SendRedundantInputsUnreliable(transport, tick, cli->LastServerTick, in netIn, redunRing);
 }
 
-// 4. View Sync: interpolate at clock.InterpAlpha, decay visual error, rebase relative to camera!
+// 4. View Sync: floating-origin render switching + interpolate at clock.InterpAlpha + decay visual error!
 DecayVisualError(ref cli->VisualErrorOffset, frameDtSec);
-WorldPosition cameraOrigin = InterpolateWorldPos(in cli->PrevPredictedState.Pos, in cli->PredictedState.Pos, clock.InterpAlpha);
-Vec3 renderPos = entityPos.ToRenderRelative(in cameraOrigin, chunkSize); // zero float jitter at 10,000+ km!
+WorldPosition focusPos = InterpolateWorldPos(in cli->PrevPredictedState.Pos, in cli->PredictedState.Pos, clock.InterpAlpha);
+if (FloatingOriginSystem.TryUpdateOrigin(ref cli->OriginTracker, focusPos.Chunk, out Vec3 renderShift, log))
+    EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, renderShift, ref alloc.Scratch);
+Vec3 renderPos = FloatingOriginSystem.ToRenderPosition(in cli->OriginTracker, in entityPos); // zero float jitter at 10,000+ km!
+// Inverse (e.g., mouse ray-pick hit back to canonical chunk coordinates):
+WorldPosition pickedWorld = FloatingOriginSystem.ToWorldPosition(in cli->OriginTracker, hitRenderPos);
 ```
 
 ---
@@ -226,7 +230,7 @@ Every real-world multiplayer game built on Bring Engine should verify these 7 ed
    - **Audio / VFX during reconciliation or rollback**: Never blindly fire `AudioSystem.PlayOneShot` or `ParticleSystem.Burst` inside re-simulated ticks! Either emit combat confirmations (hit markers, kills, loot) only from verified/authoritative ticks, or deduplicate local predicted events (footsteps, muzzle flash) by `(tick, eventKind, entityId)` so re-simulating tick `T` never double-plays sounds.
    - **Remote entity smoothing**: Render remote entities with a small interpolation delay (e.g., 2 server ticks / `100 ms` buffer) and interpolate `PrevState -> CurState` using `clock.InterpAlpha`.
    - **Visual reconciliation smoothing**: When `SimPredictionSystem.Reconcile` reports `hadMismatch == true` with a small position correction (e.g., `< 3 m`), add the delta to `VisualErrorOffset` and decay it exponentially (`offset *= exp(-12 * dt)`) in `View/` so the simulation snaps immediately to truth while the rendered mesh/camera glides smoothly. Snap immediately on large teleports or `hardSnapped`.
-   - **Camera-relative rebasing**: Always convert `WorldPosition` via `pos.ToRenderRelative(in cameraOrigin, chunkSize)` before writing `TransformData` floats or updating `SceneLighting.ShadowCenter` so rendering 10,000+ km from `(0, 0, 0)` has full 24-bit float precision and zero vertex jitter.
+   - **Floating-origin render switching & rebasing**: Pair `FloatingOriginTracker`/`FloatingOriginSystem` with `EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, renderShift, ref alloc.Scratch)` so all 32-bit GPU floats (transforms, world cameras, particles, `Rig2D` inertia/IK, active root/camera tweens, and `SceneLighting` shadow center + active point lights) stay near `(0, 0, 0)` with full 24-bit precision and zero vertex/shadow jitter kilometers from origin, while HUD UI (bit 31) and `ProfilerOverlay` (bit 30) stay untouched. Use `FloatingOriginSystem.ToRenderPosition` / `ToWorldPosition` (or `WorldPosition.ToRenderRelative`) when converting between canonical simulation coordinates and render coordinates.
 7. **Mandatory Headless CI Verification**:
    - Wire a `--synctest` / headless CI test calling `SimSyncTestSystem.Run` across `uint.MaxValue` tick wraparound to prove 0 cross-tick state leaks and 0 GC bytes.
    - Wire an end-to-end client-server test over `LoopbackTransportSystem` with latency, jitter, 5–10% packet loss, ±2% clock drift, and mid-game join asserting `GC.GetAllocatedBytesForCurrentThread() == 0` and `NativeMemoryTracker.LiveBytes == 0`.
@@ -248,6 +252,17 @@ Every real-world multiplayer game built on Bring Engine should verify these 7 ed
     - `DeltaTo(in WorldPosition other, Fix32 chunkSize)` → `FixVec3`, and `DeltaTo64(..., out Fix64 dx, out Fix64 dy, out Fix64 dz)`.
     - `ToRenderRelative(in WorldPosition cameraOrigin, Fix32 chunkSize) -> Vec3`: subtracts integer chunk deltas before converting to float, eliminating float jitter kilometers from `(0, 0, 0)`.
   - First-class `NetWriter`/`NetReader` helpers (`WriteWorldChunkCoord`, `ReadWorldChunkCoord`, `WriteWorldPosition`, `ReadWorldPosition`) and zero-GC `LogSystem` interpolated formatting (`$"Chunk={chunk} Pos={pos}"`).
+- **Floating-Origin Render Switching (`FloatingOriginTracker` / `FloatingOriginSystem` + `EngineWorldSystem.ShiftRenderOrigin`)**:
+  - `FloatingOriginSystem.Create(chunkSize, shiftThresholdChunks = 4)` starts uninitialized (`Initialized == 0`) so the first `TryUpdateOrigin` silently anchors to the player's initial spawn chunk without a spurious shift; `CreateAt(chunkSize, initialOrigin, shiftThresholdChunks = 4)` starts pre-anchored (`Initialized == 1`) when render objects are already placed relative to `initialOrigin` (including `Chunk(0, 0)`).
+  - `TryUpdateOrigin(ref tracker, focusChunk, out Vec3 renderShift, LogState* log = null)`: triggers when `ChebyshevDistance(focusChunk, OriginChunk) >= ShiftThresholdChunks`, computing `renderShift = (oldOrigin - focusChunk) * ChunkSize` in exact `double`, incrementing `ShiftCount`, and logging `[INFO]` when `log != null` (0 GC).
+  - `SnapOrigin(ref tracker, newOrigin)`: re-anchors immediately for teleports or scene reloads without incrementing `ShiftCount`.
+  - `ToRenderPosition(in tracker, in worldPos) -> Vec3` and overflow-/NaN-/Inf-safe inverse `ToWorldPosition(in tracker, Vec3 renderPos) -> WorldPosition` (ideal for ray-picking).
+  - `EngineWorldSystem.ShiftRenderOrigin(ref world, [ref lighting,] renderShift, ref tempArena, worldLayerMask = DefaultWorldLayerMask)`: atomically shifts world-space `Transforms` (roots + cached child `WorldPosition`/`WorldMatrix.C3`, preserving parent-relative child `LocalPosition`), world `Cameras` (`Position`, `LookTarget`, `ShakenPosition` + cached matrices/frustum; also classifies `TargetEntity` for `FollowTarget`/`OrbitTarget`/`LookAtTarget`), `Particles` (emitters `Position`/`PrevPosition` + live particles for both `WorldSpace == 1` and `WorldSpace == 0` with zero double-shift, including disabled emitters with fading particles), `Rig2D` (`PrevEntityPos` + `WorldPositionTarget` overrides for zero spring impulse), active/delayed/chained root `TransformPosition` & world `CameraPosition` `Tweens`, and `SceneLighting` (`ShadowCenter` + active point lights where `W > 0f`). Strictly excludes UI HUD (bit 31) and `ProfilerOverlay` (bit 30) via `DefaultWorldLayerMask = 0x3FFF_FFFFu`, with 0 GC and atomic `ArenaMarker` rollback on `tempArena`.
+- **Floating-Origin Game-Usage Operational Rules**:
+  1. **Per-frame call order (zero double-shift / zero 1-frame pop)**: Always run `FloatingOriginSystem.TryUpdateOrigin` + `EngineWorldSystem.ShiftRenderOrigin` **before** overwriting dynamically sim-driven entities from `FloatingOriginSystem.ToRenderPosition(in tracker, in simPos)` for that frame. Static props, cameras, particles, rigs, and active tweens shift atomically first; dynamically driven entities are then written relative to the new `OriginChunk`.
+  2. **Large teleports, fast-travel & scene reloads**: Call `FloatingOriginSystem.SnapOrigin(ref tracker, destChunk)`, clear transient particle/ribbon trails, and rebuild render transforms from `ToRenderPosition` instead of passing a huge multi-km `renderShift` into `ShiftRenderOrigin` (32-bit `float` loses sub-meter precision past ~16 km, and stale trails should not drag across the map).
+  3. **Strict `View/`-only boundary (zero determinism risk)**: Keep `FloatingOriginTracker` strictly in `View/`. Never feed `OriginChunk` or `renderShift` back into deterministic `Simulation/` state or network wire packets — always simulate and transmit canonical `WorldPosition`.
+  4. **Game-owned view caches & fixed-origin 3D studio/preview layers**: Whenever `TryUpdateOrigin` returns `true`, shift or recompute custom world-space caches held outside `EngineWorld` (world-space `PtrVec3` tweens, custom trails, cached ray-pick hits, 3D audio positions). If the game renders a fixed-origin 3D diorama, character studio, or 3D UI layer (e.g., bit `28`), exclude that bit via a custom `worldLayerMask` (`EngineWorldSystem.DefaultWorldLayerMask & ~(1u << 28)`).
 
 ---
 

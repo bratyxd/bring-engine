@@ -26,6 +26,7 @@ For large open worlds spanning kilometers without float jitter or Q16.16 overflo
   - `Normalize(Fix32 chunkSize)` / `AddOffset(FixVec3 delta, Fix32 chunkSize)` fold `LocalPos.X`/`Z` into `[0, chunkSize)` via exact Euclidean floor division.
   - `DeltaTo(in other, chunkSize)` / `DeltaTo64(...)` compute deterministic displacements across chunk borders.
   - `ToRenderRelative(in cameraOrigin, chunkSize) -> Vec3` rebases positions relative to the camera in integer chunk math first so rendering kilometers from `(0, 0, 0)` has zero float jitter.
+  - **`FloatingOriginTracker` & `FloatingOriginSystem`**: `Create(chunkSize, shiftThresholdChunks = 4)` (auto-anchors on first `TryUpdateOrigin`), `CreateAt(chunkSize, initialOrigin, shiftThresholdChunks = 4)` (pre-anchored), `TryUpdateOrigin(ref tracker, focusChunk, out Vec3 renderShift, log)`, `SnapOrigin(ref tracker, newOrigin)`, `ToRenderPosition(in tracker, in worldPos)`, and overflow-/NaN-/Inf-safe inverse `ToWorldPosition(in tracker, renderPos)`. Pair with `EngineWorldSystem.ShiftRenderOrigin` for atomic floating-origin render switching.
   - Supported directly by `NetWriter`/`NetReader` and zero-GC `LogSystem` interpolated handlers. See [`22-deterministic-ticks-and-world-sync.md`](22-deterministic-ticks-and-world-sync.md).
 
 ## Deterministic Float Math & PRNG

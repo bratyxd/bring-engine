@@ -7,8 +7,16 @@ using BringEngine.Core.Logging;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Networking;
+using BringEngine.Rendering;
+using BringEngine.Rendering.Profiling;
+using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Deterministic;
 using BringEngine.Simulation.Input;
+using BringEngine.Simulation.Particles;
+using BringEngine.Simulation.RenderData;
+using BringEngine.Simulation.Rig2D;
+using BringEngine.Simulation.Tween;
+using BringEngine.Simulation.World;
 
 namespace BringEngine.Tests;
 
@@ -24,6 +32,7 @@ public static unsafe class DeterministicNetTests
         Assert.Run("SimPrediction_FastPathReconcileWraparoundAndBounds", &TestSimPredictionBuffer);
         Assert.Run("NetWorldSync_SpatialGridChunkStreamInputWireAndDeltaReplication", &TestNetWorldSyncComponents);
         Assert.Run("BigWorld_EndToEnd_ClientServer_LoopbackDriftMidJoinZeroGcZeroLeak", &TestEndToEndBigWorldClientServer);
+        Assert.Run("FloatingOrigin_TrackerAndEngineWorldShift_PreservesUiParticlesRigsTweensLightingAndZeroGc", &TestFloatingOriginAndEngineWorldShift);
     }
 
     // =========================================================================
@@ -1898,5 +1907,670 @@ public static unsafe class DeterministicNetTests
             NetInputWireSystem.WriteRedundantInputs<BwInput>(ref iw, firstTick, sendSlice.Slice(0, window), &BwInputEquals, &WriteBwInput);
             transport.TrySend(0u, iw.WrittenSpan(), NetDeliveryMode.Unreliable);
         }
+    }
+
+    // =========================================================================
+    // 8. FloatingOriginTracker & EngineWorldSystem.ShiftRenderOrigin
+    // =========================================================================
+
+    private static void TestFloatingOriginAndEngineWorldShift()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(8 * 1024 * 1024, 256 * 1024, 512 * 1024, 64 * 1024);
+        var bundleArena = LinearArena.Create(256 * 1024);
+        string logDir = Path.Combine(Path.GetTempPath(), "bring_fo_log_" + Guid.NewGuid().ToString("N"));
+        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
+        bool logStarted = false;
+
+        try
+        {
+            LogSystem.Start(
+                log, ref alloc.Persistent,
+                appName: "FloatingOriginTest",
+                defaultFileName: "fo.log",
+                minLevel: LogLevel.Info,
+                directoryOverride: logDir,
+                hookExceptions: false);
+            logStarted = true;
+
+            // --- Part A: FloatingOriginTracker validation, auto-anchor, CreateAt, SnapOrigin, ToRender/ToWorld ---
+            bool threwZero = false;
+            try { _ = FloatingOriginSystem.Create(Fix32.Zero); } catch (ArgumentOutOfRangeException) { threwZero = true; }
+            Assert.True(threwZero, "Create rejects chunkSize == 0");
+
+            bool threwNeg = false;
+            try { _ = FloatingOriginSystem.CreateAt(Fix32.FromInt(-4), WorldChunkCoord.Zero); } catch (ArgumentOutOfRangeException) { threwNeg = true; }
+            Assert.True(threwNeg, "CreateAt rejects negative chunkSize");
+
+            // Uninitialized default tracker safely no-ops in TryUpdateOrigin
+            FloatingOriginTracker zeroTracker = default;
+            Assert.True(!FloatingOriginSystem.TryUpdateOrigin(ref zeroTracker, new WorldChunkCoord(10, 10), out Vec3 zeroShift), "Zero tracker TryUpdateOrigin no-op");
+            Assert.Equal(Vec3.Zero, zeroShift, "Zero tracker renderShift == Zero");
+
+            // Clamped threshold (< 1 -> 1) and Create() uninitialized first-call adoption
+            Fix32 chunkSize = Fix32.FromInt(64);
+            FloatingOriginTracker clamped = FloatingOriginSystem.Create(chunkSize, shiftThresholdChunks: 0);
+            Assert.Equal(1, clamped.ShiftThresholdChunks, "ShiftThresholdChunks clamped to >= 1");
+            Assert.Equal((byte)0, clamped.Initialized, "Create starts with Initialized == 0");
+
+            FloatingOriginTracker tracker = FloatingOriginSystem.Create(chunkSize, shiftThresholdChunks: 4);
+            bool firstShifted = FloatingOriginSystem.TryUpdateOrigin(ref tracker, new WorldChunkCoord(1000, -500), out Vec3 shift0, log);
+            Assert.True(!firstShifted, "First TryUpdateOrigin on Create() silently adopts focusChunk");
+            Assert.Equal(Vec3.Zero, shift0, "First TryUpdateOrigin renderShift == Zero");
+            Assert.Equal(new WorldChunkCoord(1000, -500), tracker.OriginChunk, "OriginChunk adopted");
+            Assert.Equal((byte)1, tracker.Initialized, "Initialized set to 1");
+            Assert.Equal(0u, tracker.ShiftCount, "ShiftCount stays 0 on initial adopt");
+
+            // Chebyshev distance 3 (< 4): no shift
+            Assert.True(!FloatingOriginSystem.TryUpdateOrigin(ref tracker, new WorldChunkCoord(1003, -497), out Vec3 shiftWithin, log), "Distance 3 does not shift");
+            Assert.Equal(Vec3.Zero, shiftWithin, "Within-threshold renderShift == Zero");
+            Assert.Equal(0u, tracker.ShiftCount, "ShiftCount stays 0 within threshold");
+
+            // Verify ToRenderPosition invariance across shift: renderBefore + renderShift == renderAfter
+            WorldPosition probeWorld = new WorldPosition(
+                new WorldChunkCoord(1005, -494),
+                FixVec3.FromFloat(12.25f, 3.5f, 45.75f));
+            Vec3 renderBefore = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
+
+            // Chebyshev distance 4 (>= 4): shifts by (1000 - 1004)*64 = -256, (-500 - (-496))*64 = -256
+            Assert.True(FloatingOriginSystem.TryUpdateOrigin(ref tracker, new WorldChunkCoord(1004, -496), out Vec3 shift1, log), "Distance 4 triggers shift");
+            Assert.Near(-256f, shift1.X, 1e-4f, "Shift X == -256");
+            Assert.Near(0f, shift1.Y, 1e-4f, "Shift Y == 0");
+            Assert.Near(-256f, shift1.Z, 1e-4f, "Shift Z == -256");
+            Assert.Equal(new WorldChunkCoord(1004, -496), tracker.OriginChunk, "OriginChunk updated");
+            Assert.Equal(1u, tracker.ShiftCount, "ShiftCount incremented to 1");
+
+            Vec3 renderAfter = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
+            Assert.Near(renderBefore.X + shift1.X, renderAfter.X, 1e-4f, "ToRenderPosition X shift invariance");
+            Assert.Near(renderBefore.Y + shift1.Y, renderAfter.Y, 1e-4f, "ToRenderPosition Y shift invariance");
+            Assert.Near(renderBefore.Z + shift1.Z, renderAfter.Z, 1e-4f, "ToRenderPosition Z shift invariance");
+
+            // CreateAt starts initialized even for WorldChunkCoord.Zero, so first TryUpdateOrigin shifts immediately
+            FloatingOriginTracker anchoredZero = FloatingOriginSystem.CreateAt(chunkSize, WorldChunkCoord.Zero, shiftThresholdChunks: 4);
+            Assert.Equal((byte)1, anchoredZero.Initialized, "CreateAt starts Initialized == 1");
+            Assert.True(FloatingOriginSystem.TryUpdateOrigin(ref anchoredZero, new WorldChunkCoord(4, 0), out Vec3 ancShift), "CreateAt(Zero) shifts on first update >= threshold");
+            Assert.Near(-256f, ancShift.X, 1e-4f, "CreateAt(Zero) shift X == -256");
+            Assert.Equal(1u, anchoredZero.ShiftCount, "CreateAt(Zero) ShiftCount == 1");
+
+            // SnapOrigin updates OriginChunk & Initialized without bumping ShiftCount
+            FloatingOriginSystem.SnapOrigin(ref anchoredZero, new WorldChunkCoord(-777, 888));
+            Assert.Equal(new WorldChunkCoord(-777, 888), anchoredZero.OriginChunk, "SnapOrigin OriginChunk");
+            Assert.Equal(1u, anchoredZero.ShiftCount, "SnapOrigin preserves ShiftCount");
+
+            // ToWorldPosition roundtrip (positive, negative, fractional, distant chunks, and NaN/Inf/overflow guards)
+            WorldPosition[] roundtripCases =
+            {
+                new WorldPosition(new WorldChunkCoord(1004, -496), FixVec3.FromFloat(0f, 0f, 0f)),
+                new WorldPosition(new WorldChunkCoord(1006, -499), FixVec3.FromFloat(19.5f, -12.25f, 63.75f)),
+                new WorldPosition(new WorldChunkCoord(1000, -492), FixVec3.FromFloat(0.125f, 150.5f, 32.0f)),
+            };
+            for (int c = 0; c < roundtripCases.Length; c++)
+            {
+                Vec3 rPos = FloatingOriginSystem.ToRenderPosition(in tracker, in roundtripCases[c]);
+                WorldPosition back = FloatingOriginSystem.ToWorldPosition(in tracker, rPos);
+                Assert.Equal(roundtripCases[c].Chunk, back.Chunk, $"ToWorldPosition roundtrip Chunk[{c}]");
+                Assert.Near(roundtripCases[c].LocalPos.X.ToFloat(), back.LocalPos.X.ToFloat(), 1e-3f, $"Roundtrip LocalX[{c}]");
+                Assert.Near(roundtripCases[c].LocalPos.Y.ToFloat(), back.LocalPos.Y.ToFloat(), 1e-3f, $"Roundtrip LocalY[{c}]");
+                Assert.Near(roundtripCases[c].LocalPos.Z.ToFloat(), back.LocalPos.Z.ToFloat(), 1e-3f, $"Roundtrip LocalZ[{c}]");
+            }
+
+            // Tiny negative render coordinate folds cleanly into [0, chunkSize) without LocalPos == chunkSize
+            WorldPosition tinyNeg = FloatingOriginSystem.ToWorldPosition(in tracker, new Vec3(-1e-20f, 0f, -0.25f));
+            Assert.True(tinyNeg.LocalPos.X.Raw >= 0 && tinyNeg.LocalPos.X.Raw < chunkSize.Raw, "Tiny negative X normalized in [0, chunkSize)");
+            Assert.Equal(tracker.OriginChunk.X, tinyNeg.Chunk.X, "Tiny negative -1e-20 rounds back to OriginChunk.X");
+            Assert.Equal(tracker.OriginChunk.Z - 1, tinyNeg.Chunk.Z, "Negative -0.25 steps to OriginChunk.Z - 1");
+            Assert.Near(63.75f, tinyNeg.LocalPos.Z.ToFloat(), 1e-3f, "Negative -0.25 LocalZ == 63.75");
+
+            // NaN / +/-Infinity / extreme float saturation guards
+            WorldPosition nanPos = FloatingOriginSystem.ToWorldPosition(in tracker, new Vec3(float.NaN, float.NaN, float.NaN));
+            Assert.Equal(tracker.OriginChunk, nanPos.Chunk, "NaN stays at OriginChunk");
+            Assert.Equal(FixVec3.Zero, nanPos.LocalPos, "NaN LocalPos == Zero");
+
+            WorldPosition posInf = FloatingOriginSystem.ToWorldPosition(in tracker, new Vec3(float.PositiveInfinity, float.PositiveInfinity, 1e30f));
+            Assert.Equal(int.MaxValue, posInf.Chunk.X, "+Inf X saturates to int.MaxValue");
+            Assert.Equal(int.MaxValue, posInf.Chunk.Z, "1e30 Z saturates to int.MaxValue");
+            Assert.Equal(chunkSize.Raw - 1, posInf.LocalPos.X.Raw, "+Inf X local < chunkSize");
+            Assert.Equal(Fix32.MaxValue.Raw, posInf.LocalPos.Y.Raw, "+Inf Y saturates to Fix32.MaxValue");
+
+            WorldPosition negInf = FloatingOriginSystem.ToWorldPosition(in tracker, new Vec3(float.NegativeInfinity, float.NegativeInfinity, -1e30f));
+            Assert.Equal(int.MinValue, negInf.Chunk.X, "-Inf X saturates to int.MinValue");
+            Assert.Equal(int.MinValue, negInf.Chunk.Z, "-1e30 Z saturates to int.MinValue");
+            Assert.Equal(0, negInf.LocalPos.X.Raw, "-Inf X local == 0");
+            Assert.Equal(Fix32.MinValue.Raw, negInf.LocalPos.Y.Raw, "-Inf Y saturates to Fix32.MinValue");
+
+            // Verify log message was flushed for the shift
+            LogSystem.Flush(log);
+            string logText = File.ReadAllText(LogSystem.GetFilePath(log));
+            Assert.True(logText.Contains("[FloatingOrigin] Shift #1"), "LogSystem recorded [FloatingOrigin] Shift #1");
+
+            // --- Part B: EngineWorldSystem.ShiftRenderOrigin across ALL 7 subsystems + SceneLighting ---
+            // default(EngineWorld) must safely no-op, return 0, and leave tempArena.Offset untouched
+            EngineWorld defaultWorld = default;
+            nuint scratchBeforeDefault = alloc.Scratch.Offset;
+            Assert.Equal(0, EngineWorldSystem.ShiftRenderOrigin(ref defaultWorld, new Vec3(-256f, 0f, -256f), ref alloc.Scratch),
+                "default(EngineWorld) ShiftRenderOrigin safely returns 0");
+            Assert.Equal(scratchBeforeDefault, alloc.Scratch.Offset, "tempArena.Offset untouched on default(EngineWorld)");
+
+            var world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 256, maxParticles: 512, maxRig2DAssets: 8, maxRig2DInstances: 16);
+            SceneLighting lighting = SceneLighting.Default;
+            lighting.ShadowCenter = new Vec3(300f, 5f, 400f);
+            lighting.SetPointLight(0, new Vec3(310f, 3f, 390f), radius: 12f, ColorF.Gold, intensity: 2f);
+            lighting.SetPointLight(1, new Vec3(50f, 1f, 50f), radius: 0f, ColorF.Red, intensity: 0f); // Inactive (W == 0)
+            lighting.SetPointLight(2, new Vec3(280f, 4f, 420f), radius: 20f, ColorF.Cyan, intensity: 1.5f);
+            // Slot 3 remains default (0,0,0,0) -> inactive
+
+            // 1. World transform hierarchy: rotated & scaled root -> child -> grandchild + pure gameplay container
+            EntityId worldRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId worldChild = EntitySystem.Spawn(ref world.Entities);
+            EntityId worldGrandchild = EntitySystem.Spawn(ref world.Entities);
+            EntityId gameplayContainer = EntitySystem.Spawn(ref world.Entities);
+
+            Quat rootRot = Quat.FromAxisAngle(Vec3.Up, DetMath.HalfPi);
+            Vec3 rootScale = new Vec3(2f, 1f, 2f);
+            TransformSystem.Add(ref world.Transforms, worldRoot, new Vec3(300f, 2f, 400f), rootRot, rootScale);
+            TransformSystem.Add(ref world.Transforms, worldChild, new Vec3(3f, 1f, 0f), Quat.Identity, Vec3.One, worldRoot);
+            TransformSystem.Add(ref world.Transforms, worldGrandchild, new Vec3(0f, 0.5f, 4f), Quat.Identity, Vec3.One, worldChild);
+            TransformSystem.Add(ref world.Transforms, gameplayContainer, new Vec3(315f, 0f, 385f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, worldRoot, MeshHandle.Invalid, MaterialHandle.Invalid, layerMask: 1u);
+
+            // 2. UI HUD hierarchy (bit 31): UI root has NO component of its own; UI sprite/text sit on child!
+            EntityId uiRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId uiChild = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, uiRoot, new Vec3(120f, 80f, 0f));
+            TransformSystem.Add(ref world.Transforms, uiChild, new Vec3(20f, 10f, 0f), Quat.Identity, Vec3.One, uiRoot);
+            var uiSpriteData = new SpriteData { Entity = uiChild, Size = new Vec2(100f, 40f), Color = ColorF.White, LayerMask = 1u << 31, Visible = 1 };
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, in uiSpriteData);
+            var uiTextData = RenderComponentSystem.DefaultHudText(uiChild, FontHandle.Invalid, "HP 100");
+            RenderComponentSystem.AddText(ref world.RenderComponents, in uiTextData);
+
+            // 3. Built-in ProfilerOverlay (bit 30) — MUST remain completely untouched
+            ProfilerOverlay profilerOv = ProfilerOverlaySystem.Create(ref world, FontHandle.Invalid, TextureHandle.Invalid, 1280f, 720f);
+
+            // 4. Cameras: damped FollowTarget world camera, manual world camera, and ortho UI camera (bit 31)
+            CameraHandle followCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(300f, 12f, 415f), new Vec3(300f, 2f, 400f));
+            CameraData* followCam = CameraSystem.TryGetPtr(in world.Cameras, followCamH);
+            followCam->Mode = CameraMode.FollowTarget;
+            followCam->TargetEntity = worldRoot;
+            followCam->FollowOffset = new Vec3(0f, 10f, 15f);
+            followCam->LookOffset = Vec3.Zero;
+            followCam->FollowDamping = 8f;
+
+            CameraHandle manualWorldCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(310f, 8f, 410f), new Vec3(300f, 2f, 400f));
+            CameraHandle uiCamH = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f);
+
+            // TargetEntity classification (a): empty gameplay root with bit-31 UI child tracked by world FollowTarget camera
+            EntityId fpsPlayerRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId fpsHudChild = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, fpsPlayerRoot, new Vec3(308f, 1.8f, 405f));
+            TransformSystem.Add(ref world.Transforms, fpsHudChild, new Vec3(0.5f, 0.2f, 0f), Quat.Identity, Vec3.One, fpsPlayerRoot);
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData { Entity = fpsHudChild, Size = new Vec2(32f, 16f), Color = ColorF.White, LayerMask = 1u << 31, Visible = 1 });
+
+            CameraHandle fpsFollowCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(308f, 3.8f, 415f), new Vec3(308f, 1.8f, 405f));
+            CameraData* fpsFollowCam = CameraSystem.TryGetPtr(in world.Cameras, fpsFollowCamH);
+            fpsFollowCam->Mode = CameraMode.FollowTarget;
+            fpsFollowCam->TargetEntity = fpsPlayerRoot;
+            fpsFollowCam->FollowOffset = new Vec3(0f, 2f, 10f);
+            fpsFollowCam->LookOffset = Vec3.Zero;
+            fpsFollowCam->FollowDamping = 8f;
+
+            // TargetEntity classification (b): component-less UI anchor tracked by bit-31 UI FollowTarget camera
+            EntityId uiFollowAnchor = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, uiFollowAnchor, new Vec3(320f, 180f, 0f));
+
+            CameraHandle uiFollowCamH = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f);
+            CameraData* uiFollowCam = CameraSystem.TryGetPtr(in world.Cameras, uiFollowCamH);
+            uiFollowCam->Mode = CameraMode.FollowTarget;
+            uiFollowCam->TargetEntity = uiFollowAnchor;
+            uiFollowCam->FollowOffset = new Vec3(0f, 0f, 10f);
+            uiFollowCam->LookOffset = Vec3.Zero;
+            uiFollowCam->FollowDamping = 8f;
+            uiFollowCam->Position = new Vec3(320f, 180f, 10f);
+            uiFollowCam->LookTarget = new Vec3(320f, 180f, 0f);
+
+            // 5. Particles: WorldSpace==1, WorldSpace==0 following worldRoot, disabled emitter w/ live fading particles, and UI layer emitter (bit 31)
+            ParticleEmitterData wsCfg = ParticleSystem.DefaultEmitter(new Vec3(305f, 1f, 395f), seed: 101);
+            wsCfg.WorldSpace = 1;
+            wsCfg.EmitRate = 0f;
+            wsCfg.Gravity = Vec3.Zero;
+            wsCfg.Drag = 0f;
+            wsCfg.Turbulence = 0f;
+            wsCfg.SpeedMin = 0f;
+            wsCfg.SpeedMax = 0f;
+            wsCfg.Shape = ParticleShape.Point;
+            wsCfg.LifetimeMin = 10f;
+            wsCfg.LifetimeMax = 10f;
+            EmitterHandle wsEmH = ParticleSystem.CreateEmitter(ref world.Particles, in wsCfg);
+            ParticleSystem.Burst(ref world.Particles, wsEmH, 4);
+
+            ParticleEmitterData lsCfg = wsCfg;
+            lsCfg.WorldSpace = 0;
+            lsCfg.FollowEntity = worldRoot;
+            lsCfg.Position = new Vec3(300f, 2f, 400f);
+            lsCfg.Rng = DetRng.Create(202);
+            EmitterHandle lsEmH = ParticleSystem.CreateEmitter(ref world.Particles, in lsCfg);
+            ParticleSystem.Burst(ref world.Particles, lsEmH, 4);
+
+            ParticleEmitterData disabledEmCfg = wsCfg;
+            disabledEmCfg.WorldSpace = 1;
+            disabledEmCfg.Position = new Vec3(307f, 1.5f, 397f);
+            disabledEmCfg.Rng = DetRng.Create(404);
+            EmitterHandle disabledEmH = ParticleSystem.CreateEmitter(ref world.Particles, in disabledEmCfg);
+            ParticleSystem.Burst(ref world.Particles, disabledEmH, 3);
+
+            ParticleEmitterData uiEmCfg = wsCfg;
+            uiEmCfg.LayerMask = 1u << 31;
+            uiEmCfg.Position = new Vec3(640f, 360f, 0f);
+            uiEmCfg.Rng = DetRng.Create(303);
+            EmitterHandle uiEmH = ParticleSystem.CreateEmitter(ref world.Particles, in uiEmCfg);
+            ParticleSystem.Burst(ref world.Particles, uiEmH, 2);
+
+            // 6. Rig2D: world rig (LayerMask=1u) + UI rig (LayerMask=1u<<31), both with spring (zero wind/grav) & world IK target
+            const string rigJson = """
+            {
+              "name": "fo_rig",
+              "pixelsPerUnit": 100,
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 },
+                { "name": "cape", "parent": "root", "x": 0, "y": 50, "rotation": -90, "length": 60 },
+                { "name": "hand_target", "parent": "root", "x": 40, "y": 20 }
+              ],
+              "slots": [],
+              "skins": { "default": {} },
+              "constraints": {
+                "spring": [
+                  { "name": "cape_sp", "order": 0, "bone": "cape", "inertia": 1.0, "strength": 50, "damping": 4, "mass": 1.0, "gravity": 0, "wind": 0, "maxAngle": 45, "mix": 1.0, "rotateScale": 1.0 }
+                ]
+              }
+            }
+            """;
+            byte[] rigBytes = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(rigJson));
+            Rig2DAssetHandle rigAssetH = Rig2DLoader.LoadFromMemory(rigBytes, ref bundleArena, ref world.Rigs, BundleId.Create(1, 1));
+
+            EntityId worldRigEntity = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, worldRigEntity, new Vec3(302f, 0f, 398f));
+            Rig2DInstanceHandle worldRigH = Rig2DSystem.AddInstance(ref world.Rigs, worldRigEntity, rigAssetH, layerMask: 1u);
+            Rig2DSystem.SetIkTargetWorld(ref world.Rigs, worldRigH, "hand_target", in world.Transforms, new Vec3(303.5f, 1.25f, 398f));
+
+            EntityId uiRigEntity = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, uiRigEntity, new Vec3(200f, 150f, 0f));
+            Rig2DInstanceHandle uiRigH = Rig2DSystem.AddInstance(ref world.Rigs, uiRigEntity, rigAssetH, layerMask: 1u << 31);
+            Rig2DSystem.SetIkTargetWorld(ref world.Rigs, uiRigH, "hand_target", in world.Transforms, new Vec3(201f, 151f, 0f));
+
+            // 7. Tweens: world root (+ sequence-chained successor), delayed world root, world child (local!), UI root, world camera, UI camera
+            EntityId tweenedWorldRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId tweenedChild = EntitySystem.Spawn(ref world.Entities);
+            EntityId tweenedUiRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId delayedTweenRoot = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, tweenedWorldRoot, new Vec3(300f, 0f, 400f));
+            TransformSystem.Add(ref world.Transforms, tweenedChild, new Vec3(1f, 0f, 0f), Quat.Identity, Vec3.One, tweenedWorldRoot);
+            TransformSystem.Add(ref world.Transforms, tweenedUiRoot, new Vec3(50f, 60f, 0f));
+            TransformSystem.Add(ref world.Transforms, delayedTweenRoot, new Vec3(300f, 0f, 400f));
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData { Entity = tweenedUiRoot, Size = new Vec2(32f, 32f), Color = ColorF.White, LayerMask = 1u << 31, Visible = 1 });
+
+            TweenHandle twWorldRoot = TweenSystem.TweenTransformPos(ref world.Tweens, tweenedWorldRoot, new Vec3(300f, 0f, 400f), new Vec3(310f, 0f, 400f), duration: 1.0f, ease: EaseType.Linear);
+            TweenHandle twChainedWorldRoot = TweenSystem.TweenTransformPos(ref world.Tweens, tweenedWorldRoot, new Vec3(310f, 0f, 400f), new Vec3(330f, 0f, 400f), duration: 0.5f, ease: EaseType.Linear);
+            TweenSystem.Chain(ref world.Tweens, twWorldRoot, twChainedWorldRoot);
+            TweenHandle twDelayedWorldRoot = TweenSystem.TweenTransformPos(ref world.Tweens, delayedTweenRoot, new Vec3(300f, 0f, 400f), new Vec3(320f, 0f, 400f), duration: 0.5f, ease: EaseType.Linear, delay: 0.75f);
+            TweenHandle twChild = TweenSystem.TweenTransformPos(ref world.Tweens, tweenedChild, new Vec3(1f, 0f, 0f), new Vec3(5f, 0f, 0f), duration: 1.0f, ease: EaseType.Linear);
+            TweenHandle twUiRoot = TweenSystem.TweenTransformPos(ref world.Tweens, tweenedUiRoot, new Vec3(50f, 60f, 0f), new Vec3(150f, 60f, 0f), duration: 1.0f, ease: EaseType.Linear);
+            TweenHandle twWorldCam = TweenSystem.CameraPosition(ref world.Tweens, manualWorldCamH, new Vec3(310f, 8f, 410f), new Vec3(320f, 8f, 410f), duration: 1.0f, ease: EaseType.Linear);
+            TweenHandle twUiCam = TweenSystem.CameraPosition(ref world.Tweens, uiCamH, new Vec3(640f, 360f, 10f), new Vec3(650f, 360f, 10f), duration: 1.0f, ease: EaseType.Linear);
+
+            // Propagate & settle initial state (step twice so Rig2D spring initializes and particles spawn)
+            alloc.BeginFrame();
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            Rig2DSystem.StepAll(ref world.Rigs, in world.Transforms, 1f / 60f, ref alloc.Frame, ref alloc.Scratch);
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+
+            alloc.BeginFrame();
+            TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, 0.5f);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            Rig2DSystem.StepAll(ref world.Rigs, in world.Transforms, 1f / 60f, ref alloc.Frame, ref alloc.Scratch);
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+
+            // Disable world emitter AFTER its 3 burst particles are alive -> live fading particles must still shift
+            ParticleSystem.TryGetEmitter(in world.Particles, disabledEmH)->Enabled = 0;
+
+            // Capture pre-shift snapshots
+            Vec3 preChildLocal = world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, worldChild)];
+            Vec3 preChildWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldChild);
+            Vec3 preGrandchildWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldGrandchild);
+            Vec3 preUiRootWorld = TransformSystem.GetWorldPosition(in world.Transforms, uiRoot);
+            Vec3 preUiChildWorld = TransformSystem.GetWorldPosition(in world.Transforms, uiChild);
+            Vec3 preProfBgPos = TransformSystem.GetWorldPosition(in world.Transforms, profilerOv.BgEntity);
+            Vec3 preProfCamPos = CameraSystem.TryGetPtr(in world.Cameras, profilerOv.Camera)->Position;
+            Vec3 preUiCamPos = CameraSystem.TryGetPtr(in world.Cameras, uiCamH)->Position;
+            Vec3 preFollowCamPos = CameraSystem.TryGetPtr(in world.Cameras, followCamH)->Position;
+            Vec3 preFollowCamTarget = CameraSystem.TryGetPtr(in world.Cameras, followCamH)->LookTarget;
+            Vec3 preFpsRootWorld = TransformSystem.GetWorldPosition(in world.Transforms, fpsPlayerRoot);
+            Vec3 preFpsHudLocal = world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, fpsHudChild)];
+            Vec3 preFpsHudWorld = TransformSystem.GetWorldPosition(in world.Transforms, fpsHudChild);
+            Vec3 preFpsCamPos = CameraSystem.TryGetPtr(in world.Cameras, fpsFollowCamH)->Position;
+            Vec3 preUiFollowAnchorWorld = TransformSystem.GetWorldPosition(in world.Transforms, uiFollowAnchor);
+            Vec3 preUiFollowCamPos = CameraSystem.TryGetPtr(in world.Cameras, uiFollowCamH)->Position;
+
+            bool projOkBefore = CameraSystem.WorldToScreen(in *CameraSystem.TryGetPtr(in world.Cameras, followCamH), preGrandchildWorld, 1280f, 720f, out Vec3 preScreenProj);
+            Assert.True(projOkBefore, "Pre-shift WorldToScreen valid");
+
+            Rig2DAssetData* rigAssetPtr = Rig2DSystem.TryGetAsset(in world.Rigs, rigAssetH);
+            int handBoneIdx = Rig2DSystem.FindBoneIndex(rigAssetPtr, "hand_target");
+            Assert.True(handBoneIdx >= 0, "hand_target bone index valid");
+
+            Rig2DInstanceData* wRigPre = Rig2DSystem.TryGetInstance(in world.Rigs, worldRigH);
+            Rig2DAffine2D preHandTargetBone = world.Rigs.BoneWorld[wRigPre->BoneSliceStart + handBoneIdx];
+            Assert.True(Rig2DSystem.TryGetBoneWorldPose(in world.Rigs, worldRigH, "hand_target", in world.Transforms, out Vec3 preHandWorld, out _, out _), "Pre-shift hand_target world pose");
+            Rig2DInstanceData* uiRigPre = Rig2DSystem.TryGetInstance(in world.Rigs, uiRigH);
+            Vec3 preUiRigPrevPos = uiRigPre->PrevEntityPos;
+            Rig2DBoneOverride preUiRigOverride = world.Rigs.BoneOverrides[uiRigPre->OverrideSliceStart];
+
+            // Zero & non-finite shifts must be strict no-ops (0 return, zero mutation, zero scratch retained)
+            nuint scratchBeforeNoop = alloc.Scratch.Offset;
+            Assert.Equal(0, EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, Vec3.Zero, ref alloc.Scratch), "Zero shift returns 0");
+            Assert.Equal(0, EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, new Vec3(float.NaN, 0f, 0f), ref alloc.Scratch), "NaN shift returns 0");
+            Assert.Equal(0, EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, new Vec3(0f, float.PositiveInfinity, 0f), ref alloc.Scratch), "+Inf shift returns 0");
+            Assert.Equal(0, EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, new Vec3(0f, 0f, float.NegativeInfinity), ref alloc.Scratch), "-Inf shift returns 0");
+            Assert.Equal(scratchBeforeNoop, alloc.Scratch.Offset, "Scratch arena untouched on no-op shift");
+            Assert.Equal(new Vec3(300f, 5f, 400f), lighting.ShadowCenter, "Lighting untouched on no-op shift");
+
+            // Also verify NeedsDepthRecompute != 0 path: add a child BEFORE its parent so NeedsDepthRecompute == 1!
+            EntityId lateParent = EntitySystem.Spawn(ref world.Entities);
+            EntityId earlyChild = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, earlyChild, new Vec3(2f, 0f, 0f), Quat.Identity, Vec3.One, lateParent);
+            TransformSystem.Add(ref world.Transforms, lateParent, new Vec3(310f, 0f, 410f));
+            Assert.Equal((byte)1, world.Transforms.NeedsDepthRecompute, "NeedsDepthRecompute == 1 before shift");
+
+            // Fresh world perspective camera created BEFORE its first CameraSystem.UpdateAll (ShakenPosition == Zero, Forward == Zero, ViewMatrix == Identity)
+            Vec3 preInitCamPos = new Vec3(330f, 15f, 430f);
+            Vec3 preInitCamTarget = new Vec3(300f, 2f, 400f);
+            CameraHandle preInitCamH = CameraSystem.CreatePerspective(ref world.Cameras, preInitCamPos, preInitCamTarget);
+
+            // Execute the real floating-origin shift!
+            Vec3 shift = new Vec3(-256f, 0f, -256f);
+            nuint scratchBeforeShift = alloc.Scratch.Offset;
+            int shiftedTransforms = EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, shift, ref alloc.Scratch);
+            Assert.Equal(scratchBeforeShift, alloc.Scratch.Offset, "tempArena rolled back atomically after ShiftRenderOrigin");
+            Assert.Equal((byte)0, world.Transforms.NeedsDepthRecompute, "ShiftRenderOrigin recomputed dirty transform depths");
+            Assert.Equal(12, shiftedTransforms, "Shifted exact 12 world roots & descendants (excluding UI, UI FollowTarget anchor & ProfilerOverlay)");
+
+            // Verify TargetEntity classification transforms:
+            // (a) Empty gameplay root with bit-31 UI child tracked by world FollowTarget camera shifted cleanly
+            Assert.Near(preFpsRootWorld.X + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, fpsPlayerRoot).X, 1e-3f, "fpsPlayerRoot X shifted via TargetEntity classification");
+            Assert.Near(preFpsRootWorld.Z + shift.Z, TransformSystem.GetWorldPosition(in world.Transforms, fpsPlayerRoot).Z, 1e-3f, "fpsPlayerRoot Z shifted via TargetEntity classification");
+            Assert.Equal(preFpsHudLocal, world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, fpsHudChild)], "fpsHudChild LocalPosition preserved");
+            Assert.Near(preFpsHudWorld.X + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, fpsHudChild).X, 1e-3f, "fpsHudChild WorldPosition X shifted with parent");
+            Assert.Near(preFpsHudWorld.Z + shift.Z, TransformSystem.GetWorldPosition(in world.Transforms, fpsHudChild).Z, 1e-3f, "fpsHudChild WorldPosition Z shifted with parent");
+            // (b) Component-less UI anchor tracked by bit-31 UI FollowTarget camera stayed unshifted
+            Assert.Equal(preUiFollowAnchorWorld, TransformSystem.GetWorldPosition(in world.Transforms, uiFollowAnchor), "UI FollowTarget anchor untouched");
+            Assert.Equal(preUiFollowCamPos, CameraSystem.TryGetPtr(in world.Cameras, uiFollowCamH)->Position, "UI FollowTarget camera untouched");
+
+            // Verify pre-UpdateAll world perspective camera BEFORE CameraSystem.UpdateAll runs
+            CameraData* preInitPost = CameraSystem.TryGetPtr(in world.Cameras, preInitCamH);
+            Assert.Near(preInitCamPos.X + shift.X, preInitPost->Position.X, 1e-3f, "Pre-UpdateAll cam Position X shifted");
+            Assert.Near(preInitCamPos.Y + shift.Y, preInitPost->Position.Y, 1e-3f, "Pre-UpdateAll cam Position Y shifted");
+            Assert.Near(preInitCamPos.Z + shift.Z, preInitPost->Position.Z, 1e-3f, "Pre-UpdateAll cam Position Z shifted");
+            Assert.Near(preInitCamTarget.X + shift.X, preInitPost->LookTarget.X, 1e-3f, "Pre-UpdateAll cam LookTarget X shifted");
+            Assert.Near(preInitCamTarget.Y + shift.Y, preInitPost->LookTarget.Y, 1e-3f, "Pre-UpdateAll cam LookTarget Y shifted");
+            Assert.Near(preInitCamTarget.Z + shift.Z, preInitPost->LookTarget.Z, 1e-3f, "Pre-UpdateAll cam LookTarget Z shifted");
+            Assert.Equal(preInitPost->Position, preInitPost->ShakenPosition, "Pre-UpdateAll cam ShakenPosition == shifted Position");
+            Assert.Equal(Vec3.Zero, preInitPost->Forward, "Pre-UpdateAll cam Forward stays Zero before UpdateAll");
+            Assert.Equal(Mat4.Identity.C0, preInitPost->ViewMatrix.C0, "Pre-UpdateAll cam ViewMatrix.C0 untouched Identity");
+            Assert.Equal(Mat4.Identity.C1, preInitPost->ViewMatrix.C1, "Pre-UpdateAll cam ViewMatrix.C1 untouched Identity");
+            Assert.Equal(Mat4.Identity.C2, preInitPost->ViewMatrix.C2, "Pre-UpdateAll cam ViewMatrix.C2 untouched Identity");
+            Assert.Equal(Mat4.Identity.C3, preInitPost->ViewMatrix.C3, "Pre-UpdateAll cam ViewMatrix.C3 untouched Identity");
+
+            // Verify Transforms: immediate post-shift cached values
+            Assert.Near(44f, TransformSystem.GetWorldPosition(in world.Transforms, worldRoot).X, 1e-3f, "worldRoot X shifted");
+            Assert.Near(144f, TransformSystem.GetWorldPosition(in world.Transforms, worldRoot).Z, 1e-3f, "worldRoot Z shifted");
+            Assert.Near(59f, TransformSystem.GetWorldPosition(in world.Transforms, gameplayContainer).X, 1e-3f, "gameplayContainer X shifted");
+            Assert.Near(54f, world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, lateParent)].X, 1e-3f, "lateParent LocalPosition X shifted");
+            Assert.Near(2f, world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, earlyChild)].X, 1e-3f, "earlyChild LocalPosition X unchanged");
+
+            // Child & grandchild local positions preserved; cached WorldPosition & WorldMatrix.C3 immediately shifted
+            Assert.Equal(preChildLocal, world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, worldChild)], "worldChild LocalPosition unchanged");
+            Vec3 immChildWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldChild);
+            Vec3 immGrandWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldGrandchild);
+            Mat4 immGrandMat = TransformSystem.GetWorldMatrix(in world.Transforms, worldGrandchild);
+            Assert.Near(preChildWorld.X + shift.X, immChildWorld.X, 1e-3f, "worldChild immediate WorldPosition X");
+            Assert.Near(preChildWorld.Z + shift.Z, immChildWorld.Z, 1e-3f, "worldChild immediate WorldPosition Z");
+            Assert.Near(preGrandchildWorld.X + shift.X, immGrandWorld.X, 1e-3f, "worldGrandchild immediate WorldPosition X");
+            Assert.Near(preGrandchildWorld.Z + shift.Z, immGrandWorld.Z, 1e-3f, "worldGrandchild immediate WorldPosition Z");
+            Assert.Near(immGrandWorld.X, immGrandMat.C3.X, 1e-3f, "worldGrandchild WorldMatrix.C3.X matches");
+            Assert.Near(immGrandWorld.Z, immGrandMat.C3.Z, 1e-3f, "worldGrandchild WorldMatrix.C3.Z matches");
+
+            // Verify UI HUD & ProfilerOverlay completely untouched
+            Assert.Equal(preUiRootWorld, TransformSystem.GetWorldPosition(in world.Transforms, uiRoot), "UI root untouched");
+            Assert.Equal(preUiChildWorld, TransformSystem.GetWorldPosition(in world.Transforms, uiChild), "UI child untouched");
+            Assert.Equal(preProfBgPos, TransformSystem.GetWorldPosition(in world.Transforms, profilerOv.BgEntity), "ProfilerOverlay BG untouched");
+            Assert.Equal(preProfCamPos, CameraSystem.TryGetPtr(in world.Cameras, profilerOv.Camera)->Position, "ProfilerOverlay camera untouched");
+            Assert.Equal(preUiCamPos, CameraSystem.TryGetPtr(in world.Cameras, uiCamH)->Position, "UI ortho camera untouched");
+
+            // Verify PropagateHierarchy parity after shift
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            Vec3 propChildWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldChild);
+            Vec3 propGrandWorld = TransformSystem.GetWorldPosition(in world.Transforms, worldGrandchild);
+            Assert.Near(immChildWorld.X, propChildWorld.X, 1e-3f, "PropagateHierarchy parity child X");
+            Assert.Near(immChildWorld.Z, propChildWorld.Z, 1e-3f, "PropagateHierarchy parity child Z");
+            Assert.Near(immGrandWorld.X, propGrandWorld.X, 1e-3f, "PropagateHierarchy parity grandchild X");
+            Assert.Near(immGrandWorld.Z, propGrandWorld.Z, 1e-3f, "PropagateHierarchy parity grandchild Z");
+
+            // Verify Cameras: immediate matrix accuracy + no damping whip on UpdateAll
+            CameraData* followPost = CameraSystem.TryGetPtr(in world.Cameras, followCamH);
+            Assert.Near(preFollowCamPos.X + shift.X, followPost->Position.X, 1e-3f, "FollowCam Position X shifted");
+            Assert.Near(preFollowCamTarget.Z + shift.Z, followPost->LookTarget.Z, 1e-3f, "FollowCam LookTarget Z shifted");
+            Assert.Near(followPost->Position.X, followPost->ShakenPosition.X, 1e-3f, "FollowCam ShakenPosition X shifted");
+
+            bool projOkAfter = CameraSystem.WorldToScreen(in *followPost, propGrandWorld, 1280f, 720f, out Vec3 postScreenProj);
+            Assert.True(projOkAfter, "Immediate post-shift WorldToScreen valid");
+            Assert.Near(preScreenProj.X, postScreenProj.X, 0.05f, "Screen projection X invariant after shift");
+            Assert.Near(preScreenProj.Y, postScreenProj.Y, 0.05f, "Screen projection Y invariant after shift");
+
+            Vec3 expectedFollowPos = followPost->Position;
+            CameraData* fpsFollowPost = CameraSystem.TryGetPtr(in world.Cameras, fpsFollowCamH);
+            Vec3 expectedFpsFollowPos = preFpsCamPos + shift;
+            Assert.Near(expectedFpsFollowPos.X, fpsFollowPost->Position.X, 1e-3f, "fpsFollowCam immediate Position X shifted");
+            Assert.Near(expectedFpsFollowPos.Z, fpsFollowPost->Position.Z, 1e-3f, "fpsFollowCam immediate Position Z shifted");
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+            Assert.Near(expectedFollowPos.X, followPost->Position.X, 1e-3f, "FollowCam UpdateAll zero damping whip X");
+            Assert.Near(expectedFollowPos.Z, followPost->Position.Z, 1e-3f, "FollowCam UpdateAll zero damping whip Z");
+            Assert.Near(expectedFpsFollowPos.X, fpsFollowPost->Position.X, 1e-3f, "fpsFollowCam UpdateAll zero damping whip X");
+            Assert.Near(expectedFpsFollowPos.Z, fpsFollowPost->Position.Z, 1e-3f, "fpsFollowCam UpdateAll zero damping whip Z");
+            Assert.Equal(preUiFollowCamPos, CameraSystem.TryGetPtr(in world.Cameras, uiFollowCamH)->Position, "uiFollowCam stays anchored after UpdateAll");
+
+            // Verify Particles: immediate positions + Step with ZERO double-shift for WorldSpace==0, continuity for WorldSpace==1, and disabled emitter live fading particles
+            ParticleEmitterData* wsEm = ParticleSystem.TryGetEmitter(in world.Particles, wsEmH);
+            ParticleEmitterData* lsEm = ParticleSystem.TryGetEmitter(in world.Particles, lsEmH);
+            ParticleEmitterData* disabledEm = ParticleSystem.TryGetEmitter(in world.Particles, disabledEmH);
+            ParticleEmitterData* uiEm = ParticleSystem.TryGetEmitter(in world.Particles, uiEmH);
+            Assert.Near(305f + shift.X, wsEm->Position.X, 1e-3f, "WorldSpace emitter Position X shifted");
+            Assert.Near(305f + shift.X, wsEm->PrevPosition.X, 1e-3f, "WorldSpace emitter PrevPosition X shifted");
+            Assert.Near(300f + shift.X, lsEm->Position.X, 1e-3f, "LocalSpace emitter Position X shifted");
+            Assert.Near(300f + shift.X, lsEm->PrevPosition.X, 1e-3f, "LocalSpace emitter PrevPosition X shifted");
+            Assert.Equal((byte)0, disabledEm->Enabled, "Disabled emitter remains Enabled == 0");
+            Assert.Near(307f + shift.X, disabledEm->Position.X, 1e-3f, "Disabled emitter Position X shifted");
+            Assert.Near(307f + shift.X, disabledEm->PrevPosition.X, 1e-3f, "Disabled emitter PrevPosition X shifted");
+            Assert.Near(640f, uiEm->Position.X, 1e-3f, "UI emitter Position untouched");
+
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            int wsChecked = 0, lsChecked = 0, disabledChecked = 0, uiChecked = 0;
+            for (int p = 0; p < world.Particles.ParticleCount; p++)
+            {
+                ushort slot = world.Particles.EmitterSlot[p];
+                if (slot == (ushort)wsEmH.Index)
+                {
+                    Assert.Near(305f + shift.X, world.Particles.PosX[p], 1e-2f, "WorldSpace particle stayed at shifted X");
+                    Assert.Near(395f + shift.Z, world.Particles.PosZ[p], 1e-2f, "WorldSpace particle stayed at shifted Z");
+                    wsChecked++;
+                }
+                else if (slot == (ushort)lsEmH.Index)
+                {
+                    Assert.Near(300f + shift.X, world.Particles.PosX[p], 1e-2f, "LocalSpace particle NOT double-shifted X");
+                    Assert.Near(400f + shift.Z, world.Particles.PosZ[p], 1e-2f, "LocalSpace particle NOT double-shifted Z");
+                    lsChecked++;
+                }
+                else if (slot == (ushort)disabledEmH.Index)
+                {
+                    Assert.Near(307f + shift.X, world.Particles.PosX[p], 1e-2f, "Disabled emitter live particle shifted X");
+                    Assert.Near(397f + shift.Z, world.Particles.PosZ[p], 1e-2f, "Disabled emitter live particle shifted Z");
+                    disabledChecked++;
+                }
+                else if (slot == (ushort)uiEmH.Index)
+                {
+                    Assert.Near(640f, world.Particles.PosX[p], 1e-2f, "UI particle untouched X");
+                    Assert.Near(360f, world.Particles.PosY[p], 1e-2f, "UI particle untouched Y");
+                    uiChecked++;
+                }
+            }
+            Assert.Equal(4, wsChecked, "All 4 WorldSpace particles verified");
+            Assert.Equal(4, lsChecked, "All 4 LocalSpace particles verified");
+            Assert.Equal(3, disabledChecked, "All 3 live particles from disabled emitter shifted & verified");
+            Assert.Equal(2, uiChecked, "All 2 UI particles verified");
+
+            // Verify Rig2D: zero spring impulse + preserved world IK target + UI rig untouched
+            alloc.BeginFrame();
+            Rig2DSystem.StepAll(ref world.Rigs, in world.Transforms, 1f / 60f, ref alloc.Frame, ref alloc.Scratch);
+            Rig2DInstanceData* wRigPost = Rig2DSystem.TryGetInstance(in world.Rigs, worldRigH);
+            Rig2DSpringRuntimeState wSpring = world.Rigs.SpringStates[wRigPost->SpringSliceStart];
+            Assert.True(DetMath.Abs(wSpring.AngleOffsetDeg) < 1e-4f && DetMath.Abs(wSpring.AngleVelDeg) < 1e-4f,
+                $"World Rig2D spring received zero impulse after shift (ang={wSpring.AngleOffsetDeg}, vel={wSpring.AngleVelDeg})");
+
+            Rig2DAffine2D postHandTargetBone = world.Rigs.BoneWorld[wRigPost->BoneSliceStart + handBoneIdx];
+            Assert.Near(preHandTargetBone.Tx, postHandTargetBone.Tx, 1e-2f, "World Rig2D IK target bone local Tx preserved");
+            Assert.Near(preHandTargetBone.Ty, postHandTargetBone.Ty, 1e-2f, "World Rig2D IK target bone local Ty preserved");
+            Assert.True(Rig2DSystem.TryGetBoneWorldPose(in world.Rigs, worldRigH, "hand_target", in world.Transforms, out Vec3 postHandWorld, out _, out _), "Post-shift hand_target world pose");
+            Assert.Near(preHandWorld.X + shift.X, postHandWorld.X, 1e-2f, "World Rig2D IK bone world X shifted cleanly");
+            Assert.Near(preHandWorld.Z + shift.Z, postHandWorld.Z, 1e-2f, "World Rig2D IK bone world Z shifted cleanly");
+            Rig2DInstanceData* uiRigPost = Rig2DSystem.TryGetInstance(in world.Rigs, uiRigH);
+            Assert.Equal(preUiRigPrevPos, uiRigPost->PrevEntityPos, "UI Rig2D PrevEntityPos untouched");
+            Rig2DBoneOverride postUiRigOverride = world.Rigs.BoneOverrides[uiRigPost->OverrideSliceStart];
+            Assert.Equal(preUiRigOverride.SetWorldTargetX, postUiRigOverride.SetWorldTargetX, "UI Rig2D world IK target X untouched");
+            Assert.Equal(preUiRigOverride.SetWorldTargetY, postUiRigOverride.SetWorldTargetY, "UI Rig2D world IK target Y untouched");
+            Assert.Equal(preUiRigOverride.SetWorldTargetZ, postUiRigOverride.SetWorldTargetZ, "UI Rig2D world IK target Z untouched");
+
+            // Verify Tweens: waiting sequence-chained & delayed tweens already have shifted StartValue/EndValue before wakeup
+            TweenData* twChainedPre = TweenSystem.TryGetPtr(in world.Tweens, twChainedWorldRoot);
+            Assert.True(twChainedPre != null && twChainedPre->IsWaitingInSequence, "Chained world-root tween still waiting in sequence after shift");
+            Assert.Near(310f + shift.X, twChainedPre->StartValue.X, 1e-3f, "Chained world-root tween StartValue X shifted while waiting");
+            Assert.Near(330f + shift.X, twChainedPre->EndValue.X, 1e-3f, "Chained world-root tween EndValue X shifted while waiting");
+            TweenData* twDelayedPre = TweenSystem.TryGetPtr(in world.Tweens, twDelayedWorldRoot);
+            Assert.True(twDelayedPre != null && twDelayedPre->Delay > 0f, "Delayed world-root tween still waiting on Delay after shift");
+            Assert.Near(300f + shift.X, twDelayedPre->StartValue.X, 1e-3f, "Delayed world-root tween StartValue X shifted while waiting");
+            Assert.Near(320f + shift.X, twDelayedPre->EndValue.X, 1e-3f, "Delayed world-root tween EndValue X shifted while waiting");
+
+            // Step remaining 0.5s -> world root & world camera finish shifted; child, UI root & UI camera immune; delayed tween wakes shifted
+            TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, 0.5f);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            Assert.Near(310f + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, tweenedWorldRoot).X, 1e-3f, "World root tween finished at shifted X");
+            Assert.Near(5f, world.Transforms.LocalPosition[TransformSystem.GetDenseIndex(in world.Transforms, tweenedChild)].X, 1e-3f, "Child local tween NOT shifted");
+            Assert.Near(310f + shift.X + 5f, TransformSystem.GetWorldPosition(in world.Transforms, tweenedChild).X, 1e-3f, "Child world pos = shifted parent + local tween end");
+            Assert.Near(150f, TransformSystem.GetWorldPosition(in world.Transforms, tweenedUiRoot).X, 1e-3f, "UI root tween NOT shifted");
+            Assert.Near(320f + shift.X, CameraSystem.TryGetPtr(in world.Cameras, manualWorldCamH)->Position.X, 1e-3f, "World camera tween finished at shifted X");
+            Assert.Near(650f, CameraSystem.TryGetPtr(in world.Cameras, uiCamH)->Position.X, 1e-3f, "UI camera tween NOT shifted");
+            Assert.Near(310f + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, delayedTweenRoot).X, 1e-3f, "Delayed world-root tween woke up at shifted midpoint X without snap-back");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, twWorldRoot) && !TweenSystem.IsActive(in world.Tweens, twChild)
+                     && !TweenSystem.IsActive(in world.Tweens, twUiRoot) && !TweenSystem.IsActive(in world.Tweens, twWorldCam)
+                     && !TweenSystem.IsActive(in world.Tweens, twUiCam), "All 5 initial tweens completed cleanly");
+            TweenData* twChainedReleased = TweenSystem.TryGetPtr(in world.Tweens, twChainedWorldRoot);
+            Assert.True(twChainedReleased != null && !twChainedReleased->IsWaitingInSequence, "Chained world-root tween released from sequence wait");
+
+            // Step another 0.5s -> chained & delayed world-root tweens finish cleanly at shifted coordinates with zero snap-back
+            TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, 0.5f);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            Assert.Near(330f + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, tweenedWorldRoot).X, 1e-3f, "Chained world-root tween finished at shifted X without snap-back");
+            Assert.Near(400f + shift.Z, TransformSystem.GetWorldPosition(in world.Transforms, tweenedWorldRoot).Z, 1e-3f, "Chained world-root tween finished at shifted Z without snap-back");
+            Assert.Near(320f + shift.X, TransformSystem.GetWorldPosition(in world.Transforms, delayedTweenRoot).X, 1e-3f, "Delayed world-root tween finished at shifted X without snap-back");
+            Assert.Near(400f + shift.Z, TransformSystem.GetWorldPosition(in world.Transforms, delayedTweenRoot).Z, 1e-3f, "Delayed world-root tween finished at shifted Z without snap-back");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, twChainedWorldRoot) && !TweenSystem.IsActive(in world.Tweens, twDelayedWorldRoot),
+                "Chained and delayed world-root tweens completed cleanly");
+            Assert.Equal(0, world.Tweens.ActiveCount, "All tweens finished");
+
+            // Verify SceneLighting: ShadowCenter + active point lights (0, 2) shifted; inactive point lights (1, 3) & SunDirection untouched
+            Assert.Near(300f + shift.X, lighting.ShadowCenter.X, 1e-3f, "ShadowCenter X shifted");
+            Assert.Near(400f + shift.Z, lighting.ShadowCenter.Z, 1e-3f, "ShadowCenter Z shifted");
+            Assert.Near(310f + shift.X, lighting.PointLightPos0.X, 1e-3f, "Active PointLight0 X shifted");
+            Assert.Near(12f, lighting.PointLightPos0.W, 1e-3f, "Active PointLight0 W radius preserved");
+            Assert.Near(50f, lighting.PointLightPos1.X, 1e-3f, "Inactive PointLight1 X untouched");
+            Assert.Equal(0f, lighting.PointLightPos1.W, "Inactive PointLight1 W untouched");
+            Assert.Near(280f + shift.X, lighting.PointLightPos2.X, 1e-3f, "Active PointLight2 X shifted");
+            Assert.Near(20f, lighting.PointLightPos2.W, 1e-3f, "Active PointLight2 W radius preserved");
+            Assert.Equal(Vec4.Zero, lighting.PointLightPos3, "Inactive PointLight3 untouched");
+            Assert.Equal(SceneLighting.Default.SunDirection, lighting.SunDirection, "SunDirection untouched");
+
+            // --- Part B2: Custom worldLayerMask excluding fixed-origin 3D diorama layer (bit 28) ---
+            const uint DioramaLayerBit = 1u << 28;
+            uint customWorldMask = EngineWorldSystem.DefaultWorldLayerMask & ~DioramaLayerBit;
+
+            EntityId dioramaRoot = EntitySystem.Spawn(ref world.Entities);
+            EntityId dioramaChild = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, dioramaRoot, new Vec3(10f, 2f, -5f));
+            TransformSystem.Add(ref world.Transforms, dioramaChild, new Vec3(1f, 0.5f, 0f), Quat.Identity, Vec3.One, dioramaRoot);
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, dioramaRoot, MeshHandle.Invalid, MaterialHandle.Invalid, layerMask: DioramaLayerBit);
+            CameraHandle dioramaCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(10f, 4f, 5f), new Vec3(10f, 2f, -5f), layerMask: DioramaLayerBit);
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+
+            Vec3 preDioramaRoot = TransformSystem.GetWorldPosition(in world.Transforms, dioramaRoot);
+            Vec3 preDioramaChild = TransformSystem.GetWorldPosition(in world.Transforms, dioramaChild);
+            CameraData* dioramaCamPre = CameraSystem.TryGetPtr(in world.Cameras, dioramaCamH);
+            Vec3 preDioramaCamPos = dioramaCamPre->Position;
+            Vec3 preDioramaCamTarget = dioramaCamPre->LookTarget;
+            Vec3 preDioramaCamShaken = dioramaCamPre->ShakenPosition;
+            Vec4 preDioramaCamViewC3 = dioramaCamPre->ViewMatrix.C3;
+            Vec3 preWorldRootBeforeCustom = TransformSystem.GetWorldPosition(in world.Transforms, worldRoot);
+            Vec3 preFollowCamBeforeCustom = CameraSystem.TryGetPtr(in world.Cameras, followCamH)->Position;
+
+            Vec3 customShift = new Vec3(64f, 0f, -64f);
+            nuint scratchBeforeCustom = alloc.Scratch.Offset;
+            int customShifted = EngineWorldSystem.ShiftRenderOrigin(ref world, customShift, ref alloc.Scratch, customWorldMask);
+            Assert.Equal(scratchBeforeCustom, alloc.Scratch.Offset, "tempArena rolled back after custom worldLayerMask shift");
+            Assert.Equal(12, customShifted, "Custom worldLayerMask shifted exact 12 world transforms while excluding bit-28 diorama");
+
+            Assert.Equal(preDioramaRoot, TransformSystem.GetWorldPosition(in world.Transforms, dioramaRoot), "Bit-28 diorama root untouched");
+            Assert.Equal(preDioramaChild, TransformSystem.GetWorldPosition(in world.Transforms, dioramaChild), "Bit-28 diorama child untouched");
+            CameraData* dioramaCamPost = CameraSystem.TryGetPtr(in world.Cameras, dioramaCamH);
+            Assert.Equal(preDioramaCamPos, dioramaCamPost->Position, "Bit-28 diorama camera Position untouched");
+            Assert.Equal(preDioramaCamTarget, dioramaCamPost->LookTarget, "Bit-28 diorama camera LookTarget untouched");
+            Assert.Equal(preDioramaCamShaken, dioramaCamPost->ShakenPosition, "Bit-28 diorama camera ShakenPosition untouched");
+            Assert.Equal(preDioramaCamViewC3, dioramaCamPost->ViewMatrix.C3, "Bit-28 diorama camera ViewMatrix.C3 untouched");
+            Assert.Near(preWorldRootBeforeCustom.X + customShift.X, TransformSystem.GetWorldPosition(in world.Transforms, worldRoot).X, 1e-3f, "World layer 0 entity shifted under custom mask X");
+            Assert.Near(preWorldRootBeforeCustom.Z + customShift.Z, TransformSystem.GetWorldPosition(in world.Transforms, worldRoot).Z, 1e-3f, "World layer 0 entity shifted under custom mask Z");
+            Assert.Near(preFollowCamBeforeCustom.X + customShift.X, CameraSystem.TryGetPtr(in world.Cameras, followCamH)->Position.X, 1e-3f, "World camera shifted under custom mask X");
+            Assert.Near(preFollowCamBeforeCustom.Z + customShift.Z, CameraSystem.TryGetPtr(in world.Cameras, followCamH)->Position.Z, 1e-3f, "World camera shifted under custom mask Z");
+
+            // --- Part C: Zero-GC Hot Loop Proof (tracker + converters + ShiftRenderOrigin + logging) ---
+            // Warm up JIT
+            for (int w = 0; w < 4; w++)
+            {
+                WorldChunkCoord fc = new WorldChunkCoord(1004 + (w + 1) * 4, -496);
+                if (FloatingOriginSystem.TryUpdateOrigin(ref tracker, fc, out Vec3 sh, log))
+                    EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, sh, ref alloc.Scratch);
+                Vec3 rp = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
+                _ = FloatingOriginSystem.ToWorldPosition(in tracker, rp);
+            }
+
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 64; iter++)
+            {
+                WorldChunkCoord fc = new WorldChunkCoord(1020 + (iter + 1) * 4, -496 - (iter & 1) * 4);
+                if (FloatingOriginSystem.TryUpdateOrigin(ref tracker, fc, out Vec3 sh, log))
+                    EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, sh, ref alloc.Scratch);
+                Vec3 rp = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
+                WorldPosition wp = FloatingOriginSystem.ToWorldPosition(in tracker, rp);
+                Assert.Equal(probeWorld.Chunk, wp.Chunk, "Hot-loop roundtrip chunk");
+            }
+            long gcDelta = GC.GetAllocatedBytesForCurrentThread() - gcBefore;
+            Assert.Equal(0L, gcDelta, $"FloatingOrigin + ShiftRenderOrigin hot loop allocated 0 GC bytes (got {gcDelta})");
+        }
+        finally
+        {
+            if (logStarted) LogSystem.Stop(log);
+            bundleArena.Dispose();
+            alloc.Dispose();
+            try { if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true); } catch { }
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after FloatingOrigin tests");
     }
 }
