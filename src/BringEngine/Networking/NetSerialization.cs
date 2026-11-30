@@ -181,6 +181,20 @@ public unsafe struct NetWriter
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteWorldChunkCoord(WorldChunkCoord chunk)
+    {
+        WriteVarInt32(chunk.X);
+        WriteVarInt32(chunk.Z);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteWorldPosition(in WorldPosition pos)
+    {
+        WriteWorldChunkCoord(pos.Chunk);
+        WriteFixVec3(in pos.LocalPos);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteEntityId(EntityId id) => WriteUInt32(id.Raw);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -368,6 +382,22 @@ public unsafe struct NetReader
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public FixQuat ReadFixQuat() => new FixQuat(ReadFix32(), ReadFix32(), ReadFix32(), ReadFix32());
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public WorldChunkCoord ReadWorldChunkCoord()
+    {
+        int x = ReadVarInt32();
+        int z = ReadVarInt32();
+        return Overflow != 0 ? default : new WorldChunkCoord(x, z);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public WorldPosition ReadWorldPosition()
+    {
+        WorldChunkCoord chunk = ReadWorldChunkCoord();
+        FixVec3 local = ReadFixVec3();
+        return Overflow != 0 ? default : new WorldPosition(chunk, local);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public EntityId ReadEntityId() => new EntityId(ReadUInt32());

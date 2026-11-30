@@ -20,6 +20,7 @@ public static class Program
         AudioTests.RunAll();
         JobSystemTests.RunAll();
         NetworkingTests.RunAll();
+        DeterministicNetTests.RunAll();
         SimulationTests.RunAll();
         TweenAnimParticleTests.RunAll();
         AssetBundleSceneGltfTests.RunAll();

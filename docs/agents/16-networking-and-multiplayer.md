@@ -10,8 +10,9 @@ Bring Engine keeps networking **strictly lean** inside core `BringEngine`:
 - **Built into `BringEngine.Networking` (0 extra NuGet dependencies, 0 extra native binaries)**:
   - **`HttpSystem` (`HttpRequestHandle`)** — Async non-blocking HTTP/HTTPS (`GET`/`POST`/`PUT`/`DELETE`/`PATCH`/`HEAD`, headers, TLS 1.2/1.3, automatic GZip/Brotli, timeouts, cancellation) backed by `.NET 10`'s pooled `SocketsHttpHandler`.
   - **`WebSocketSystem` (`WebSocketHandle`)** — Persistent bidirectional `ws://` & `wss://` connections (lobbies, matchmaking, chat, casual/turn-based multiplayer, signaling, live-ops) backed by `.NET 10`'s `ClientWebSocket`, with multi-frame RFC 6455 message reassembly.
-  - **`NetWriter` / `NetReader` / `NetHash.Crc32`** — Zero-GC unmanaged little-endian binary wire serialization with first-class support for `Fix32`, `Fix64`, `FixVec2`, `FixVec3`, `FixQuat`, `EntityId`, `StringId`, `FixedString64/256`, varints, and bounds-checked overflow flags.
+  - **`NetWriter` / `NetReader` / `NetHash.Crc32`** — Zero-GC unmanaged little-endian binary wire serialization with first-class support for `Fix32`, `Fix64`, `FixVec2`, `FixVec3`, `FixQuat`, `WorldChunkCoord`, `WorldPosition`, `EntityId`, `StringId`, `FixedString64/256`, varints, and bounds-checked overflow flags.
   - **`NetTransportVTable` + `LoopbackTransportSystem`** — Zero-OOP function-pointer transport contract (`delegate*<...>`, no C# interfaces) plus a deterministic in-memory loopback transport (configurable latency, jitter, packet loss) for `--headless` CI multiplayer tests.
+  - **Deterministic Ticks, Prediction/Rollback & Big-World Sync (`SimClock`, `TickInputLatch`, `SimSnapshot`, `NetWorldSync`)** — Engine-level 64 Hz fixed-tick clock with smooth time dilation, fixed-tick input latching, fixed-address `SimStateSlab` + LZ4 snapshots + `SimSnapshotRing` + `SimSyncTestSystem`, `SimPredictionBuffer<TInput, TState>`, `SpatialChunkGrid`, `NetChunkStreamTracker` (hysteresis), redundant repeat-bitmask `NetInputWireSystem`/`NetInputQueue`, and length-framed AoI `NetReplicationSystem`. See [`22-deterministic-ticks-and-world-sync.md`](22-deterministic-ticks-and-world-sync.md).
 - **Game-Level Responsibility (add only the NuGet your game actually needs)**:
   - Real-time client-server or P2P reliable UDP → **`LiteNetLib` (2.x)**
   - Deterministic 2–4 player P2P rollback netcode → **`Backdash`**
@@ -163,7 +164,7 @@ WebSocketSystem.Stop(ws);
 
 ### C. Zero-GC Binary Serialization (`NetWriter` / `NetReader`) & JSON
 - **Binary packets**: Use `NetWriter` / `NetReader` over `EngineAllocators.Frame` or `stackalloc byte[...]` buffers.
-  - Supports little-endian primitives, `VarUInt32`/`VarInt32` (ZigZag LEB128), `Fix32`, `Fix64`, `FixVec2`, `FixVec3`, `FixQuat`, `EntityId`, `StringId`, `FixedString64`, `FixedString256`, length-prefixed `Bytes`, and `NetHash.Crc32`.
+  - Supports little-endian primitives, `VarUInt32`/`VarInt32` (ZigZag LEB128), `Fix32`, `Fix64`, `FixVec2`, `FixVec3`, `FixQuat`, `WorldChunkCoord`, `WorldPosition`, `EntityId`, `StringId`, `FixedString64`, `FixedString256`, length-prefixed `Bytes`, and `NetHash.Crc32`.
   - Never throws on corrupted/truncated untrusted network data — check `reader.HasOverflow` and drop malformed packets cleanly.
 - **JSON (HTTP/WebSocket APIs)**: Use `.NET 10`'s built-in `System.Text.Json` with **`Utf8JsonReader`** (zero-GC) or **Source Generators** (`[JsonSerializable(typeof(MyDto))]`) — avoid reflection-heavy serializers.
 
@@ -187,6 +188,8 @@ NetTransportVTable server = LoopbackTransportSystem.GetVTable(&link->PeerB);
 ---
 
 ## 4. Implementing Custom & Real-Time Multiplayer in Your Game
+
+> **Start Here Before Choosing a Transport**: Read [`22-deterministic-ticks-and-world-sync.md`](22-deterministic-ticks-and-world-sync.md) (Sections 1–3) for the **Multiplayer Architecture Decision Matrix** (Big-World Server-Authoritative Delta State-Sync + Local Prediction vs. Server-Managed Input-Only Rollback vs. Input-Delay Lockstep vs. P2P Rollback vs. Hybrid), concrete end-to-end server/client tick-loop playbooks, and the production edge-case checklist (hybrid `reliableSpawns` channel split, `Despawns -> Spawns -> Updates` wire order, `hardSnapped` recovery, procedural chunk streaming, rollback-safe `SimEvent`s, and headless CI testing).
 
 Because Bring Engine runs on **Desktop CoreCLR (.NET 10)**, any game can reference battle-tested NuGet packages directly in `src/<YourGame>/<YourGame>.csproj` and bridge them into the engine's Zero-OOP/Zero-GC loop via `NetTransportVTable` (so your game code works identically against real sockets AND `LoopbackTransportSystem` in headless tests!).
 

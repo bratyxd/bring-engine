@@ -236,6 +236,27 @@ public unsafe ref struct LogUtf8Builder
             AppendVec3(v.X, v.Y, v.Z);
             return;
         }
+        if (typeof(T) == typeof(WorldChunkCoord))
+        {
+            WorldChunkCoord c = Unsafe.As<T, WorldChunkCoord>(ref value);
+            AppendUtf8("Chunk("u8);
+            AppendIUtf8(c.X);
+            AppendUtf8(", "u8);
+            AppendIUtf8(c.Z);
+            AppendByte((byte)')');
+            return;
+        }
+        if (typeof(T) == typeof(WorldPosition))
+        {
+            WorldPosition p = Unsafe.As<T, WorldPosition>(ref value);
+            AppendUtf8("Chunk("u8);
+            AppendIUtf8(p.Chunk.X);
+            AppendUtf8(", "u8);
+            AppendIUtf8(p.Chunk.Z);
+            AppendUtf8(")+"u8);
+            AppendVec3(p.LocalPos.X.ToFloat(), p.LocalPos.Y.ToFloat(), p.LocalPos.Z.ToFloat());
+            return;
+        }
         if (typeof(T) == typeof(FixedString64))
         {
             FixedString64 s = Unsafe.As<T, FixedString64>(ref value);

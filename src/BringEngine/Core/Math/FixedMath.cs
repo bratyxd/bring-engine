@@ -252,15 +252,30 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
 }
 
 /// <summary>
-/// Deterministic Q32.32 fixed-point for high-precision world time and large coordinates.
+/// Deterministic Q32.32 signed fixed-point number for high-precision world time,
+/// overflow-safe squared distances, and large world coordinates.
+/// Uses 100% pure integer math (Int128/UInt128) with zero platform libm calls.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
 {
     public const int Shift = 32;
     public const long OneRaw = 1L << Shift;
+    public const long HalfRaw = 1L << (Shift - 1);
+
     public static readonly Fix64 Zero = new Fix64(0);
     public static readonly Fix64 One = new Fix64(OneRaw);
+    public static readonly Fix64 Half = new Fix64(HalfRaw);
+    public static readonly Fix64 NegOne = new Fix64(-OneRaw);
+    public static readonly Fix64 Pi = new Fix64(13493037705L);          // 3.1415926536...
+    public static readonly Fix64 TwoPi = new Fix64(26986075409L);       // 6.2831853072...
+    public static readonly Fix64 HalfPi = new Fix64(6746518852L);       // 1.5707963267...
+    public static readonly Fix64 QuarterPi = new Fix64(3373259426L);    // 0.7853981634...
+    public static readonly Fix64 Deg2Rad = new Fix64(74961321L);        // 0.0174532925...
+    public static readonly Fix64 Rad2Deg = new Fix64(246083499208L);    // 57.295779513...
+    public static readonly Fix64 Epsilon = new Fix64(1L);
+    public static readonly Fix64 MaxValue = new Fix64(long.MaxValue);
+    public static readonly Fix64 MinValue = new Fix64(long.MinValue);
 
     public readonly long Raw;
 
@@ -268,39 +283,347 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public Fix64(long raw) => Raw = raw;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix64 FromInt(long v) => new Fix64(v << Shift);
+    public static Fix64 FromInt(long v)
+    {
+        if (v > int.MaxValue) return MaxValue;
+        if (v < int.MinValue) return MinValue;
+        return new Fix64(v << Shift);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 FromFix32(Fix32 v) => new Fix64((long)v.Raw << 16);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix64 FromRatio(long num, long den) => new Fix64((long)(((Int128)num << Shift) / den));
+    public static Fix64 FromFloat(float v) => FromDouble(v);
+
+    /// <summary>
+    /// Deterministic pure-integer IEEE-754 double to Q32.32 conversion (zero libm calls, NaN/Inf/overflow safe).
+    /// Rounds to nearest even; NaN maps to Zero; ±Inf and out-of-range saturate to MaxValue/MinValue.
+    /// </summary>
+    public static Fix64 FromDouble(double v)
+    {
+        ulong bits = BitConverter.DoubleToUInt64Bits(v);
+        bool neg = (bits >> 63) != 0;
+        int expBits = (int)((bits >> 52) & 0x7FFUL);
+        ulong mantissa = bits & 0x000F_FFFF_FFFF_FFFFUL;
+
+        if (expBits == 0x7FF)
+        {
+            if (mantissa != 0) return Zero; // NaN
+            return neg ? MinValue : MaxValue; // ±Infinity
+        }
+        if (expBits == 0)
+            return Zero; // ±0 or subnormal (< 2^-1022 << 2^-32)
+
+        ulong sig = (1UL << 52) | mantissa;
+        int shift = expBits - 1043; // (expBits - 1023) - 52 + 32
+
+        if (shift >= 11)
+        {
+            if (shift == 11 && neg && mantissa == 0)
+                return MinValue; // Exact -2^31
+            return neg ? MinValue : MaxValue;
+        }
+
+        if (shift >= 0)
+        {
+            ulong mag = sig << shift;
+            return new Fix64(neg ? -(long)mag : (long)mag);
+        }
+
+        int rshift = -shift;
+        if (rshift > 53)
+            return Zero;
+
+        ulong q = sig >> rshift;
+        ulong halfBit = 1UL << (rshift - 1);
+        ulong rem = sig & ((1UL << rshift) - 1UL);
+        if (rem > halfBit || (rem == halfBit && (q & 1UL) != 0))
+            q++;
+
+        return new Fix64(neg ? -(long)q : (long)q);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 FromRatio(long num, long den)
+    {
+        if (den == 0)
+            return num > 0 ? MaxValue : (num < 0 ? MinValue : Zero);
+        Int128 q = ((Int128)num << Shift) / den;
+        if (q > long.MaxValue) return MaxValue;
+        if (q < long.MinValue) return MinValue;
+        return new Fix64((long)q);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public float ToFloat() => (float)(Raw * (1.0 / OneRaw));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double ToDouble() => Raw * (1.0 / OneRaw);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Fix32 ToFix32() => new Fix32((int)(Raw >> 16));
+    public int ToIntFloor() => (int)(Raw >> Shift);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int ToIntRound()
+    {
+        long shifted = (long)(((Int128)Raw + HalfRaw) >> Shift);
+        if (shifted > int.MaxValue) return int.MaxValue;
+        if (shifted < int.MinValue) return int.MinValue;
+        return (int)shifted;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Fix32 ToFix32()
+    {
+        long shifted = Raw >> 16;
+        if (shifted > int.MaxValue) return Fix32.MaxValue;
+        if (shifted < int.MinValue) return Fix32.MinValue;
+        return new Fix32((int)shifted);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 operator +(Fix64 a, Fix64 b) => new Fix64(a.Raw + b.Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 operator -(Fix64 a, Fix64 b) => new Fix64(a.Raw - b.Raw);
-    public static Fix64 operator -(Fix64 a) => new Fix64(-a.Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator -(Fix64 a) => a.Raw == long.MinValue ? MaxValue : new Fix64(-a.Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator *(Fix64 a, Fix64 b)
+    {
+        Int128 prod = ((Int128)a.Raw * (Int128)b.Raw) >> Shift;
+        if (prod > long.MaxValue) return MaxValue;
+        if (prod < long.MinValue) return MinValue;
+        return new Fix64((long)prod);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator *(Fix64 a, long b)
+    {
+        Int128 prod = (Int128)a.Raw * b;
+        if (prod > long.MaxValue) return MaxValue;
+        if (prod < long.MinValue) return MinValue;
+        return new Fix64((long)prod);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator *(long a, Fix64 b) => b * a;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator /(Fix64 a, Fix64 b)
+    {
+        if (b.Raw == 0)
+            return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        Int128 q = ((Int128)a.Raw << Shift) / b.Raw;
+        if (q > long.MaxValue) return MaxValue;
+        if (q < long.MinValue) return MinValue;
+        return new Fix64((long)q);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 operator /(Fix64 a, long b)
+    {
+        if (b == 0)
+            return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        if (a.Raw == long.MinValue && b == -1)
+            return MaxValue;
+        return new Fix64(a.Raw / b);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator ==(Fix64 a, Fix64 b) => a.Raw == b.Raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator !=(Fix64 a, Fix64 b) => a.Raw != b.Raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator <(Fix64 a, Fix64 b) => a.Raw < b.Raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator >(Fix64 a, Fix64 b) => a.Raw > b.Raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator <=(Fix64 a, Fix64 b) => a.Raw <= b.Raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator >=(Fix64 a, Fix64 b) => a.Raw >= b.Raw;
 
-    public static Fix64 Abs(Fix64 a) => a.Raw == long.MinValue ? new Fix64(long.MaxValue) : new Fix64(a.Raw < 0 ? -a.Raw : a.Raw);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 Abs(Fix64 a) => a.Raw == long.MinValue ? MaxValue : new Fix64(a.Raw < 0 ? -a.Raw : a.Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 Min(Fix64 a, Fix64 b) => a.Raw < b.Raw ? a : b;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 Max(Fix64 a, Fix64 b) => a.Raw > b.Raw ? a : b;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 Clamp(Fix64 v, Fix64 min, Fix64 max) => v.Raw < min.Raw ? min : (v.Raw > max.Raw ? max : v);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 Lerp(Fix64 a, Fix64 b, Fix64 t)
+    {
+        Int128 diff = (Int128)b.Raw - (Int128)a.Raw;
+        Int128 res = (Int128)a.Raw + ((diff * (Int128)t.Raw) >> Shift);
+        if (res > long.MaxValue) return MaxValue;
+        if (res < long.MinValue) return MinValue;
+        return new Fix64((long)res);
+    }
+
+    /// <summary>
+    /// Exact pure-integer UInt128 square root (returns floor(sqrt(n))).
+    /// </summary>
+    internal static UInt128 SqrtU128(UInt128 n)
+    {
+        if (n == 0) return 0;
+        int msb = 127 - (int)UInt128.LeadingZeroCount(n);
+        UInt128 bit = (UInt128)1 << (msb & ~1);
+        UInt128 res = 0;
+        while (bit != 0)
+        {
+            UInt128 sum = res + bit;
+            if (n >= sum)
+            {
+                n -= sum;
+                res = (res >> 1) + bit;
+            }
+            else
+            {
+                res >>= 1;
+            }
+            bit >>= 2;
+        }
+        return res;
+    }
+
+    /// <summary>
+    /// Exact pure-integer square root for Q32.32 fixed-point (error &lt; 1 ULP = 2^-32).
+    /// Non-positive inputs return Zero.
+    /// </summary>
+    public static Fix64 Sqrt(Fix64 value)
+    {
+        if (value.Raw <= 0) return Zero;
+        UInt128 n = (UInt128)(ulong)value.Raw << Shift;
+        return new Fix64((long)SqrtU128(n));
+    }
+
+    /// <summary>
+    /// Deterministic pure-integer sine (radian input) via quadrant reduction and Q60 polynomial.
+    /// Max error &lt; 1e-8 across full domain; zero platform libm calls.
+    /// </summary>
+    public static Fix64 Sin(Fix64 radians) => SinRaw(radians.Raw);
+
+    /// <summary>
+    /// Deterministic pure-integer cosine (radian input). Zero platform libm calls.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 Cos(Fix64 radians) => SinRaw((Int128)radians.Raw + HalfPi.Raw);
+
+    private static Fix64 SinRaw(Int128 r)
+    {
+        Int128 twoPi = TwoPi.Raw;
+        Int128 pi = Pi.Raw;
+        Int128 halfPi = HalfPi.Raw;
+
+        r %= twoPi;
+        if (r > pi) r -= twoPi;
+        else if (r < -pi) r += twoPi;
+
+        bool negate = false;
+        if (r < 0)
+        {
+            negate = true;
+            r = -r;
+        }
+        if (r > halfPi)
+            r = pi - r;
+        if (r <= 0)
+            return Zero;
+
+        // Normalize x = r / (pi/2) in Q60 [0, 1]
+        Int128 x = (r << 60) / halfPi;
+        Int128 x2 = (x * x) >> 60;
+
+        // Taylor series of sin((pi/2) * x) in Q60 through x^15 via Horner's method (remainder < 6e-12)
+        Int128 poly = -771077950L;                                   // c15
+        poly = 65626285697L + ((poly * x2) >> 60);                   // c13
+        poly = -4149183757585L + ((poly * x2) >> 60);                // c11
+        poly = 184976092165948L + ((poly * x2) >> 60);               // c9
+        poly = -5397695021890948L + ((poly * x2) >> 60);             // c7
+        poly = 91879342557802000L + ((poly * x2) >> 60);             // c5
+        poly = -744745899218905344L + ((poly * x2) >> 60);           // c3
+        poly = 1811004864519280640L + ((poly * x2) >> 60);           // c1
+        Int128 y = (x * poly) >> 60;
+
+        long raw = (long)((y + (1L << 27)) >> 28); // Q60 -> Q32 rounded
+        if (raw > OneRaw) raw = OneRaw;
+        if (raw < 0) raw = 0;
+        return new Fix64(negate ? -raw : raw);
+    }
+
+    /// <summary>
+    /// Deterministic pure-integer two-argument arctangent in radians [-Pi, Pi].
+    /// Uses octant reduction + Q60 polynomial (max error &lt; 1e-8); safe for MinValue and (0, 0).
+    /// </summary>
+    public static Fix64 Atan2(Fix64 y, Fix64 x)
+    {
+        if (x.Raw == 0)
+        {
+            if (y.Raw > 0) return HalfPi;
+            if (y.Raw < 0) return -HalfPi;
+            return Zero;
+        }
+        if (y.Raw == 0)
+            return x.Raw < 0 ? Pi : Zero;
+
+        Int128 ay = y.Raw < 0 ? -(Int128)y.Raw : (Int128)y.Raw;
+        Int128 ax = x.Raw < 0 ? -(Int128)x.Raw : (Int128)x.Raw;
+
+        bool swap = ay > ax;
+        Int128 num = swap ? ax : ay;
+        Int128 den = swap ? ay : ax;
+
+        const long Q60 = 1L << 60;
+        const long TanPi8Q60 = 477555723559750912L;    // (sqrt(2) - 1) * 2^60
+        const long QuarterPiQ60 = 905502432259640320L; // (pi / 4) * 2^60
+
+        // z = num / den in Q60, [0, 1] (num <= 2^63 -> num << 60 <= 2^123 < Int128.MaxValue)
+        Int128 z = (num << 60) / den;
+
+        bool shifted = z > TanPi8Q60;
+        // If z > tan(pi/8), reduce via atan(z) = pi/4 + atan((z - 1) / (z + 1)) so |u| <= sqrt(2) - 1
+        Int128 u = shifted ? (((z - Q60) << 60) / (z + Q60)) : z;
+        Int128 u2 = (u * u) >> 60;
+
+        // Taylor series of atan(u) in Q60 through u^23 (remainder < 2e-11 for |u| <= 0.4142)
+        Int128 poly = -50127021939428128L;                           // -1/23
+        poly = 54901024028897472L + ((poly * u2) >> 60);             // +1/21
+        poly = -60680079189834048L + ((poly * u2) >> 60);            // -1/19
+        poly = 67818912035696880L + ((poly * u2) >> 60);             // +1/17
+        poly = -76861433640456464L + ((poly * u2) >> 60);            // -1/15
+        poly = 88686269585142080L + ((poly * u2) >> 60);             // +1/13
+        poly = -104811045873349728L + ((poly * u2) >> 60);           // -1/11
+        poly = 128102389400760768L + ((poly * u2) >> 60);            // +1/9
+        poly = -164703072086692416L + ((poly * u2) >> 60);           // -1/7
+        poly = 230584300921369408L + ((poly * u2) >> 60);            // +1/5
+        poly = -384307168202282304L + ((poly * u2) >> 60);           // -1/3
+        poly = Q60 + ((poly * u2) >> 60);                            // +1/1
+
+        Int128 angleQ60 = (u * poly) >> 60;
+        if (shifted)
+            angleQ60 += QuarterPiQ60;
+        if (angleQ60 < 0) angleQ60 = 0;
+
+        long angle = (long)((angleQ60 + (1L << 27)) >> 28); // Q60 -> Q32 rounded
+        if (swap) angle = HalfPi.Raw - angle;
+        if (x.Raw < 0) angle = Pi.Raw - angle;
+        if (y.Raw < 0) angle = -angle;
+        return new Fix64(angle);
+    }
 
     public bool Equals(Fix64 other) => Raw == other.Raw;
     public override bool Equals(object? obj) => obj is Fix64 other && Raw == other.Raw;
     public override int GetHashCode() => Raw.GetHashCode();
     public int CompareTo(Fix64 other) => Raw.CompareTo(other.Raw);
+    public override string ToString() => ToDouble().ToString("F6");
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -322,6 +645,30 @@ public struct FixVec2 : IEquatable<FixVec2>
     public static FixVec2 operator *(FixVec2 a, Fix32 s) => new FixVec2(a.X * s, a.Y * s);
     public static Fix32 Dot(FixVec2 a, FixVec2 b) => a.X * b.X + a.Y * b.Y;
     public readonly Fix32 LengthSq() => X * X + Y * Y;
+
+    /// <summary>
+    /// Overflow-safe squared length in Q32.32 (Fix64), avoiding Q16.16 overflow beyond ~181 units.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly Fix64 LengthSq64()
+    {
+        Int128 x = X.Raw;
+        Int128 y = Y.Raw;
+        Int128 sum = x * x + y * y;
+        return new Fix64(sum > long.MaxValue ? long.MaxValue : (long)sum);
+    }
+
+    /// <summary>
+    /// Overflow-safe squared distance between two FixVec2 points in Q32.32 (Fix64).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 DistanceSq64(FixVec2 a, FixVec2 b)
+    {
+        Int128 dx = (long)a.X.Raw - (long)b.X.Raw;
+        Int128 dy = (long)a.Y.Raw - (long)b.Y.Raw;
+        Int128 sum = dx * dx + dy * dy;
+        return new Fix64(sum > long.MaxValue ? long.MaxValue : (long)sum);
+    }
 
     public readonly Fix32 Length()
     {
@@ -379,6 +726,19 @@ public struct FixVec3 : IEquatable<FixVec3>
 
     public readonly Fix32 LengthSq() => X * X + Y * Y + Z * Z;
 
+    /// <summary>
+    /// Overflow-safe squared length in Q32.32 (Fix64), avoiding Q16.16 overflow beyond ~181 units.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly Fix64 LengthSq64()
+    {
+        Int128 x = X.Raw;
+        Int128 y = Y.Raw;
+        Int128 z = Z.Raw;
+        Int128 sum = x * x + y * y + z * z;
+        return new Fix64(sum > long.MaxValue ? long.MaxValue : (long)sum);
+    }
+
     public readonly Fix32 Length()
     {
         ulong sumSq = (ulong)((long)X.Raw * X.Raw) + (ulong)((long)Y.Raw * Y.Raw) + (ulong)((long)Z.Raw * Z.Raw);
@@ -387,6 +747,19 @@ public struct FixVec3 : IEquatable<FixVec3>
     }
 
     public static Fix32 DistanceSq(FixVec3 a, FixVec3 b) => (a - b).LengthSq();
+
+    /// <summary>
+    /// Overflow-safe squared distance between two FixVec3 points in Q32.32 (Fix64).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Fix64 DistanceSq64(FixVec3 a, FixVec3 b)
+    {
+        Int128 dx = (long)a.X.Raw - (long)b.X.Raw;
+        Int128 dy = (long)a.Y.Raw - (long)b.Y.Raw;
+        Int128 dz = (long)a.Z.Raw - (long)b.Z.Raw;
+        Int128 sum = dx * dx + dy * dy + dz * dz;
+        return new Fix64(sum > long.MaxValue ? long.MaxValue : (long)sum);
+    }
     public static Fix32 Distance(FixVec3 a, FixVec3 b) => (a - b).Length();
 
     public readonly FixVec3 Normalized()

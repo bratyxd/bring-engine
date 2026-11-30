@@ -7,16 +7,26 @@
 
 ## Deterministic Fixed-Point Math (`BringEngine.Core.Math`)
 Use `Fix32` (Q16.16) / `Fix64` (Q32.32) / `FixVec2` / `FixVec3` / `FixQuat` for gameplay simulation logic that must be bit-identical across OSes and CPU architectures:
-- Pure integer arithmetic (`+`, `-`, `*`, `/`, `Sqrt`, `Sin`, `Cos`, `Atan2`).
+- Pure integer arithmetic (`+`, `-`, `*`, `/`, `Lerp`, `Sqrt`, `Sin`, `Cos`, `Atan2`) on both `Fix32` and `Fix64` (using `.NET 10` `Int128`/`UInt128` for overflow-safe Q32.32 precision and IEEE-754 integer `Fix64.FromFloat`/`FromDouble`).
 - Zero platform `libm` calls.
+- For distances beyond ~181 units where Q16.16 `LengthSq()` overflows, use **`FixVec2.LengthSq64()` / `DistanceSq64(a, b)`** and **`FixVec3.LengthSq64()` / `DistanceSq64(a, b)`** returning `Fix64`.
 - Convert cheaply to float render types at the Simulation -> View boundary via `.ToFloat()`, `.ToVec3()`, `.ToQuat()`.
 
 ```csharp
 Fix32 speed = Fix32.FromFloat(5.5f);
-Fix32 dt = Fix32.FromRatio(1, 60);
+Fix32 dt = Fix32.FromRatio(1, 64); // exact in double, float, Fix32 (Raw=1024), Fix64
 FixVec3 pos = FixVec3.Zero + FixVec3.UnitX * (speed * dt);
 Vec3 renderPos = pos.ToVec3();
 ```
+
+## Big-World Chunk Coordinates (`BigWorldCoords.cs`)
+For large open worlds spanning kilometers without float jitter or Q16.16 overflow:
+- **`WorldChunkCoord (int X, int Z)`**: Bijective `PackKey()` / `UnpackKey(ulong)` for `NativeHashMap<T>`, plus overflow-safe `ChebyshevDistance` and `ManhattanDistance`.
+- **`WorldPosition (WorldChunkCoord Chunk, FixVec3 LocalPos)`**:
+  - `Normalize(Fix32 chunkSize)` / `AddOffset(FixVec3 delta, Fix32 chunkSize)` fold `LocalPos.X`/`Z` into `[0, chunkSize)` via exact Euclidean floor division.
+  - `DeltaTo(in other, chunkSize)` / `DeltaTo64(...)` compute deterministic displacements across chunk borders.
+  - `ToRenderRelative(in cameraOrigin, chunkSize) -> Vec3` rebases positions relative to the camera in integer chunk math first so rendering kilometers from `(0, 0, 0)` has zero float jitter.
+  - Supported directly by `NetWriter`/`NetReader` and zero-GC `LogSystem` interpolated handlers. See [`22-deterministic-ticks-and-world-sync.md`](22-deterministic-ticks-and-world-sync.md).
 
 ## Deterministic Float Math & PRNG
 - `DetMath.Sin/Cos/Tan/Atan2` use deterministic minimax polynomials rather than OS-varying `MathF` trig.
