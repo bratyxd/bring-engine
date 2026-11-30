@@ -33,7 +33,7 @@ public static unsafe class DeterministicNetTests
     private static void TestFix64AndBigWorldCoords()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        var alloc = EngineAllocators.Create(256 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        var alloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
         string logDir = Path.Combine(Path.GetTempPath(), "bring_detnet_log_" + Guid.NewGuid().ToString("N"));
         LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
         bool logStarted = false;
@@ -228,7 +228,7 @@ public static unsafe class DeterministicNetTests
     private static void TestSimClock()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        var alloc = EngineAllocators.Create(256 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        var alloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
         string logDir = Path.Combine(Path.GetTempPath(), "bring_simclock_log_" + Guid.NewGuid().ToString("N"));
         LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
         bool logStarted = false;
@@ -498,7 +498,7 @@ public static unsafe class DeterministicNetTests
     private static void TestSimSnapshotAndSyncTest()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        var auxArena = LinearArena.Create(512 * 1024);
+        var auxArena = LinearArena.Create(2 * 1024 * 1024);
         var slab = SimStateSlabSystem.Create(16 * 1024, StringId.Hash("SimSlab").Value);
         var standaloneRing = SimSnapshotRingSystem.CreateStandalone(minCapacity: 16, slotBytes: 16 * 1024);
         string logDir = Path.Combine(Path.GetTempPath(), "bring_synctest_log_" + Guid.NewGuid().ToString("N"));
