@@ -2038,9 +2038,12 @@ public static unsafe class DeterministicNetTests
             Assert.Equal(0, negInf.LocalPos.X.Raw, "-Inf X local == 0");
             Assert.Equal(Fix32.MinValue.Raw, negInf.LocalPos.Y.Raw, "-Inf Y saturates to Fix32.MinValue");
 
-            // Verify log message was flushed for the shift
+            // Verify log message was flushed for the shift (open with FileShare.ReadWrite on Windows while LogSystem holds file open)
             LogSystem.Flush(log);
-            string logText = File.ReadAllText(LogSystem.GetFilePath(log));
+            string logText;
+            using (var fs = new FileStream(LogSystem.GetFilePath(log), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8))
+                logText = sr.ReadToEnd();
             Assert.True(logText.Contains("[FloatingOrigin] Shift #1"), "LogSystem recorded [FloatingOrigin] Shift #1");
 
             // --- Part B: EngineWorldSystem.ShiftRenderOrigin across ALL 7 subsystems + SceneLighting ---
