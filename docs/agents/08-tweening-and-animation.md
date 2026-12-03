@@ -4,16 +4,17 @@
 Because everything in Bring Engine is flat unmanaged data, **one universal `TweenSystem` animates any engine or game property** with zero OOP, zero reflection, and zero GC allocations.
 
 ### Two Binding Modes
-1. **Handle-Safe Engine Channels** (survives swap-back table compactions):
-   - `TweenSystem.TweenTransformPos / Scale / Rot(...)`
-   - `TweenSystem.TweenCameraFov(...)` (and `CameraPosition`, `CameraOrthoHeight`, `CameraOrbitYaw`, `CameraOrbitDistance`)
-   - `TweenSystem.TextTypewriter(...)`, `TweenSystem.TextGlowIntensity(...)`, `TweenSystem.TextColor(...)` (takes `TextHandle`)
-   - `TweenSystem.SpriteColor(...)` (takes `SpriteHandle`)
-2. **Direct Unmanaged Pointer Binding** (animate ANY field of ANY **stable, non-compacted** struct in your game's native arenas!):
+1. **Handle-Safe Engine Channels** (preferred — survives swap-back compactions and auto-cancels safely on entity destroy or bundle unload):
+   - `TweenSystem.TweenTransformPos / Scale / Rot(...)` (`EntityId`)
+   - `TweenSystem.TweenCameraFov(...)` (and `CameraPosition`, `CameraOrthoHeight`, `CameraOrbitYaw`, `CameraOrbitDistance` via `CameraHandle`)
+   - `TweenSystem.TextTypewriter(...)`, `TextGlowIntensity(...)`, `TextColor(...)`, `TextAlpha(...)`, `TextFontScale(...)` (`TextHandle`)
+   - `TweenSystem.SpriteColor(...)`, `SpriteSize(...)`, `SpriteAlpha(...)` (`SpriteHandle`)
+   - `TweenSystem.MaterialBaseColor(...)`, `MaterialEmissive(...)`, `MaterialCustomParam(ref tweens, matHandle, componentIndex: 0..3, ...)`, `MaterialCustomParams(...)` (`MaterialHandle` — stepped automatically by `EngineWorldSystem.StepCoreSystems` and the 6-arg `TweenSystem.StepAll(..., ref world.Assets, dt)`)
+2. **Direct Unmanaged Pointer Binding** (advanced — animate fields of **pinned, persistent** game structs that strictly outlive the tween):
    - `TweenSystem.TweenFloatPtr(ref tweens, &myState->ShieldAlpha, 0f, 1f, 0.35f, EaseType.OutCubic)`
    - `TweenSystem.TweenVec3Ptr`, `TweenColorPtr`, `TweenFix32Ptr`, `PtrVec2`, `PtrVec4`, `PtrQuat`, `PtrFixVec3`
    - Also supports `TweenTargetKind.CustomCallback` with unmanaged function pointers `delegate*<uint, Vec4, void>`!
-   - **Warning**: NEVER pass pointers into swap-back compacted dense tables (`RenderComponentTables.Texts`, `RenderComponentTables.Sprites`, `TransformTable`, `CameraTable`, `TweenTable`) to `Tween*Ptr` — removing any sibling entry relocates dense elements and silently corrupts another slot! Use the handle-safe channels above (or `CustomCallback`) for dense engine components, and reserve `Tween*Ptr` for stable pinned structs (e.g. `GameSimState`, `GameViewState`, or fixed-slot `AssetRegistry.Materials`).
+   - **Warning**: NEVER pass pointers into swap-back compacted tables (`RenderComponentTables.Texts`, `RenderComponentTables.Sprites`, `TransformTable`, `CameraTable`, `TweenTable`) or unloadable bundle assets (`AssetRegistry.Materials`) to `Tween*Ptr` — use the handle-safe builders above so destroyed/unloaded targets auto-cancel cleanly without use-after-free. See [`28-safe-handles-and-cold-content.md`](28-safe-handles-and-cold-content.md).
 
 ### Sequences, Loops, Curves & Scene Groups
 ```csharp
@@ -58,4 +59,4 @@ TweenSystem.Chain(ref tweens, t1, t2); // t2 automatically waits for t1 to finis
     SpriteAnimPlayerHandle sp = AnimationSystem.AddSpritePlayer(ref world.Animations, entity, clip, sceneId, targetSprite: sprite);
     // Switch clips or rebind at runtime: AnimationSystem.SetSpriteClip(...) / AnimationSystem.BindSpritePlayer(...)
     ```
-  - Without a `TargetSprite`, you can still read `AnimationSystem.TryGetSpritePlayer(in anims, sp)->CurrentUvRect` during view sync.
+  - Without a `TargetSprite`, read the active UV rect safely via `AnimationSystem.TryGetSpriteCurrentUvRect(in anims, sp, out Vec4 uvRect)` during view sync (zero raw pointers).

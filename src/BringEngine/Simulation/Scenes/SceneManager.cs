@@ -15,6 +15,18 @@ public enum SceneLoadMode : byte
     Additive = 1, // Keeps currently active scenes loaded (e.g., Gameplay + HUD overlay)
 }
 
+internal static class SceneUserDataTypeTag<T> where T : unmanaged
+{
+    public static readonly ulong Value = Compute();
+
+    private static ulong Compute()
+    {
+        string name = typeof(T).AssemblyQualifiedName ?? typeof(T).FullName ?? typeof(T).Name;
+        ulong hash = StringId.Hash(name).Value;
+        return hash == 0UL ? 1UL : hash;
+    }
+}
+
 public unsafe struct SceneContext
 {
     public SceneId Scene;
@@ -23,7 +35,105 @@ public unsafe struct SceneContext
     public EngineAllocators* Allocators;
     public BundleManager* Bundles;
     public void* UserData;
+    public ulong UserDataTypeTag;
     public float DeltaTime;
+
+    public readonly ref EngineWorld WorldRef
+    {
+        get
+        {
+            if (World == null)
+            {
+                throw new InvalidOperationException("SceneContext.World is null.");
+            }
+
+            return ref *World;
+        }
+    }
+
+    public readonly ref LinearArena SceneArenaRef
+    {
+        get
+        {
+            if (SceneArena == null)
+            {
+                throw new InvalidOperationException("SceneContext.SceneArena is null.");
+            }
+
+            return ref *SceneArena;
+        }
+    }
+
+    public readonly ref EngineAllocators AllocatorsRef
+    {
+        get
+        {
+            if (Allocators == null)
+            {
+                throw new InvalidOperationException("SceneContext.Allocators is null.");
+            }
+
+            return ref *Allocators;
+        }
+    }
+
+    public readonly ref BundleManager BundlesRef
+    {
+        get
+        {
+            if (Bundles == null)
+            {
+                throw new InvalidOperationException("SceneContext.Bundles is null.");
+            }
+
+            return ref *Bundles;
+        }
+    }
+
+    /// <summary>
+    /// Returns a strongly-typed <c>ref</c> to the scene's user state with zero GC allocations.
+    /// Validates both non-null and runtime type tag when registered via <see cref="SceneSystem.RegisterScene{TUserData}"/>,
+    /// eliminating silent untyped <c>void*</c> cast corruption.
+    /// </summary>
+    public readonly ref TUserData GetUserData<TUserData>() where TUserData : unmanaged
+    {
+        if (UserData == null)
+        {
+            throw new InvalidOperationException($"SceneContext.UserData is null when requesting '{typeof(TUserData).Name}'.");
+        }
+
+        ulong expected = SceneUserDataTypeTag<TUserData>.Value;
+        if (UserDataTypeTag != 0UL && UserDataTypeTag != expected)
+        {
+            throw new InvalidOperationException(
+                $"SceneContext.UserData type mismatch: requested '{typeof(TUserData).Name}' (tag=0x{expected:X16}), " +
+                $"registered tag=0x{UserDataTypeTag:X16}.");
+        }
+
+        return ref *(TUserData*)UserData;
+    }
+
+    /// <summary>
+    /// Non-throwing typed user-data check (0 GC). Returns false if null or registered with a different type.
+    /// </summary>
+    public readonly bool TryGetUserData<TUserData>(out TUserData* ptr) where TUserData : unmanaged
+    {
+        if (UserData == null)
+        {
+            ptr = null;
+            return false;
+        }
+
+        ulong expected = SceneUserDataTypeTag<TUserData>.Value;
+        if (UserDataTypeTag != 0UL && UserDataTypeTag != expected)
+        {
+            ptr = null;
+            return false;
+        }
+
+        ptr = (TUserData*)UserData;
+        return true;
+    }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -40,6 +150,7 @@ public unsafe struct SceneDefinition
     public delegate*<ref SceneContext, void> OnFixedUpdate;
     public delegate*<ref SceneContext, void> OnViewSync;
     public void* UserData;
+    public ulong UserDataTypeTag;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -112,6 +223,28 @@ public static unsafe class SceneSystem
 {
     public static void SetLogger(ref SceneManager mgr, LogState* log) => mgr.Log = log;
 
+    /// <summary>
+    /// Type-checked scene registration storing a non-zero runtime type tag for <typeparamref name="TUserData"/>
+    /// so scene callbacks can call <see cref="SceneContext.GetUserData{TUserData}"/> safely without untyped <c>void*</c> casts.
+    /// </summary>
+    public static int RegisterScene<TUserData>(
+        ref SceneManager mgr,
+        ref LinearArena persistentArena,
+        ReadOnlySpan<char> name,
+        ReadOnlySpan<BundleId> requiredBundles,
+        nuint sceneArenaBytes,
+        delegate*<ref SceneContext, void> onLoad,
+        delegate*<ref SceneContext, void> onUnload = null,
+        delegate*<ref SceneContext, void> onFixedUpdate = null,
+        delegate*<ref SceneContext, void> onViewSync = null,
+        TUserData* userData = null) where TUserData : unmanaged
+    {
+        return RegisterSceneCore(
+            ref mgr, ref persistentArena, name, requiredBundles, sceneArenaBytes,
+            onLoad, onUnload, onFixedUpdate, onViewSync,
+            userData, userData != null ? SceneUserDataTypeTag<TUserData>.Value : 0UL);
+    }
+
     public static int RegisterScene(
         ref SceneManager mgr,
         ref LinearArena persistentArena,
@@ -123,6 +256,24 @@ public static unsafe class SceneSystem
         delegate*<ref SceneContext, void> onFixedUpdate = null,
         delegate*<ref SceneContext, void> onViewSync = null,
         void* userData = null)
+    {
+        return RegisterSceneCore(
+            ref mgr, ref persistentArena, name, requiredBundles, sceneArenaBytes,
+            onLoad, onUnload, onFixedUpdate, onViewSync, userData, 0UL);
+    }
+
+    private static int RegisterSceneCore(
+        ref SceneManager mgr,
+        ref LinearArena persistentArena,
+        ReadOnlySpan<char> name,
+        ReadOnlySpan<BundleId> requiredBundles,
+        nuint sceneArenaBytes,
+        delegate*<ref SceneContext, void> onLoad,
+        delegate*<ref SceneContext, void> onUnload,
+        delegate*<ref SceneContext, void> onFixedUpdate,
+        delegate*<ref SceneContext, void> onViewSync,
+        void* userData,
+        ulong userDataTypeTag)
     {
         StringId id = StringId.Hash(name);
         if (mgr.NameToDef.TryGet(id.Value, out int _))
@@ -155,6 +306,7 @@ public static unsafe class SceneSystem
             OnFixedUpdate = onFixedUpdate,
             OnViewSync = onViewSync,
             UserData = userData,
+            UserDataTypeTag = userDataTypeTag,
         };
         mgr.NameToDef.Set(id.Value, idx);
         mgr.DefinitionCount = idx + 1;
@@ -323,6 +475,7 @@ public static unsafe class SceneSystem
                         Allocators = ap,
                         Bundles = bp,
                         UserData = newDef.UserData,
+                        UserDataTypeTag = newDef.UserDataTypeTag,
                     };
                     newDef.OnLoad(ref ctx);
                 }
@@ -418,6 +571,7 @@ public static unsafe class SceneSystem
                         Allocators = ap,
                         Bundles = bp,
                         UserData = def.UserData,
+                        UserDataTypeTag = def.UserDataTypeTag,
                     };
                     def.OnUnload(ref ctx);
                 }
@@ -538,6 +692,7 @@ public static unsafe class SceneSystem
                         Allocators = ap,
                         Bundles = bp,
                         UserData = def.UserData,
+                        UserDataTypeTag = def.UserDataTypeTag,
                         DeltaTime = dt,
                     };
                     def.OnFixedUpdate(ref ctx);
@@ -622,6 +777,7 @@ public static unsafe class SceneSystem
                         Allocators = ap,
                         Bundles = bp,
                         UserData = def.UserData,
+                        UserDataTypeTag = def.UserDataTypeTag,
                         DeltaTime = dt,
                     };
                     def.OnViewSync(ref ctx);

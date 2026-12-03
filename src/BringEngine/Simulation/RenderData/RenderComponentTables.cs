@@ -658,6 +658,94 @@ public static unsafe class RenderComponentSystem
         return (d >= 0 && d < t.SpriteCount) ? t.Sprites + d : null;
     }
 
+    // --- Handle-Safe Sprite Mutations (zero raw pointers in caller code, 0 GC) ---
+
+    public static bool TryReadSprite(in RenderComponentTables t, SpriteHandle h, out SpriteData copy)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            copy = default;
+            return false;
+        }
+
+        copy = *sp;
+        return true;
+    }
+
+    public static bool SetSpriteColor(ref RenderComponentTables t, SpriteHandle h, ColorF color)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->Color = color;
+        return true;
+    }
+
+    public static bool SetSpriteSize(ref RenderComponentTables t, SpriteHandle h, Vec2 size)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->Size = size;
+        return true;
+    }
+
+    public static bool SetSpriteUvRect(ref RenderComponentTables t, SpriteHandle h, Vec4 uvRect)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->UvRect = uvRect;
+        return true;
+    }
+
+    public static bool SetSpriteVisible(ref RenderComponentTables t, SpriteHandle h, bool visible)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->Visible = (byte)(visible ? 1 : 0);
+        return true;
+    }
+
+    public static bool SetSpriteClipRect(ref RenderComponentTables t, SpriteHandle h, Vec4 clipRect, bool enabled = true)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->HasClipRect = (byte)(enabled ? 1 : 0);
+        sp->ClipRect = enabled ? clipRect : default;
+        return true;
+    }
+
+    public static bool SetSpriteCustomParams(ref RenderComponentTables t, SpriteHandle h, Vec4 customParams)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->CustomParams = customParams;
+        return true;
+    }
+
     public static bool RemoveSprite(ref RenderComponentTables t, SpriteHandle h)
     {
         SpriteData* ptr = TryGetSprite(in t, h);
@@ -886,6 +974,71 @@ public static unsafe class RenderComponentSystem
         {
             FreeLongTextSlot(ref t, ptr);
         }
+    }
+
+    // --- Handle-Safe Text Mutations (zero raw pointers in caller code, 0 GC) ---
+
+    public static bool TryReadText(in RenderComponentTables t, TextHandle h, out TextData copy)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            copy = default;
+            return false;
+        }
+
+        copy = *txt;
+        return true;
+    }
+
+    public static bool SetTextColor(ref RenderComponentTables t, TextHandle h, ColorF color, ColorF? secondaryColor = null)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            return false;
+        }
+
+        txt->Color = color;
+        txt->SecondaryColor = secondaryColor ?? color;
+        return true;
+    }
+
+    public static bool SetTextScale(ref RenderComponentTables t, TextHandle h, float fontScale)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            return false;
+        }
+
+        txt->FontScale = fontScale;
+        return true;
+    }
+
+    public static bool SetTextVisible(ref RenderComponentTables t, TextHandle h, bool visible)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            return false;
+        }
+
+        txt->Visible = (byte)(visible ? 1 : 0);
+        return true;
+    }
+
+    public static bool SetTextClipRect(ref RenderComponentTables t, TextHandle h, Vec4 clipRect, bool enabled = true)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            return false;
+        }
+
+        txt->HasClipRect = (byte)(enabled ? 1 : 0);
+        txt->ClipRect = enabled ? clipRect : default;
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

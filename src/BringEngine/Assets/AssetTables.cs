@@ -498,6 +498,95 @@ public static unsafe class AssetSystem
     public static GltfHandle FindGltf(in AssetRegistry reg, StringId name)
         => reg.GltfByName.TryGet(name.Value, out uint raw) ? new GltfHandle(raw) : GltfHandle.Invalid;
 
+    // --- Handle-Safe Material & glTF Helpers (zero raw pointers in caller code, 0 GC) ---
+
+    public static bool TryReadMaterial(in AssetRegistry reg, MaterialHandle h, out MaterialAssetData copy)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            copy = default;
+            return false;
+        }
+
+        copy = *mat;
+        return true;
+    }
+
+    public static bool SetMaterialBaseColor(ref AssetRegistry reg, MaterialHandle h, ColorF color)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            return false;
+        }
+
+        mat->BaseColorFactor = color;
+        return true;
+    }
+
+    public static bool SetMaterialEmissive(ref AssetRegistry reg, MaterialHandle h, Vec3 emissiveFactor)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            return false;
+        }
+
+        mat->EmissiveFactor = emissiveFactor;
+        return true;
+    }
+
+    public static bool SetMaterialCustomShader(ref AssetRegistry reg, MaterialHandle h, ShaderHandle shader)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            return false;
+        }
+
+        mat->CustomShader = shader;
+        return true;
+    }
+
+    public static bool SetMaterialAlphaMode(ref AssetRegistry reg, MaterialHandle h, MaterialAlphaMode alphaMode, float alphaCutoff = 0.5f)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            return false;
+        }
+
+        mat->AlphaMode = alphaMode;
+        mat->AlphaCutoff = alphaCutoff;
+        return true;
+    }
+
+    public static bool SetMaterialCustomParams(ref AssetRegistry reg, MaterialHandle h, Vec4 customParams)
+    {
+        MaterialAssetData* mat = TryGetMaterial(in reg, h);
+        if (mat == null)
+        {
+            return false;
+        }
+
+        mat->CustomParams = customParams;
+        return true;
+    }
+
+    public static bool TryGetGltfPrimaryMaterial(in AssetRegistry reg, GltfHandle gltf, out MaterialHandle material)
+    {
+        GltfModelAssetData* model = TryGetGltf(in reg, gltf);
+        if (model == null || model->PrimitiveCount <= 0 || model->Primitives == null)
+        {
+            material = MaterialHandle.Invalid;
+            return false;
+        }
+
+        material = model->Primitives[0].Material;
+        return material.IsValid;
+    }
+
     public static int RegisterSpriteRegion(ref AssetRegistry reg, in SpriteRegionData data)
     {
         for (int i = 0; i < reg.MaxSpriteRegions; i++)

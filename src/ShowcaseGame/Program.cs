@@ -559,12 +559,12 @@ public static unsafe class Program
             Span<BundleId> arenaDeps = stackalloc BundleId[] { bCommon, bArena };
             Span<BundleId> hudDeps = stackalloc BundleId[] { bCommon };
 
-            SceneSystem.RegisterScene(ref *scenes, ref engAlloc.Persistent, "Title", titleDeps, 512 * 1024,
+            SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "Title", titleDeps, 512 * 1024,
                 onLoad: &GameViewSystems.OnTitleLoad, onViewSync: &GameViewSystems.OnTitleViewSync, userData: view);
-            SceneSystem.RegisterScene(ref *scenes, ref engAlloc.Persistent, "Arena", arenaDeps, 1024 * 1024,
+            SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "Arena", arenaDeps, 1024 * 1024,
                 onLoad: &GameViewSystems.OnArenaLoad, onViewSync: &GameViewSystems.OnArenaViewSync, userData: view);
-            SceneSystem.RegisterScene(ref *scenes, ref engAlloc.Persistent, "HUD", hudDeps, 256 * 1024,
-                onLoad: &GameViewSystems.OnHudLoad, onViewSync: &GameViewSystems.OnHudViewSync, userData: view);
+            SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "HUD", hudDeps, 256 * 1024,
+                onLoad: &GameViewSystems.OnHudLoad, onUnload: &GameViewSystems.OnHudUnload, onViewSync: &GameViewSystems.OnHudViewSync, userData: view);
 
             // Load Title Scene & immediately upload scene assets on Main Thread before starting 2-thread pipeline!
             SceneSystem.LoadScene(ref *scenes, ref *world, ref engAlloc, ref *bundles, StringId.Hash("Title"), SceneLoadMode.Single);

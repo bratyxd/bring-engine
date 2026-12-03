@@ -43,7 +43,8 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
   - `UiStyle.DefaultContainer()` — Transparent `Column`, `Fit`×`Fit`, padding `8`, gap `6`, `BlockPointer = 0`.
   - `UiStyle.DefaultPanel(ColorF? bg = null)` — Dark panel background, padding `12`, gap `8`, `BlockPointer = 1`.
   - `UiStyle.DefaultButton(FontHandle font)` — `180×40`, hover/pressed colors, centered label, `BlockPointer = 1`.
-  - `UiStyle.DefaultLabel(FontHandle font)` — Transparent, zero padding, left/top-aligned white text.
+  - `UiStyle.DefaultLabel(FontHandle font, float fontScale = 0.42f, ColorF? color = null)` — Transparent, zero padding, left/top-aligned text (defaults to scale `0.42f` and white).
+  - `UiStyle.DefaultProgressBar(float width = 200f, float height = 16f)` — Fixed-size bar with `2px` padding, dark track `BackgroundColor`, and cyan fill `AccentColor`.
 - **9-Slice Atlas Backgrounds**: Assign an atlas `SpriteRegionData` (with `SliceBorders`) to `UiStyle.BackgroundRegion` — `SyncToWorld` automatically emits a single-draw-call `SpriteDrawMode.Sliced` sprite tinted by `BackgroundColor` / `HoverColor` / `PressedColor`.
 - **Flags (`byte`)**: `RichTextEnabled`, `WrapText`, `ClipChildren`, `BlockPointer`, `Disabled`.
 
@@ -228,4 +229,6 @@ else if (ui->WantsOsTextInput == 0 && osTextInputActive)
 > To render crisp overlapping modal dialogs cleanly, give the modal layer a **separate higher-`DepthOrder` orthographic UI camera** (for example, `DepthOrder = 110` on a dedicated layer mask such as `1u << 29`, excluded from your 3D world camera's `LayerMask`) and sync a dedicated modal `UiContext` created with the matching `uiLayerMask`.
 
 ### Teardown & Scene Unload
-Call `UiSystem.ClearWorldPool(ref *ui, ref world)` when explicitly tearing down a UI screen or unloading its scene so pooled entities return immediately to `EngineWorld`.
+Call `UiSystem.ClearWorldPool(ref *ui, ref world)` when explicitly tearing down a UI screen or unloading its scene so pooled entities return immediately to `EngineWorld` (or zero the `UiContext` in `OnUnload` when `UiContext` lives inside the scene's own `SceneArena`, as `SceneSystem.UnloadScene` automatically destroys all entities owned by that scene and disposes the arena).
+
+> **Pointer-Free HUD Blueprint**: For a complete zero-raw-pointer HUD + cold `StringTable` localization example integrated into a real additive HUD scene, see [`src/ShowcaseGame/View/GameViewSystems.cs`](../../src/ShowcaseGame/View/GameViewSystems.cs) (`OnHudLoad` / `OnHudViewSync`) and [`28-safe-handles-and-cold-content.md`](28-safe-handles-and-cold-content.md).

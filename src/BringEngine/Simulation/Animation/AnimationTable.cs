@@ -1254,6 +1254,19 @@ public static unsafe class AnimationSystem
         }
     }
 
+    public static bool TryGetSpriteCurrentUvRect(in AnimationTable table, SpriteAnimPlayerHandle handle, out Vec4 uvRect)
+    {
+        SpriteAnimPlayerData* sp = TryGetSpritePlayer(in table, handle);
+        if (sp == null)
+        {
+            uvRect = default;
+            return false;
+        }
+
+        uvRect = sp->CurrentUvRect;
+        return true;
+    }
+
     public static void SetSpriteClip(ref AnimationTable table, SpriteAnimPlayerHandle handle, SpriteAnimClipHandle clip, bool resetTime = true)
     {
         SpriteAnimPlayerData* sp = TryGetSpritePlayer(in table, handle);

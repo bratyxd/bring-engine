@@ -293,6 +293,80 @@ public static unsafe class CameraSystem
         cam->Trauma = DetMath.Clamp01(cam->Trauma + amount);
     }
 
+    // --- Handle-Safe Camera Mutations (zero raw pointers in caller code, 0 GC) ---
+
+    public static bool TryReadCamera(in CameraTable table, CameraHandle handle, out CameraData copy)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            copy = default;
+            return false;
+        }
+
+        copy = *cam;
+        return true;
+    }
+
+    public static bool SetPositionAndTarget(ref CameraTable table, CameraHandle handle, Vec3 position, Vec3 lookTarget)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            return false;
+        }
+
+        cam->Position = position;
+        cam->LookTarget = lookTarget;
+        return true;
+    }
+
+    public static bool SetClearColor(ref CameraTable table, CameraHandle handle, ColorF clearColor)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            return false;
+        }
+
+        cam->ClearColor = clearColor;
+        return true;
+    }
+
+    public static bool SetFollowTarget(
+        ref CameraTable table,
+        CameraHandle handle,
+        EntityId targetEntity,
+        Vec3 followOffset,
+        Vec3 lookOffset = default,
+        float followDamping = 6.5f)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            return false;
+        }
+
+        cam->Mode = CameraMode.FollowTarget;
+        cam->TargetEntity = targetEntity;
+        cam->FollowOffset = followOffset;
+        cam->LookOffset = lookOffset;
+        cam->FollowDamping = followDamping;
+        return true;
+    }
+
+    public static bool SetEnabled(ref CameraTable table, CameraHandle handle, bool enabled)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            return false;
+        }
+
+        cam->Enabled = (byte)(enabled ? 1 : 0);
+        return true;
+    }
+
     /// <summary>
     /// Updates all active camera controllers, deterministic screen shake, matrices, and frustum planes.
     /// </summary>

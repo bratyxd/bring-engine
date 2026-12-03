@@ -4,6 +4,7 @@ using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
 using BringEngine.Rendering.Gpu;
+using BringEngine.Simulation.Ui;
 using ShowcaseGame.Simulation;
 
 namespace ShowcaseGame.View;
@@ -75,13 +76,11 @@ public unsafe struct GameViewState
     // Floating 3D animated SDF combat numbers
     public FloatingTextSlot* FloatingTexts;
 
-    // Additive HUD scene handles (2D Orthographic camera)
+    // Additive HUD scene handles & immediate-mode UiContext (2D Orthographic camera, zero raw pointers in HUD!)
     public CameraHandle HudCamera;
-    public TextHandle HudScoreText;
-    public TextHandle HudStatsText;
-    public TextHandle HudControlsText;
-    public SpriteHandle HudHpFillSprite;
-    public EntityId HudHpFillEntity;
+    public FontHandle HudFont;
+    public UiContext HudUi;
+    public byte HudUiInitialized;
     public RenderStats CachedRenderStats;
 
     public static GameViewState Create(ref LinearArena gamePersistent, GameSimState* simPtr)

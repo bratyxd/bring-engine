@@ -182,15 +182,27 @@ public struct UiStyle
         return s;
     }
 
-    public static UiStyle DefaultLabel(FontHandle font)
+    public static UiStyle DefaultLabel(FontHandle font, float fontScale = 0.42f, ColorF? color = null)
     {
         UiStyle s = DefaultContainer();
         s.Padding = default;
         s.Font = font;
-        s.FontScale = 0.42f;
-        s.TextColor = ColorF.White;
+        s.FontScale = fontScale;
+        s.TextColor = color ?? ColorF.White;
         s.TextAlignH = TextAlignmentH.Left;
         s.TextAlignV = TextAlignmentV.Top;
+        return s;
+    }
+
+    public static UiStyle DefaultProgressBar(float width = 200f, float height = 16f)
+    {
+        UiStyle s = DefaultContainer();
+        s.Width = UiSize.Fixed(width);
+        s.Height = UiSize.Fixed(height);
+        s.Padding = UiEdges.All(2f);
+        s.BackgroundColor = new ColorF(0.08f, 0.11f, 0.18f, 0.96f);
+        s.AccentColor = new ColorF(0.25f, 0.78f, 1.0f, 1f);
+        s.BlockPointer = 0;
         return s;
     }
 }

@@ -302,6 +302,51 @@ public static unsafe class ParticleSystem
         }
     }
 
+    /// <summary>
+    /// Moves an emitter to <paramref name="position"/> and queues a burst of <paramref name="count"/> particles
+    /// without exposing raw <see cref="ParticleEmitterData"/> pointers (0 GC).
+    /// </summary>
+    public static bool BurstAt(ref ParticleTable table, EmitterHandle handle, Vec3 position, int count)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        em->Position = position;
+        if (count > 0)
+        {
+            em->PendingBurst += count;
+        }
+
+        return true;
+    }
+
+    public static bool SetEmitterPosition(ref ParticleTable table, EmitterHandle handle, Vec3 position)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        em->Position = position;
+        return true;
+    }
+
+    public static bool SetEmitterEnabled(ref ParticleTable table, EmitterHandle handle, bool enabled)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        em->Enabled = (byte)(enabled ? 1 : 0);
+        return true;
+    }
+
     public static bool DestroyEmitter(ref ParticleTable table, EmitterHandle handle)
     {
         ParticleEmitterData* em = TryGetEmitter(in table, handle);

@@ -159,7 +159,7 @@ public static unsafe class EngineWorldSystem
         float viewportHeight = 720f,
         JobScheduler* jobs = null)
     {
-        TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, dt);
+        TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, ref world.Assets, dt);
         TransformSystem.PropagateHierarchy(ref world.Transforms, jobs);
         fixed (RenderComponentTables* rcPtr = &world.RenderComponents)
         {

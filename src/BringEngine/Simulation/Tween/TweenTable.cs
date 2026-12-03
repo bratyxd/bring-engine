@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using BringEngine.Assets;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -44,6 +45,17 @@ public enum TweenTargetKind : byte
     TextGlowIntensity = 41,
     TextColor = 42,
     SpriteColor = 43,
+    SpriteSize = 44,
+    SpriteAlpha = 45,
+    TextAlpha = 46,
+    TextFontScale = 47,
+    MaterialBaseColor = 50,
+    MaterialEmissive = 51,
+    MaterialCustomParamX = 52,
+    MaterialCustomParamY = 53,
+    MaterialCustomParamZ = 54,
+    MaterialCustomParamW = 55,
+    MaterialCustomParams = 56,
 
     // Custom callback target (fires delegate*<uint, Vec4, void> every step with interpolated value)
     CustomCallback = 60,
@@ -219,6 +231,13 @@ public static unsafe class TweenSystem
 
     // --- Ergonomic Data Builders ---
 
+    /// <summary>
+    /// Animates a raw native <c>float*</c> target.
+    /// <para><b>Safety:</b> Prefer handle-safe tween builders (<see cref="TweenTransformPos"/>, <see cref="SpriteColor"/>,
+    /// <see cref="SpriteSize"/>, <see cref="SpriteAlpha"/>, <see cref="TextAlpha"/>, <see cref="MaterialCustomParam"/>, etc.).
+    /// Only use pointer tweens for pinned persistent addresses that strictly outlive the tween — never pass
+    /// pointers into components, materials, or scene arenas that can swap-remove or unload.</para>
+    /// </summary>
     public static TweenHandle TweenFloatPtr(
         ref TweenTable table, float* target, float from, float to, float duration,
         EaseType ease = EaseType.OutQuad, float delay = 0f,
@@ -669,6 +688,233 @@ public static unsafe class TweenSystem
         });
     }
 
+    /// <summary>
+    /// Handle-safe tween for <see cref="SpriteData.Size"/>. Auto-cancels safely if the sprite is removed.
+    /// </summary>
+    public static TweenHandle SpriteSize(
+        ref TweenTable table, SpriteHandle sprite, Vec2 from, Vec2 to, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.SpriteSize,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(from.X, from.Y, 0f, 0f),
+            EndValue = new Vec4(to.X, to.Y, 0f, 0f),
+            TargetHandleRaw = sprite.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for <see cref="SpriteData.Color"/> alpha channel without touching RGB.
+    /// Auto-cancels safely if the sprite is removed.
+    /// </summary>
+    public static TweenHandle SpriteAlpha(
+        ref TweenTable table, SpriteHandle sprite, float fromAlpha, float toAlpha, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.SpriteAlpha,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(fromAlpha, 0f, 0f, 0f),
+            EndValue = new Vec4(toAlpha, 0f, 0f, 0f),
+            TargetHandleRaw = sprite.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for <see cref="TextData.Color"/> and <see cref="TextData.SecondaryColor"/> alpha channels
+    /// without touching RGB (ensuring multi-character gradients fade out uniformly).
+    /// Auto-cancels safely if the text component is removed.
+    /// </summary>
+    public static TweenHandle TextAlpha(
+        ref TweenTable table, TextHandle text, float fromAlpha, float toAlpha, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.TextAlpha,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(fromAlpha, 0f, 0f, 0f),
+            EndValue = new Vec4(toAlpha, 0f, 0f, 0f),
+            TargetHandleRaw = text.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for <see cref="TextData.FontScale"/>. Auto-cancels safely if the text component is removed.
+    /// </summary>
+    public static TweenHandle TextFontScale(
+        ref TweenTable table, TextHandle text, float fromScale, float toScale, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.TextFontScale,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(fromScale, 0f, 0f, 0f),
+            EndValue = new Vec4(toScale, 0f, 0f, 0f),
+            TargetHandleRaw = text.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for <see cref="MaterialAssetData.BaseColorFactor"/>. Auto-cancels safely if the material's bundle unloads.
+    /// </summary>
+    public static TweenHandle MaterialBaseColor(
+        ref TweenTable table, MaterialHandle material, ColorF from, ColorF to, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.MaterialBaseColor,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = from.ToVec4(),
+            EndValue = to.ToVec4(),
+            TargetHandleRaw = material.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for <see cref="MaterialAssetData.EmissiveFactor"/>. Auto-cancels safely if the material's bundle unloads.
+    /// </summary>
+    public static TweenHandle MaterialEmissive(
+        ref TweenTable table, MaterialHandle material, Vec3 from, Vec3 to, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.MaterialEmissive,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(from, 0f),
+            EndValue = new Vec4(to, 0f),
+            TargetHandleRaw = material.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for a single scalar channel (<paramref name="componentIndex"/> in 0..3 for X/Y/Z/W)
+    /// of <see cref="MaterialAssetData.CustomParams"/>. Replaces raw <c>TweenFloatPtr(&amp;mat-&gt;CustomParams.X)</c>
+    /// and auto-cancels cleanly if the material's bundle unloads.
+    /// </summary>
+    public static TweenHandle MaterialCustomParam(
+        ref TweenTable table, MaterialHandle material, int componentIndex, float from, float to, float duration,
+        EaseType ease = EaseType.InOutSine, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        if ((uint)componentIndex > 3u)
+        {
+            throw new ArgumentOutOfRangeException(nameof(componentIndex), componentIndex, "componentIndex must be in [0, 3] (X=0, Y=1, Z=2, W=3).");
+        }
+
+        TweenTargetKind kind = componentIndex switch
+        {
+            0 => TweenTargetKind.MaterialCustomParamX,
+            1 => TweenTargetKind.MaterialCustomParamY,
+            2 => TweenTargetKind.MaterialCustomParamZ,
+            _ => TweenTargetKind.MaterialCustomParamW,
+        };
+
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = kind,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = new Vec4(from, 0f, 0f, 0f),
+            EndValue = new Vec4(to, 0f, 0f, 0f),
+            TargetHandleRaw = material.Raw,
+        });
+    }
+
+    /// <summary>
+    /// Handle-safe tween for all 4 channels of <see cref="MaterialAssetData.CustomParams"/>.
+    /// Auto-cancels safely if the material's bundle unloads.
+    /// </summary>
+    public static TweenHandle MaterialCustomParams(
+        ref TweenTable table, MaterialHandle material, Vec4 from, Vec4 to, float duration,
+        EaseType ease = EaseType.OutCubic, float delay = 0f,
+        TweenLoopMode loopMode = TweenLoopMode.Once, int loops = 0,
+        SceneId scene = default, uint groupId = 0, EntityId ownerEntity = default)
+    {
+        return Spawn(ref table, new TweenData
+        {
+            OwnerScene = scene,
+            OwnerEntity = ownerEntity,
+            GroupId = groupId,
+            TargetKind = TweenTargetKind.MaterialCustomParams,
+            Ease = ease,
+            LoopMode = loopMode,
+            Delay = delay,
+            Duration = duration,
+            RemainingLoops = loops,
+            StartValue = from,
+            EndValue = to,
+            TargetHandleRaw = material.Raw,
+        });
+    }
+
     public static bool Pause(ref TweenTable table, TweenHandle handle)
     {
         TweenData* ptr = TryGetPtr(in table, handle);
@@ -884,7 +1130,7 @@ public static unsafe class TweenSystem
         ref CameraTable cameras,
         float dt)
     {
-        StepAllInternal(ref table, ref transforms, ref cameras, null, dt);
+        StepAllInternal(ref table, ref transforms, ref cameras, null, null, dt);
     }
 
     /// <summary>
@@ -900,7 +1146,27 @@ public static unsafe class TweenSystem
     {
         fixed (RenderComponentTables* rcPtr = &renderComponents)
         {
-            StepAllInternal(ref table, ref transforms, ref cameras, rcPtr, dt);
+            StepAllInternal(ref table, ref transforms, ref cameras, rcPtr, null, dt);
+        }
+    }
+
+    /// <summary>
+    /// Advances all active tweens including handle-safe TextHandle, SpriteHandle, and MaterialHandle targets.
+    /// Destroyed components or unloaded bundle materials auto-kill their tweens cleanly with zero use-after-free risk.
+    /// Zero heap allocations.
+    /// </summary>
+    public static void StepAll(
+        ref TweenTable table,
+        ref TransformTable transforms,
+        ref CameraTable cameras,
+        ref RenderComponentTables renderComponents,
+        ref AssetRegistry assets,
+        float dt)
+    {
+        fixed (RenderComponentTables* rcPtr = &renderComponents)
+        fixed (AssetRegistry* assetsPtr = &assets)
+        {
+            StepAllInternal(ref table, ref transforms, ref cameras, rcPtr, assetsPtr, dt);
         }
     }
 
@@ -909,6 +1175,7 @@ public static unsafe class TweenSystem
         ref TransformTable transforms,
         ref CameraTable cameras,
         RenderComponentTables* renderComponents,
+        AssetRegistry* assets,
         float dt)
     {
         if (table.ActiveCount == 0 || table.Stepping != 0 || !float.IsFinite(dt) || dt < 0f)
@@ -1002,7 +1269,7 @@ public static unsafe class TweenSystem
                 float evalT = tw.IsReversed ? (1f - clampedT) : clampedT;
                 float eased = tw.UseCustomCurve ? tw.Curve.Evaluate(evalT) : Easing.Evaluate(tw.Ease, evalT);
 
-                bool targetAlive = ApplyValue(in tw, eased, ref transforms, ref cameras, renderComponents);
+                bool targetAlive = ApplyValue(in tw, eased, ref transforms, ref cameras, renderComponents, assets);
 
                 // Re-validate handle after ApplyValue because CustomCallback OnStep may kill/mutate tweens
                 TweenData* postPtr = TryGetPtr(in table, handle);
@@ -1087,7 +1354,8 @@ public static unsafe class TweenSystem
         float t,
         ref TransformTable transforms,
         ref CameraTable cameras,
-        RenderComponentTables* renderComponents)
+        RenderComponentTables* renderComponents,
+        AssetRegistry* assets)
     {
         Vec4 v = Vec4.Lerp(tw.StartValue, tw.EndValue, t);
 
@@ -1257,6 +1525,139 @@ public static unsafe class TweenSystem
                     }
 
                     sp->Color = new ColorF(v.X, v.Y, v.Z, v.W);
+                }
+                break;
+            case TweenTargetKind.SpriteSize:
+                if (renderComponents != null)
+                {
+                    SpriteData* sp = RenderComponentSystem.TryGetSprite(in *renderComponents, new SpriteHandle(tw.TargetHandleRaw));
+                    if (sp == null)
+                    {
+                        return false;
+                    }
+
+                    sp->Size = new Vec2(v.X, v.Y);
+                }
+                break;
+            case TweenTargetKind.SpriteAlpha:
+                if (renderComponents != null)
+                {
+                    SpriteData* sp = RenderComponentSystem.TryGetSprite(in *renderComponents, new SpriteHandle(tw.TargetHandleRaw));
+                    if (sp == null)
+                    {
+                        return false;
+                    }
+
+                    sp->Color.A = v.X;
+                }
+                break;
+            case TweenTargetKind.TextAlpha:
+                if (renderComponents != null)
+                {
+                    TextData* txt = RenderComponentSystem.TryGetText(in *renderComponents, new TextHandle(tw.TargetHandleRaw));
+                    if (txt == null)
+                    {
+                        return false;
+                    }
+
+                    txt->Color.A = v.X;
+                    txt->SecondaryColor.A = v.X;
+                }
+                break;
+            case TweenTargetKind.TextFontScale:
+                if (renderComponents != null)
+                {
+                    TextData* txt = RenderComponentSystem.TryGetText(in *renderComponents, new TextHandle(tw.TargetHandleRaw));
+                    if (txt == null)
+                    {
+                        return false;
+                    }
+
+                    txt->FontScale = v.X;
+                }
+                break;
+            case TweenTargetKind.MaterialBaseColor:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->BaseColorFactor = new ColorF(v.X, v.Y, v.Z, v.W);
+                }
+                break;
+            case TweenTargetKind.MaterialEmissive:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->EmissiveFactor = new Vec3(v.X, v.Y, v.Z);
+                }
+                break;
+            case TweenTargetKind.MaterialCustomParamX:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->CustomParams.X = v.X;
+                }
+                break;
+            case TweenTargetKind.MaterialCustomParamY:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->CustomParams.Y = v.X;
+                }
+                break;
+            case TweenTargetKind.MaterialCustomParamZ:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->CustomParams.Z = v.X;
+                }
+                break;
+            case TweenTargetKind.MaterialCustomParamW:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->CustomParams.W = v.X;
+                }
+                break;
+            case TweenTargetKind.MaterialCustomParams:
+                if (assets != null)
+                {
+                    MaterialAssetData* mat = AssetSystem.TryGetMaterial(in *assets, new MaterialHandle(tw.TargetHandleRaw));
+                    if (mat == null)
+                    {
+                        return false;
+                    }
+
+                    mat->CustomParams = v;
                 }
                 break;
 

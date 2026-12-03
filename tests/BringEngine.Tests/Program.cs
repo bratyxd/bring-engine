@@ -32,6 +32,7 @@ public static class Program
         Rig2DTests.RunAll(headlessOnly);
         UnicodeRichTextTests.RunAll(headlessOnly);
         UiSystemTests.RunAll(headlessOnly);
+        SafeHandlesAndContentTests.RunAll();
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         RenderTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
