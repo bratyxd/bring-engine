@@ -44,9 +44,17 @@ public readonly struct WorldChunkCoord : IEquatable<WorldChunkCoord>
     public static int ChebyshevDistance(WorldChunkCoord a, WorldChunkCoord b)
     {
         long dx = (long)a.X - b.X;
-        if (dx < 0) dx = -dx;
+        if (dx < 0)
+        {
+            dx = -dx;
+        }
+
         long dz = (long)a.Z - b.Z;
-        if (dz < 0) dz = -dz;
+        if (dz < 0)
+        {
+            dz = -dz;
+        }
+
         long max = dx > dz ? dx : dz;
         return max > int.MaxValue ? int.MaxValue : (int)max;
     }
@@ -58,9 +66,17 @@ public readonly struct WorldChunkCoord : IEquatable<WorldChunkCoord>
     public static int ManhattanDistance(WorldChunkCoord a, WorldChunkCoord b)
     {
         long dx = (long)a.X - b.X;
-        if (dx < 0) dx = -dx;
+        if (dx < 0)
+        {
+            dx = -dx;
+        }
+
         long dz = (long)a.Z - b.Z;
-        if (dz < 0) dz = -dz;
+        if (dz < 0)
+        {
+            dz = -dz;
+        }
+
         long sum = dx + dz;
         return sum > int.MaxValue ? int.MaxValue : (int)sum;
     }
@@ -113,7 +129,9 @@ public struct WorldPosition : IEquatable<WorldPosition>
     public void Normalize(Fix32 chunkSize)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
 
         long cs = chunkSize.Raw;
 
@@ -159,7 +177,9 @@ public struct WorldPosition : IEquatable<WorldPosition>
     public readonly WorldPosition AddOffset(FixVec3 delta, Fix32 chunkSize)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
 
         long cs = chunkSize.Raw;
 
@@ -182,8 +202,14 @@ public struct WorldPosition : IEquatable<WorldPosition>
         }
 
         long ry = (long)LocalPos.Y.Raw + delta.Y.Raw;
-        if (ry > int.MaxValue) ry = int.MaxValue;
-        else if (ry < int.MinValue) ry = int.MinValue;
+        if (ry > int.MaxValue)
+        {
+            ry = int.MaxValue;
+        }
+        else if (ry < int.MinValue)
+        {
+            ry = int.MinValue;
+        }
 
         return new WorldPosition(
             new WorldChunkCoord(SaturateAddChunk(Chunk.X, qx), SaturateAddChunk(Chunk.Z, qz)),
@@ -198,7 +224,9 @@ public struct WorldPosition : IEquatable<WorldPosition>
     public readonly FixVec3 DeltaTo(in WorldPosition other, Fix32 chunkSize)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
 
         Int128 cs = chunkSize.Raw;
         Int128 dx = (Int128)((long)other.Chunk.X - Chunk.X) * cs + ((long)other.LocalPos.X.Raw - LocalPos.X.Raw);
@@ -216,7 +244,9 @@ public struct WorldPosition : IEquatable<WorldPosition>
     public readonly void DeltaTo64(in WorldPosition other, Fix32 chunkSize, out Fix64 dx, out Fix64 dy, out Fix64 dz)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
 
         Int128 cs = chunkSize.Raw;
         Int128 rx = (Int128)((long)other.Chunk.X - Chunk.X) * cs + ((long)other.LocalPos.X.Raw - LocalPos.X.Raw);
@@ -237,7 +267,9 @@ public struct WorldPosition : IEquatable<WorldPosition>
     public readonly Vec3 ToRenderRelative(in WorldPosition cameraOrigin, Fix32 chunkSize)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
 
         double cs = chunkSize.ToDouble();
         double dx = ((long)Chunk.X - cameraOrigin.Chunk.X) * cs + (LocalPos.X.ToDouble() - cameraOrigin.LocalPos.X.ToDouble());
@@ -250,24 +282,48 @@ public struct WorldPosition : IEquatable<WorldPosition>
     private static int SaturateAddChunk(int chunkCoord, long deltaChunks)
     {
         long sum = (long)chunkCoord + deltaChunks;
-        if (sum > int.MaxValue) return int.MaxValue;
-        if (sum < int.MinValue) return int.MinValue;
+        if (sum > int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+
+        if (sum < int.MinValue)
+        {
+            return int.MinValue;
+        }
+
         return (int)sum;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Fix32 ClampFix32(Int128 raw)
     {
-        if (raw > int.MaxValue) return Fix32.MaxValue;
-        if (raw < int.MinValue) return Fix32.MinValue;
+        if (raw > int.MaxValue)
+        {
+            return Fix32.MaxValue;
+        }
+
+        if (raw < int.MinValue)
+        {
+            return Fix32.MinValue;
+        }
+
         return new Fix32((int)raw);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Fix64 ClampFix64(Int128 raw)
     {
-        if (raw > long.MaxValue) return Fix64.MaxValue;
-        if (raw < long.MinValue) return Fix64.MinValue;
+        if (raw > long.MaxValue)
+        {
+            return Fix64.MaxValue;
+        }
+
+        if (raw < long.MinValue)
+        {
+            return Fix64.MinValue;
+        }
+
         return new Fix64((long)raw);
     }
 
@@ -280,8 +336,8 @@ public struct WorldPosition : IEquatable<WorldPosition>
         => !(a == b);
 
     public readonly bool Equals(WorldPosition other) => Chunk == other.Chunk && LocalPos.Equals(other.LocalPos);
-    public readonly override bool Equals(object? obj) => obj is WorldPosition other && Equals(other);
-    public readonly override int GetHashCode() => HashCode.Combine(Chunk, LocalPos.X.Raw, LocalPos.Y.Raw, LocalPos.Z.Raw);
+    public override readonly bool Equals(object? obj) => obj is WorldPosition other && Equals(other);
+    public override readonly int GetHashCode() => HashCode.Combine(Chunk, LocalPos.X.Raw, LocalPos.Y.Raw, LocalPos.Z.Raw);
 }
 
 /// <summary>
@@ -315,9 +371,14 @@ public static unsafe class FloatingOriginSystem
     public static FloatingOriginTracker Create(Fix32 chunkSize, int shiftThresholdChunks = 4)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
+
         if (shiftThresholdChunks < 1)
+        {
             shiftThresholdChunks = 1;
+        }
 
         return new FloatingOriginTracker
         {
@@ -341,9 +402,14 @@ public static unsafe class FloatingOriginSystem
         int shiftThresholdChunks = 4)
     {
         if (chunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "chunkSize must be positive.");
+        }
+
         if (shiftThresholdChunks < 1)
+        {
             shiftThresholdChunks = 1;
+        }
 
         return new FloatingOriginTracker
         {
@@ -401,7 +467,9 @@ public static unsafe class FloatingOriginSystem
         tracker.ShiftCount = unchecked(tracker.ShiftCount + 1u);
 
         if (log != null)
+        {
             LogSystem.Info(log, $"[FloatingOrigin] Shift #{tracker.ShiftCount}: {oldOrigin} -> {focusChunk} (renderShift={renderShift})");
+        }
 
         return true;
     }
@@ -433,7 +501,9 @@ public static unsafe class FloatingOriginSystem
     public static WorldPosition ToWorldPosition(in FloatingOriginTracker tracker, Vec3 renderPos)
     {
         if (tracker.ChunkSize.Raw <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(tracker), "FloatingOriginTracker.ChunkSize must be positive.");
+        }
 
         double cs = tracker.ChunkSize.ToDouble();
         ConvertRenderAxisToWorld(tracker.OriginChunk.X, renderPos.X, tracker.ChunkSize, cs, out int chunkX, out Fix32 localX);

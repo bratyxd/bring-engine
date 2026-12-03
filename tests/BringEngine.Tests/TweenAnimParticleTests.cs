@@ -53,9 +53,14 @@ public static unsafe class TweenAnimParticleTests
         if (s_reentrantTweens != null)
         {
             if (s_reentrantVictim.IsValid)
+            {
                 TweenSystem.Kill(ref *s_reentrantTweens, s_reentrantVictim);
+            }
+
             if (s_reentrantSelf.IsValid)
+            {
                 TweenSystem.Kill(ref *s_reentrantTweens, s_reentrantSelf);
+            }
         }
     }
 
@@ -64,7 +69,9 @@ public static unsafe class TweenAnimParticleTests
         _ = userData;
         s_reentrantCompleteCount++;
         if (s_reentrantTweens != null && s_reentrantVictim.IsValid)
+        {
             TweenSystem.Kill(ref *s_reentrantTweens, s_reentrantVictim);
+        }
     }
 
     private static void TestEasingAllCurves()
@@ -118,7 +125,9 @@ public static unsafe class TweenAnimParticleTests
 
         // Step 0.5s (30 ticks at 60Hz)
         for (int t = 0; t < 30; t++)
+        {
             TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f);
+        }
 
         Assert.Near(100f, *customHealth, 2f, "Sequence step 1 finished at 100");
         Assert.True(!TweenSystem.IsActive(in tweens, h1), "h1 completed");
@@ -126,7 +135,9 @@ public static unsafe class TweenAnimParticleTests
 
         // Step another 0.55s -> sequence completes
         for (int t = 0; t < 35; t++)
+        {
             TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f);
+        }
 
         Assert.Near(50f, *customHealth, 0.5f, "Sequence step 2 reached 50");
         Assert.Equal(777u, s_completedUserData, "Unmanaged OnComplete callback fired");
@@ -141,7 +152,11 @@ public static unsafe class TweenAnimParticleTests
         // PingPong infinite loop check
         float* ping = alloc.Persistent.Alloc<float>(1);
         var hp = TweenSystem.TweenFloatPtr(ref tweens, ping, 0f, 10f, 0.5f, EaseType.Linear, loopMode: TweenLoopMode.PingPong, loops: -1);
-        for (int t = 0; t < 45; t++) TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f); // 0.75s -> halfway back = 5
+        for (int t = 0; t < 45; t++)
+        {
+            TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f); // 0.75s -> halfway back = 5
+        }
+
         Assert.Near(5f, *ping, 0.5f, "PingPong halfway back");
         Assert.True(TweenSystem.IsActive(in tweens, hp), "Infinite pingpong still active");
 
@@ -184,7 +199,9 @@ public static unsafe class TweenAnimParticleTests
         Assert.True(TweenSystem.Resume(ref tweens, hV2), "Resume hV2");
 
         for (int t = 0; t < 40; t++)
+        {
             TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f);
+        }
 
         Assert.Near(4f, pV2->X, 0.05f, "PtrVec2 X");
         Assert.Near(1f, pV4->W, 0.05f, "PtrVec4 W");
@@ -223,7 +240,8 @@ public static unsafe class TweenAnimParticleTests
         // 4. OnStep & OnComplete re-entrancy safety (killing earlier sibling + self inside callbacks)
         float* f0 = alloc.Persistent.Alloc<float>(1);
         float* f3 = alloc.Persistent.Alloc<float>(1);
-        *f0 = 0f; *f3 = 0f;
+        *f0 = 0f;
+        *f3 = 0f;
         var v0 = TweenSystem.TweenFloatPtr(ref tweens, f0, 0f, 10f, 1f, EaseType.Linear);
         var selfH = TweenSystem.Spawn(ref tweens, new TweenData
         {
@@ -271,7 +289,10 @@ public static unsafe class TweenAnimParticleTests
         TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f);
         long gcBefore = GC.GetAllocatedBytesForCurrentThread();
         for (int t = 0; t < 120; t++)
+        {
             TweenSystem.StepAll(ref tweens, ref transforms, ref cameras, 1f / 60f);
+        }
+
         long gcAfter = GC.GetAllocatedBytesForCurrentThread();
         Assert.Equal(0L, gcAfter - gcBefore, "TweenSystem.StepAll allocates 0 GC bytes");
 
@@ -288,15 +309,20 @@ public static unsafe class TweenAnimParticleTests
 
         // 2-joint skeleton (root -> child)
         int* parents = alloc.Persistent.Alloc<int>(2);
-        parents[0] = -1; parents[1] = 0;
+        parents[0] = -1;
+        parents[1] = 0;
         Mat4* ibm = alloc.Persistent.Alloc<Mat4>(2);
-        ibm[0] = Mat4.Identity; ibm[1] = Mat4.Identity;
+        ibm[0] = Mat4.Identity;
+        ibm[1] = Mat4.Identity;
         Vec3* bp = alloc.Persistent.Alloc<Vec3>(2);
-        bp[0] = Vec3.Zero; bp[1] = new Vec3(0, 1, 0);
+        bp[0] = Vec3.Zero;
+        bp[1] = new Vec3(0, 1, 0);
         Quat* br = alloc.Persistent.Alloc<Quat>(2);
-        br[0] = Quat.Identity; br[1] = Quat.Identity;
+        br[0] = Quat.Identity;
+        br[1] = Quat.Identity;
         Vec3* bs = alloc.Persistent.Alloc<Vec3>(2);
-        bs[0] = Vec3.One; bs[1] = Vec3.One;
+        bs[0] = Vec3.One;
+        bs[1] = Vec3.One;
 
         var skel = AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData
         {
@@ -310,10 +336,15 @@ public static unsafe class TweenAnimParticleTests
 
         // Clip moving joint 1 from (0,1,0) to (0,5,0) over 1s
         float* times = alloc.Persistent.Alloc<float>(2);
-        times[0] = 0f; times[1] = 1f;
+        times[0] = 0f;
+        times[1] = 1f;
         float* vals = alloc.Persistent.Alloc<float>(6);
-        vals[0] = 0f; vals[1] = 1f; vals[2] = 0f;
-        vals[3] = 0f; vals[4] = 5f; vals[5] = 0f;
+        vals[0] = 0f;
+        vals[1] = 1f;
+        vals[2] = 0f;
+        vals[3] = 0f;
+        vals[4] = 5f;
+        vals[5] = 0f;
 
         var samplers = alloc.Persistent.Alloc<AnimSamplerData>(1);
         samplers[0] = new AnimSamplerData { Times = times, Values = vals, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
@@ -375,15 +406,20 @@ public static unsafe class TweenAnimParticleTests
 
         // 1. Non-topological ParentIndices = { 1, -1 } (child at 0, parent at 1)
         int* parents = alloc.Persistent.Alloc<int>(2);
-        parents[0] = 1; parents[1] = -1;
+        parents[0] = 1;
+        parents[1] = -1;
         Mat4* ibm = alloc.Persistent.Alloc<Mat4>(2);
-        ibm[0] = Mat4.Identity; ibm[1] = Mat4.Identity;
+        ibm[0] = Mat4.Identity;
+        ibm[1] = Mat4.Identity;
         Vec3* bp = alloc.Persistent.Alloc<Vec3>(2);
-        bp[0] = new Vec3(0, 2, 0); bp[1] = new Vec3(10, 0, 0);
+        bp[0] = new Vec3(0, 2, 0);
+        bp[1] = new Vec3(10, 0, 0);
         Quat* br = alloc.Persistent.Alloc<Quat>(2);
-        br[0] = Quat.Identity; br[1] = Quat.Identity;
+        br[0] = Quat.Identity;
+        br[1] = Quat.Identity;
         Vec3* bs = alloc.Persistent.Alloc<Vec3>(2);
-        bs[0] = Vec3.One; bs[1] = Vec3.One;
+        bs[0] = Vec3.One;
+        bs[1] = Vec3.One;
         var nonTopoSkel = AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData
         {
             JointCount = 2,
@@ -396,12 +432,17 @@ public static unsafe class TweenAnimParticleTests
 
         // 2. glTF 2.0 CubicSpline translation (v0=0, v1=0, b0=(0,10,0), a1=(0,-10,0) over [0,1] => midpoint t=0.5 is 2.5!)
         float* cTimes = alloc.Persistent.Alloc<float>(2);
-        cTimes[0] = 0f; cTimes[1] = 1f;
+        cTimes[0] = 0f;
+        cTimes[1] = 1f;
         float* cVals = alloc.Persistent.Alloc<float>(18); // 2 keys * 3 tuples * 3 floats
         // Key 0: inTangent=(0,0,0), value=(0,0,0), outTangent=(0,10,0)
-        cVals[6] = 0f; cVals[7] = 10f; cVals[8] = 0f;
+        cVals[6] = 0f;
+        cVals[7] = 10f;
+        cVals[8] = 0f;
         // Key 1: inTangent=(0,-10,0), value=(0,0,0), outTangent=(0,0,0)
-        cVals[9] = 0f; cVals[10] = -10f; cVals[11] = 0f;
+        cVals[9] = 0f;
+        cVals[10] = -10f;
+        cVals[11] = 0f;
 
         // Also CubicSpline rotation + Step scale channel
         float* rVals = alloc.Persistent.Alloc<float>(24); // 2 keys * 3 tuples * 4 floats
@@ -411,8 +452,12 @@ public static unsafe class TweenAnimParticleTests
         rVals[19] = 1f; // Key 1 val = Identity (0,0,0,1)
 
         float* sVals = alloc.Persistent.Alloc<float>(6);
-        sVals[0] = 1f; sVals[1] = 1f; sVals[2] = 1f;
-        sVals[3] = 3f; sVals[4] = 3f; sVals[5] = 3f;
+        sVals[0] = 1f;
+        sVals[1] = 1f;
+        sVals[2] = 1f;
+        sVals[3] = 3f;
+        sVals[4] = 3f;
+        sVals[5] = 3f;
 
         var samplers = alloc.Persistent.Alloc<AnimSamplerData>(3);
         samplers[0] = new AnimSamplerData { Times = cTimes, Values = cVals, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.CubicSpline };
@@ -481,10 +526,21 @@ public static unsafe class TweenAnimParticleTests
             {
                 Name = starName,
                 OwnerScene = scB,
-                StartFrame = 0, FrameCount = 4, Columns = 4, Rows = 2, Fps = 8f, Loop = 1,
+                StartFrame = 0,
+                FrameCount = 4,
+                Columns = 4,
+                Rows = 2,
+                Fps = 8f,
+                Loop = 1,
             });
-            if (i == 0) firstClip = clipH;
-            else Assert.Equal(firstClip, clipH, "RegisterSpriteClip deduplicated by Name");
+            if (i == 0)
+            {
+                firstClip = clipH;
+            }
+            else
+            {
+                Assert.Equal(firstClip, clipH, "RegisterSpriteClip deduplicated by Name");
+            }
         }
         Assert.Equal(1, anims.SpriteClipCount, "SpriteClipCount remains 1 after 300 duplicate registrations");
 
@@ -556,7 +612,10 @@ public static unsafe class TweenAnimParticleTests
 
         // 1. maxEmitters > 65535 guard
         bool emitterLimitThrew = false;
-        try { ParticleTable.Create(ref alloc.Persistent, 16, 65536); }
+        try
+        {
+            ParticleTable.Create(ref alloc.Persistent, 16, 65536);
+        }
         catch (ArgumentOutOfRangeException) { emitterLimitThrew = true; }
         Assert.True(emitterLimitThrew, "ParticleTable.Create rejects maxEmitters > 65535");
 
@@ -583,10 +642,13 @@ public static unsafe class TweenAnimParticleTests
         localCfg.FollowEntity = target;
         localCfg.EmitRate = 0f;
         localCfg.Gravity = Vec3.Zero;
-        localCfg.SpeedMin = 0f; localCfg.SpeedMax = 0f;
+        localCfg.SpeedMin = 0f;
+        localCfg.SpeedMax = 0f;
         localCfg.Turbulence = 0f;
-        localCfg.LifetimeMin = 5f; localCfg.LifetimeMax = 5f;
-        localCfg.AtlasColumns = 2; localCfg.AtlasRows = 2;
+        localCfg.LifetimeMin = 5f;
+        localCfg.LifetimeMax = 5f;
+        localCfg.AtlasColumns = 2;
+        localCfg.AtlasRows = 2;
         var scA = SceneId.Create(1, 1);
         var emH = ParticleSystem.CreateEmitter(ref localPool, in localCfg, scA);
         ParticleSystem.Burst(ref localPool, emH, 1);
@@ -621,7 +683,8 @@ public static unsafe class TweenAnimParticleTests
             cfg.EmitRate = 0f;
             cfg.AtlasColumns = 2;
             cfg.AtlasRows = 2;
-            cfg.LifetimeMin = 2f; cfg.LifetimeMax = 3f;
+            cfg.LifetimeMin = 2f;
+            cfg.LifetimeMax = 3f;
             var h1 = ParticleSystem.CreateEmitter(ref pSingle, in cfg);
             var h2 = ParticleSystem.CreateEmitter(ref pParallel, in cfg);
             ParticleSystem.Burst(ref pSingle, h1, 500);
@@ -664,7 +727,9 @@ public static unsafe class TweenAnimParticleTests
         _ = value;
         s_reentrantStepCount++;
         if (s_reentrantTweens != null && s_reentrantTransforms != null && s_reentrantCameras != null)
+        {
             TweenSystem.StepAll(ref *s_reentrantTweens, ref *s_reentrantTransforms, ref *s_reentrantCameras, 0.25f);
+        }
     }
 
     private static void TestTweenAuditRegressions()
@@ -682,7 +747,10 @@ public static unsafe class TweenAnimParticleTests
         TweenSystem.Chain(ref world.Tweens, t1, t2);
         TweenSystem.Chain(ref world.Tweens, t2, t1); // Cycle must be rejected!
         for (int s = 0; s < 5; s++)
+        {
             TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, 0.1f);
+        }
+
         Assert.Equal(0, world.Tweens.ActiveCount, "SIM-08: Cycle Chain(t2, t1) rejected so both t1 and t2 complete");
 
         var o1 = TweenSystem.TweenFloatPtr(ref world.Tweens, v1, 0f, 1f, 0.1f, EaseType.Linear);
@@ -692,7 +760,10 @@ public static unsafe class TweenAnimParticleTests
         TweenSystem.Chain(ref world.Tweens, o1, o3); // Overwriting releases o2 from WaitingInSequence
         Assert.True(!TweenSystem.TryGetPtr(in world.Tweens, o2)->IsWaitingInSequence, "SIM-08: Overwritten o2 released from WaitingInSequence");
         for (int s = 0; s < 5; s++)
+        {
             TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, 0.1f);
+        }
+
         Assert.Equal(0, world.Tweens.ActiveCount, "SIM-08: Overwritten o2 not orphaned; all 3 complete");
 
         // SIM-09: NaN Duration/Delay/TimeScale sanitized, bad dt is a no-op, multi-pass PingPong overshoot
@@ -815,35 +886,54 @@ public static unsafe class TweenAnimParticleTests
         // SIM-20 (Anim): Capacity bounds validation
         int overMax = (int)HandlePacking.IndexMask + 2;
         bool capThrew = false;
-        try { AnimationTable.Create(ref alloc.Persistent, maxSkeletons: 0); } catch (ArgumentOutOfRangeException) { capThrew = true; }
+        try
+        {
+            AnimationTable.Create(ref alloc.Persistent, maxSkeletons: 0);
+        }
+        catch (ArgumentOutOfRangeException) { capThrew = true; }
         Assert.True(capThrew, "SIM-20(Anim): Rejects maxSkeletons == 0");
         capThrew = false;
-        try { AnimationTable.Create(ref alloc.Persistent, maxSpriteClips: overMax); } catch (ArgumentOutOfRangeException) { capThrew = true; }
+        try
+        {
+            AnimationTable.Create(ref alloc.Persistent, maxSpriteClips: overMax);
+        }
+        catch (ArgumentOutOfRangeException) { capThrew = true; }
         Assert.True(capThrew, "SIM-20(Anim): Rejects maxSpriteClips > IndexMask+1");
 
         var anims = AnimationTable.Create(ref alloc.Persistent, 16, 16, 32, 8, 32);
 
         // SIM-03: Negative JointCount & null buffers rejected by RegisterSkeleton, direct mutation guarded in StepAll
         bool negThrew = false;
-        try { AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData { JointCount = -1 }); }
+        try
+        {
+            AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData { JointCount = -1 });
+        }
         catch (ArgumentOutOfRangeException) { negThrew = true; }
         Assert.True(negThrew, "SIM-03: RegisterSkeleton rejects negative JointCount");
 
         bool nullThrew = false;
-        try { AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData { JointCount = 2 }); }
+        try
+        {
+            AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData { JointCount = 2 });
+        }
         catch (ArgumentNullException) { nullThrew = true; }
         Assert.True(nullThrew, "SIM-03: RegisterSkeleton rejects null joint buffers when JointCount > 0");
 
         int* parents = alloc.Persistent.Alloc<int>(2);
-        parents[0] = -1; parents[1] = 0;
+        parents[0] = -1;
+        parents[1] = 0;
         Mat4* ibm = alloc.Persistent.Alloc<Mat4>(2);
-        ibm[0] = Mat4.Identity; ibm[1] = Mat4.Identity;
+        ibm[0] = Mat4.Identity;
+        ibm[1] = Mat4.Identity;
         Vec3* bp = alloc.Persistent.Alloc<Vec3>(2);
-        bp[0] = Vec3.Zero; bp[1] = new Vec3(0f, 1f, 0f);
+        bp[0] = Vec3.Zero;
+        bp[1] = new Vec3(0f, 1f, 0f);
         Quat* br = alloc.Persistent.Alloc<Quat>(2);
-        br[0] = Quat.Identity; br[1] = Quat.Identity;
+        br[0] = Quat.Identity;
+        br[1] = Quat.Identity;
         Vec3* bs = alloc.Persistent.Alloc<Vec3>(2);
-        bs[0] = Vec3.One; bs[1] = Vec3.One;
+        bs[0] = Vec3.One;
+        bs[1] = Vec3.One;
 
         var skelMut = AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData
         {
@@ -868,7 +958,10 @@ public static unsafe class TweenAnimParticleTests
         nuint offsetBefore = tinyScratch.Offset;
         bool scratchOom = false;
         alloc.BeginFrame();
-        try { AnimationSystem.StepAll(ref anims, 1f / 60f, ref alloc.Frame, ref tinyScratch); }
+        try
+        {
+            AnimationSystem.StepAll(ref anims, 1f / 60f, ref alloc.Frame, ref tinyScratch);
+        }
         catch (OutOfMemoryException) { scratchOom = true; }
         Assert.True(scratchOom, "SIM-06: Undersized scratchArena threw OutOfMemoryException");
         Assert.Equal(offsetBefore, tinyScratch.Offset, "SIM-06: scratchArena.Offset rolled back cleanly on OOM");
@@ -877,10 +970,15 @@ public static unsafe class TweenAnimParticleTests
 
         // SIM-16: Skeletal crossfade from clipA (animates joint 0) to clipB (omits joint 0) interpolates smoothly to bind pose
         float* times = alloc.Persistent.Alloc<float>(2);
-        times[0] = 0f; times[1] = 1f;
+        times[0] = 0f;
+        times[1] = 1f;
         float* valsA = alloc.Persistent.Alloc<float>(6);
-        valsA[0] = 10f; valsA[1] = 0f; valsA[2] = 0f;
-        valsA[3] = 10f; valsA[4] = 0f; valsA[5] = 0f;
+        valsA[0] = 10f;
+        valsA[1] = 0f;
+        valsA[2] = 0f;
+        valsA[3] = 10f;
+        valsA[4] = 0f;
+        valsA[5] = 0f;
         var sampA = alloc.Persistent.Alloc<AnimSamplerData>(1);
         sampA[0] = new AnimSamplerData { Times = times, Values = valsA, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
         var chanA = alloc.Persistent.Alloc<AnimChannelData>(1);
@@ -889,13 +987,19 @@ public static unsafe class TweenAnimParticleTests
         {
             Name = StringId.Hash("ClipA_J0"),
             Duration = 1f,
-            Samplers = sampA, SamplerCount = 1,
-            Channels = chanA, ChannelCount = 1,
+            Samplers = sampA,
+            SamplerCount = 1,
+            Channels = chanA,
+            ChannelCount = 1,
         });
 
         float* valsB = alloc.Persistent.Alloc<float>(6);
-        valsB[0] = 0f; valsB[1] = 4f; valsB[2] = 0f;
-        valsB[3] = 0f; valsB[4] = 4f; valsB[5] = 0f;
+        valsB[0] = 0f;
+        valsB[1] = 4f;
+        valsB[2] = 0f;
+        valsB[3] = 0f;
+        valsB[4] = 4f;
+        valsB[5] = 0f;
         var sampB = alloc.Persistent.Alloc<AnimSamplerData>(1);
         sampB[0] = new AnimSamplerData { Times = times, Values = valsB, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
         var chanB = alloc.Persistent.Alloc<AnimChannelData>(1);
@@ -904,8 +1008,10 @@ public static unsafe class TweenAnimParticleTests
         {
             Name = StringId.Hash("ClipB_J1Only"),
             Duration = 1f,
-            Samplers = sampB, SamplerCount = 1,
-            Channels = chanB, ChannelCount = 1,
+            Samplers = sampB,
+            SamplerCount = 1,
+            Channels = chanB,
+            ChannelCount = 1,
         });
 
         var pFade = AnimationSystem.AddPlayer(ref anims, EntityId.Create(2, 1), skelMut, clipA);
@@ -928,15 +1034,36 @@ public static unsafe class TweenAnimParticleTests
         var sharedName = StringId.Hash("hero_run");
         var scClipA = AnimationSystem.RegisterSpriteClip(ref anims, new SpriteAnimClipData
         {
-            Name = sharedName, OwnerScene = scA, StartFrame = 0, FrameCount = 4, Columns = 4, Rows = 1, Fps = 8f, Loop = 1,
+            Name = sharedName,
+            OwnerScene = scA,
+            StartFrame = 0,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 1,
+            Fps = 8f,
+            Loop = 1,
         });
         var scClipB = AnimationSystem.RegisterSpriteClip(ref anims, new SpriteAnimClipData
         {
-            Name = sharedName, OwnerScene = scB, StartFrame = 0, FrameCount = 4, Columns = 4, Rows = 1, Fps = 8f, Loop = 1,
+            Name = sharedName,
+            OwnerScene = scB,
+            StartFrame = 0,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 1,
+            Fps = 8f,
+            Loop = 1,
         });
         var scClipADiffGrid = AnimationSystem.RegisterSpriteClip(ref anims, new SpriteAnimClipData
         {
-            Name = sharedName, OwnerScene = scA, StartFrame = 0, FrameCount = 8, Columns = 8, Rows = 1, Fps = 8f, Loop = 1,
+            Name = sharedName,
+            OwnerScene = scA,
+            StartFrame = 0,
+            FrameCount = 8,
+            Columns = 8,
+            Rows = 1,
+            Fps = 8f,
+            Loop = 1,
         });
         Assert.True(scClipA != scClipB, "SIM-07: Same-name clips in distinct scenes get distinct handles");
         Assert.True(scClipA != scClipADiffGrid, "SIM-07: Mismatched grid clips in same scene get distinct handles");
@@ -949,7 +1076,14 @@ public static unsafe class TweenAnimParticleTests
         // Re-register in sceneB reusing scClipA's slot index -> new generation rejects stale scClipA (ABA guard!)
         var reusedClip = AnimationSystem.RegisterSpriteClip(ref anims, new SpriteAnimClipData
         {
-            Name = StringId.Hash("reused_slot"), OwnerScene = scB, StartFrame = 2, FrameCount = 2, Columns = 4, Rows = 1, Fps = 4f, Loop = 1,
+            Name = StringId.Hash("reused_slot"),
+            OwnerScene = scB,
+            StartFrame = 2,
+            FrameCount = 2,
+            Columns = 4,
+            Rows = 1,
+            Fps = 4f,
+            Loop = 1,
         });
         Assert.Equal(scClipA.Index, reusedClip.Index, "SIM-07: Freed sprite clip slot reused");
         Assert.True(reusedClip.Generation != scClipA.Generation, "SIM-07: Generation bumped on slot reuse");
@@ -958,7 +1092,14 @@ public static unsafe class TweenAnimParticleTests
         // SIM-15: Large/NaN Time, bad dt, and negative StartFrame produce deterministic non-negative frame & UVs
         var negStartClip = AnimationSystem.RegisterSpriteClip(ref anims, new SpriteAnimClipData
         {
-            Name = StringId.Hash("neg_start"), OwnerScene = scB, StartFrame = -2, FrameCount = 4, Columns = 4, Rows = 2, Fps = 8f, Loop = 1,
+            Name = StringId.Hash("neg_start"),
+            OwnerScene = scB,
+            StartFrame = -2,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 2,
+            Fps = 8f,
+            Loop = 1,
         });
         var spExtreme = AnimationSystem.AddSpritePlayer(ref anims, EntityId.Create(4, 1), negStartClip, scene: scB);
         SpriteAnimPlayerData* spExtPtr = AnimationSystem.TryGetSpritePlayer(in anims, spExtreme);
@@ -997,9 +1138,11 @@ public static unsafe class TweenAnimParticleTests
         cfg.Shape = ParticleShape.Point;
         cfg.EmitRate = 0f;
         cfg.Gravity = Vec3.Zero;
-        cfg.SpeedMin = 0f; cfg.SpeedMax = 0f;
+        cfg.SpeedMin = 0f;
+        cfg.SpeedMax = 0f;
         cfg.Turbulence = 0f;
-        cfg.LifetimeMin = 10f; cfg.LifetimeMax = 10f;
+        cfg.LifetimeMin = 10f;
+        cfg.LifetimeMax = 10f;
         var emH = ParticleSystem.CreateEmitter(ref pool, in cfg);
         ParticleSystem.Burst(ref pool, emH, 1);
         ParticleSystem.Step(ref pool, in transforms, 0.01f);
@@ -1060,15 +1203,25 @@ public static unsafe class TweenAnimParticleTests
         {
             // 3-joint skeleton: j0=root/lower, j1=lower child, j2=upper arm (parents: -1, 0, 0)
             int* parents = alloc.Persistent.Alloc<int>(3);
-            parents[0] = -1; parents[1] = 0; parents[2] = 0;
+            parents[0] = -1;
+            parents[1] = 0;
+            parents[2] = 0;
             Mat4* ibm = alloc.Persistent.Alloc<Mat4>(3);
-            ibm[0] = Mat4.Identity; ibm[1] = Mat4.Identity; ibm[2] = Mat4.Identity;
+            ibm[0] = Mat4.Identity;
+            ibm[1] = Mat4.Identity;
+            ibm[2] = Mat4.Identity;
             Vec3* bp = alloc.Persistent.Alloc<Vec3>(3);
-            bp[0] = Vec3.Zero; bp[1] = new Vec3(0f, 1f, 0f); bp[2] = new Vec3(0f, 2f, 0f);
+            bp[0] = Vec3.Zero;
+            bp[1] = new Vec3(0f, 1f, 0f);
+            bp[2] = new Vec3(0f, 2f, 0f);
             Quat* br = alloc.Persistent.Alloc<Quat>(3);
-            br[0] = Quat.Identity; br[1] = Quat.Identity; br[2] = Quat.Identity;
+            br[0] = Quat.Identity;
+            br[1] = Quat.Identity;
+            br[2] = Quat.Identity;
             Vec3* bs = alloc.Persistent.Alloc<Vec3>(3);
-            bs[0] = Vec3.One; bs[1] = Vec3.One; bs[2] = Vec3.One;
+            bs[0] = Vec3.One;
+            bs[1] = Vec3.One;
+            bs[2] = Vec3.One;
 
             var skel = AnimationSystem.RegisterSkeleton(ref anims, new SkeletonData
             {
@@ -1083,38 +1236,58 @@ public static unsafe class TweenAnimParticleTests
             static AnimClipHandle MakeConstPos3Clip(ref LinearArena arena, ref AnimationTable tbl, string name, float dur, Vec3 j0, Vec3 j1, Vec3 j2)
             {
                 float* t = arena.Alloc<float>(2);
-                t[0] = 0f; t[1] = dur;
+                t[0] = 0f;
+                t[1] = dur;
                 var samps = arena.Alloc<AnimSamplerData>(3);
                 var chans = arena.Alloc<AnimChannelData>(3);
                 Vec3* pts = stackalloc Vec3[3] { j0, j1, j2 };
                 for (int k = 0; k < 3; k++)
                 {
                     float* v = arena.Alloc<float>(6);
-                    v[0] = pts[k].X; v[1] = pts[k].Y; v[2] = pts[k].Z;
-                    v[3] = pts[k].X; v[4] = pts[k].Y; v[5] = pts[k].Z;
+                    v[0] = pts[k].X;
+                    v[1] = pts[k].Y;
+                    v[2] = pts[k].Z;
+                    v[3] = pts[k].X;
+                    v[4] = pts[k].Y;
+                    v[5] = pts[k].Z;
                     samps[k] = new AnimSamplerData { Times = t, Values = v, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
                     chans[k] = new AnimChannelData { SamplerIndex = k, TargetJointIndex = k, Path = AnimTargetPath.Translation };
                 }
                 return AnimationSystem.RegisterClip(ref tbl, new AnimClipData
                 {
-                    Name = StringId.Hash(name), Duration = dur, Samplers = samps, SamplerCount = 3, Channels = chans, ChannelCount = 3,
+                    Name = StringId.Hash(name),
+                    Duration = dur,
+                    Samplers = samps,
+                    SamplerCount = 3,
+                    Channels = chans,
+                    ChannelCount = 3,
                 });
             }
 
             static AnimClipHandle MakeLinearXClip(ref LinearArena arena, ref AnimationTable tbl, string name, float dur, float x0, float x1)
             {
                 float* t = arena.Alloc<float>(2);
-                t[0] = 0f; t[1] = dur;
+                t[0] = 0f;
+                t[1] = dur;
                 float* v = arena.Alloc<float>(6);
-                v[0] = x0; v[1] = 0f; v[2] = 0f;
-                v[3] = x1; v[4] = 0f; v[5] = 0f;
+                v[0] = x0;
+                v[1] = 0f;
+                v[2] = 0f;
+                v[3] = x1;
+                v[4] = 0f;
+                v[5] = 0f;
                 var samp = arena.Alloc<AnimSamplerData>(1);
                 samp[0] = new AnimSamplerData { Times = t, Values = v, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
                 var chan = arena.Alloc<AnimChannelData>(1);
                 chan[0] = new AnimChannelData { SamplerIndex = 0, TargetJointIndex = 0, Path = AnimTargetPath.Translation };
                 return AnimationSystem.RegisterClip(ref tbl, new AnimClipData
                 {
-                    Name = StringId.Hash(name), Duration = dur, Samplers = samp, SamplerCount = 1, Channels = chan, ChannelCount = 1,
+                    Name = StringId.Hash(name),
+                    Duration = dur,
+                    Samplers = samp,
+                    SamplerCount = 1,
+                    Channels = chan,
+                    ChannelCount = 1,
                 });
             }
 
@@ -1126,15 +1299,32 @@ public static unsafe class TweenAnimParticleTests
 
             // Additive recoil clip on j2: pos=(0, 2.5, 0) [+0.5 Y delta], rot=+30 deg Z, scale=(2, 1, 1)
             float* aTimes = alloc.Persistent.Alloc<float>(2);
-            aTimes[0] = 0f; aTimes[1] = 1f;
+            aTimes[0] = 0f;
+            aTimes[1] = 1f;
             float* aPos = alloc.Persistent.Alloc<float>(6);
-            aPos[0] = 0f; aPos[1] = 2.5f; aPos[2] = 0f; aPos[3] = 0f; aPos[4] = 2.5f; aPos[5] = 0f;
+            aPos[0] = 0f;
+            aPos[1] = 2.5f;
+            aPos[2] = 0f;
+            aPos[3] = 0f;
+            aPos[4] = 2.5f;
+            aPos[5] = 0f;
             Quat q30 = Quat.FromAxisAngle(Vec3.UnitZ, 30f * DetMath.Deg2Rad);
             float* aRot = alloc.Persistent.Alloc<float>(8);
-            aRot[0] = q30.X; aRot[1] = q30.Y; aRot[2] = q30.Z; aRot[3] = q30.W;
-            aRot[4] = q30.X; aRot[5] = q30.Y; aRot[6] = q30.Z; aRot[7] = q30.W;
+            aRot[0] = q30.X;
+            aRot[1] = q30.Y;
+            aRot[2] = q30.Z;
+            aRot[3] = q30.W;
+            aRot[4] = q30.X;
+            aRot[5] = q30.Y;
+            aRot[6] = q30.Z;
+            aRot[7] = q30.W;
             float* aScl = alloc.Persistent.Alloc<float>(6);
-            aScl[0] = 2f; aScl[1] = 1f; aScl[2] = 1f; aScl[3] = 2f; aScl[4] = 1f; aScl[5] = 1f;
+            aScl[0] = 2f;
+            aScl[1] = 1f;
+            aScl[2] = 1f;
+            aScl[3] = 2f;
+            aScl[4] = 1f;
+            aScl[5] = 1f;
             var aSamps = alloc.Persistent.Alloc<AnimSamplerData>(3);
             aSamps[0] = new AnimSamplerData { Times = aTimes, Values = aPos, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
             aSamps[1] = new AnimSamplerData { Times = aTimes, Values = aRot, KeyframeCount = 2, ComponentsPerValue = 4, Interpolation = AnimInterpolation.Linear };
@@ -1145,7 +1335,12 @@ public static unsafe class TweenAnimParticleTests
             aChans[2] = new AnimChannelData { SamplerIndex = 2, TargetJointIndex = 2, Path = AnimTargetPath.Scale };
             var clipAdditive = AnimationSystem.RegisterClip(ref anims, new AnimClipData
             {
-                Name = StringId.Hash("add_recoil"), Duration = 1f, Samplers = aSamps, SamplerCount = 3, Channels = aChans, ChannelCount = 3,
+                Name = StringId.Hash("add_recoil"),
+                Duration = 1f,
+                Samplers = aSamps,
+                SamplerCount = 3,
+                Channels = aChans,
+                ChannelCount = 3,
             });
 
             var pH = AnimationSystem.AddPlayer(ref anims, EntityId.Create(1, 1), skel, clipWalk);
@@ -1251,13 +1446,24 @@ public static unsafe class TweenAnimParticleTests
 
             // 4b. Regression (F1): Masked rotation-only Track 1 preserves Track 0 Translation on joint 2
             float* trTimes = alloc.Persistent.Alloc<float>(2);
-            trTimes[0] = 0f; trTimes[1] = 1f;
+            trTimes[0] = 0f;
+            trTimes[1] = 1f;
             float* baseJ2Pos = alloc.Persistent.Alloc<float>(6);
-            baseJ2Pos[0] = 3f; baseJ2Pos[1] = 4f; baseJ2Pos[2] = 0f;
-            baseJ2Pos[3] = 3f; baseJ2Pos[4] = 4f; baseJ2Pos[5] = 0f;
+            baseJ2Pos[0] = 3f;
+            baseJ2Pos[1] = 4f;
+            baseJ2Pos[2] = 0f;
+            baseJ2Pos[3] = 3f;
+            baseJ2Pos[4] = 4f;
+            baseJ2Pos[5] = 0f;
             float* baseJ2Rot = alloc.Persistent.Alloc<float>(8);
-            baseJ2Rot[0] = 0f; baseJ2Rot[1] = 0f; baseJ2Rot[2] = 0f; baseJ2Rot[3] = 1f;
-            baseJ2Rot[4] = 0f; baseJ2Rot[5] = 0f; baseJ2Rot[6] = 0f; baseJ2Rot[7] = 1f;
+            baseJ2Rot[0] = 0f;
+            baseJ2Rot[1] = 0f;
+            baseJ2Rot[2] = 0f;
+            baseJ2Rot[3] = 1f;
+            baseJ2Rot[4] = 0f;
+            baseJ2Rot[5] = 0f;
+            baseJ2Rot[6] = 0f;
+            baseJ2Rot[7] = 1f;
             var baseSamps = alloc.Persistent.Alloc<AnimSamplerData>(2);
             baseSamps[0] = new AnimSamplerData { Times = trTimes, Values = baseJ2Pos, KeyframeCount = 2, ComponentsPerValue = 3, Interpolation = AnimInterpolation.Linear };
             baseSamps[1] = new AnimSamplerData { Times = trTimes, Values = baseJ2Rot, KeyframeCount = 2, ComponentsPerValue = 4, Interpolation = AnimInterpolation.Linear };
@@ -1266,20 +1472,36 @@ public static unsafe class TweenAnimParticleTests
             baseChans[1] = new AnimChannelData { SamplerIndex = 1, TargetJointIndex = 2, Path = AnimTargetPath.Rotation };
             var clipBaseTR = AnimationSystem.RegisterClip(ref anims, new AnimClipData
             {
-                Name = StringId.Hash("base_j2_tr"), Duration = 1f, Samplers = baseSamps, SamplerCount = 2, Channels = baseChans, ChannelCount = 2,
+                Name = StringId.Hash("base_j2_tr"),
+                Duration = 1f,
+                Samplers = baseSamps,
+                SamplerCount = 2,
+                Channels = baseChans,
+                ChannelCount = 2,
             });
 
             Quat q90 = Quat.FromAxisAngle(Vec3.UnitZ, 90f * DetMath.Deg2Rad);
             float* maskJ2Rot = alloc.Persistent.Alloc<float>(8);
-            maskJ2Rot[0] = q90.X; maskJ2Rot[1] = q90.Y; maskJ2Rot[2] = q90.Z; maskJ2Rot[3] = q90.W;
-            maskJ2Rot[4] = q90.X; maskJ2Rot[5] = q90.Y; maskJ2Rot[6] = q90.Z; maskJ2Rot[7] = q90.W;
+            maskJ2Rot[0] = q90.X;
+            maskJ2Rot[1] = q90.Y;
+            maskJ2Rot[2] = q90.Z;
+            maskJ2Rot[3] = q90.W;
+            maskJ2Rot[4] = q90.X;
+            maskJ2Rot[5] = q90.Y;
+            maskJ2Rot[6] = q90.Z;
+            maskJ2Rot[7] = q90.W;
             var maskSamps = alloc.Persistent.Alloc<AnimSamplerData>(1);
             maskSamps[0] = new AnimSamplerData { Times = trTimes, Values = maskJ2Rot, KeyframeCount = 2, ComponentsPerValue = 4, Interpolation = AnimInterpolation.Linear };
             var maskChans = alloc.Persistent.Alloc<AnimChannelData>(1);
             maskChans[0] = new AnimChannelData { SamplerIndex = 0, TargetJointIndex = 2, Path = AnimTargetPath.Rotation };
             var clipMaskRotOnly = AnimationSystem.RegisterClip(ref anims, new AnimClipData
             {
-                Name = StringId.Hash("mask_j2_rot_only"), Duration = 1f, Samplers = maskSamps, SamplerCount = 1, Channels = maskChans, ChannelCount = 1,
+                Name = StringId.Hash("mask_j2_rot_only"),
+                Duration = 1f,
+                Samplers = maskSamps,
+                SamplerCount = 1,
+                Channels = maskChans,
+                ChannelCount = 1,
             });
 
             Assert.True(AnimationSystem.SetTrack(ref anims, pH, track: 0, clipBaseTR, loop: true, crossfadeDuration: 0f), "F1: SetTrack 0 T+R");
@@ -1359,7 +1581,9 @@ public static unsafe class TweenAnimParticleTests
             var deadBundle = BundleId.Create(77, 1);
             var deadClip = AnimationSystem.RegisterClip(ref anims, new AnimClipData
             {
-                Name = StringId.Hash("dead_next"), OwnerBundle = deadBundle, Duration = 1f,
+                Name = StringId.Hash("dead_next"),
+                OwnerBundle = deadBundle,
+                Duration = 1f,
             });
             AnimationSystem.Crossfade(ref anims, pH, deadClip, 0.5f);
             AnimationSystem.UnregisterByBundle(ref anims, deadBundle);
@@ -1535,9 +1759,12 @@ public static unsafe class TweenAnimParticleTests
             // 1. OverLifetime with FlipbookFrameCount=3 on 2x2 grid (excludes empty cell 3) + Blend=1
             var cfgOver = ParticleSystem.DefaultEmitter(Vec3.Zero, seed: 1001);
             cfgOver.EmitRate = 0f;
-            cfgOver.SpeedMin = 0f; cfgOver.SpeedMax = 0f;
-            cfgOver.Gravity = Vec3.Zero; cfgOver.Turbulence = 0f;
-            cfgOver.LifetimeMin = 2.0f; cfgOver.LifetimeMax = 2.0f;
+            cfgOver.SpeedMin = 0f;
+            cfgOver.SpeedMax = 0f;
+            cfgOver.Gravity = Vec3.Zero;
+            cfgOver.Turbulence = 0f;
+            cfgOver.LifetimeMin = 2.0f;
+            cfgOver.LifetimeMax = 2.0f;
             ParticleSystem.SetFlipbookRegion(ref cfgOver, in region, columns: 2, rows: 2, frameCount: 3, mode: ParticleFlipbookMode.OverLifetime, blendFrames: true);
             Assert.Equal(region.AtlasTexture, cfgOver.Texture, "SetFlipbookRegion wired AtlasTexture");
             Assert.True(cfgOver.BaseUvRect.Equals(region.UvRect), "SetFlipbookRegion wired BaseUvRect");
@@ -1615,7 +1842,8 @@ public static unsafe class TweenAnimParticleTests
             var pA = ParticleTable.Create(ref alloc.Persistent, 128, 8);
             var pB = ParticleTable.Create(ref alloc.Persistent, 128, 8);
             var cfgRand = cfgOver;
-            cfgRand.LifetimeMin = 0.5f; cfgRand.LifetimeMax = 1.5f;
+            cfgRand.LifetimeMin = 0.5f;
+            cfgRand.LifetimeMax = 1.5f;
             ParticleSystem.SetFlipbookRegion(ref cfgRand, in region, 4, 4, 16, ParticleFlipbookMode.RandomStatic, randomStart: true);
             var hA = ParticleSystem.CreateEmitter(ref pA, in cfgRand);
             var hB = ParticleSystem.CreateEmitter(ref pB, in cfgRand);
@@ -1633,7 +1861,10 @@ public static unsafe class TweenAnimParticleTests
                 Assert.Equal(pA.FrameIndex[k], pB.FrameIndex[k], "Deterministic RandomStatic FrameIndex");
                 Assert.Equal((byte)pA.StartFrameOffset[k], pA.FrameIndex[k], "RandomStatic FrameIndex stays fixed at StartFrameOffset");
                 Assert.Near(0f, pA.FrameBlend[k], 1e-5f, "RandomStatic FrameBlend == 0");
-                if (pA.FrameIndex[k] != firstFrame) anyDifferent = true;
+                if (pA.FrameIndex[k] != firstFrame)
+                {
+                    anyDifferent = true;
+                }
             }
             Assert.True(anyDifferent, "RandomStatic distributed across multiple frames");
 

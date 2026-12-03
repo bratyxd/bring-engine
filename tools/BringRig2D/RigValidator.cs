@@ -37,9 +37,16 @@ public static unsafe class RigValidator
         try
         {
             byte[] raw = File.ReadAllBytes(rigPath);
-            if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) raw = raw[3..];
+            if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+            {
+                raw = raw[3..];
+            }
+
             root = JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject;
-            if (root == null) errors.Add("JSON root must be an object.");
+            if (root == null)
+            {
+                errors.Add("JSON root must be an object.");
+            }
         }
         catch (Exception ex)
         {
@@ -95,8 +102,15 @@ public static unsafe class RigValidator
         errorCount = errors.Count;
         warningCount = warnings.Count;
 
-        foreach (string w in warnings) Console.WriteLine($"[BringRig2D] [WARN]  {w}");
-        foreach (string e in errors) Console.Error.WriteLine($"[BringRig2D] [ERROR] {e}");
+        foreach (string w in warnings)
+        {
+            Console.WriteLine($"[BringRig2D] [WARN]  {w}");
+        }
+
+        foreach (string e in errors)
+        {
+            Console.Error.WriteLine($"[BringRig2D] [ERROR] {e}");
+        }
 
         if (errors.Count == 0)
         {
@@ -110,18 +124,37 @@ public static unsafe class RigValidator
 
     private static void ValidateJsonAttachmentsAndImages(JsonObject root, string imgBase, string rigDir, List<string> errors, List<string> warnings)
     {
-        if (root["skins"] is not JsonObject skins) return;
+        if (root["skins"] is not JsonObject skins)
+        {
+            return;
+        }
+
         foreach (var skinKv in skins)
         {
-            if (skinKv.Value is not JsonObject slots) continue;
+            if (skinKv.Value is not JsonObject slots)
+            {
+                continue;
+            }
+
             foreach (var slotKv in slots)
             {
-                if (slotKv.Value is not JsonObject atts) continue;
+                if (slotKv.Value is not JsonObject atts)
+                {
+                    continue;
+                }
+
                 foreach (var attKv in atts)
                 {
-                    if (attKv.Value is not JsonObject att) continue;
+                    if (attKv.Value is not JsonObject att)
+                    {
+                        continue;
+                    }
+
                     string type = att["type"]?.GetValue<string>() ?? "region";
-                    if (type.Equals("none", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (type.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
                     if (type.Equals("sequence", StringComparison.OrdinalIgnoreCase))
                     {
@@ -135,7 +168,9 @@ public static unsafe class RigValidator
                             {
                                 string fPath = fn?.GetValue<string>() ?? "";
                                 if (string.IsNullOrEmpty(fPath) || AutoMesher.ResolveImagePath(imgBase, rigDir, fPath) == null)
+                                {
                                     warnings.Add($"Sequence frame image not found on disk: '{fPath}' (slot '{slotKv.Key}').");
+                                }
                             }
                         }
                     }
@@ -143,14 +178,20 @@ public static unsafe class RigValidator
                     {
                         string imgRel = att["image"]?.GetValue<string>() ?? att["path"]?.GetValue<string>() ?? "";
                         if (!string.IsNullOrEmpty(imgRel) && AutoMesher.ResolveImagePath(imgBase, rigDir, imgRel) == null)
+                        {
                             warnings.Add($"Attachment image not found on disk: '{imgRel}' (attachment '{skinKv.Key}/{slotKv.Key}/{attKv.Key}').");
+                        }
 
                         if (type.Equals("mesh", StringComparison.OrdinalIgnoreCase) || type.Equals("weightedMesh", StringComparison.OrdinalIgnoreCase))
                         {
                             if (att["vertices"] is not JsonArray vArr || vArr.Count < 3)
+                            {
                                 warnings.Add($"Mesh attachment '{attKv.Key}' has no baked vertices yet (run 'BringRig2D mesh' to auto-triangulate).");
+                            }
                             else if (att["uvs"] is JsonArray uvArr && uvArr.Count != vArr.Count)
+                            {
                                 errors.Add($"Mesh attachment '{attKv.Key}' UV count ({uvArr.Count}) != vertex count ({vArr.Count}).");
+                            }
                         }
                     }
                 }
@@ -165,9 +206,14 @@ public static unsafe class RigValidator
         {
             ref readonly Rig2DBoneSetupData b = ref asset->Bones[i];
             if (!float.IsFinite(b.X) || !float.IsFinite(b.Y) || !float.IsFinite(b.RotationDeg))
+            {
                 errors.Add($"Bone '{b.NameText}' has non-finite transform.");
+            }
+
             if (MathF.Abs(b.ScaleX) < 1e-4f || MathF.Abs(b.ScaleY) < 1e-4f)
+            {
                 warnings.Add($"Bone '{b.NameText}' has near-zero setup scale ({b.ScaleX}, {b.ScaleY}).");
+            }
 
             if (b.ParentIndex >= 0)
             {
@@ -176,7 +222,9 @@ public static unsafe class RigValidator
                 {
                     float distFromParent = MathF.Sqrt(b.X * b.X + b.Y * b.Y);
                     if (distFromParent > p.Length * 2.2f)
+                    {
                         warnings.Add($"Joint continuity: bone '{b.NameText}' origin ({b.X:F1},{b.Y:F1}) is {distFromParent:F1}px from parent '{p.NameText}' (length={p.Length:F1}px).");
+                    }
                 }
             }
         }
@@ -186,27 +234,44 @@ public static unsafe class RigValidator
         {
             ref readonly Rig2DSlotSetupData sl = ref asset->Slots[s];
             if (sl.DefaultAttachmentName.IsValid && Rig2DSystem.FindAttachmentIndex(asset, s, sl.DefaultAttachmentName, 0) < 0)
+            {
                 warnings.Add($"Slot '{sl.NameText}' default attachment not found in default skin.");
+            }
         }
 
         // 3. Mesh topology: degenerate/inverted triangles, UV bounds, unweighted vertices
         for (int a = 0; a < asset->AttachmentCount; a++)
         {
             ref readonly Rig2DAttachmentData att = ref asset->Attachments[a];
-            if (att.Kind != Rig2DAttachmentKind.WeightedMesh) continue;
+            if (att.Kind != Rig2DAttachmentKind.WeightedMesh)
+            {
+                continue;
+            }
 
             int unweighted = 0;
             int badUvs = 0;
             for (int v = 0; v < att.VertexCount; v++)
             {
                 ref readonly Rig2DMeshVertex mv = ref asset->MeshVertices[att.VertexStart + v];
-                if (mv.WeightSum <= 1e-5f) unweighted++;
-                if (mv.Uv.X < -0.02f || mv.Uv.X > 1.02f || mv.Uv.Y < -0.02f || mv.Uv.Y > 1.02f) badUvs++;
+                if (mv.WeightSum <= 1e-5f)
+                {
+                    unweighted++;
+                }
+
+                if (mv.Uv.X < -0.02f || mv.Uv.X > 1.02f || mv.Uv.Y < -0.02f || mv.Uv.Y > 1.02f)
+                {
+                    badUvs++;
+                }
             }
             if (unweighted > 0)
+            {
                 warnings.Add($"Mesh '{att.NameText}' has {unweighted}/{att.VertexCount} unweighted vertices (will fall back to rigid slot bone).");
+            }
+
             if (badUvs > 0)
+            {
                 warnings.Add($"Mesh '{att.NameText}' has {badUvs} vertices with UVs outside [0, 1].");
+            }
 
             int degenTris = 0;
             int invertedTris = 0;
@@ -219,11 +284,24 @@ public static unsafe class RigValidator
                 Vec2 p1 = asset->MeshVertices[att.VertexStart + i1].SetupPos;
                 Vec2 p2 = asset->MeshVertices[att.VertexStart + i2].SetupPos;
                 float cross = (p1.X - p0.X) * (p2.Y - p0.Y) - (p1.Y - p0.Y) * (p2.X - p0.X);
-                if (MathF.Abs(cross) < 1e-3f) degenTris++;
-                else if (cross < 0f) invertedTris++;
+                if (MathF.Abs(cross) < 1e-3f)
+                {
+                    degenTris++;
+                }
+                else if (cross < 0f)
+                {
+                    invertedTris++;
+                }
             }
-            if (degenTris > 0) warnings.Add($"Mesh '{att.NameText}' has {degenTris} degenerate (zero-area) triangle(s).");
-            if (invertedTris > 0) warnings.Add($"Mesh '{att.NameText}' has {invertedTris} clockwise/inverted triangle(s).");
+            if (degenTris > 0)
+            {
+                warnings.Add($"Mesh '{att.NameText}' has {degenTris} degenerate (zero-area) triangle(s).");
+            }
+
+            if (invertedTris > 0)
+            {
+                warnings.Add($"Mesh '{att.NameText}' has {invertedTris} clockwise/inverted triangle(s).");
+            }
         }
 
         // 4. Constraints sanity
@@ -231,9 +309,14 @@ public static unsafe class RigValidator
         {
             ref readonly Rig2DIkConstraintData ik = ref asset->IkConstraints[i];
             if (ik.BoneB >= 0 && ik.BoneA == ik.BoneB)
+            {
                 errors.Add($"IK constraint #{i} has BoneA == BoneB.");
+            }
+
             if (ik.BoneA == ik.TargetBone || ik.BoneB == ik.TargetBone)
+            {
                 errors.Add($"IK constraint #{i} targets one of its own constrained bones.");
+            }
         }
 
         // 5. Animations sanity
@@ -241,7 +324,10 @@ public static unsafe class RigValidator
         {
             ref readonly Rig2DAnimClipData clip = ref asset->Clips[c];
             if (clip.Duration < 0f || !float.IsFinite(clip.Duration))
+            {
                 errors.Add($"Animation '{clip.NameText}' has invalid duration {clip.Duration}.");
+            }
+
             for (int t = 0; t < clip.TimelineCount; t++)
             {
                 ref readonly Rig2DTimelineData tl = ref asset->Timelines[clip.TimelineStart + t];
@@ -249,7 +335,9 @@ public static unsafe class RigValidator
                 {
                     float kt = asset->Keyframes[tl.KeyStart + k].Time;
                     if (kt < 0f || !float.IsFinite(kt))
+                    {
                         errors.Add($"Animation '{clip.NameText}' has negative/non-finite keyframe time {kt}.");
+                    }
                 }
             }
         }

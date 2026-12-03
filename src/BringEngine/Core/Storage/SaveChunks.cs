@@ -28,9 +28,17 @@ public unsafe struct SaveChunkView
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly ReadOnlySpan<T> AsSpan<T>() where T : unmanaged
     {
-        if (DataPtr == null || Length <= 0) return ReadOnlySpan<T>.Empty;
+        if (DataPtr == null || Length <= 0)
+        {
+            return ReadOnlySpan<T>.Empty;
+        }
+
         int elemSize = sizeof(T);
-        if (elemSize <= 0 || (Length % elemSize) != 0) return ReadOnlySpan<T>.Empty;
+        if (elemSize <= 0 || (Length % elemSize) != 0)
+        {
+            return ReadOnlySpan<T>.Empty;
+        }
+
         return new ReadOnlySpan<T>(DataPtr, Length / elemSize);
     }
 
@@ -81,9 +89,14 @@ public unsafe struct SaveChunkWriter
     public bool WriteChunk(StringId id, ushort chunkVersion, ReadOnlySpan<byte> payload, ushort flags = 0)
     {
         if (Overflow != 0)
+        {
             return false;
+        }
+
         if (!id.IsValid || payload.Length < 0)
+        {
             return false;
+        }
 
         long neededLong = (long)Buffer.Count + ChunkHeaderSize + payload.Length;
         if (neededLong > int.MaxValue)
@@ -111,7 +124,9 @@ public unsafe struct SaveChunkWriter
         BinaryPrimitives.WriteUInt16LittleEndian(new Span<byte>(dst + 10, 2), flags);
         BinaryPrimitives.WriteInt32LittleEndian(new Span<byte>(dst + 12, 4), payload.Length);
         if (!payload.IsEmpty)
+        {
             payload.CopyTo(new Span<byte>(dst + ChunkHeaderSize, payload.Length));
+        }
 
         Buffer.Count = needed;
         return true;
@@ -163,7 +178,9 @@ public unsafe struct SaveChunkReader
     {
         chunk = default;
         if (Malformed != 0 || Data == null || Position >= Length)
+        {
             return false;
+        }
 
         if (Position > Length - SaveChunkWriter.ChunkHeaderSize)
         {

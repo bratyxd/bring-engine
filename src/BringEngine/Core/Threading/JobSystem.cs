@@ -179,8 +179,16 @@ public static unsafe class JobSystem
     {
         int cores = Environment.ProcessorCount;
         int workers = cores - 2;
-        if (workers < 1) workers = 1;
-        if (workers > JobScheduler.MaxWorkers) workers = JobScheduler.MaxWorkers;
+        if (workers < 1)
+        {
+            workers = 1;
+        }
+
+        if (workers > JobScheduler.MaxWorkers)
+        {
+            workers = JobScheduler.MaxWorkers;
+        }
+
         return workers;
     }
 
@@ -196,19 +204,45 @@ public static unsafe class JobSystem
         int maxDepLinks = JobScheduler.DefaultMaxDepLinks,
         nuint workerScratchBytes = JobScheduler.DefaultWorkerScratchBytes)
     {
-        if (sched == null) throw new ArgumentNullException(nameof(sched));
-        if (workerCount < 0) workerCount = RecommendedWorkerCount();
-        if (workerCount > JobScheduler.MaxWorkers) workerCount = JobScheduler.MaxWorkers;
-        const int maxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
-        if (maxJobs > maxHandleCapacity)
-            throw new ArgumentOutOfRangeException(nameof(maxJobs), maxJobs, $"maxJobs exceeds 20-bit handle capacity ({maxHandleCapacity}).");
-        if (maxJobs < 16) maxJobs = 16;
-        if (maxDepLinks < 32) maxDepLinks = 32;
+        if (sched == null)
+        {
+            throw new ArgumentNullException(nameof(sched));
+        }
+
+        if (workerCount < 0)
+        {
+            workerCount = RecommendedWorkerCount();
+        }
+
+        if (workerCount > JobScheduler.MaxWorkers)
+        {
+            workerCount = JobScheduler.MaxWorkers;
+        }
+
+        const int MaxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
+        if (maxJobs > MaxHandleCapacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxJobs), maxJobs, $"maxJobs exceeds 20-bit handle capacity ({MaxHandleCapacity}).");
+        }
+
+        if (maxJobs < 16)
+        {
+            maxJobs = 16;
+        }
+
+        if (maxDepLinks < 32)
+        {
+            maxDepLinks = 32;
+        }
 
         // Next power of two >= maxJobs * 2 so ReadyQueue can never overflow
         long qCapLong = 64;
         long minQCap = (long)maxJobs * 2L;
-        while (qCapLong < minQCap) qCapLong <<= 1;
+        while (qCapLong < minQCap)
+        {
+            qCapLong <<= 1;
+        }
+
         int qCap = (int)qCapLong;
 
         int poolSlot = -1;
@@ -223,14 +257,19 @@ public static unsafe class JobSystem
                     s_pools[i].Workers = workerCount > 0 ? new Thread[workerCount] : null;
                     s_pools[i].WakeEvents = workerCount > 0 ? new AutoResetEvent[workerCount] : null;
                     for (int w = 0; w < workerCount; w++)
+                    {
                         s_pools[i].WakeEvents![w] = new AutoResetEvent(false);
+                    }
+
                     poolSlot = i;
                     break;
                 }
             }
         }
         if (poolSlot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent JobScheduler instances exceeded.");
+        }
 
         ArenaMarker mark = persistentArena.SaveMarker();
         *sched = default;
@@ -249,7 +288,10 @@ public static unsafe class JobSystem
             sched->DepLinks = persistentArena.Alloc<JobDepLink>(maxDepLinks, 64);
             sched->MaxDepLinks = maxDepLinks;
             for (int i = 0; i < maxDepLinks - 1; i++)
+            {
                 sched->DepLinks[i].Next = i + 1;
+            }
+
             sched->DepLinks[maxDepLinks - 1].Next = -1;
             sched->FreeDepHead.Value = 0;
 
@@ -264,7 +306,9 @@ public static unsafe class JobSystem
             if (workerScratchBytes > 0)
             {
                 for (int i = 0; i < totalSlots; i++)
+                {
                     sched->WorkerScratches[i].Arena = LinearArena.Create(workerScratchBytes, StringId.Hash("JobScratch").Value ^ (ulong)i);
+                }
             }
 
             Volatile.Write(ref sched->Active, 1);
@@ -295,26 +339,41 @@ public static unsafe class JobSystem
             if (events != null)
             {
                 for (int w = 0; w < startedWorkers; w++)
-                    try { events[w]?.Set(); } catch { }
+                {
+                    try
+                    {
+                        events[w]?.Set();
+                    }
+                    catch { }
+                }
             }
             if (threads != null)
             {
                 for (int w = 0; w < startedWorkers; w++)
+                {
                     threads[w]?.Join();
+                }
             }
             if (events != null)
             {
                 for (int w = 0; w < events.Length; w++)
+                {
                     events[w]?.Dispose();
+                }
             }
             if (sched->WorkerScratches != null)
             {
                 for (int i = 0; i < sched->TotalThreadSlots; i++)
+                {
                     sched->WorkerScratches[i].Arena.Dispose();
+                }
             }
             *sched = default;
             persistentArena.Rollback(mark);
-            lock (s_poolLock) { s_pools[poolSlot] = default; }
+            lock (s_poolLock)
+            {
+                s_pools[poolSlot] = default;
+            }
             throw;
         }
     }
@@ -325,8 +384,16 @@ public static unsafe class JobSystem
     /// </summary>
     public static void Stop(JobScheduler* sched)
     {
-        if (sched == null || Volatile.Read(ref sched->Active) == 0) return;
-        if (Interlocked.CompareExchange(ref sched->StopClaimed, 1, 0) != 0) return;
+        if (sched == null || Volatile.Read(ref sched->Active) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref sched->StopClaimed, 1, 0) != 0)
+        {
+            return;
+        }
+
         Volatile.Write(ref sched->Active, 0);
 
         int poolSlot = sched->PoolSlot;
@@ -342,24 +409,32 @@ public static unsafe class JobSystem
             if (events != null)
             {
                 for (int w = 0; w < workers; w++)
+                {
                     events[w].Set();
+                }
             }
             if (threads != null)
             {
                 for (int w = 0; w < workers; w++)
+                {
                     threads[w]?.Join();
+                }
             }
             if (events != null)
             {
                 for (int w = 0; w < workers; w++)
+                {
                     events[w].Dispose();
+                }
             }
         }
 
         if (sched->WorkerScratches != null)
         {
             for (int i = 0; i < sched->TotalThreadSlots; i++)
+            {
                 sched->WorkerScratches[i].Arena.Dispose();
+            }
         }
 
         Exception? err = Interlocked.Exchange(ref s_pools[poolSlot].WorkerError, null);
@@ -369,7 +444,9 @@ public static unsafe class JobSystem
         }
 
         if (err != null)
+        {
             throw new InvalidOperationException("Unhandled exception occurred inside a JobSystem worker.", err);
+        }
     }
 
     /// <summary>
@@ -380,8 +457,16 @@ public static unsafe class JobSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LinearArena* GetWorkerScratch(JobScheduler* sched, int workerIndex)
     {
-        if (sched == null || sched->WorkerScratches == null) return null;
-        if ((uint)workerIndex >= (uint)sched->TotalThreadSlots) workerIndex = 0;
+        if (sched == null || sched->WorkerScratches == null)
+        {
+            return null;
+        }
+
+        if ((uint)workerIndex >= (uint)sched->TotalThreadSlots)
+        {
+            workerIndex = 0;
+        }
+
         return &sched->WorkerScratches[workerIndex].Arena;
     }
 
@@ -390,11 +475,17 @@ public static unsafe class JobSystem
     /// </summary>
     public static void ResetAllWorkerScratch(JobScheduler* sched)
     {
-        if (sched == null || sched->WorkerScratches == null) return;
+        if (sched == null || sched->WorkerScratches == null)
+        {
+            return;
+        }
+
         for (int i = 0; i < sched->TotalThreadSlots; i++)
         {
             if (sched->WorkerScratches[i].Arena.IsValid)
+            {
                 sched->WorkerScratches[i].Arena.Reset();
+            }
         }
     }
 
@@ -412,8 +503,16 @@ public static unsafe class JobSystem
         delegate*<void*, int, int, int, void> callback,
         int minParallelCount = 0)
     {
-        if (count <= 0) return;
-        if (batchSize < 1) batchSize = 1;
+        if (count <= 0)
+        {
+            return;
+        }
+
+        if (batchSize < 1)
+        {
+            batchSize = 1;
+        }
+
         long minP = minParallelCount <= 0 ? (long)batchSize * 2L : (long)minParallelCount;
 
         if (sched == null || Volatile.Read(ref sched->Active) == 0 || sched->WorkerCount <= 0 || (long)count < minP || count <= batchSize)
@@ -438,7 +537,10 @@ public static unsafe class JobSystem
         if (sched == null || Volatile.Read(ref sched->Active) == 0 || sched->WorkerCount <= 0)
         {
             if (sched != null && Volatile.Read(ref sched->Active) != 0 && dependency.IsValid)
+            {
                 Complete(sched, dependency);
+            }
+
             callback(userData, 0);
             return JobHandle.Invalid;
         }
@@ -470,7 +572,9 @@ public static unsafe class JobSystem
         }
 
         if (Interlocked.Decrement(ref slot->PendingDeps) == 0)
+        {
             EnqueueReadyJob(sched, slotIdx, wakeCount: 1);
+        }
 
         return JobHandle.Create((uint)slotIdx, gen);
     }
@@ -493,11 +597,16 @@ public static unsafe class JobSystem
             if (sched == null || Volatile.Read(ref sched->Active) == 0 || sched->WorkerCount <= 0)
             {
                 if (sched != null && Volatile.Read(ref sched->Active) != 0 && dependency.IsValid)
+                {
                     Complete(sched, dependency);
+                }
+
                 return JobHandle.Invalid;
             }
             if (!dependency.IsValid || IsComplete(sched, dependency))
+            {
                 return JobHandle.Invalid;
+            }
 
             // Allocate a distinct Fence job tracking dependency so RequestCancel on the returned handle never cancels dependency
             int fSlotIdx = AllocSlot(sched);
@@ -520,15 +629,24 @@ public static unsafe class JobSystem
                 throw new OutOfMemoryException($"JobScheduler dependency link pool ({sched->MaxDepLinks}) exhausted.");
             }
             if (Interlocked.Decrement(ref fSlot->PendingDeps) == 0)
+            {
                 FinishJob(sched, fSlotIdx);
+            }
+
             return JobHandle.Create((uint)fSlotIdx, fGen);
         }
-        if (batchSize < 1) batchSize = 1;
+        if (batchSize < 1)
+        {
+            batchSize = 1;
+        }
 
         if (sched == null || Volatile.Read(ref sched->Active) == 0 || sched->WorkerCount <= 0)
         {
             if (sched != null && Volatile.Read(ref sched->Active) != 0 && dependency.IsValid)
+            {
                 Complete(sched, dependency);
+            }
+
             callback(userData, 0, count, 0);
             return JobHandle.Invalid;
         }
@@ -564,7 +682,9 @@ public static unsafe class JobSystem
         }
 
         if (Interlocked.Decrement(ref slot->PendingDeps) == 0)
+        {
             EnqueueReadyJob(sched, slotIdx, wakeCount: chunks < sched->WorkerCount ? chunks : sched->WorkerCount);
+        }
 
         return JobHandle.Create((uint)slotIdx, gen);
     }
@@ -575,9 +695,21 @@ public static unsafe class JobSystem
     /// </summary>
     public static JobHandle CombineDependencies(JobScheduler* sched, JobHandle a, JobHandle b)
     {
-        if (!a.IsValid) return b;
-        if (!b.IsValid) return a;
-        if (a == b) return a;
+        if (!a.IsValid)
+        {
+            return b;
+        }
+
+        if (!b.IsValid)
+        {
+            return a;
+        }
+
+        if (a == b)
+        {
+            return a;
+        }
+
         ReadOnlySpan<JobHandle> pair = stackalloc JobHandle[] { a, b };
         return CombineDependencies(sched, pair);
     }
@@ -588,7 +720,9 @@ public static unsafe class JobSystem
     public static JobHandle CombineDependencies(JobScheduler* sched, ReadOnlySpan<JobHandle> deps)
     {
         if (sched == null || Volatile.Read(ref sched->Active) == 0 || deps.Length == 0)
+        {
             return JobHandle.Invalid;
+        }
 
         int validCount = 0;
         JobHandle single = JobHandle.Invalid;
@@ -600,8 +734,15 @@ public static unsafe class JobSystem
                 single = deps[i];
             }
         }
-        if (validCount == 0) return JobHandle.Invalid;
-        if (validCount == 1) return single;
+        if (validCount == 0)
+        {
+            return JobHandle.Invalid;
+        }
+
+        if (validCount == 1)
+        {
+            return single;
+        }
 
         int slotIdx = AllocSlot(sched);
         JobSlot* slot = sched->Slots + slotIdx;
@@ -623,13 +764,18 @@ public static unsafe class JobSystem
             if (deps[i].IsValid && !TryAttachDependency(sched, deps[i], slotIdx))
             {
                 if (Interlocked.Decrement(ref slot->PendingDeps) == 0)
+                {
                     RollbackFailedSlot(slot);
+                }
+
                 throw new OutOfMemoryException($"JobScheduler dependency link pool ({sched->MaxDepLinks}) exhausted.");
             }
         }
 
         if (Interlocked.Decrement(ref slot->PendingDeps) == 0)
+        {
             FinishJob(sched, slotIdx);
+        }
 
         return JobHandle.Create((uint)slotIdx, gen);
     }
@@ -640,14 +786,30 @@ public static unsafe class JobSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsComplete(JobScheduler* sched, JobHandle handle)
     {
-        if (sched == null || !handle.IsValid) return true;
+        if (sched == null || !handle.IsValid)
+        {
+            return true;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)sched->MaxJobs) return true;
+        if (idx >= (uint)sched->MaxJobs)
+        {
+            return true;
+        }
+
         JobSlot* slot = sched->Slots + idx;
         uint gen = Volatile.Read(ref slot->Generation);
-        if (gen != handle.Generation) return true;
+        if (gen != handle.Generation)
+        {
+            return true;
+        }
+
         int st = Volatile.Read(ref slot->State);
-        if (st == JobStateConst.Completed || st == JobStateConst.Free) return true;
+        if (st == JobStateConst.Completed || st == JobStateConst.Free)
+        {
+            return true;
+        }
+
         return Volatile.Read(ref slot->Generation) != handle.Generation;
     }
 
@@ -658,12 +820,22 @@ public static unsafe class JobSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void RequestCancel(JobScheduler* sched, JobHandle handle)
     {
-        if (sched == null || !handle.IsValid) return;
+        if (sched == null || !handle.IsValid)
+        {
+            return;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)sched->MaxJobs) return;
+        if (idx >= (uint)sched->MaxJobs)
+        {
+            return;
+        }
+
         JobSlot* slot = sched->Slots + idx;
         if (Volatile.Read(ref slot->Generation) == handle.Generation)
+        {
             Volatile.Write(ref slot->CancelRequested, 1);
+        }
     }
 
     /// <summary>
@@ -672,11 +844,23 @@ public static unsafe class JobSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsCancelRequested(JobScheduler* sched, JobHandle handle)
     {
-        if (sched == null || !handle.IsValid) return false;
+        if (sched == null || !handle.IsValid)
+        {
+            return false;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)sched->MaxJobs) return false;
+        if (idx >= (uint)sched->MaxJobs)
+        {
+            return false;
+        }
+
         JobSlot* slot = sched->Slots + idx;
-        if (Volatile.Read(ref slot->Generation) != handle.Generation) return false;
+        if (Volatile.Read(ref slot->Generation) != handle.Generation)
+        {
+            return false;
+        }
+
         return Volatile.Read(ref slot->CancelRequested) != 0;
     }
 
@@ -686,7 +870,10 @@ public static unsafe class JobSystem
     /// </summary>
     public static void Complete(JobScheduler* sched, JobHandle handle)
     {
-        if (sched == null || !handle.IsValid) return;
+        if (sched == null || !handle.IsValid)
+        {
+            return;
+        }
 
         int callerWorker = t_workerIndex;
         int spins = 0;
@@ -700,9 +887,13 @@ public static unsafe class JobSystem
             {
                 spins++;
                 if (spins < 64)
+                {
                     Thread.SpinWait(16);
+                }
                 else
+                {
                     Thread.Yield();
+                }
             }
         }
 
@@ -710,7 +901,9 @@ public static unsafe class JobSystem
         {
             Exception? err = Interlocked.Exchange(ref s_pools[sched->PoolSlot].WorkerError, null);
             if (err != null)
+            {
                 throw new InvalidOperationException("Unhandled exception occurred inside a JobSystem worker.", err);
+            }
         }
     }
 
@@ -720,7 +913,9 @@ public static unsafe class JobSystem
     public static void CompleteAll(JobScheduler* sched, ReadOnlySpan<JobHandle> handles)
     {
         for (int i = 0; i < handles.Length; i++)
+        {
             Complete(sched, handles[i]);
+        }
     }
 
     // =========================================================================
@@ -740,10 +935,14 @@ public static unsafe class JobSystem
         while (true)
         {
             if (TryExecuteOneChunk(sched, workerIdx))
+            {
                 continue;
+            }
 
             if (Volatile.Read(ref sched->ShutdownFlag.Value) != 0)
+            {
                 break;
+            }
 
             // Brief spin to absorb back-to-back frame jobs with zero OS kernel wakeups
             bool didWork = false;
@@ -759,9 +958,14 @@ public static unsafe class JobSystem
                     }
                 }
                 if (Volatile.Read(ref sched->ShutdownFlag.Value) != 0)
+                {
                     return;
+                }
             }
-            if (didWork) continue;
+            if (didWork)
+            {
+                continue;
+            }
 
             // Publish sleeping bit with full memory barrier, then double-check queue & shutdown (zero lost wakeups!)
             Interlocked.Or(ref sched->SleepingMask.Value, bitMask);
@@ -829,7 +1033,11 @@ public static unsafe class JobSystem
     private static bool TryAttachDependency(JobScheduler* sched, JobHandle dep, int childSlotIdx)
     {
         uint depIdx = dep.Index;
-        if (depIdx >= (uint)sched->MaxJobs) return true;
+        if (depIdx >= (uint)sched->MaxJobs)
+        {
+            return true;
+        }
+
         JobSlot* depSlot = sched->Slots + depIdx;
 
         // Pre-increment child's PendingDeps before publishing link so child cannot fire early
@@ -870,7 +1078,10 @@ public static unsafe class JobSystem
         }
 
         if (alreadyDone)
+        {
             Interlocked.Decrement(ref sched->Slots[childSlotIdx].PendingDeps);
+        }
+
         return attached;
     }
 
@@ -916,16 +1127,24 @@ public static unsafe class JobSystem
         ReleaseSpinLock(ref sched->QueueLock.Value);
 
         if (sched->WorkerCount > 0 && wakeCount > 0)
+        {
             WakeWorkers(sched, wakeCount);
+        }
     }
 
     private static void WakeWorkers(JobScheduler* sched, int desiredCount)
     {
         long mask = Interlocked.Read(ref sched->SleepingMask.Value);
-        if (mask == 0) return;
+        if (mask == 0)
+        {
+            return;
+        }
 
         AutoResetEvent[]? events = s_pools[sched->PoolSlot].WakeEvents;
-        if (events == null) return;
+        if (events == null)
+        {
+            return;
+        }
 
         int woken = 0;
         int workers = sched->WorkerCount;
@@ -947,7 +1166,9 @@ public static unsafe class JobSystem
     private static bool TryExecuteOneChunk(JobScheduler* sched, int workerIndex)
     {
         if (Volatile.Read(ref sched->QueuedJobCount.Value) <= 0)
+        {
             return false;
+        }
 
         int slotIdx = -1;
         int begin = 0;
@@ -989,7 +1210,10 @@ public static unsafe class JobSystem
         }
         ReleaseSpinLock(ref sched->QueueLock.Value);
 
-        if (slotIdx < 0) return false;
+        if (slotIdx < 0)
+        {
+            return false;
+        }
 
         try
         {
@@ -1005,13 +1229,17 @@ public static unsafe class JobSystem
         catch (Exception ex)
         {
             if (sched->Active != 0)
+            {
                 Interlocked.CompareExchange(ref s_pools[sched->PoolSlot].WorkerError, ex, null);
+            }
         }
         finally
         {
             Interlocked.Increment(ref sched->TotalChunksExecuted.Value);
             if (Interlocked.Decrement(ref sched->Slots[slotIdx].RemainingChunks) == 0)
+            {
                 FinishJob(sched, slotIdx);
+            }
         }
 
         return true;
@@ -1049,10 +1277,15 @@ public static unsafe class JobSystem
     private static void AcquireSpinLock(ref int lockWord)
     {
         if (Interlocked.CompareExchange(ref lockWord, 1, 0) == 0)
+        {
             return;
+        }
+
         SpinWait sw = default;
         while (Interlocked.CompareExchange(ref lockWord, 1, 0) != 0)
+        {
             sw.SpinOnce();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

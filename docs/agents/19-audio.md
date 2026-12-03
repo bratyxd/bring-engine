@@ -9,7 +9,7 @@ Bring Engine includes a **zero-OOP, zero-GC, zero-extra-dependency** core audio 
 - **Zero-GC Hot Path**: `Play`, `PlayOneShot`, `PlayLoop`, `StopVoice`, `SetVoice*`, `SetBusVolume`, `SetBusMuted`, `SetPaused`, and `RenderMixFrames` allocate **0 bytes** on the managed GC heap.
 - **Zero Native Leaks**: All PCM clip buffers and mix scratch buffers are 64-byte aligned via `NativeMemoryTracker` and freed automatically on `UnloadClip` or `AudioSystem.Stop`.
 - **Headless / CI Safe by Default**: `AudioConfig.Default` has `HeadlessFallback = 1`. If the OS/CI container has no physical audio output device, `AudioSystem` logs a `[WARN]` and runs cleanly in software/headless mode without throwing. Use `AudioConfig.Headless` (`ForceHeadless = 1`) in deterministic unit tests.
-- **32-bit Generational Handles**: `AudioClipHandle` and `AudioVoiceHandle` reject stale handles after `UnloadClip`, `StopVoice`, completion, or voice stealing.
+- **32-bit Generational Handles**: `AudioClipHandle`, `AudioVoiceHandle`, and `AudioStreamHandle` reject stale handles after `UnloadClip`, `StopVoice`, `CloseStream`, completion, or voice stealing.
 
 ---
 
@@ -42,15 +42,15 @@ AudioClipHandle hitSfx = AudioSystem.LoadClipFromBpack(
 AudioClipHandle bgm = AudioSystem.LoadClipFromWavFile(audio, "Assets/music.wav", StringId.Hash("bgm"));
 AudioClipHandle uiClick = AudioSystem.LoadClipFromWavMemory(audio, wavBytes, StringId.Hash("click"));
 
-// Option C: Procedural or custom-decoded PCM (e.g., if your game plugs in NVorbis for OGG streaming)
+// Option C: Procedural or custom-decoded PCM
 DecodedPcmData tone = WavDecoder.GenerateSineWave(frequencyHz: 440f, durationSeconds: 0.12f, sampleRate: 48000, amplitude: 0.5f, channels: 1);
-AudioClipHandle beep = AudioSystem.CreateClipFromDecoded(audio, tone, StringId.Hash("beep"));
+AudioClipHandle beep = AudioSystem.CreateClipFromDecoded(audio, ref tone, StringId.Hash("beep"));
 
 // Unload clip when a scene/bundle unloads (automatically stops voices using that clip and frees native RAM)
 AudioSystem.UnloadClip(audio, hitSfx);
 ```
 
-> **Need OGG/MP3 streaming?** Keep core engine lean — add a pure-C# decoder NuGet (e.g., `NVorbis`) directly to `<YourGame>.csproj`, decode into interleaved `float*`, and pass to `AudioSystem.CreateClipFromPcm(...)`.
+> **Streaming OGG Vorbis / WAV Music & 3D Spatial Audio**: Built-in! Use `AudioSystem.OpenStreamFromFile` / `OpenStreamFromMemory` / `OpenStreamFromBpack` (`AudioStreamHandle`, backed by a dedicated quarantined `BringEngine.AudioStreamDecoder` thread with lock-free SPSC native ring buffers and pure-C# `NVorbis` for `.ogg`) and `AudioSystem.ComputeSpatialMix` for 3D distance rolloff + stereo panning. See [`27-pbr-maps-postfx-and-audio-streaming.md`](27-pbr-maps-postfx-and-audio-streaming.md).
 
 ---
 
@@ -82,8 +82,15 @@ AudioSystem.SetBusMuted(audio, AudioBus.Music, false);
 ### Auto-Pause Audio on Alt-Tab / Focus Loss
 Pair `AudioSystem.SetPaused` with `InputState` focus edges:
 ```csharp
-if (input.WasWindowFocusLost)  AudioSystem.SetPaused(audio, true);
-if (input.WasWindowFocusGained) AudioSystem.SetPaused(audio, false);
+if (input.WasWindowFocusLost)
+{
+    AudioSystem.SetPaused(audio, true);
+}
+
+if (input.WasWindowFocusGained)
+{
+    AudioSystem.SetPaused(audio, false);
+}
 ```
 
 ---

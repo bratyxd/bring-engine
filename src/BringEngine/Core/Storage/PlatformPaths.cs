@@ -29,7 +29,10 @@ public static class PlatformPaths
         {
             string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(baseDir))
+            {
                 baseDir = Path.GetTempPath();
+            }
+
             return Path.Combine(baseDir, safeApp);
         }
 
@@ -37,18 +40,26 @@ public static class PlatformPaths
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (string.IsNullOrWhiteSpace(home))
+            {
                 home = Path.GetTempPath();
+            }
+
             return Path.Combine(home, "Library", "Application Support", safeApp);
         }
 
         // Linux / Steam Deck (SteamOS) / Unix (XDG Base Directory Spec)
         string? xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
         if (!string.IsNullOrWhiteSpace(xdgData))
+        {
             return Path.Combine(xdgData, safeApp);
+        }
 
         string unixHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (string.IsNullOrWhiteSpace(unixHome))
+        {
             unixHome = Path.GetTempPath();
+        }
+
         return Path.Combine(unixHome, ".local", "share", safeApp);
     }
 
@@ -75,7 +86,11 @@ public static class PlatformPaths
 
     public static string SanitizeFileName(ReadOnlySpan<char> input, string fallback)
     {
-        if (input.IsEmpty) return fallback;
+        if (input.IsEmpty)
+        {
+            return fallback;
+        }
+
         ReadOnlySpan<char> name = Path.GetFileName(input);
         Span<char> buf = stackalloc char[128];
         int len = SanitizeSegmentToSpan(name, fallback.AsSpan(), buf);
@@ -125,7 +140,9 @@ public static class PlatformPaths
             {
                 char c = input[i];
                 if (char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' || c == ' ')
+                {
                     tmp[len++] = c;
+                }
             }
             ReadOnlySpan<char> trimmed = tmp.Slice(0, len).Trim(" \t\r\n.".AsSpan());
             if (!trimmed.IsEmpty && !trimmed.IsWhiteSpace())
@@ -162,7 +179,10 @@ public static class PlatformPaths
                     char ch = work[runeSafeLen];
                     int charBytes = ch <= 0x7F ? 1 : (ch <= 0x7FF ? 2 : 3);
                     if (utf8Bytes + charBytes > MaxSegmentUtf8Bytes)
+                    {
                         break;
+                    }
+
                     utf8Bytes += charBytes;
                     runeSafeLen++;
                 }

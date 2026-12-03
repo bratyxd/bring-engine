@@ -36,7 +36,14 @@ public static unsafe class LoggingTests
 
     private static void TryDeleteDir(string dir)
     {
-        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch { }
     }
 
     private static string[] ReadAllLinesShared(string path)
@@ -45,7 +52,10 @@ public static unsafe class LoggingTests
         using var sr = new StreamReader(fs);
         var list = new System.Collections.Generic.List<string>();
         while (sr.ReadLine() is string line)
+        {
             list.Add(line);
+        }
+
         return list.ToArray();
     }
 
@@ -66,11 +76,17 @@ public static unsafe class LoggingTests
         Assert.True(!string.IsNullOrWhiteSpace(resolved), "Resolved platform log dir non-empty");
         Assert.True(resolved.Contains("BringTestGame", StringComparison.Ordinal), "Platform path contains app name");
         if (OperatingSystem.IsWindows())
+        {
             Assert.True(resolved.EndsWith(Path.Combine("BringTestGame", "Logs"), StringComparison.OrdinalIgnoreCase), "Windows uses LocalAppData/<App>/Logs");
+        }
         else if (OperatingSystem.IsMacOS())
+        {
             Assert.True(resolved.Contains(Path.Combine("Library", "Application Support", "BringTestGame", "Logs"), StringComparison.Ordinal), "macOS uses ~/Library/Application Support/<App>/Logs");
+        }
         else
+        {
             Assert.True(resolved.EndsWith(Path.Combine("BringTestGame", "logs"), StringComparison.Ordinal), "Linux uses XDG_DATA_HOME/<App>/logs");
+        }
 
         // 2. Verify default file creation, timestamp + priority format, level filtering, and CR/LF sanitization
         string tempDir = CreateTempLogDir("format");
@@ -94,7 +110,9 @@ public static unsafe class LoggingTests
 
             var rx = new Regex(@"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] \[(TRACE|DEBUG|INFO |WARN |ERROR|FATAL)\] .+$");
             for (int i = 0; i < lines.Length; i++)
+            {
                 Assert.True(rx.IsMatch(lines[i]), $"Line {i} matches pretty timestamp + level format: {lines[i]}");
+            }
 
             Assert.True(lines[0].Contains("[INFO ] Engine boot complete", StringComparison.Ordinal), "INFO line");
             Assert.True(lines[1].Contains("[WARN ] Latency spike: 42ms", StringComparison.Ordinal), "WARN interpolated line");
@@ -127,7 +145,9 @@ public static unsafe class LoggingTests
                 defPath = LogSystem.GetFilePath(log1);
 
                 for (int i = 0; i < 12500; i++)
+                {
                     LogSystem.Info(log1, $"seq={i}");
+                }
 
                 LogSystem.Flush(log1);
                 Assert.True(log1->TotalCompactions.Value >= 2, "Amortized compaction triggered during 12.5k burst");
@@ -150,7 +170,10 @@ public static unsafe class LoggingTests
             {
                 LogSystem.Start(log2, ref alloc2.Persistent, appName: "FifoTest", minLevel: LogLevel.Info, directoryOverride: tempDir);
                 for (int i = 12500; i < 12600; i++)
+                {
                     LogSystem.Info(log2, $"seq={i}");
+                }
+
                 LogSystem.Flush(log2);
             }
             finally
@@ -197,9 +220,14 @@ public static unsafe class LoggingTests
 
             LogSystem.Info(log, "default-only-line");
             for (int i = 0; i < 20; i++)
+            {
                 LogSystem.Info(log, netFile, $"net-pkt-{i}");
+            }
+
             for (int i = 0; i < 120; i++)
+            {
                 LogSystem.Warn(log, combatFile, $"hit-{i}");
+            }
 
             LogSystem.CloseFile(log, combatFile);
             // Writing to closed handle must be safely ignored (no crash, no write)
@@ -276,30 +304,35 @@ public static unsafe class LoggingTests
             long gcAfterHot = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfterHot - gcBeforeHot, "Active interpolated & UTF-8 logging hot loop allocates 0 GC bytes");
 
-            // 3. Multi-threaded MPSC logging across 4 concurrent threads (zero corruption, zero drops)
-            const int threads = 4;
-            const int perThread = 200;
-            Thread[] workers = new Thread[threads];
+            // 3. Multi-threaded MPSC logging across 4 concurrent Threads (zero corruption, zero drops)
+            const int Threads = 4;
+            const int PerThread = 200;
+            Thread[] workers = new Thread[Threads];
             nint logPtr = (nint)log;
-            for (int t = 0; t < threads; t++)
+            for (int t = 0; t < Threads; t++)
             {
                 int tid = t;
                 workers[t] = new Thread(() =>
                 {
                     LogState* l = (LogState*)logPtr;
-                    for (int k = 0; k < perThread; k++)
+                    for (int k = 0; k < PerThread; k++)
+                    {
                         LogSystem.Info(l, $"mt worker={tid} step={k}");
+                    }
                 });
                 workers[t].Start();
             }
-            for (int t = 0; t < threads; t++) workers[t].Join();
+            for (int t = 0; t < Threads; t++)
+            {
+                workers[t].Join();
+            }
 
             LogSystem.Flush(log);
             Assert.Equal(0L, log->TotalDropped.Value, "Zero dropped entries under BlockUntilSpace multi-thread burst");
 
             string[] allLines = ReadAllLinesShared(defPath);
             // 1 warmup + 800 hot loop + 800 multithreaded = 1601 lines (< 2000 limit)
-            Assert.Equal(1601, allLines.Length, "All 1601 lines written cleanly across threads");
+            Assert.Equal(1601, allLines.Length, "All 1601 lines written cleanly across Threads");
             Assert.True(allLines[1].Contains("ent=Entity(9:g2) name=BossUnit pos=(12.00, -2.50, 3.00)", StringComparison.Ordinal),
                 $"Bring Engine custom types formatted cleanly: {allLines[1]}");
         }
@@ -377,11 +410,19 @@ public static unsafe class LoggingTests
             {
                 if (lines[i].Contains("[ERROR] [Exception] InvalidOperationException: auto-logged-boom-42", StringComparison.Ordinal) &&
                     lines[i].Contains("ThrowHelperForAutoLogTest", StringComparison.Ordinal))
+                {
                     sawAutoBoom = true;
+                }
+
                 if (lines[i].Contains("expected-cancel-skip", StringComparison.Ordinal))
+                {
                     sawCancel = true;
+                }
+
                 if (lines[i].Contains("[ERROR] [Exception] ManualContext | ArgumentException: bad-slot-arg", StringComparison.Ordinal))
+                {
                     sawManualCtx = true;
+                }
             }
 
             Assert.True(sawAutoBoom, "Thrown exception automatically logged as [ERROR] with throw site without user call");
@@ -397,7 +438,11 @@ public static unsafe class LoggingTests
         }
 
         // 5. After Stop(), exception hooks are detached cleanly -> throwing causes no crash/error
-        try { throw new InvalidOperationException("post-stop-safe"); } catch (InvalidOperationException) { }
+        try
+        {
+            throw new InvalidOperationException("post-stop-safe");
+        }
+        catch (InvalidOperationException) { }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after auto-exception logging test");
     }
@@ -423,7 +468,10 @@ public static unsafe class LoggingTests
 
             // Burst heavily without waiting -> non-blocking, TotalDropped > 0
             for (int i = 0; i < 8000; i++)
+            {
                 LogSystem.Info(log, $"burst-{i}-payload-padding-to-exercise-ring");
+            }
+
             LogSystem.Flush(log);
             Assert.True(log->TotalWritten.Value > 0, "DropNewest wrote entries");
             Assert.True(log->TotalLogged.Value + log->TotalDropped.Value == 8000, "Logged + Dropped == total attempts");
@@ -475,7 +523,11 @@ public static unsafe class LoggingTests
         // Pre-seed oversized engine.log (> 20 lines) to test startup compaction
         string seedPath = Path.Combine(tempDir, LogState.DefaultFileName);
         var seedLines = new string[35];
-        for (int i = 0; i < 35; i++) seedLines[i] = $"[2026-01-01 00:00:00.000] [INFO ] seed-{i}";
+        for (int i = 0; i < 35; i++)
+        {
+            seedLines[i] = $"[2026-01-01 00:00:00.000] [INFO ] seed-{i}";
+        }
+
         File.WriteAllLines(seedPath, seedLines);
 
         var alloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
@@ -576,7 +628,9 @@ public static unsafe class LoggingTests
 
             string[] lines = ReadAllLinesShared(LogSystem.GetFilePath(log));
             for (int i = 0; i < lines.Length; i++)
+            {
                 Assert.True(!lines[i].Contains("unobserved-cancel-skip", StringComparison.Ordinal), "Unobserved cancellation skipped");
+            }
 
             // Concurrent CloseFile race on the same handle
             LogFileHandle raceH = LogSystem.OpenFile(log, "race.log");
@@ -620,7 +674,10 @@ public static unsafe class LoggingTests
             {
                 LogState* capLog = capAlloc.Persistent.Alloc<LogState>(1, 64);
                 bool threwCap = false;
-                try { LogSystem.Start(capLog, ref capAlloc.Persistent, maxFiles: int.MaxValue, directoryOverride: tempDir, hookExceptions: false); }
+                try
+                {
+                    LogSystem.Start(capLog, ref capAlloc.Persistent, maxFiles: int.MaxValue, directoryOverride: tempDir, hookExceptions: false);
+                }
                 catch (ArgumentOutOfRangeException) { threwCap = true; }
                 Assert.True(threwCap, "LogSystem.Start rejects maxFiles=int.MaxValue");
             }
@@ -641,7 +698,10 @@ public static unsafe class LoggingTests
                     for (int i = 0; i < 10; i++)
                     {
                         bool threw = false;
-                        try { LogSystem.Start(failLog, ref tinyArena, directoryOverride: tempDir, hookExceptions: false); }
+                        try
+                        {
+                            LogSystem.Start(failLog, ref tinyArena, directoryOverride: tempDir, hookExceptions: false);
+                        }
                         catch (OutOfMemoryException) { threw = true; }
                         Assert.True(threw && tinyArena.Offset == offsetBefore, $"Failed Start #{i} rolled back tinyArena.Offset and pool slot");
                     }
@@ -678,7 +738,10 @@ public static unsafe class LoggingTests
 
                 long gcBefore = GC.GetAllocatedBytesForCurrentThread();
                 for (int i = 0; i < 20; i++)
+                {
                     LogSystem.Info(validLog, $"Clip={clipH}");
+                }
+
                 long gcAfter = GC.GetAllocatedBytesForCurrentThread();
                 Assert.Equal(0L, gcAfter - gcBefore, "Formatting SpriteAnimClipHandle allocates 0 GC bytes");
 
@@ -712,7 +775,11 @@ public static unsafe class LoggingTests
                     });
                     stopThreads[t].Start();
                 }
-                for (int t = 0; t < 4; t++) stopThreads[t].Join();
+                for (int t = 0; t < 4; t++)
+                {
+                    stopThreads[t].Join();
+                }
+
                 Assert.True(stopErr == null, $"Concurrent LogSystem.Stop had 0 exceptions ({stopErr?.Message})");
                 validAlloc.Dispose();
             }
@@ -728,7 +795,10 @@ public static unsafe class LoggingTests
                 LogSystem.Start(logB, ref allocB.Persistent, directoryOverride: tempDirB, defaultFileName: "instB.log", hookExceptions: true);
                 LogSystem.Stop(logB);
 
-                try { throw new InvalidOperationException("after-b-stopped-still-logged-by-a"); }
+                try
+                {
+                    throw new InvalidOperationException("after-b-stopped-still-logged-by-a");
+                }
                 catch (InvalidOperationException) { }
 
                 LogSystem.Flush(logA);
@@ -737,7 +807,9 @@ public static unsafe class LoggingTests
                 for (int i = 0; i < aLines.Length; i++)
                 {
                     if (aLines[i].Contains("after-b-stopped-still-logged-by-a", StringComparison.Ordinal))
+                    {
                         foundInA = true;
+                    }
                 }
                 Assert.True(foundInA, "Stopping stateB preserves exception hooks for stateA");
             }
@@ -749,7 +821,7 @@ public static unsafe class LoggingTests
                 allocA.Dispose();
             }
 
-            // CORE-04 stress: concurrent start/stop/arena-dispose while throwing threads fire FirstChanceException
+            // CORE-04 stress: concurrent start/stop/arena-dispose while throwing Threads fire FirstChanceException
             int stopThrowers = 0;
             Exception? throwStressErr = null;
             var throwers = new Thread[2];
@@ -759,7 +831,10 @@ public static unsafe class LoggingTests
                 {
                     while (Volatile.Read(ref stopThrowers) == 0)
                     {
-                        try { throw new InvalidOperationException("hook-stress-ex"); }
+                        try
+                        {
+                            throw new InvalidOperationException("hook-stress-ex");
+                        }
                         catch (InvalidOperationException) { }
                     }
                 });
@@ -790,11 +865,14 @@ public static unsafe class LoggingTests
             finally
             {
                 Volatile.Write(ref stopThrowers, 1);
-                for (int t = 0; t < throwers.Length; t++) throwers[t].Join();
+                for (int t = 0; t < throwers.Length; t++)
+                {
+                    throwers[t].Join();
+                }
             }
             Assert.True(throwStressErr == null, $"Concurrent exception-hook start/stop/dispose stress succeeded ({throwStressErr?.Message})");
 
-            // CORE-05 / XMOD-04: 4 producer threads hammering LogSystem.Info across 20 Start/Stop cycles
+            // CORE-05 / XMOD-04: 4 producer Threads hammering LogSystem.Info across 20 Start/Stop cycles
             var cycleAlloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
             LogState* cycleLog = cycleAlloc.Persistent.Alloc<LogState>(1, 64);
             try
@@ -819,7 +897,9 @@ public static unsafe class LoggingTests
                             {
                                 int seq = 0;
                                 while (Volatile.Read(ref stopProducers) == 0)
+                                {
                                     LogSystem.Info((LogState*)cyclePtr, $"race c={c} t={tid} seq={seq++}");
+                                }
                             }
                             catch (Exception ex)
                             {
@@ -830,11 +910,14 @@ public static unsafe class LoggingTests
                     }
 
                     Thread.Sleep(2);
-                    // Stop while all 4 producer threads are actively hammering LogSystem.Info!
+                    // Stop while all 4 producer Threads are actively hammering LogSystem.Info!
                     LogSystem.Stop(cycleLog);
 
                     Volatile.Write(ref stopProducers, 1);
-                    for (int t = 0; t < producers.Length; t++) producers[t].Join();
+                    for (int t = 0; t < producers.Length; t++)
+                    {
+                        producers[t].Join();
+                    }
 
                     Assert.Equal(cycleLog->TotalLogged.Value, cycleLog->TotalWritten.Value, $"Cycle {c}: TotalWritten == TotalLogged");
                     Assert.Equal(0L, cycleLog->PendingRingCount, $"Cycle {c}: RingHead == RingTail");

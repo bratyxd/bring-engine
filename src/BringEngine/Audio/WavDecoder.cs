@@ -46,11 +46,16 @@ public static unsafe class WavDecoder
     public static bool TryDecode(ReadOnlySpan<byte> wavBytes, out DecodedPcmData decoded)
     {
         decoded = default;
-        if (wavBytes.Length < 44) return false;
+        if (wavBytes.Length < 44)
+        {
+            return false;
+        }
 
         if (BinaryPrimitives.ReadUInt32LittleEndian(wavBytes.Slice(0, 4)) != ChunkRiff ||
             BinaryPrimitives.ReadUInt32LittleEndian(wavBytes.Slice(8, 4)) != FormatWave)
+        {
             return false;
+        }
 
         bool hasFmt = false;
         ushort formatTag = 0;
@@ -81,9 +86,13 @@ public static unsafe class WavDecoder
                 {
                     // KSDATAFORMAT_SUBTYPE_PCM (0x0001) or IEEE_FLOAT (0x0003): validate base GUID tail {xxxxxxxx-0000-0010-8000-00aa00389b71}
                     if (IsKsDataFormatBaseGuidTail(wavBytes.Slice(pos + 26, 14)))
+                    {
                         formatTag = BinaryPrimitives.ReadUInt16LittleEndian(wavBytes.Slice(pos + 24, 2));
+                    }
                     else
+                    {
                         formatTag = 0;
+                    }
                 }
                 hasFmt = true;
             }
@@ -91,28 +100,51 @@ public static unsafe class WavDecoder
             {
                 dataOffset = pos;
                 dataSize = chunkSize;
-                if (hasFmt) break;
+                if (hasFmt)
+                {
+                    break;
+                }
             }
 
             // RIFF chunks are word-aligned (2 bytes); 64-bit advance handles 0-byte chunks safely
             long advance = (long)chunkSize + (chunkSize & 1);
-            if (advance < 0 || pos + advance > wavBytes.Length) break;
+            if (advance < 0 || pos + advance > wavBytes.Length)
+            {
+                break;
+            }
+
             pos += (int)advance;
         }
 
-        if (!hasFmt || dataOffset < 0 || dataSize <= 0) return false;
-        if (srcChannels == 0 || sampleRate <= 0) return false;
+        if (!hasFmt || dataOffset < 0 || dataSize <= 0)
+        {
+            return false;
+        }
+
+        if (srcChannels == 0 || sampleRate <= 0)
+        {
+            return false;
+        }
 
         bool isPcm = formatTag == FormatPcm && (bitsPerSample == 8 || bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32);
         bool isFloat = formatTag == FormatIeeeFloat && bitsPerSample == 32;
-        if (!isPcm && !isFloat) return false;
+        if (!isPcm && !isFloat)
+        {
+            return false;
+        }
 
         int bytesPerSample = bitsPerSample >> 3;
         int bytesPerFrame = bytesPerSample * srcChannels;
-        if (bytesPerFrame <= 0) return false;
+        if (bytesPerFrame <= 0)
+        {
+            return false;
+        }
 
         int frameCount = dataSize / bytesPerFrame;
-        if (frameCount <= 0) return false;
+        if (frameCount <= 0)
+        {
+            return false;
+        }
 
         int outChannels = srcChannels == 1 ? 1 : 2;
         nuint allocBytes = (nuint)((long)frameCount * outChannels * sizeof(float));
@@ -133,37 +165,43 @@ public static unsafe class WavDecoder
             }
             else if (bitsPerSample == 16)
             {
-                const float inv16 = 1.0f / 32768.0f;
+                const float Inv16 = 1.0f / 32768.0f;
                 for (int i = 0; i < totalSamples; i++)
-                    dst[i] = BinaryPrimitives.ReadInt16LittleEndian(data.Slice(i * 2, 2)) * inv16;
+                {
+                    dst[i] = BinaryPrimitives.ReadInt16LittleEndian(data.Slice(i * 2, 2)) * Inv16;
+                }
             }
             else if (bitsPerSample == 8)
             {
-                const float inv8 = 1.0f / 128.0f;
+                const float Inv8 = 1.0f / 128.0f;
                 for (int i = 0; i < totalSamples; i++)
-                    dst[i] = (data[i] - 128) * inv8;
+                {
+                    dst[i] = (data[i] - 128) * Inv8;
+                }
             }
             else if (bitsPerSample == 24)
             {
-                const float inv24 = 1.0f / 8388608.0f;
+                const float Inv24 = 1.0f / 8388608.0f;
                 for (int i = 0; i < totalSamples; i++)
                 {
                     int o = i * 3;
                     int s = data[o] | (data[o + 1] << 8) | ((sbyte)data[o + 2] << 16);
-                    dst[i] = s * inv24;
+                    dst[i] = s * Inv24;
                 }
             }
             else // 32-bit signed PCM
             {
-                const float inv32 = 1.0f / 2147483648.0f;
+                const float Inv32 = 1.0f / 2147483648.0f;
                 for (int i = 0; i < totalSamples; i++)
-                    dst[i] = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4)) * inv32;
+                {
+                    dst[i] = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(i * 4, 4)) * Inv32;
+                }
             }
         }
         else if (srcChannels == 4)
         {
             // Quadraphonic downmix (FL, FR, RL, RR -> stereo)
-            const float invSqrt2 = 0.70710678f;
+            const float InvSqrt2 = 0.70710678f;
             for (int f = 0; f < frameCount; f++)
             {
                 int frameOff = f * bytesPerFrame;
@@ -171,8 +209,8 @@ public static unsafe class WavDecoder
                 float fr = ReadSample(data, frameOff + bytesPerSample, isFloat, bitsPerSample);
                 float rl = ReadSample(data, frameOff + bytesPerSample * 2, isFloat, bitsPerSample);
                 float rr = ReadSample(data, frameOff + bytesPerSample * 3, isFloat, bitsPerSample);
-                dst[f * 2 + 0] = DetMath.Clamp(fl + rl * invSqrt2, -1f, 1f);
-                dst[f * 2 + 1] = DetMath.Clamp(fr + rr * invSqrt2, -1f, 1f);
+                dst[f * 2 + 0] = DetMath.Clamp(fl + rl * InvSqrt2, -1f, 1f);
+                dst[f * 2 + 1] = DetMath.Clamp(fr + rr * InvSqrt2, -1f, 1f);
             }
         }
         else
@@ -245,13 +283,17 @@ public static unsafe class WavDecoder
     public static byte[] EncodeWav16(float* interleavedSamples, int frameCount, int channels, int sampleRate)
     {
         if (interleavedSamples == null || frameCount <= 0 || sampleRate <= 0)
+        {
             return Array.Empty<byte>();
+        }
 
         int ch = channels <= 1 ? 1 : 2;
         long totalSamplesLong = (long)frameCount * ch;
         long dataBytesLong = totalSamplesLong * 2;
         if (dataBytesLong > int.MaxValue - 44)
+        {
             return Array.Empty<byte>();
+        }
 
         int totalSamples = (int)totalSamplesLong;
         int dataBytes = (int)dataBytesLong;
@@ -294,10 +336,25 @@ public static unsafe class WavDecoder
         float amplitude = 0.5f,
         int channels = 1)
     {
-        if (sampleRate <= 0) sampleRate = 48000;
-        if (!float.IsFinite(frequencyHz) || frequencyHz < 0f) frequencyHz = 0f;
-        if (!float.IsFinite(durationSeconds) || durationSeconds <= 0f) durationSeconds = 0f;
-        if (!float.IsFinite(amplitude)) amplitude = 0f;
+        if (sampleRate <= 0)
+        {
+            sampleRate = 48000;
+        }
+
+        if (!float.IsFinite(frequencyHz) || frequencyHz < 0f)
+        {
+            frequencyHz = 0f;
+        }
+
+        if (!float.IsFinite(durationSeconds) || durationSeconds <= 0f)
+        {
+            durationSeconds = 0f;
+        }
+
+        if (!float.IsFinite(amplitude))
+        {
+            amplitude = 0f;
+        }
 
         int ch = channels <= 1 ? 1 : 2;
         const int MaxGeneratedFrames = 48000 * 60; // 60s @ 48kHz cap prevents huge OOM / int-overflow allocations

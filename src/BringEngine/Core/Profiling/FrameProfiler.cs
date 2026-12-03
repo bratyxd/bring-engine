@@ -100,8 +100,17 @@ public unsafe struct FrameProfiler
         }
     }
 
-    internal byte HasExplicitLogicMs { readonly get => _hasExplicitLogicMs; set => _hasExplicitLogicMs = value; }
-    internal byte HasExplicitRenderMs { readonly get => _hasExplicitRenderMs; set => _hasExplicitRenderMs = value; }
+    internal byte HasExplicitLogicMs
+    {
+        readonly get => _hasExplicitLogicMs;
+        set => _hasExplicitLogicMs = value;
+    }
+
+    internal byte HasExplicitRenderMs
+    {
+        readonly get => _hasExplicitRenderMs;
+        set => _hasExplicitRenderMs = value;
+    }
 }
 
 public static unsafe class ProfilerSystem
@@ -111,12 +120,22 @@ public static unsafe class ProfilerSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void BeginFrame(ref FrameProfiler p)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
 
         // Seqlock-guarded publish so concurrent readers never observe torn LastFrameScopes snapshots
         int prevCount = Volatile.Read(ref p.ActiveScopeCount);
-        if (prevCount < 0) prevCount = 0;
-        if (prevCount > FrameProfiler.MaxScopesPerFrame) prevCount = FrameProfiler.MaxScopesPerFrame;
+        if (prevCount < 0)
+        {
+            prevCount = 0;
+        }
+
+        if (prevCount > FrameProfiler.MaxScopesPerFrame)
+        {
+            prevCount = FrameProfiler.MaxScopesPerFrame;
+        }
 
         int seq = Volatile.Read(ref p.PublishSeq);
         Volatile.Write(ref p.PublishSeq, seq + 1);
@@ -150,14 +169,19 @@ public static unsafe class ProfilerSystem
     public static int BeginScope(ref FrameProfiler p, ReadOnlySpan<char> name)
     {
         if (p.Enabled == 0 || p.ActiveScopes == null)
+        {
             return -1;
+        }
 
         int idx;
         while (true)
         {
             int cur = Volatile.Read(ref p.ActiveScopeCount);
             if (cur >= FrameProfiler.MaxScopesPerFrame)
+            {
                 return -1;
+            }
+
             if (Interlocked.CompareExchange(ref p.ActiveScopeCount, cur + 1, cur) == cur)
             {
                 idx = cur;
@@ -182,7 +206,9 @@ public static unsafe class ProfilerSystem
     {
         int count = Volatile.Read(ref p.ActiveScopeCount);
         if (p.Enabled == 0 || p.ActiveScopes == null || scopeIndex < 0 || scopeIndex >= count)
+        {
             return;
+        }
 
         long now = Stopwatch.GetTimestamp();
         ref ProfileScopeSample s = ref p.ActiveScopes[scopeIndex];
@@ -191,8 +217,15 @@ public static unsafe class ProfilerSystem
         while (true)
         {
             int d = Volatile.Read(ref p.CurrentDepth);
-            if (d <= 0) break;
-            if (Interlocked.CompareExchange(ref p.CurrentDepth, d - 1, d) == d) break;
+            if (d <= 0)
+            {
+                break;
+            }
+
+            if (Interlocked.CompareExchange(ref p.CurrentDepth, d - 1, d) == d)
+            {
+                break;
+            }
         }
     }
 
@@ -202,7 +235,11 @@ public static unsafe class ProfilerSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void RecordLogicTime(ref FrameProfiler p, double logicMs)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
+
         p.LogicCpuMs = logicMs < 0.0 ? 0.0 : logicMs;
         p.CpuFrameMs = p.LogicCpuMs;
         p.HasExplicitLogicMs = 1;
@@ -214,7 +251,11 @@ public static unsafe class ProfilerSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void RecordRenderTime(ref FrameProfiler p, double renderMs)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
+
         p.RenderCpuMs = renderMs < 0.0 ? 0.0 : renderMs;
         p.HasExplicitRenderMs = 1;
     }
@@ -226,7 +267,11 @@ public static unsafe class ProfilerSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void RecordGpuTime(ref FrameProfiler p, double gpuMs, long waitTicks)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
+
         p.GpuFrameMs = gpuMs < 0.0 ? 0.0 : gpuMs;
         Interlocked.Add(ref p.GpuWaitTicks, waitTicks);
     }
@@ -237,10 +282,18 @@ public static unsafe class ProfilerSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void EndCpuWork(ref FrameProfiler p)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
+
         p.CpuEndTick = Stopwatch.GetTimestamp();
         long pureCpuTicks = (p.CpuEndTick - p.FrameStartTick) - Volatile.Read(ref p.GpuWaitTicks);
-        if (pureCpuTicks < 0) pureCpuTicks = 0;
+        if (pureCpuTicks < 0)
+        {
+            pureCpuTicks = 0;
+        }
+
         double totalCpuMs = pureCpuTicks * s_ticksToMs;
 
         if (p.HasExplicitLogicMs == 0)
@@ -261,14 +314,23 @@ public static unsafe class ProfilerSystem
     /// </summary>
     public static void EndFrame(ref FrameProfiler p)
     {
-        if (p.Enabled == 0) return;
+        if (p.Enabled == 0)
+        {
+            return;
+        }
 
         long now = Stopwatch.GetTimestamp();
         if (p.CpuEndTick == 0 && p.HasExplicitLogicMs == 0)
+        {
             EndCpuWork(ref p);
+        }
 
         long wallTicks = p.ProfiledFrames > 0 ? (now - p.LastFrameEndTick) : (now - p.FrameStartTick);
-        if (wallTicks < 1) wallTicks = 1;
+        if (wallTicks < 1)
+        {
+            wallTicks = 1;
+        }
+
         p.LastFrameEndTick = now;
 
         p.FrameTotalMs = wallTicks * s_ticksToMs;
@@ -280,7 +342,11 @@ public static unsafe class ProfilerSystem
         p.GpuHistoryMs[cursor] = p.GpuFrameMs;
         p.TotalHistoryMs[cursor] = p.FrameTotalMs;
         p.HistoryCursor = (cursor + 1) % FrameProfiler.HistoryLength;
-        if (p.HistoryCount < FrameProfiler.HistoryLength) p.HistoryCount++;
+        if (p.HistoryCount < FrameProfiler.HistoryLength)
+        {
+            p.HistoryCount++;
+        }
+
         p.ProfiledFrames++;
 
         // Compute smoothed rolling window (last min(30, HistoryCount) frames)
@@ -331,8 +397,15 @@ public static unsafe class ProfilerSystem
                 Thread.MemoryBarrier();
 
                 int count = Volatile.Read(ref countRef);
-                if (count < 0) count = 0;
-                if (count > FrameProfiler.MaxScopesPerFrame) count = FrameProfiler.MaxScopesPerFrame;
+                if (count < 0)
+                {
+                    count = 0;
+                }
+
+                if (count > FrameProfiler.MaxScopesPerFrame)
+                {
+                    count = FrameProfiler.MaxScopesPerFrame;
+                }
 
                 bool found = false;
                 double foundMs = 0.0;

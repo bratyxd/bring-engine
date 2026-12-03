@@ -71,9 +71,15 @@ public unsafe struct NetTransportVTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool TrySend(uint peerId, ReadOnlySpan<byte> payload, NetDeliveryMode mode = NetDeliveryMode.ReliableOrdered, byte channel = 0)
     {
-        if (Send == null) return false;
+        if (Send == null)
+        {
+            return false;
+        }
+
         fixed (byte* ptr = payload)
+        {
             return Send(Context, peerId, ptr, payload.Length, mode, channel);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -91,7 +97,9 @@ public unsafe struct NetTransportVTable
     public readonly void DisconnectPeer(uint peerId, int reason = 0)
     {
         if (Disconnect != null)
+        {
             Disconnect(Context, peerId, reason);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -179,12 +187,26 @@ public static unsafe class LoopbackTransportSystem
         int queueCapacity = 256,
         int maxPacketBytes = 1400)
     {
-        if (link == null) throw new ArgumentNullException(nameof(link));
-        if (queueCapacity < 8) queueCapacity = 8;
-        if (maxPacketBytes < 64) maxPacketBytes = 64;
+        if (link == null)
+        {
+            throw new ArgumentNullException(nameof(link));
+        }
+
+        if (queueCapacity < 8)
+        {
+            queueCapacity = 8;
+        }
+
+        if (maxPacketBytes < 64)
+        {
+            maxPacketBytes = 64;
+        }
+
         long payloadPoolBytes = (long)queueCapacity * maxPacketBytes;
         if (payloadPoolBytes > int.MaxValue)
+        {
             throw new ArgumentOutOfRangeException(nameof(queueCapacity), "queueCapacity * maxPacketBytes exceeds int.MaxValue.");
+        }
 
         *link = default;
         link->Config = config;
@@ -216,7 +238,10 @@ public static unsafe class LoopbackTransportSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void AdvanceTick(LoopbackLink* link)
     {
-        if (link != null) link->CurrentTick++;
+        if (link != null)
+        {
+            link->CurrentTick++;
+        }
     }
 
     public static NetTransportVTable GetVTable(LoopbackEndpoint* endpoint) => new NetTransportVTable
@@ -232,10 +257,21 @@ public static unsafe class LoopbackTransportSystem
     {
         _ = peerId;
         LoopbackEndpoint* ep = (LoopbackEndpoint*)ctx;
-        if (ep == null || ep->Link == null || ep->Connected == 0) return false;
+        if (ep == null || ep->Link == null || ep->Connected == 0)
+        {
+            return false;
+        }
+
         LoopbackLink* link = ep->Link;
-        if (length < 0 || length > link->MaxPacketBytes) return false;
-        if (length > 0 && payload == null) return false;
+        if (length < 0 || length > link->MaxPacketBytes)
+        {
+            return false;
+        }
+
+        if (length > 0 && payload == null)
+        {
+            return false;
+        }
 
         // Apply deterministic packet loss ONLY to unreliable packets (reliable packets retransmit in real transports)
         bool isUnreliable = mode == NetDeliveryMode.Unreliable || mode == NetDeliveryMode.UnreliableSequenced;
@@ -272,19 +308,28 @@ public static unsafe class LoopbackTransportSystem
 
         int jitter = link->Config.JitterTicks > 0 ? link->Rng.NextInt(0, link->Config.JitterTicks + 1) : 0;
         int delay = link->Config.OneWayLatencyTicks + jitter;
-        if (delay < 0) delay = 0;
+        if (delay < 0)
+        {
+            delay = 0;
+        }
+
         int deliverAt = link->CurrentTick + delay;
         if (mode == NetDeliveryMode.ReliableOrdered)
         {
             if (deliverAt < ep->LastOrderedDeliverTick)
+            {
                 deliverAt = ep->LastOrderedDeliverTick;
+            }
+
             ep->LastOrderedDeliverTick = deliverAt;
         }
 
         byte dest = (byte)(ep->EndpointIndex ^ 1);
         int offset = freeIdx * link->MaxPacketBytes;
         if (length > 0 && payload != null)
+        {
             Buffer.MemoryCopy(payload, link->PayloadPool + offset, link->MaxPacketBytes, length);
+        }
 
         link->Queue[freeIdx] = new LoopbackQueuedPacket
         {
@@ -348,8 +393,15 @@ public static unsafe class LoopbackTransportSystem
             for (int i = 0; i < link->QueueCapacity; i++)
             {
                 ref LoopbackQueuedPacket q = ref link->Queue[i];
-                if (q.Active == 0 || q.DestEndpoint != ep->EndpointIndex) continue;
-                if (q.DeliverAtTick > link->CurrentTick) continue;
+                if (q.Active == 0 || q.DestEndpoint != ep->EndpointIndex)
+                {
+                    continue;
+                }
+
+                if (q.DeliverAtTick > link->CurrentTick)
+                {
+                    continue;
+                }
 
                 // ReliableOrdered preserves send sequence order; pick earliest eligible sequence (wraparound-safe)
                 if (bestIdx < 0 || (int)(q.Sequence - bestSeq) < 0)
@@ -382,7 +434,9 @@ public static unsafe class LoopbackTransportSystem
             }
 
             if (pkt.Length > 0)
+            {
                 Buffer.MemoryCopy(link->PayloadPool + pkt.DataOffset, ep->PollScratch, ep->MaxPacketBytes, pkt.Length);
+            }
 
             ep->PacketsReceived++;
             ep->BytesReceived += pkt.Length;
@@ -404,7 +458,11 @@ public static unsafe class LoopbackTransportSystem
     {
         _ = peerId;
         LoopbackEndpoint* ep = (LoopbackEndpoint*)ctx;
-        if (ep == null || ep->Link == null || ep->Connected == 0) return;
+        if (ep == null || ep->Link == null || ep->Connected == 0)
+        {
+            return;
+        }
+
         LoopbackLink* link = ep->Link;
 
         ep->Connected = 0;
@@ -421,13 +479,19 @@ public static unsafe class LoopbackTransportSystem
 
         // Discard any in-flight queued packets on disconnect so post-disconnect polls deliver nothing
         for (int i = 0; i < link->QueueCapacity; i++)
+        {
             link->Queue[i].Active = 0;
+        }
     }
 
     private static NetTransportStats GetStatsImpl(void* ctx)
     {
         LoopbackEndpoint* ep = (LoopbackEndpoint*)ctx;
-        if (ep == null || ep->Link == null) return default;
+        if (ep == null || ep->Link == null)
+        {
+            return default;
+        }
+
         LoopbackLink* link = ep->Link;
         int latencyTicks = link->Config.OneWayLatencyTicks > 0 ? link->Config.OneWayLatencyTicks : 0;
         float lossRatio = link->Config.PacketLossPermille <= 0

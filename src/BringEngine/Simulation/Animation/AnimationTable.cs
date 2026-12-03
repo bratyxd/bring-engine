@@ -226,32 +226,65 @@ public unsafe struct AnimationTable
         int maxSpriteClips = 256,
         int maxSpritePlayers = 2048)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxSkeletons < 1 || maxSkeletons > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxSkeletons), maxSkeletons, $"Capacity must be in [1, {maxCap}].");
-        if (maxClips < 1 || maxClips > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxClips), maxClips, $"Capacity must be in [1, {maxCap}].");
-        if (maxPlayers < 1 || maxPlayers > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxPlayers), maxPlayers, $"Capacity must be in [1, {maxCap}].");
-        if (maxSpriteClips < 1 || maxSpriteClips > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxSpriteClips), maxSpriteClips, $"Capacity must be in [1, {maxCap}].");
-        if (maxSpritePlayers < 1 || maxSpritePlayers > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxSpritePlayers), maxSpritePlayers, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxSkeletons < 1 || maxSkeletons > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSkeletons), maxSkeletons, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxClips < 1 || maxClips > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxClips), maxClips, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxPlayers < 1 || maxPlayers > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxPlayers), maxPlayers, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxSpriteClips < 1 || maxSpriteClips > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSpriteClips), maxSpriteClips, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxSpritePlayers < 1 || maxSpritePlayers > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSpritePlayers), maxSpritePlayers, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         uint* skelGens = arena.AllocUninitialized<uint>(maxSkeletons, 16);
-        for (int i = 0; i < maxSkeletons; i++) skelGens[i] = 1;
+        for (int i = 0; i < maxSkeletons; i++)
+        {
+            skelGens[i] = 1;
+        }
+
         uint* clipGens = arena.AllocUninitialized<uint>(maxClips, 16);
-        for (int i = 0; i < maxClips; i++) clipGens[i] = 1;
+        for (int i = 0; i < maxClips; i++)
+        {
+            clipGens[i] = 1;
+        }
+
         uint* spriteClipGens = arena.AllocUninitialized<uint>(maxSpriteClips, 16);
-        for (int i = 0; i < maxSpriteClips; i++) spriteClipGens[i] = 1;
+        for (int i = 0; i < maxSpriteClips; i++)
+        {
+            spriteClipGens[i] = 1;
+        }
 
         int* pSlotToDense = arena.AllocUninitialized<int>(maxPlayers, 64);
         uint* pGens = arena.AllocUninitialized<uint>(maxPlayers, 64);
-        for (int i = 0; i < maxPlayers; i++) { pSlotToDense[i] = -1; pGens[i] = 1; }
+        for (int i = 0; i < maxPlayers; i++)
+        {
+            pSlotToDense[i] = -1;
+            pGens[i] = 1;
+        }
 
         int* spSlotToDense = arena.AllocUninitialized<int>(maxSpritePlayers, 64);
         uint* spGens = arena.AllocUninitialized<uint>(maxSpritePlayers, 64);
-        for (int i = 0; i < maxSpritePlayers; i++) { spSlotToDense[i] = -1; spGens[i] = 1; }
+        for (int i = 0; i < maxSpritePlayers; i++)
+        {
+            spSlotToDense[i] = -1;
+            spGens[i] = 1;
+        }
 
         return new AnimationTable
         {
@@ -306,14 +339,36 @@ public static unsafe class AnimationSystem
     public static SkeletonHandle RegisterSkeleton(ref AnimationTable table, in SkeletonData data)
     {
         if (data.JointCount < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(data), data.JointCount, "Skeleton JointCount must be >= 0.");
+        }
+
         if (data.JointCount > 0)
         {
-            if (data.ParentIndices == null) throw new ArgumentNullException(nameof(data), "Skeleton ParentIndices must not be null when JointCount > 0.");
-            if (data.InverseBindMatrices == null) throw new ArgumentNullException(nameof(data), "Skeleton InverseBindMatrices must not be null when JointCount > 0.");
-            if (data.BindPositions == null) throw new ArgumentNullException(nameof(data), "Skeleton BindPositions must not be null when JointCount > 0.");
-            if (data.BindRotations == null) throw new ArgumentNullException(nameof(data), "Skeleton BindRotations must not be null when JointCount > 0.");
-            if (data.BindScales == null) throw new ArgumentNullException(nameof(data), "Skeleton BindScales must not be null when JointCount > 0.");
+            if (data.ParentIndices == null)
+            {
+                throw new ArgumentNullException(nameof(data), "Skeleton ParentIndices must not be null when JointCount > 0.");
+            }
+
+            if (data.InverseBindMatrices == null)
+            {
+                throw new ArgumentNullException(nameof(data), "Skeleton InverseBindMatrices must not be null when JointCount > 0.");
+            }
+
+            if (data.BindPositions == null)
+            {
+                throw new ArgumentNullException(nameof(data), "Skeleton BindPositions must not be null when JointCount > 0.");
+            }
+
+            if (data.BindRotations == null)
+            {
+                throw new ArgumentNullException(nameof(data), "Skeleton BindRotations must not be null when JointCount > 0.");
+            }
+
+            if (data.BindScales == null)
+            {
+                throw new ArgumentNullException(nameof(data), "Skeleton BindScales must not be null when JointCount > 0.");
+            }
         }
 
         for (int i = 0; i < table.MaxSkeletons; i++)
@@ -348,25 +403,45 @@ public static unsafe class AnimationSystem
 
     internal static void UnregisterSkeleton(ref AnimationTable table, SkeletonHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxSkeletons) return;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxSkeletons)
+        {
+            return;
+        }
+
         uint i = handle.Index;
-        if (table.SkeletonAlive[i] == 0 || table.SkeletonGens[i] != handle.Generation) return;
+        if (table.SkeletonAlive[i] == 0 || table.SkeletonGens[i] != handle.Generation)
+        {
+            return;
+        }
+
         table.SkeletonAlive[i] = 0;
         table.SkeletonGens[i] = HandlePacking.NextGeneration(table.SkeletonGens[i]);
     }
 
     internal static void UnregisterClip(ref AnimationTable table, AnimClipHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxClips) return;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxClips)
+        {
+            return;
+        }
+
         uint i = handle.Index;
-        if (table.ClipAlive[i] == 0 || table.ClipGens[i] != handle.Generation) return;
+        if (table.ClipAlive[i] == 0 || table.ClipGens[i] != handle.Generation)
+        {
+            return;
+        }
+
         table.ClipAlive[i] = 0;
         table.ClipGens[i] = HandlePacking.NextGeneration(table.ClipGens[i]);
     }
 
     public static void UnregisterByBundle(ref AnimationTable table, BundleId bundle)
     {
-        if (!bundle.IsValid) return;
+        if (!bundle.IsValid)
+        {
+            return;
+        }
+
         for (int i = 0; i < table.MaxSkeletons; i++)
         {
             if (table.SkeletonAlive[i] != 0 && table.Skeletons[i].OwnerBundle == bundle)
@@ -397,16 +472,32 @@ public static unsafe class AnimationSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SkeletonData* TryGetSkeleton(in AnimationTable table, SkeletonHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxSkeletons) return null;
-        if (table.SkeletonAlive[handle.Index] == 0 || table.SkeletonGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxSkeletons)
+        {
+            return null;
+        }
+
+        if (table.SkeletonAlive[handle.Index] == 0 || table.SkeletonGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.Skeletons + handle.Index;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static AnimClipData* TryGetClip(in AnimationTable table, AnimClipHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxClips) return null;
-        if (table.ClipAlive[handle.Index] == 0 || table.ClipGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxClips)
+        {
+            return null;
+        }
+
+        if (table.ClipAlive[handle.Index] == 0 || table.ClipGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.Clips + handle.Index;
     }
 
@@ -427,7 +518,10 @@ public static unsafe class AnimationSystem
         else
         {
             if (table.PlayerNextSlot >= table.MaxPlayers)
+            {
                 throw new OutOfMemoryException("AnimationTable players exhausted.");
+            }
+
             slot = (uint)table.PlayerNextSlot++;
         }
 
@@ -467,10 +561,22 @@ public static unsafe class AnimationSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static AnimPlayerData* TryGetPlayer(in AnimationTable table, AnimPlayerHandle handle)
     {
-        if (!handle.IsValid) return null;
+        if (!handle.IsValid)
+        {
+            return null;
+        }
+
         uint slot = handle.Index;
-        if (slot >= (uint)table.MaxPlayers) return null;
-        if (table.PlayerGens[slot] != handle.Generation) return null;
+        if (slot >= (uint)table.MaxPlayers)
+        {
+            return null;
+        }
+
+        if (table.PlayerGens[slot] != handle.Generation)
+        {
+            return null;
+        }
+
         int d = table.PlayerSlotToDense[slot];
         return (d >= 0 && d < table.PlayerCount) ? table.Players + d : null;
     }
@@ -482,7 +588,11 @@ public static unsafe class AnimationSystem
     public static bool RemovePlayer(ref AnimationTable table, AnimPlayerHandle handle)
     {
         AnimPlayerData* ptr = TryGetPlayer(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         RemovePlayerDenseAt(ref table, (int)(ptr - table.Players));
         return true;
     }
@@ -506,9 +616,15 @@ public static unsafe class AnimationSystem
     {
         bool liveCrossfade = p->NextClip.IsValid && TryGetClip(in table, p->NextClip) != null && p->CrossfadeDuration > 1e-5f;
         if (!liveCrossfade)
+        {
             p->Track0FromLoop = p->Loop;
+        }
+
         if (overrideNextLoop)
+        {
             p->Loop = (byte)(nextLoop ? 1 : 0);
+        }
+
         p->NextClip = nextClip;
         p->NextTime = 0f;
         p->CrossfadeElapsed = 0f;
@@ -518,7 +634,9 @@ public static unsafe class AnimationSystem
         p->Track0FadeOutStartWeight = 0f;
         p->Track0Active = 1;
         if (!float.IsFinite(p->Track0Weight) || p->Track0Weight <= 1e-5f)
+        {
             p->Track0Weight = 1f;
+        }
     }
 
     public static void Crossfade(ref AnimationTable table, EntityId entity, AnimClipHandle nextClip, float duration)
@@ -548,14 +666,22 @@ public static unsafe class AnimationSystem
     public static void Crossfade(ref AnimationTable table, AnimPlayerHandle handle, AnimClipHandle nextClip, float duration)
     {
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         CrossfadeCore(in table, p, nextClip, duration, overrideNextLoop: false, nextLoop: false);
     }
 
     public static void Crossfade(ref AnimationTable table, AnimPlayerHandle handle, AnimClipHandle nextClip, float duration, bool nextLoop)
     {
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         CrossfadeCore(in table, p, nextClip, duration, overrideNextLoop: true, nextLoop: nextLoop);
     }
 
@@ -570,10 +696,21 @@ public static unsafe class AnimationSystem
         float weight = 1f,
         bool additive = false)
     {
-        if ((uint)track >= TrackCount) return false;
+        if ((uint)track >= TrackCount)
+        {
+            return false;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return false;
-        if (TryGetClip(in table, clip) == null) return false;
+        if (p == null)
+        {
+            return false;
+        }
+
+        if (TryGetClip(in table, clip) == null)
+        {
+            return false;
+        }
 
         float spd = float.IsFinite(speed) ? speed : 1f;
         float w = DetMath.Clamp01(float.IsFinite(weight) ? weight : 1f);
@@ -604,7 +741,10 @@ public static unsafe class AnimationSystem
             if (canMix)
             {
                 if (!liveCrossfade)
+                {
                     p->Track0FromLoop = p->Loop;
+                }
+
                 p->NextClip = clip;
                 p->NextTime = 0f;
                 p->CrossfadeElapsed = 0f;
@@ -664,9 +804,17 @@ public static unsafe class AnimationSystem
 
     public static void SetTrackWeight(ref AnimationTable table, AnimPlayerHandle handle, int track, float weight)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         float w = DetMath.Clamp01(float.IsFinite(weight) ? weight : 0f);
         if (track == 0)
         {
@@ -687,19 +835,41 @@ public static unsafe class AnimationSystem
 
     public static void SetTrackSpeed(ref AnimationTable table, AnimPlayerHandle handle, int track, float speed)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         float s = float.IsFinite(speed) ? speed : 1f;
-        if (track == 0) p->Speed = s;
-        else p->ExtraTracks[track - 1].Speed = s;
+        if (track == 0)
+        {
+            p->Speed = s;
+        }
+        else
+        {
+            p->ExtraTracks[track - 1].Speed = s;
+        }
     }
 
     public static void SetTrackJointMask(ref AnimationTable table, AnimPlayerHandle handle, int track, ulong maskLo, ulong maskHi = 0UL)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         if (track == 0)
         {
             p->Track0JointMaskLo = maskLo;
@@ -717,9 +887,17 @@ public static unsafe class AnimationSystem
 
     public static void ClearTrackJointMask(ref AnimationTable table, AnimPlayerHandle handle, int track)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         if (track == 0)
         {
             p->Track0JointMaskLo = 0UL;
@@ -737,9 +915,17 @@ public static unsafe class AnimationSystem
 
     public static void ClearTrack(ref AnimationTable table, AnimPlayerHandle handle, int track, float fadeOutDuration = 0f)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return;
+        if (p == null)
+        {
+            return;
+        }
+
         float fd = (float.IsFinite(fadeOutDuration) && fadeOutDuration > 1e-5f) ? fadeOutDuration : 0f;
 
         if (track == 0)
@@ -807,8 +993,15 @@ public static unsafe class AnimationSystem
         float speedB = 1f)
     {
         AnimPlayerData* p = TryGetPlayer(in table, handle);
-        if (p == null) return false;
-        if (TryGetClip(in table, clipA) == null || TryGetClip(in table, clipB) == null) return false;
+        if (p == null)
+        {
+            return false;
+        }
+
+        if (TryGetClip(in table, clipA) == null || TryGetClip(in table, clipB) == null)
+        {
+            return false;
+        }
 
         float bw = DetMath.Clamp01(float.IsFinite(blendWeight) ? blendWeight : 0f);
         float sA = float.IsFinite(speedA) ? speedA : 1f;
@@ -865,7 +1058,13 @@ public static unsafe class AnimationSystem
     public static AnimPlayerHandle FindPlayerByEntity(in AnimationTable table, EntityId entity)
     {
         for (int i = 0; i < table.PlayerCount; i++)
-            if (table.Players[i].Entity == entity) return table.Players[i].Handle;
+        {
+            if (table.Players[i].Entity == entity)
+            {
+                return table.Players[i].Handle;
+            }
+        }
+
         return AnimPlayerHandle.Invalid;
     }
 
@@ -933,8 +1132,15 @@ public static unsafe class AnimationSystem
         int start = startFrame < 0 ? 0 : startFrame;
         long gridTotal = (long)cols * (long)rws;
         long autoCount = gridTotal - start;
-        if (autoCount < 1L) autoCount = 1L;
-        else if (autoCount > int.MaxValue) autoCount = int.MaxValue;
+        if (autoCount < 1L)
+        {
+            autoCount = 1L;
+        }
+        else if (autoCount > int.MaxValue)
+        {
+            autoCount = int.MaxValue;
+        }
+
         int fc = frameCount > 0 ? frameCount : (int)autoCount;
         return RegisterSpriteClip(ref table, new SpriteAnimClipData
         {
@@ -955,8 +1161,16 @@ public static unsafe class AnimationSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SpriteAnimClipData* TryGetSpriteClip(in AnimationTable table, SpriteAnimClipHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxSpriteClips) return null;
-        if (table.SpriteClipAlive[handle.Index] == 0 || table.SpriteClipGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxSpriteClips)
+        {
+            return null;
+        }
+
+        if (table.SpriteClipAlive[handle.Index] == 0 || table.SpriteClipGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.SpriteClips + handle.Index;
     }
 
@@ -965,7 +1179,10 @@ public static unsafe class AnimationSystem
     {
         int col = frame % clip.Columns;
         int row = frame / clip.Columns;
-        if (row >= clip.Rows) row = clip.Rows - 1;
+        if (row >= clip.Rows)
+        {
+            row = clip.Rows - 1;
+        }
 
         Vec4 baseUv = (float.IsFinite(clip.BaseUvRect.X) && float.IsFinite(clip.BaseUvRect.Y) &&
                        float.IsFinite(clip.BaseUvRect.Z) && float.IsFinite(clip.BaseUvRect.W) &&
@@ -994,7 +1211,10 @@ public static unsafe class AnimationSystem
         else
         {
             if (table.SpritePlayerNextSlot >= table.MaxSpritePlayers)
+            {
                 throw new OutOfMemoryException("SpriteAnimPlayers exhausted.");
+            }
+
             slot = (uint)table.SpritePlayerNextSlot++;
         }
 
@@ -1029,25 +1249,45 @@ public static unsafe class AnimationSystem
     {
         SpriteAnimPlayerData* sp = TryGetSpritePlayer(in table, handle);
         if (sp != null)
+        {
             sp->TargetSprite = targetSprite;
+        }
     }
 
     public static void SetSpriteClip(ref AnimationTable table, SpriteAnimPlayerHandle handle, SpriteAnimClipHandle clip, bool resetTime = true)
     {
         SpriteAnimPlayerData* sp = TryGetSpritePlayer(in table, handle);
-        if (sp == null) return;
+        if (sp == null)
+        {
+            return;
+        }
+
         sp->Clip = clip;
         if (resetTime)
+        {
             sp->Time = 0f;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SpriteAnimPlayerData* TryGetSpritePlayer(in AnimationTable table, SpriteAnimPlayerHandle handle)
     {
-        if (!handle.IsValid) return null;
+        if (!handle.IsValid)
+        {
+            return null;
+        }
+
         uint slot = handle.Index;
-        if (slot >= (uint)table.MaxSpritePlayers) return null;
-        if (table.SpritePlayerGens[slot] != handle.Generation) return null;
+        if (slot >= (uint)table.MaxSpritePlayers)
+        {
+            return null;
+        }
+
+        if (table.SpritePlayerGens[slot] != handle.Generation)
+        {
+            return null;
+        }
+
         int d = table.SpritePlayerSlotToDense[slot];
         return (d >= 0 && d < table.SpritePlayerCount) ? table.SpritePlayers + d : null;
     }
@@ -1059,7 +1299,11 @@ public static unsafe class AnimationSystem
     public static bool RemoveSpritePlayer(ref AnimationTable table, SpriteAnimPlayerHandle handle)
     {
         SpriteAnimPlayerData* ptr = TryGetSpritePlayer(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         RemoveSpritePlayerDenseAt(ref table, (int)(ptr - table.SpritePlayers));
         return true;
     }
@@ -1084,12 +1328,16 @@ public static unsafe class AnimationSystem
         for (int i = table.PlayerCount - 1; i >= 0; i--)
         {
             if (table.Players[i].OwnerScene == scene)
+            {
                 RemovePlayerDenseAt(ref table, i);
+            }
         }
         for (int i = table.SpritePlayerCount - 1; i >= 0; i--)
         {
             if (table.SpritePlayers[i].OwnerScene == scene)
+            {
                 RemoveSpritePlayerDenseAt(ref table, i);
+            }
         }
         if (scene.IsValid)
         {
@@ -1110,12 +1358,16 @@ public static unsafe class AnimationSystem
         for (int i = table.PlayerCount - 1; i >= 0; i--)
         {
             if (table.Players[i].Entity == entity)
+            {
                 RemovePlayerDenseAt(ref table, i);
+            }
         }
         for (int i = table.SpritePlayerCount - 1; i >= 0; i--)
         {
             if (table.SpritePlayers[i].Entity == entity)
+            {
                 RemoveSpritePlayerDenseAt(ref table, i);
+            }
         }
     }
 
@@ -1131,13 +1383,24 @@ public static unsafe class AnimationSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AdvanceClipTime(ref float time, float dt, float speed, float duration, bool loop)
     {
-        if (dt <= 0f || !float.IsFinite(speed) || duration <= 0f) return;
+        if (dt <= 0f || !float.IsFinite(speed) || duration <= 0f)
+        {
+            return;
+        }
+
         time += dt * speed;
-        if (!float.IsFinite(time)) time = 0f;
+        if (!float.IsFinite(time))
+        {
+            time = 0f;
+        }
+
         if (loop)
         {
             time %= duration;
-            if (time < 0f) time += duration;
+            if (time < 0f)
+            {
+                time += duration;
+            }
         }
         else
         {
@@ -1149,9 +1412,15 @@ public static unsafe class AnimationSystem
     private static bool IsJointInMask(int jointIndex, ulong maskLo, ulong maskHi)
     {
         if ((uint)jointIndex < 64u)
+        {
             return (maskLo & (1UL << jointIndex)) != 0UL;
+        }
+
         if ((uint)jointIndex < 128u)
+        {
             return (maskHi & (1UL << (jointIndex - 64))) != 0UL;
+        }
+
         return false;
     }
 
@@ -1173,20 +1442,41 @@ public static unsafe class AnimationSystem
     {
         for (int j = 0; j < jc; j++)
         {
-            if (useMask && !IsJointInMask(j, maskLo, maskHi)) continue;
+            if (useMask && !IsJointInMask(j, maskLo, maskHi))
+            {
+                continue;
+            }
+
             byte t = touchedT[j];
-            if (t == 0) continue;
+            if (t == 0)
+            {
+                continue;
+            }
 
             if (!additive)
             {
-                if ((t & TouchPos) != 0) pos[j] = Vec3.Lerp(pos[j], posT[j], w);
-                if ((t & TouchRot) != 0) rot[j] = Quat.Slerp(rot[j], rotT[j], w);
-                if ((t & TouchScl) != 0) scl[j] = Vec3.Lerp(scl[j], sclT[j], w);
+                if ((t & TouchPos) != 0)
+                {
+                    pos[j] = Vec3.Lerp(pos[j], posT[j], w);
+                }
+
+                if ((t & TouchRot) != 0)
+                {
+                    rot[j] = Quat.Slerp(rot[j], rotT[j], w);
+                }
+
+                if ((t & TouchScl) != 0)
+                {
+                    scl[j] = Vec3.Lerp(scl[j], sclT[j], w);
+                }
             }
             else
             {
                 if ((t & TouchPos) != 0)
+                {
                     pos[j] += (posT[j] - skel->BindPositions[j]) * w;
+                }
+
                 if ((t & TouchRot) != 0)
                 {
                     Quat invBind = skel->BindRotations[j].Normalized().Conjugate();
@@ -1225,7 +1515,9 @@ public static unsafe class AnimationSystem
         RenderComponentTables* renderComponents)
     {
         if (!float.IsFinite(dt) || dt < 0f)
+        {
             dt = 0f;
+        }
 
         // 1. Compute total joints needed this frame
         long totalJoints = 0;
@@ -1233,10 +1525,14 @@ public static unsafe class AnimationSystem
         {
             SkeletonData* skel = TryGetSkeleton(in table, table.Players[i].Skeleton);
             if (skel != null && HasValidJointBuffers(skel))
+            {
                 totalJoints += skel->JointCount;
+            }
         }
         if (totalJoints > int.MaxValue)
+        {
             throw new OverflowException($"Total active skeleton joints ({totalJoints}) exceeds int.MaxValue.");
+        }
 
         if (totalJoints > 0)
         {
@@ -1263,27 +1559,56 @@ public static unsafe class AnimationSystem
                 continue;
             }
 
-            if (!float.IsFinite(p.Time)) p.Time = 0f;
-            if (!float.IsFinite(p.NextTime)) p.NextTime = 0f;
-            if (!float.IsFinite(p.CrossfadeElapsed) || p.CrossfadeElapsed < 0f) p.CrossfadeElapsed = 0f;
-            if (!float.IsFinite(p.CrossfadeDuration) || p.CrossfadeDuration < 0f) p.CrossfadeDuration = 0f;
+            if (!float.IsFinite(p.Time))
+            {
+                p.Time = 0f;
+            }
+
+            if (!float.IsFinite(p.NextTime))
+            {
+                p.NextTime = 0f;
+            }
+
+            if (!float.IsFinite(p.CrossfadeElapsed) || p.CrossfadeElapsed < 0f)
+            {
+                p.CrossfadeElapsed = 0f;
+            }
+
+            if (!float.IsFinite(p.CrossfadeDuration) || p.CrossfadeDuration < 0f)
+            {
+                p.CrossfadeDuration = 0f;
+            }
 
             // Legacy guard: direct writes to p.Clip on zero-initialized AnimPlayerData activate Track 0 cleanly
             if (p.Clip.IsValid && p.Track0Active == 0 && p.Track0FadeOutDuration <= 1e-5f)
             {
                 p.Track0Active = 1;
                 if (!float.IsFinite(p.Track0Weight) || p.Track0Weight <= 1e-5f)
+                {
                     p.Track0Weight = 1f;
+                }
+
                 p.Track0FromLoop = p.Loop;
             }
 
             // Advance Track 0 fade-out & clocks
             if (p.Track0Active != 0 && p.Track0FadeOutDuration > 1e-5f)
             {
-                if (!float.IsFinite(p.Track0FadeOutElapsed) || p.Track0FadeOutElapsed < 0f) p.Track0FadeOutElapsed = 0f;
-                if (!float.IsFinite(p.Track0FadeOutStartWeight)) p.Track0FadeOutStartWeight = DetMath.Clamp01(p.Track0Weight);
+                if (!float.IsFinite(p.Track0FadeOutElapsed) || p.Track0FadeOutElapsed < 0f)
+                {
+                    p.Track0FadeOutElapsed = 0f;
+                }
+
+                if (!float.IsFinite(p.Track0FadeOutStartWeight))
+                {
+                    p.Track0FadeOutStartWeight = DetMath.Clamp01(p.Track0Weight);
+                }
+
                 if (p.Playing != 0 && dt > 0f)
+                {
                     p.Track0FadeOutElapsed += dt;
+                }
+
                 if (p.Track0FadeOutElapsed >= p.Track0FadeOutDuration)
                 {
                     p.Clip = AnimClipHandle.Invalid;
@@ -1329,7 +1654,9 @@ public static unsafe class AnimationSystem
                 bool clip0Loop = track0Crossfading ? (p.Track0FromLoop != 0) : (p.Loop != 0);
 
                 if (p.Playing != 0 && dt > 0f && clip != null)
+                {
                     AdvanceClipTime(ref p.Time, dt, p.Speed, clip->Duration, clip0Loop);
+                }
 
                 if (track0Crossfading)
                 {
@@ -1360,19 +1687,48 @@ public static unsafe class AnimationSystem
             for (int ti = 0; ti < TrackCount - 1; ti++)
             {
                 ref AnimTrackState tr = ref p.ExtraTracks[ti];
-                if (tr.Active == 0) continue;
+                if (tr.Active == 0)
+                {
+                    continue;
+                }
 
-                if (!float.IsFinite(tr.Time)) tr.Time = 0f;
-                if (!float.IsFinite(tr.FromTime)) tr.FromTime = 0f;
-                if (!float.IsFinite(tr.CrossfadeElapsed) || tr.CrossfadeElapsed < 0f) tr.CrossfadeElapsed = 0f;
-                if (!float.IsFinite(tr.CrossfadeDuration) || tr.CrossfadeDuration < 0f) tr.CrossfadeDuration = 0f;
+                if (!float.IsFinite(tr.Time))
+                {
+                    tr.Time = 0f;
+                }
+
+                if (!float.IsFinite(tr.FromTime))
+                {
+                    tr.FromTime = 0f;
+                }
+
+                if (!float.IsFinite(tr.CrossfadeElapsed) || tr.CrossfadeElapsed < 0f)
+                {
+                    tr.CrossfadeElapsed = 0f;
+                }
+
+                if (!float.IsFinite(tr.CrossfadeDuration) || tr.CrossfadeDuration < 0f)
+                {
+                    tr.CrossfadeDuration = 0f;
+                }
 
                 if (tr.FadeOutDuration > 1e-5f)
                 {
-                    if (!float.IsFinite(tr.FadeOutElapsed) || tr.FadeOutElapsed < 0f) tr.FadeOutElapsed = 0f;
-                    if (!float.IsFinite(tr.FadeOutStartWeight)) tr.FadeOutStartWeight = DetMath.Clamp01(tr.Weight);
+                    if (!float.IsFinite(tr.FadeOutElapsed) || tr.FadeOutElapsed < 0f)
+                    {
+                        tr.FadeOutElapsed = 0f;
+                    }
+
+                    if (!float.IsFinite(tr.FadeOutStartWeight))
+                    {
+                        tr.FadeOutStartWeight = DetMath.Clamp01(tr.Weight);
+                    }
+
                     if (p.Playing != 0 && dt > 0f)
+                    {
                         tr.FadeOutElapsed += dt;
+                    }
+
                     if (tr.FadeOutElapsed >= tr.FadeOutDuration)
                     {
                         tr = new AnimTrackState
@@ -1397,7 +1753,9 @@ public static unsafe class AnimationSystem
                 }
 
                 if (p.Playing != 0 && dt > 0f)
+                {
                     AdvanceClipTime(ref tr.Time, dt, tr.Speed, tClip->Duration, tr.Loop != 0);
+                }
 
                 AnimClipData* tFromClip = TryGetClip(in table, tr.FromClip);
                 if (tFromClip != null && tr.CrossfadeDuration > 1e-5f)
@@ -1417,7 +1775,9 @@ public static unsafe class AnimationSystem
                 }
 
                 if (DetMath.Clamp01(float.IsFinite(tr.Weight) ? tr.Weight : 0f) > 1e-5f)
+                {
                     anyExtraActive = true;
+                }
             }
 
             int jc = skel->JointCount;
@@ -1458,7 +1818,9 @@ public static unsafe class AnimationSystem
                         {
                             // Zero-overhead fast path preserving exact SIM-16 behavior
                             if (clip != null)
+                            {
                                 SampleClipIntoPose(clip, p.Time, pos, rot, scl, jc, weight: 1f, skel->SkinIndexPlusOne);
+                            }
 
                             if (nextClip != null && blendAlpha > 0f)
                             {
@@ -1495,7 +1857,9 @@ public static unsafe class AnimationSystem
                                 touchedA[j] = 0;
                             }
                             if (clip != null)
+                            {
                                 SampleClipIntoPose(clip, p.Time, posA, rotA, sclA, jc, weight: 1f, skel->SkinIndexPlusOne, touchedA);
+                            }
 
                             if (nextClip != null && blendAlpha > 0f)
                             {
@@ -1541,12 +1905,22 @@ public static unsafe class AnimationSystem
                     for (int ti = 0; ti < TrackCount - 1; ti++)
                     {
                         ref readonly AnimTrackState tr = ref p.ExtraTracks[ti];
-                        if (tr.Active == 0) continue;
+                        if (tr.Active == 0)
+                        {
+                            continue;
+                        }
+
                         float w = DetMath.Clamp01(float.IsFinite(tr.Weight) ? tr.Weight : 0f);
-                        if (w <= 1e-5f) continue;
+                        if (w <= 1e-5f)
+                        {
+                            continue;
+                        }
 
                         AnimClipData* tClip = TryGetClip(in table, tr.Clip);
-                        if (tClip == null) continue;
+                        if (tClip == null)
+                        {
+                            continue;
+                        }
 
                         for (int j = 0; j < jc; j++)
                         {
@@ -1617,7 +1991,11 @@ public static unsafe class AnimationSystem
                     int* stack = scratchArena.AllocUninitialized<int>(jc, 16);
                     for (int j = 0; j < jc; j++)
                     {
-                        if (computed[j] == 2) continue;
+                        if (computed[j] == 2)
+                        {
+                            continue;
+                        }
+
                         int sp = 0;
                         int cur = j;
                         while (true)
@@ -1626,7 +2004,10 @@ public static unsafe class AnimationSystem
                             stack[sp++] = cur;
                             int parent = skel->ParentIndices[cur];
                             if ((uint)parent >= (uint)jc || parent == cur || computed[parent] == 2 || computed[parent] == 1)
+                            {
                                 break;
+                            }
+
                             cur = parent;
                         }
                         for (int s = sp - 1; s >= 0; s--)
@@ -1645,7 +2026,9 @@ public static unsafe class AnimationSystem
                 p.FrameJointCount = jc;
 
                 for (int j = 0; j < jc; j++)
+                {
                     table.FrameJointPalette[jointCursor + j] = Mat4.Multiply(in worldMats[j], in skel->InverseBindMatrices[j]);
+                }
 
                 jointCursor += jc;
             }
@@ -1660,37 +2043,57 @@ public static unsafe class AnimationSystem
         {
             ref SpriteAnimPlayerData sp = ref table.SpritePlayers[i];
             SpriteAnimClipData* clipPtr = TryGetSpriteClip(in table, sp.Clip);
-            if (clipPtr == null) continue;
+            if (clipPtr == null)
+            {
+                continue;
+            }
+
             ref SpriteAnimClipData clip = ref *clipPtr;
-            if (clip.FrameCount <= 0 || clip.Columns <= 0 || clip.Rows <= 0) continue;
+            if (clip.FrameCount <= 0 || clip.Columns <= 0 || clip.Rows <= 0)
+            {
+                continue;
+            }
 
             SpriteAnimLoopMode mode = clip.LoopMode;
             if (mode == SpriteAnimLoopMode.Hold && clip.Loop != 0)
+            {
                 mode = SpriteAnimLoopMode.Loop;
+            }
 
             int cycleFrames = mode == SpriteAnimLoopMode.PingPong
                 ? (clip.FrameCount > 1 ? 2 * (clip.FrameCount - 1) : 1)
                 : clip.FrameCount;
 
             if (!float.IsFinite(sp.Time))
+            {
                 sp.Time = 0f;
+            }
 
             if (sp.Playing != 0 && dt > 0f && float.IsFinite(sp.Speed))
             {
                 double nextTime = (double)sp.Time + (double)dt * (double)sp.Speed;
                 if (!double.IsFinite(nextTime))
+                {
                     nextTime = 0.0;
+                }
+
                 if (mode != SpriteAnimLoopMode.Hold && float.IsFinite(clip.Fps) && clip.Fps > 0f)
                 {
                     double period = (double)cycleFrames / (double)clip.Fps;
                     if (period > 0.0 && double.IsFinite(period))
                     {
                         nextTime %= period;
-                        if (nextTime < 0.0) nextTime += period;
+                        if (nextTime < 0.0)
+                        {
+                            nextTime += period;
+                        }
                     }
                 }
                 sp.Time = (float)nextTime;
-                if (!float.IsFinite(sp.Time)) sp.Time = 0f;
+                if (!float.IsFinite(sp.Time))
+                {
+                    sp.Time = 0f;
+                }
             }
             else if (mode != SpriteAnimLoopMode.Hold && float.IsFinite(clip.Fps) && clip.Fps > 0f)
             {
@@ -1698,9 +2101,16 @@ public static unsafe class AnimationSystem
                 if (period > 0.0 && double.IsFinite(period))
                 {
                     double wrapped = (double)sp.Time % period;
-                    if (wrapped < 0.0) wrapped += period;
+                    if (wrapped < 0.0)
+                    {
+                        wrapped += period;
+                    }
+
                     sp.Time = (float)wrapped;
-                    if (!float.IsFinite(sp.Time)) sp.Time = 0f;
+                    if (!float.IsFinite(sp.Time))
+                    {
+                        sp.Time = 0f;
+                    }
                 }
             }
 
@@ -1716,10 +2126,21 @@ public static unsafe class AnimationSystem
                 {
                     double fc = (double)clip.FrameCount;
                     double mod = frameD % fc;
-                    if (mod < 0.0) mod += fc;
+                    if (mod < 0.0)
+                    {
+                        mod += fc;
+                    }
+
                     int f = (int)mod;
-                    if (f < 0) f = 0;
-                    else if (f >= clip.FrameCount) f = clip.FrameCount - 1;
+                    if (f < 0)
+                    {
+                        f = 0;
+                    }
+                    else if (f >= clip.FrameCount)
+                    {
+                        f = clip.FrameCount - 1;
+                    }
+
                     frameOffset = f;
                 }
                 else if (mode == SpriteAnimLoopMode.PingPong)
@@ -1732,18 +2153,38 @@ public static unsafe class AnimationSystem
                     {
                         double cyc = (double)cycleFrames;
                         double mod = frameD % cyc;
-                        if (mod < 0.0) mod += cyc;
+                        if (mod < 0.0)
+                        {
+                            mod += cyc;
+                        }
+
                         int idx = (int)mod;
-                        if (idx < 0) idx = 0;
-                        else if (idx >= cycleFrames) idx = cycleFrames - 1;
+                        if (idx < 0)
+                        {
+                            idx = 0;
+                        }
+                        else if (idx >= cycleFrames)
+                        {
+                            idx = cycleFrames - 1;
+                        }
+
                         frameOffset = idx < clip.FrameCount ? idx : (cycleFrames - idx);
                     }
                 }
                 else
                 {
-                    if (frameD <= 0.0) frameOffset = 0;
-                    else if (frameD >= (double)(clip.FrameCount - 1)) frameOffset = clip.FrameCount - 1;
-                    else frameOffset = (int)frameD;
+                    if (frameD <= 0.0)
+                    {
+                        frameOffset = 0;
+                    }
+                    else if (frameD >= (double)(clip.FrameCount - 1))
+                    {
+                        frameOffset = clip.FrameCount - 1;
+                    }
+                    else
+                    {
+                        frameOffset = (int)frameD;
+                    }
                 }
             }
 
@@ -1758,7 +2199,9 @@ public static unsafe class AnimationSystem
             {
                 SpriteData* target = RenderComponentSystem.TryGetSprite(in *renderComponents, sp.TargetSprite);
                 if (target != null)
+                {
                     target->UvRect = sp.CurrentUvRect;
+                }
             }
         }
     }
@@ -1769,11 +2212,26 @@ public static unsafe class AnimationSystem
         for (int c = 0; c < clip->ChannelCount; c++)
         {
             AnimChannelData ch = clip->Channels[c];
-            if (ch.TargetSkinPlusOne != 0 && skeletonSkinPlusOne != 0 && ch.TargetSkinPlusOne != skeletonSkinPlusOne) continue;
-            if ((uint)ch.TargetJointIndex >= (uint)jointCount) continue;
-            if ((uint)ch.SamplerIndex >= (uint)clip->SamplerCount) continue;
+            if (ch.TargetSkinPlusOne != 0 && skeletonSkinPlusOne != 0 && ch.TargetSkinPlusOne != skeletonSkinPlusOne)
+            {
+                continue;
+            }
+
+            if ((uint)ch.TargetJointIndex >= (uint)jointCount)
+            {
+                continue;
+            }
+
+            if ((uint)ch.SamplerIndex >= (uint)clip->SamplerCount)
+            {
+                continue;
+            }
+
             ref AnimSamplerData sampler = ref clip->Samplers[ch.SamplerIndex];
-            if (sampler.KeyframeCount <= 0) continue;
+            if (sampler.KeyframeCount <= 0)
+            {
+                continue;
+            }
 
             // Locate bracketing keyframes
             int k0 = 0, k1 = 0;
@@ -1793,8 +2251,14 @@ public static unsafe class AnimationSystem
                 while (lo + 1 < hi)
                 {
                     int mid = (lo + hi) >> 1;
-                    if (sampler.Times[mid] <= time) lo = mid;
-                    else hi = mid;
+                    if (sampler.Times[mid] <= time)
+                    {
+                        lo = mid;
+                    }
+                    else
+                    {
+                        hi = mid;
+                    }
                 }
                 k0 = lo;
                 k1 = hi;
@@ -1802,7 +2266,10 @@ public static unsafe class AnimationSystem
                 alpha = keyDelta > 1e-6f ? (time - sampler.Times[k0]) / keyDelta : 0f;
             }
 
-            if (sampler.Interpolation == AnimInterpolation.Step) alpha = 0f;
+            if (sampler.Interpolation == AnimInterpolation.Step)
+            {
+                alpha = 0f;
+            }
 
             int stride = sampler.Interpolation == AnimInterpolation.CubicSpline
                 ? sampler.ComponentsPerValue * 3
@@ -1827,64 +2294,106 @@ public static unsafe class AnimationSystem
 
                 if (ch.Path == AnimTargetPath.Translation)
                 {
-                    if (sampler.ComponentsPerValue < 3) continue;
+                    if (sampler.ComponentsPerValue < 3)
+                    {
+                        continue;
+                    }
+
                     Vec3 sampled = new Vec3(
                         h00 * p0[0] + h10 * b0[0] + h01 * p1[0] + h11 * a1[0],
                         h00 * p0[1] + h10 * b0[1] + h01 * p1[1] + h11 * a1[1],
                         h00 * p0[2] + h10 * b0[2] + h01 * p1[2] + h11 * a1[2]);
                     pos[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Vec3.Lerp(pos[ch.TargetJointIndex], sampled, weight);
-                    if (touched != null) touched[ch.TargetJointIndex] |= TouchPos;
+                    if (touched != null)
+                    {
+                        touched[ch.TargetJointIndex] |= TouchPos;
+                    }
                 }
                 else if (ch.Path == AnimTargetPath.Scale)
                 {
-                    if (sampler.ComponentsPerValue < 3) continue;
+                    if (sampler.ComponentsPerValue < 3)
+                    {
+                        continue;
+                    }
+
                     Vec3 sampled = new Vec3(
                         h00 * p0[0] + h10 * b0[0] + h01 * p1[0] + h11 * a1[0],
                         h00 * p0[1] + h10 * b0[1] + h01 * p1[1] + h11 * a1[1],
                         h00 * p0[2] + h10 * b0[2] + h01 * p1[2] + h11 * a1[2]);
                     scl[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Vec3.Lerp(scl[ch.TargetJointIndex], sampled, weight);
-                    if (touched != null) touched[ch.TargetJointIndex] |= TouchScl;
+                    if (touched != null)
+                    {
+                        touched[ch.TargetJointIndex] |= TouchScl;
+                    }
                 }
                 else if (ch.Path == AnimTargetPath.Rotation)
                 {
-                    if (sampler.ComponentsPerValue < 4) continue;
+                    if (sampler.ComponentsPerValue < 4)
+                    {
+                        continue;
+                    }
+
                     Quat sampled = new Quat(
                         h00 * p0[0] + h10 * b0[0] + h01 * p1[0] + h11 * a1[0],
                         h00 * p0[1] + h10 * b0[1] + h01 * p1[1] + h11 * a1[1],
                         h00 * p0[2] + h10 * b0[2] + h01 * p1[2] + h11 * a1[2],
                         h00 * p0[3] + h10 * b0[3] + h01 * p1[3] + h11 * a1[3]).Normalized();
                     rot[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Quat.Slerp(rot[ch.TargetJointIndex], sampled, weight);
-                    if (touched != null) touched[ch.TargetJointIndex] |= TouchRot;
+                    if (touched != null)
+                    {
+                        touched[ch.TargetJointIndex] |= TouchRot;
+                    }
                 }
                 continue;
             }
 
             if (ch.Path == AnimTargetPath.Translation)
             {
-                if (sampler.ComponentsPerValue < 3) continue;
+                if (sampler.ComponentsPerValue < 3)
+                {
+                    continue;
+                }
+
                 Vec3 v0 = new Vec3(p0[0], p0[1], p0[2]);
                 Vec3 v1 = new Vec3(p1[0], p1[1], p1[2]);
                 Vec3 sampled = Vec3.Lerp(v0, v1, alpha);
                 pos[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Vec3.Lerp(pos[ch.TargetJointIndex], sampled, weight);
-                if (touched != null) touched[ch.TargetJointIndex] |= TouchPos;
+                if (touched != null)
+                {
+                    touched[ch.TargetJointIndex] |= TouchPos;
+                }
             }
             else if (ch.Path == AnimTargetPath.Scale)
             {
-                if (sampler.ComponentsPerValue < 3) continue;
+                if (sampler.ComponentsPerValue < 3)
+                {
+                    continue;
+                }
+
                 Vec3 v0 = new Vec3(p0[0], p0[1], p0[2]);
                 Vec3 v1 = new Vec3(p1[0], p1[1], p1[2]);
                 Vec3 sampled = Vec3.Lerp(v0, v1, alpha);
                 scl[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Vec3.Lerp(scl[ch.TargetJointIndex], sampled, weight);
-                if (touched != null) touched[ch.TargetJointIndex] |= TouchScl;
+                if (touched != null)
+                {
+                    touched[ch.TargetJointIndex] |= TouchScl;
+                }
             }
             else if (ch.Path == AnimTargetPath.Rotation)
             {
-                if (sampler.ComponentsPerValue < 4) continue;
+                if (sampler.ComponentsPerValue < 4)
+                {
+                    continue;
+                }
+
                 Quat q0 = new Quat(p0[0], p0[1], p0[2], p0[3]).Normalized();
                 Quat q1 = new Quat(p1[0], p1[1], p1[2], p1[3]).Normalized();
                 Quat sampled = k0 == k1 ? q0 : Quat.Slerp(q0, q1, alpha);
                 rot[ch.TargetJointIndex] = weight >= 0.999f ? sampled : Quat.Slerp(rot[ch.TargetJointIndex], sampled, weight);
-                if (touched != null) touched[ch.TargetJointIndex] |= TouchRot;
+                if (touched != null)
+                {
+                    touched[ch.TargetJointIndex] |= TouchRot;
+                }
             }
         }
     }

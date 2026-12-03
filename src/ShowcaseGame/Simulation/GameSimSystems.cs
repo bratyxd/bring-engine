@@ -32,9 +32,21 @@ public static unsafe class GameSimSystems
         s.GameOver = 0;
         s.EventWriteSeq = 0;
 
-        for (int i = 0; i < GameSimState.MaxEnemies; i++) s.EnemyAlive[i] = 0;
-        for (int i = 0; i < GameSimState.MaxProjectiles; i++) s.ProjAlive[i] = 0;
-        for (int i = 0; i < GameSimState.MaxPickups; i++) s.PickupAlive[i] = 0;
+        for (int i = 0; i < GameSimState.MaxEnemies; i++)
+        {
+            s.EnemyAlive[i] = 0;
+        }
+
+        for (int i = 0; i < GameSimState.MaxProjectiles; i++)
+        {
+            s.ProjAlive[i] = 0;
+        }
+
+        for (int i = 0; i < GameSimState.MaxPickups; i++)
+        {
+            s.PickupAlive[i] = 0;
+        }
+
         s.EnemyActiveCount = 0;
         s.ProjActiveCount = 0;
         s.PickupActiveCount = 0;
@@ -61,7 +73,10 @@ public static unsafe class GameSimSystems
 
     public static void StepFixed(ref GameSimState s, in InputState input, Fix32 dt)
     {
-        if (s.GameOver != 0) return;
+        if (s.GameOver != 0)
+        {
+            return;
+        }
 
         s.SimTick++;
         StepPlayer(ref s, in input, dt);
@@ -90,10 +105,25 @@ public static unsafe class GameSimSystems
 
         FixVec3 moveDir = new FixVec3(Fix32.FromInt(mx), Fix32.Zero, Fix32.FromInt(mz)).Normalized();
 
-        if (s.DashCooldown > Fix32.Zero) s.DashCooldown -= dt;
-        if (s.DashTimer > Fix32.Zero) s.DashTimer -= dt;
-        if (s.InvulnTimer > Fix32.Zero) s.InvulnTimer -= dt;
-        if (s.FireCooldown > Fix32.Zero) s.FireCooldown -= dt;
+        if (s.DashCooldown > Fix32.Zero)
+        {
+            s.DashCooldown -= dt;
+        }
+
+        if (s.DashTimer > Fix32.Zero)
+        {
+            s.DashTimer -= dt;
+        }
+
+        if (s.InvulnTimer > Fix32.Zero)
+        {
+            s.InvulnTimer -= dt;
+        }
+
+        if (s.FireCooldown > Fix32.Zero)
+        {
+            s.FireCooldown -= dt;
+        }
 
         if (input.IsKeyPressed(KeyCode.Space) && s.DashCooldown <= Fix32.Zero)
         {
@@ -124,10 +154,14 @@ public static unsafe class GameSimSystems
         int nearest = FindNearestEnemy(in s, s.PlayerPos);
         FixVec3 aimDir = moveDir;
         if (nearest >= 0)
+        {
             aimDir = (s.EnemyPos[nearest] - s.PlayerPos).Normalized();
+        }
 
         if (aimDir.LengthSq() > Fix32.Zero)
+        {
             s.PlayerYaw = Fix32.Atan2(aimDir.X, -aimDir.Z);
+        }
 
         // Auto-fire or Space/Click/J fire towards nearest enemy
         bool wantsFire = input.IsMouseDown(0) || input.IsKeyDown(KeyCode.J) || nearest >= 0;
@@ -144,12 +178,18 @@ public static unsafe class GameSimSystems
     {
         s.SpawnTimer -= dt;
         int desiredCap = 5 + s.Wave * 2;
-        if (desiredCap > 24) desiredCap = 24;
+        if (desiredCap > 24)
+        {
+            desiredCap = 24;
+        }
 
         if (s.SpawnTimer <= Fix32.Zero && s.EnemyActiveCount < desiredCap)
         {
             s.SpawnTimer = Fix32.FromFloat(1.35f) - Fix32.FromFloat(0.08f) * s.Wave;
-            if (s.SpawnTimer < Fix32.FromFloat(0.45f)) s.SpawnTimer = Fix32.FromFloat(0.45f);
+            if (s.SpawnTimer < Fix32.FromFloat(0.45f))
+            {
+                s.SpawnTimer = Fix32.FromFloat(0.45f);
+            }
 
             Fix32 angle = s.Rng.NextFix32Range(Fix32.Zero, Fix32.TwoPi);
             Fix32 radius = Fix32.FromFloat(9.5f);
@@ -165,12 +205,18 @@ public static unsafe class GameSimSystems
 
         for (int i = 0; i < GameSimState.MaxEnemies; i++)
         {
-            if (s.EnemyAlive[i] == 0) continue;
+            if (s.EnemyAlive[i] == 0)
+            {
+                continue;
+            }
 
             if (s.EnemyHitFlash[i] > Fix32.Zero)
             {
                 s.EnemyHitFlash[i] -= dt * 5;
-                if (s.EnemyHitFlash[i] < Fix32.Zero) s.EnemyHitFlash[i] = Fix32.Zero;
+                if (s.EnemyHitFlash[i] < Fix32.Zero)
+                {
+                    s.EnemyHitFlash[i] = Fix32.Zero;
+                }
             }
 
             FixVec3 toPlayer = s.PlayerPos - s.EnemyPos[i];
@@ -223,7 +269,10 @@ public static unsafe class GameSimSystems
 
         for (int i = 0; i < GameSimState.MaxProjectiles; i++)
         {
-            if (s.ProjAlive[i] == 0) continue;
+            if (s.ProjAlive[i] == 0)
+            {
+                continue;
+            }
 
             s.ProjLife[i] -= dt;
             if (s.ProjLife[i] <= Fix32.Zero)
@@ -246,7 +295,11 @@ public static unsafe class GameSimSystems
             {
                 for (int e = 0; e < GameSimState.MaxEnemies; e++)
                 {
-                    if (s.EnemyAlive[e] == 0) continue;
+                    if (s.EnemyAlive[e] == 0)
+                    {
+                        continue;
+                    }
+
                     Fix32 dx = s.ProjPos[i].X - s.EnemyPos[e].X;
                     Fix32 dz = s.ProjPos[i].Z - s.EnemyPos[e].Z;
                     if (dx * dx + dz * dz <= hitRadSq)
@@ -297,7 +350,11 @@ public static unsafe class GameSimSystems
 
         for (int i = 0; i < GameSimState.MaxPickups; i++)
         {
-            if (s.PickupAlive[i] == 0) continue;
+            if (s.PickupAlive[i] == 0)
+            {
+                continue;
+            }
+
             s.PickupBobPhase[i] += dt * Fix32.FromInt(3);
 
             FixVec3 toPlayer = s.PlayerPos - s.PickupPos[i];
@@ -328,9 +385,17 @@ public static unsafe class GameSimSystems
         Fix32 bestDistSq = Fix32.MaxValue;
         for (int i = 0; i < GameSimState.MaxEnemies; i++)
         {
-            if (s.EnemyAlive[i] == 0) continue;
+            if (s.EnemyAlive[i] == 0)
+            {
+                continue;
+            }
+
             Fix32 d = FixVec3.DistanceSq(pos, s.EnemyPos[i]);
-            if (d < bestDistSq) { bestDistSq = d; best = i; }
+            if (d < bestDistSq)
+            {
+                bestDistSq = d;
+                best = i;
+            }
         }
         return best;
     }
@@ -339,7 +404,11 @@ public static unsafe class GameSimSystems
     {
         for (int i = 0; i < GameSimState.MaxEnemies; i++)
         {
-            if (s.EnemyAlive[i] != 0) continue;
+            if (s.EnemyAlive[i] != 0)
+            {
+                continue;
+            }
+
             s.EnemyAlive[i] = 1;
             s.EnemyActiveCount++;
             s.EnemyPos[i] = pos;
@@ -359,7 +428,11 @@ public static unsafe class GameSimSystems
     {
         for (int i = 0; i < GameSimState.MaxProjectiles; i++)
         {
-            if (s.ProjAlive[i] != 0) continue;
+            if (s.ProjAlive[i] != 0)
+            {
+                continue;
+            }
+
             s.ProjAlive[i] = 1;
             s.ProjActiveCount++;
             s.ProjPos[i] = pos;
@@ -374,7 +447,11 @@ public static unsafe class GameSimSystems
     {
         for (int i = 0; i < GameSimState.MaxPickups; i++)
         {
-            if (s.PickupAlive[i] != 0) continue;
+            if (s.PickupAlive[i] != 0)
+            {
+                continue;
+            }
+
             s.PickupAlive[i] = 1;
             s.PickupActiveCount++;
             s.PickupPos[i] = pos;
@@ -390,7 +467,11 @@ public static unsafe class GameSimSystems
     public static ulong ComputeStateHash(in GameSimState s)
     {
         ulong h = 14695981039346656037UL;
-        void Mix(long v) { h ^= (ulong)v; h *= 1099511628211UL; }
+        void Mix(long v)
+        {
+            h ^= (ulong)v;
+            h *= 1099511628211UL;
+        }
 
         Mix(s.PlayerPos.X.Raw);
         Mix(s.PlayerPos.Y.Raw);
@@ -405,14 +486,22 @@ public static unsafe class GameSimSystems
 
         for (int i = 0; i < GameSimState.MaxEnemies; i++)
         {
-            if (s.EnemyAlive[i] == 0) continue;
+            if (s.EnemyAlive[i] == 0)
+            {
+                continue;
+            }
+
             Mix(s.EnemyPos[i].X.Raw);
             Mix(s.EnemyPos[i].Z.Raw);
             Mix(s.EnemyHp[i].Raw);
         }
         for (int i = 0; i < GameSimState.MaxProjectiles; i++)
         {
-            if (s.ProjAlive[i] == 0) continue;
+            if (s.ProjAlive[i] == 0)
+            {
+                continue;
+            }
+
             Mix(s.ProjPos[i].X.Raw);
             Mix(s.ProjPos[i].Z.Raw);
         }

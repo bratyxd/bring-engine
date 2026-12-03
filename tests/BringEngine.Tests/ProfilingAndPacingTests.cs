@@ -357,9 +357,13 @@ public static unsafe class ProfilingAndPacingTests
             ProfilerOverlaySystem.Update(ref ov, ref world, in profiler, default, in pacer, 2560f, 1080f);
             Vec3 posWide = world.Transforms.LocalPosition[tdIdx];
             if (anchor == ProfilerAnchor.TopRight || anchor == ProfilerAnchor.BottomRight)
+            {
                 Assert.True(posWide.X > pos720.X, $"Right-anchored {anchor} shifts X on wider aspect ({pos720.X} -> {posWide.X})");
+            }
             else
+            {
                 Assert.Near(pos720.X, posWide.X, 1e-3f, $"Left-anchored {anchor} keeps left margin");
+            }
 
             ProfilerOverlaySystem.SetVisible(ref ov, ref world, false);
             var bgSp = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, ov.BgSprite);
@@ -394,7 +398,10 @@ public static unsafe class ProfilingAndPacingTests
     {
         int* shouldThrow = (int*)userCtx;
         if (*shouldThrow != 0)
+        {
             throw new InvalidDataException("Simulated logic worker fault");
+        }
+
         outPacket = new RenderPacket { Valid = 1 };
     }
 
@@ -469,16 +476,24 @@ public static unsafe class ProfilingAndPacingTests
                         if (ProfilerSystem.TryGetLastScopeMs(in *p, "Sim", out double simMs))
                         {
                             if (!double.IsFinite(simMs) || simMs < 0.0 || simMs > 60000.0)
+                            {
                                 Interlocked.Increment(ref tornDetected);
+                            }
                             else
+                            {
                                 Interlocked.Increment(ref validReads);
+                            }
                         }
                         if (ProfilerSystem.TryGetLastScopeMs(in *p, "View", out double viewMs))
                         {
                             if (!double.IsFinite(viewMs) || viewMs < 0.0 || viewMs > 60000.0)
+                            {
                                 Interlocked.Increment(ref tornDetected);
+                            }
                             else
+                            {
                                 Interlocked.Increment(ref validReads);
+                            }
                         }
                     }
                 }
@@ -538,7 +553,11 @@ public static unsafe class ProfilingAndPacingTests
                 });
                 threads[t].Start();
             }
-            for (int t = 0; t < 4; t++) threads[t].Join();
+            for (int t = 0; t < 4; t++)
+            {
+                threads[t].Join();
+            }
+
             Assert.True(stopErr == null, $"Concurrent EnginePipelineSystem.Stop had 0 exceptions ({stopErr?.Message})");
         }
         finally

@@ -44,7 +44,7 @@ public static unsafe class SoftwareRenderer
         public int Height;
     }
 
-    private static readonly Color32[] BonePalette =
+    private static readonly Color32[] s_bonePalette =
     {
         new(255, 82, 82, 255),
         new(64, 210, 255, 255),
@@ -82,7 +82,10 @@ public static unsafe class SoftwareRenderer
             var bundleId = BundleId.Create(1, 1);
             Rig2DAssetHandle assetH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             Rig2DAssetData* asset = Rig2DSystem.TryGetAsset(in world.Rigs, assetH);
-            if (asset == null) return 1;
+            if (asset == null)
+            {
+                return 1;
+            }
 
             EntityId ent = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, ent, Vec3.Zero);
@@ -90,7 +93,9 @@ public static unsafe class SoftwareRenderer
 
             Rig2DInstanceHandle instH = Rig2DSystem.AddInstance(ref world.Rigs, ent, assetH);
             if (!string.IsNullOrEmpty(opts.SkinName))
+            {
                 Rig2DSystem.SetSkin(ref world.Rigs, instH, opts.SkinName);
+            }
 
             // Step once at dt=0 to establish clean setup pose
             alloc.BeginFrame();
@@ -140,7 +145,9 @@ public static unsafe class SoftwareRenderer
                 {
                     string clipName = asset->Clips[ci].NameText.ToString();
                     if (!allAnims && !clipName.Equals(opts.AnimFilter, StringComparison.OrdinalIgnoreCase))
+                    {
                         continue;
+                    }
 
                     float dur = asset->Clips[ci].Duration > 0.01f ? asset->Clips[ci].Duration : 1f;
                     string safeClip = SanitizeFileName(clipName);
@@ -160,17 +167,20 @@ public static unsafe class SoftwareRenderer
                         // Fresh instance per clip so springs start cleanly and deterministically
                         Rig2DInstanceHandle animInst = Rig2DSystem.AddInstance(ref world.Rigs, ent, assetH);
                         if (!string.IsNullOrEmpty(opts.SkinName))
+                        {
                             Rig2DSystem.SetSkin(ref world.Rigs, animInst, opts.SkinName);
+                        }
+
                         Rig2DSystem.SetAnimation(ref world.Rigs, animInst, ci, track: 0, loop: true, mixDuration: 0f);
 
                         // Warm up 1/4 cycle for springs if clip loops
                         float stepDt = dur / nFrames;
-                        const float subDt = 1f / 60f;
+                        const float SubDt = 1f / 60f;
                         for (int fi = 0; fi < nFrames; fi++)
                         {
                             float targetT = fi * stepDt;
                             var frameEvents = new List<string>();
-                            int subSteps = fi == 0 ? 1 : Math.Max(1, (int)MathF.Round(stepDt / subDt));
+                            int subSteps = fi == 0 ? 1 : Math.Max(1, (int)MathF.Round(stepDt / SubDt));
                             float h = fi == 0 ? 0f : (stepDt / subSteps);
 
                             for (int ss = 0; ss < subSteps; ss++)
@@ -225,7 +235,10 @@ public static unsafe class SoftwareRenderer
                         ComputeFraming(in world.Rigs, instH, asset, gifW, gifH, out float gOx, out float gOy, out float gScale);
                         Rig2DInstanceHandle gifInst = Rig2DSystem.AddInstance(ref world.Rigs, ent, assetH);
                         if (!string.IsNullOrEmpty(opts.SkinName))
+                        {
                             Rig2DSystem.SetSkin(ref world.Rigs, gifInst, opts.SkinName);
+                        }
+
                         Rig2DSystem.SetAnimation(ref world.Rigs, gifInst, ci, track: 0, loop: true, mixDuration: 0f);
 
                         var frames = new List<byte[]>(totalFrames);
@@ -268,19 +281,37 @@ public static unsafe class SoftwareRenderer
         imageMap = new Dictionary<ulong, LoadedImage>();
         eventNames = new Dictionary<ulong, string>();
         byte[] raw = File.ReadAllBytes(rigPath);
-        if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) raw = raw[3..];
+        if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        {
+            raw = raw[3..];
+        }
+
         if (JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) is not JsonObject root)
+        {
             return;
+        }
 
         var imgDict = imageMap;
         void TryLoad(string rel)
         {
-            if (string.IsNullOrEmpty(rel)) return;
+            if (string.IsNullOrEmpty(rel))
+            {
+                return;
+            }
+
             string key = Rig2DCompiler.NormalizeRegionKey(rel);
             ulong hash = StringId.Hash(key).Value;
-            if (imgDict.ContainsKey(hash)) return;
+            if (imgDict.ContainsKey(hash))
+            {
+                return;
+            }
+
             string? full = AutoMesher.ResolveImagePath(imgBase, rigDir, rel);
-            if (full == null) return;
+            if (full == null)
+            {
+                return;
+            }
+
             ImageResult dec = ImageResult.FromMemory(File.ReadAllBytes(full), ColorComponents.RedGreenBlueAlpha);
             imgDict[hash] = new LoadedImage { Rgba = dec.Data, Width = dec.Width, Height = dec.Height };
         }
@@ -289,19 +320,33 @@ public static unsafe class SoftwareRenderer
         {
             foreach (var sk in skins)
             {
-                if (sk.Value is not JsonObject slots) continue;
+                if (sk.Value is not JsonObject slots)
+                {
+                    continue;
+                }
+
                 foreach (var sl in slots)
                 {
-                    if (sl.Value is not JsonObject atts) continue;
+                    if (sl.Value is not JsonObject atts)
+                    {
+                        continue;
+                    }
+
                     foreach (var at in atts)
                     {
-                        if (at.Value is not JsonObject att) continue;
+                        if (at.Value is not JsonObject att)
+                        {
+                            continue;
+                        }
+
                         string img = att["image"]?.GetValue<string>() ?? att["path"]?.GetValue<string>() ?? "";
                         TryLoad(img);
                         if (att["frames"] is JsonArray fArr)
                         {
                             foreach (var fn in fArr)
+                            {
                                 TryLoad(fn?.GetValue<string>() ?? "");
+                            }
                         }
                     }
                 }
@@ -313,7 +358,9 @@ public static unsafe class SoftwareRenderer
             foreach (var evKv in evDefs)
             {
                 if (!string.IsNullOrEmpty(evKv.Key))
+                {
                     eventNames[StringId.Hash(evKv.Key).Value] = evKv.Key;
+                }
             }
         }
 
@@ -321,14 +368,28 @@ public static unsafe class SoftwareRenderer
         {
             foreach (var animKv in anims)
             {
-                if (animKv.Value is not JsonObject animObj) continue;
-                if (animObj["events"] is not JsonArray evArr) continue;
+                if (animKv.Value is not JsonObject animObj)
+                {
+                    continue;
+                }
+
+                if (animObj["events"] is not JsonArray evArr)
+                {
+                    continue;
+                }
+
                 foreach (var evNode in evArr)
                 {
-                    if (evNode is not JsonObject evObj) continue;
+                    if (evNode is not JsonObject evObj)
+                    {
+                        continue;
+                    }
+
                     string? evName = evObj["name"]?.GetValue<string>();
                     if (!string.IsNullOrEmpty(evName))
+                    {
                         eventNames[StringId.Hash(evName).Value] = evName;
+                    }
                 }
             }
         }
@@ -361,7 +422,11 @@ public static unsafe class SoftwareRenderer
             for (int s = 0; s < inst->SlotSliceCount; s++)
             {
                 int attIdx = table.SlotStates[inst->SlotSliceStart + s].ActiveAttachmentIndex;
-                if ((uint)attIdx >= (uint)asset->AttachmentCount) continue;
+                if ((uint)attIdx >= (uint)asset->AttachmentCount)
+                {
+                    continue;
+                }
+
                 ref readonly Rig2DAttachmentData att = ref asset->Attachments[attIdx];
                 if (att.Kind == Rig2DAttachmentKind.Region || att.Kind == Rig2DAttachmentKind.Sequence)
                 {
@@ -388,8 +453,10 @@ public static unsafe class SoftwareRenderer
         {
             float bw = asset->BoundsSize.X > 1f ? asset->BoundsSize.X : 256f;
             float bh = asset->BoundsSize.Y > 1f ? asset->BoundsSize.Y : 256f;
-            minX = -bw * 0.5f; maxX = bw * 0.5f;
-            minY = 0f; maxY = bh;
+            minX = -bw * 0.5f;
+            maxX = bw * 0.5f;
+            minY = 0f;
+            maxY = bh;
         }
 
         float spanX = MathF.Max(64f, maxX - minX);
@@ -404,10 +471,25 @@ public static unsafe class SoftwareRenderer
 
     private static void Expand(float x, float y, ref float minX, ref float maxX, ref float minY, ref float maxY)
     {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+        if (x < minX)
+        {
+            minX = x;
+        }
+
+        if (x > maxX)
+        {
+            maxX = x;
+        }
+
+        if (y < minY)
+        {
+            minY = y;
+        }
+
+        if (y > maxY)
+        {
+            maxY = y;
+        }
     }
 
     private static Vec2 SkelToImg(Vec2 s, float ox, float oy, float scale)
@@ -423,7 +505,10 @@ public static unsafe class SoftwareRenderer
         float alphaMul = 1f)
     {
         Rig2DInstanceData* inst = Rig2DSystem.TryGetInstance(in table, instH);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
 
         Rig2DAffine2D* bw = table.BoneWorld + inst->BoneSliceStart;
         Rig2DRuntimeSlotState* states = table.SlotStates + inst->SlotSliceStart;
@@ -432,13 +517,24 @@ public static unsafe class SoftwareRenderer
         for (int di = 0; di < inst->SlotSliceCount; di++)
         {
             int slotIdx = drawOrder[di];
-            if ((uint)slotIdx >= (uint)asset->SlotCount) continue;
+            if ((uint)slotIdx >= (uint)asset->SlotCount)
+            {
+                continue;
+            }
+
             ref readonly Rig2DSlotSetupData slotSetup = ref asset->Slots[slotIdx];
             ref readonly Rig2DRuntimeSlotState st = ref states[slotIdx];
             int attIdx = st.ActiveAttachmentIndex;
-            if ((uint)attIdx >= (uint)asset->AttachmentCount) continue;
+            if ((uint)attIdx >= (uint)asset->AttachmentCount)
+            {
+                continue;
+            }
+
             ref readonly Rig2DAttachmentData att = ref asset->Attachments[attIdx];
-            if (att.Kind == Rig2DAttachmentKind.None) continue;
+            if (att.Kind == Rig2DAttachmentKind.None)
+            {
+                continue;
+            }
 
             StringId regionKey = att.SpriteRegionName;
             if (att.Kind == Rig2DAttachmentKind.Sequence && att.SeqFrameCount > 0 && asset->SequenceFrameNames != null)
@@ -511,7 +607,11 @@ public static unsafe class SoftwareRenderer
         Rig2DBlendMode blend)
     {
         float area = (p1.X - p0.X) * (p2.Y - p0.Y) - (p1.Y - p0.Y) * (p2.X - p0.X);
-        if (MathF.Abs(area) < 1e-4f) return;
+        if (MathF.Abs(area) < 1e-4f)
+        {
+            return;
+        }
+
         float invArea = 1f / area;
 
         int minX = Math.Clamp((int)MathF.Floor(MathF.Min(p0.X, MathF.Min(p1.X, p2.X))), 0, w - 1);
@@ -528,7 +628,10 @@ public static unsafe class SoftwareRenderer
                 float w0 = ((p1.X - px) * (p2.Y - py) - (p1.Y - py) * (p2.X - px)) * invArea;
                 float w1 = ((p2.X - px) * (p0.Y - py) - (p2.Y - py) * (p0.X - px)) * invArea;
                 float w2 = 1f - w0 - w1;
-                if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f)
+                {
+                    continue;
+                }
 
                 float tr = 1f, tg = 1f, tb = 1f, ta = 1f;
                 if (hasTex && tex.Rgba != null)
@@ -539,7 +642,10 @@ public static unsafe class SoftwareRenderer
                 }
 
                 float a = ta * light.A;
-                if (a <= 0.002f) continue;
+                if (a <= 0.002f)
+                {
+                    continue;
+                }
 
                 float sr = tr * light.R + (1f - tr) * dark.R;
                 float sg = tg * light.G + (1f - tg) * dark.G;
@@ -628,11 +734,17 @@ public static unsafe class SoftwareRenderer
         for (int gx = minGX; gx <= maxGX; gx++)
         {
             int px = (int)MathF.Round(ox + gx * gridStep * scale);
-            if ((uint)px >= (uint)w) continue;
+            if ((uint)px >= (uint)w)
+            {
+                continue;
+            }
+
             Color32 c = gx == 0 ? axis : ((gx % 2 == 0) ? major : minor);
             DrawLine(buf, w, h, px, 0, px, h - 1, c);
             if (gx % 2 == 0)
+            {
                 DrawText(buf, w, h, px + 2, h - 11, $"{(int)(gx * gridStep)}", new Color32(120, 140, 170, 255));
+            }
         }
 
         int minGY = (int)MathF.Floor(((oy - h) / scale) / gridStep);
@@ -640,25 +752,39 @@ public static unsafe class SoftwareRenderer
         for (int gy = minGY; gy <= maxGY; gy++)
         {
             int py = (int)MathF.Round(oy - gy * gridStep * scale);
-            if ((uint)py >= (uint)h) continue;
+            if ((uint)py >= (uint)h)
+            {
+                continue;
+            }
+
             Color32 c = gy == 0 ? axis : ((gy % 2 == 0) ? major : minor);
             DrawLine(buf, w, h, 0, py, w - 1, py, c);
             if (gy % 2 == 0)
+            {
                 DrawText(buf, w, h, 4, py - 9, $"{(int)(gy * gridStep)}", new Color32(120, 140, 170, 255));
+            }
         }
     }
 
     private static void DrawSkeletonOverlay(byte[] buf, int w, int h, in Rig2DTable table, Rig2DInstanceHandle instH, Rig2DAssetData* asset, float ox, float oy, float scale)
     {
         Rig2DInstanceData* inst = Rig2DSystem.TryGetInstance(in table, instH);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         Rig2DAffine2D* bw = table.BoneWorld + inst->BoneSliceStart;
 
         // Draw slot bounding boxes (subtle teal)
         for (int s = 0; s < inst->SlotSliceCount; s++)
         {
             int attIdx = table.SlotStates[inst->SlotSliceStart + s].ActiveAttachmentIndex;
-            if ((uint)attIdx >= (uint)asset->AttachmentCount) continue;
+            if ((uint)attIdx >= (uint)asset->AttachmentCount)
+            {
+                continue;
+            }
+
             ref readonly Rig2DAttachmentData att = ref asset->Attachments[attIdx];
             if (att.Kind == Rig2DAttachmentKind.Region || att.Kind == Rig2DAttachmentKind.Sequence)
             {
@@ -676,7 +802,7 @@ public static unsafe class SoftwareRenderer
         // Draw bone sticks with directional wedges & joint pivot crosshairs
         for (int b = 0; b < asset->BoneCount; b++)
         {
-            Color32 col = BonePalette[b % BonePalette.Length];
+            Color32 col = s_bonePalette[b % s_bonePalette.Length];
             Vec2 start = SkelToImg(new Vec2(bw[b].Tx, bw[b].Ty), ox, oy, scale);
             float len = asset->Bones[b].Length;
 
@@ -717,16 +843,27 @@ public static unsafe class SoftwareRenderer
     private static void DrawMeshWeightsOverlay(byte[] buf, int w, int h, in Rig2DTable table, Rig2DInstanceHandle instH, Rig2DAssetData* asset, float ox, float oy, float scale)
     {
         Rig2DInstanceData* inst = Rig2DSystem.TryGetInstance(in table, instH);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         Rig2DAffine2D* bw = table.BoneWorld + inst->BoneSliceStart;
         var legendBones = new HashSet<int>();
 
         for (int s = 0; s < inst->SlotSliceCount; s++)
         {
             int attIdx = table.SlotStates[inst->SlotSliceStart + s].ActiveAttachmentIndex;
-            if ((uint)attIdx >= (uint)asset->AttachmentCount) continue;
+            if ((uint)attIdx >= (uint)asset->AttachmentCount)
+            {
+                continue;
+            }
+
             ref readonly Rig2DAttachmentData att = ref asset->Attachments[attIdx];
-            if (att.Kind != Rig2DAttachmentKind.WeightedMesh || att.VertexCount <= 0) continue;
+            if (att.Kind != Rig2DAttachmentKind.WeightedMesh || att.VertexCount <= 0)
+            {
+                continue;
+            }
 
             int ownerBone = asset->Slots[s].BoneIndex;
             Vec2[] pts = new Vec2[att.VertexCount];
@@ -741,8 +878,10 @@ public static unsafe class SoftwareRenderer
                 float rr = 0f, gg = 0f, bb = 0f;
                 if (mv.WeightSum <= 1e-5f)
                 {
-                    Color32 c = BonePalette[ownerBone % BonePalette.Length];
-                    rr = c.R; gg = c.G; bb = c.B;
+                    Color32 c = s_bonePalette[ownerBone % s_bonePalette.Length];
+                    rr = c.R;
+                    gg = c.G;
+                    bb = c.B;
                     legendBones.Add(ownerBone);
                 }
                 else
@@ -750,11 +889,23 @@ public static unsafe class SoftwareRenderer
                     uint packed = mv.PackedBoneIndices;
                     for (int k = 0; k < 4; k++)
                     {
-                        float wt = k switch { 0 => mv.BoneWeights.X, 1 => mv.BoneWeights.Y, 2 => mv.BoneWeights.Z, _ => mv.BoneWeights.W };
-                        if (wt <= 1e-4f) continue;
+                        float wt = k switch
+                        {
+                            0 => mv.BoneWeights.X,
+                            1 => mv.BoneWeights.Y,
+                            2 => mv.BoneWeights.Z,
+                            _ => mv.BoneWeights.W
+                        };
+                        if (wt <= 1e-4f)
+                        {
+                            continue;
+                        }
+
                         int bi = (int)((packed >> (k * 8)) & 0xFFu);
-                        Color32 c = BonePalette[bi % BonePalette.Length];
-                        rr += c.R * wt; gg += c.G * wt; bb += c.B * wt;
+                        Color32 c = s_bonePalette[bi % s_bonePalette.Length];
+                        rr += c.R * wt;
+                        gg += c.G * wt;
+                        bb += c.B * wt;
                         legendBones.Add(bi);
                     }
                 }
@@ -775,7 +926,9 @@ public static unsafe class SoftwareRenderer
 
             // Weight-colored vertex dots
             for (int v = 0; v < att.VertexCount; v++)
+            {
                 DrawFilledRect(buf, w, h, (int)pts[v].X - 2, (int)pts[v].Y - 2, 5, 5, vCols[v]);
+            }
         }
 
         // Draw compact bone color legend at top-left
@@ -784,11 +937,18 @@ public static unsafe class SoftwareRenderer
         ly += 12;
         foreach (int bi in legendBones)
         {
-            if (bi < 0 || bi >= asset->BoneCount) continue;
-            DrawFilledRect(buf, w, h, 8, ly, 8, 8, BonePalette[bi % BonePalette.Length]);
+            if (bi < 0 || bi >= asset->BoneCount)
+            {
+                continue;
+            }
+
+            DrawFilledRect(buf, w, h, 8, ly, 8, 8, s_bonePalette[bi % s_bonePalette.Length]);
             DrawText(buf, w, h, 20, ly, asset->Bones[bi].NameText.ToString(), Color32.White);
             ly += 11;
-            if (ly > h - 16) break;
+            if (ly > h - 16)
+            {
+                break;
+            }
         }
     }
 
@@ -800,15 +960,18 @@ public static unsafe class SoftwareRenderer
     {
         byte[] buf = new byte[w * h * 4];
         for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
         {
-            int o = (y * w + x) * 4;
-            int delta = checker && (((x >> 4) + (y >> 4)) & 1) != 0 ? 10 : 0;
-            buf[o + 0] = (byte)Math.Min(255, bg.R + delta);
-            buf[o + 1] = (byte)Math.Min(255, bg.G + delta);
-            buf[o + 2] = (byte)Math.Min(255, bg.B + delta);
-            buf[o + 3] = 255;
+            for (int x = 0; x < w; x++)
+            {
+                int o = (y * w + x) * 4;
+                int delta = checker && (((x >> 4) + (y >> 4)) & 1) != 0 ? 10 : 0;
+                buf[o + 0] = (byte)Math.Min(255, bg.R + delta);
+                buf[o + 1] = (byte)Math.Min(255, bg.G + delta);
+                buf[o + 2] = (byte)Math.Min(255, bg.B + delta);
+                buf[o + 3] = 255;
+            }
         }
+
         return buf;
     }
 
@@ -817,11 +980,19 @@ public static unsafe class SoftwareRenderer
         for (int y = 0; y < sh; y++)
         {
             int ty = dy + y;
-            if ((uint)ty >= (uint)dh) continue;
+            if ((uint)ty >= (uint)dh)
+            {
+                continue;
+            }
+
             for (int x = 0; x < sw; x++)
             {
                 int tx = dx + x;
-                if ((uint)tx >= (uint)dw) continue;
+                if ((uint)tx >= (uint)dw)
+                {
+                    continue;
+                }
+
                 int so = (y * sw + x) * 4;
                 int doff = (ty * dw + tx) * 4;
                 dst[doff + 0] = src[so + 0];
@@ -834,7 +1005,11 @@ public static unsafe class SoftwareRenderer
 
     private static void PlotBlend(byte[] buf, int w, int h, int x, int y, Color32 c)
     {
-        if ((uint)x >= (uint)w || (uint)y >= (uint)h) return;
+        if ((uint)x >= (uint)w || (uint)y >= (uint)h)
+        {
+            return;
+        }
+
         int o = (y * w + x) * 4;
         float a = c.A / 255f;
         buf[o + 0] = (byte)(c.R * a + buf[o + 0] * (1f - a));
@@ -851,18 +1026,34 @@ public static unsafe class SoftwareRenderer
         while (true)
         {
             PlotBlend(buf, w, h, x0, y0, c);
-            if (x0 == x1 && y0 == y1) break;
+            if (x0 == x1 && y0 == y1)
+            {
+                break;
+            }
+
             int e2 = 2 * err;
-            if (e2 >= dy) { err += dy; x0 += sx; }
-            if (e2 <= dx) { err += dx; y0 += sy; }
+            if (e2 >= dy)
+            {
+                err += dy;
+                x0 += sx;
+            }
+            if (e2 <= dx)
+            {
+                err += dx;
+                y0 += sy;
+            }
         }
     }
 
     private static void DrawFilledRect(byte[] buf, int w, int h, int rx, int ry, int rw, int rh, Color32 c)
     {
         for (int y = ry; y < ry + rh; y++)
-        for (int x = rx; x < rx + rw; x++)
-            PlotBlend(buf, w, h, x, y, c);
+        {
+            for (int x = rx; x < rx + rw; x++)
+            {
+                PlotBlend(buf, w, h, x, y, c);
+            }
+        }
     }
 
     private static void DrawRectOutline(byte[] buf, int w, int h, int rx, int ry, int rw, int rh, Color32 c)
@@ -949,7 +1140,13 @@ public static unsafe class SoftwareRenderer
     {
         char[] arr = name.ToCharArray();
         for (int i = 0; i < arr.Length; i++)
-            if (!char.IsLetterOrDigit(arr[i]) && arr[i] != '_' && arr[i] != '-') arr[i] = '_';
+        {
+            if (!char.IsLetterOrDigit(arr[i]) && arr[i] != '_' && arr[i] != '-')
+            {
+                arr[i] = '_';
+            }
+        }
+
         return new string(arr);
     }
 
@@ -960,7 +1157,10 @@ public static unsafe class SoftwareRenderer
             byte.TryParse(s.AsSpan(0, 2), NumberStyles.HexNumber, null, out byte r) &&
             byte.TryParse(s.AsSpan(2, 2), NumberStyles.HexNumber, null, out byte g) &&
             byte.TryParse(s.AsSpan(4, 2), NumberStyles.HexNumber, null, out byte b))
+        {
             return new Color32(r, g, b, 255);
+        }
+
         return fallback;
     }
 }

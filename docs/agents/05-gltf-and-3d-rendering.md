@@ -3,7 +3,9 @@
 ## Loading `.glb` and `.gltf` Files
 Bring Engine includes a zero-reflection `Utf8JsonReader` glTF 2.0 loader (`BringEngine.Assets.Gltf.GltfLoader`) that reads directly into a bundle's `LinearArena`:
 - Supports `.glb` binary files AND `.gltf` JSON + external `.bin` / base64 URIs.
-- Extracts PBR Metallic-Roughness materials, embedded/external PNG/JPEG textures, vertex positions/normals/UV0/colors, auto-computed normals, `JOINTS_0`/`WEIGHTS_0` skinning, node hierarchies, skins (inverse bind matrices), and Step/Linear/CubicSpline animations.
+- Extracts PBR Metallic-Roughness materials (including optional **Normal**, **Metallic-Roughness**, **Occlusion**, and **Emissive** texture maps with automatic linear vs sRGB flags), embedded/external PNG/JPEG/BRTX textures, vertex positions/normals/UV0/colors, auto-computed normals, `JOINTS_0`/`WEIGHTS_0` skinning, node hierarchies, skins (inverse bind matrices), and Step/Linear/CubicSpline animations.
+
+> **Multi-Map PBR & HDR Post-FX**: For Normal/Metallic-Roughness/Occlusion/Emissive map usage, Cook-Torrance GGX shading, and the optional HDR + Bloom + Tone-Mapping / custom fullscreen Post-FX pipeline (`PostFxSettings`), see [`27-pbr-maps-postfx-and-audio-streaming.md`](27-pbr-maps-postfx-and-audio-streaming.md).
 
 ```csharp
 // Inside a bundle loader:

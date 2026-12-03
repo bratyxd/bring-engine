@@ -90,8 +90,15 @@ public static unsafe class EnginePipelineSystem
         delegate*<void*, ref PipelineFrameInput, ref RenderPacket, void> logicCallback,
         in RenderShaderDefaults builtinShaders)
     {
-        if (statePtr == null) throw new ArgumentNullException(nameof(statePtr));
-        if (logicCallback == null) throw new ArgumentNullException(nameof(logicCallback));
+        if (statePtr == null)
+        {
+            throw new ArgumentNullException(nameof(statePtr));
+        }
+
+        if (logicCallback == null)
+        {
+            throw new ArgumentNullException(nameof(logicCallback));
+        }
 
         int slot = -1;
         lock (s_slotLock)
@@ -110,7 +117,9 @@ public static unsafe class EnginePipelineSystem
             }
         }
         if (slot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent EnginePipeline instances exceeded.");
+        }
 
         *statePtr = default;
         statePtr->UserContext = userContext;
@@ -138,7 +147,10 @@ public static unsafe class EnginePipelineSystem
             statePtr->Active = 0;
             s_sync[slot].LogicStart?.Dispose();
             s_sync[slot].LogicDone?.Dispose();
-            lock (s_slotLock) { s_sync[slot] = default; }
+            lock (s_slotLock)
+            {
+                s_sync[slot] = default;
+            }
             throw;
         }
     }
@@ -157,7 +169,9 @@ public static unsafe class EnginePipelineSystem
         {
             startEvt.WaitOne();
             if (Volatile.Read(ref state->ShutdownFlag) != 0)
+            {
                 break;
+            }
 
             try
             {
@@ -194,13 +208,17 @@ public static unsafe class EnginePipelineSystem
         FrameProfiler* profiler = null)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
             throw new InvalidOperationException("EnginePipeline is not active.");
+        }
 
         int slot = state->SyncSlot;
         state->PendingInput = frameInput;
 
         if (profiler != null)
+        {
             profiler->PipelinedTwoThread = 1;
+        }
 
         // 1. Kick off Logic Thread for Frame N (writes Packet[WriteSlot] in alloc.Frame)
         s_sync[slot].LogicStart!.Set();
@@ -213,11 +231,12 @@ public static unsafe class EnginePipelineSystem
             if (state->HasRenderablePacket != 0)
             {
                 int readSlot = state->WriteSlot ^ 1;
-                ref readonly RenderPacket readPacket = ref (readSlot == 0 ? ref state->Packet0 : ref state->Packet1);
+                ref RenderPacket readPacket = ref (readSlot == 0 ? ref state->Packet0 : ref state->Packet1);
                 if (readPacket.Valid != 0)
                 {
                     bool measureGpu = profiler != null && profiler->Enabled != 0 && profiler->MeasureGpuWithFence != 0;
                     submitTimings = BatchRenderer.SubmitRenderPacket(ref gpu, in readPacket, captureToOffscreen, measureGpu);
+                    readPacket.Valid = 0;
                     state->RenderFramesSubmitted++;
                 }
             }
@@ -239,13 +258,25 @@ public static unsafe class EnginePipelineSystem
             alloc.BeginFrame();
             if (workerErr != null)
             {
-                if (state->WriteSlot == 0) state->Packet0.Valid = 0;
-                else state->Packet1.Valid = 0;
+                if (state->WriteSlot == 0)
+                {
+                    state->Packet0.Valid = 0;
+                }
+                else
+                {
+                    state->Packet1.Valid = 0;
+                }
             }
             if (renderErr != null && workerErr != null)
+            {
                 throw new AggregateException("Both render and logic threads encountered unhandled exceptions.", renderErr, workerErr);
+            }
+
             if (renderErr != null)
+            {
                 ExceptionDispatchInfo.Capture(renderErr).Throw();
+            }
+
             throw new InvalidOperationException("Logic thread encountered an unhandled exception.", workerErr);
         }
 
@@ -259,7 +290,9 @@ public static unsafe class EnginePipelineSystem
             ProfilerSystem.RecordLogicTime(ref *profiler, state->LastLogicMs);
             ProfilerSystem.RecordRenderTime(ref *profiler, state->LastRenderCpuMs);
             if (submitTimings.GpuMs > 0.0 || submitTimings.GpuWaitTicks > 0)
+            {
                 ProfilerSystem.RecordGpuTime(ref *profiler, submitTimings.GpuMs, submitTimings.GpuWaitTicks);
+            }
         }
 
         // 5. Swap double-buffered Frame arenas & RenderPackets for next frame!
@@ -278,18 +311,38 @@ public static unsafe class EnginePipelineSystem
     {
         if (state != null)
         {
+            if (gpu.Initialized != 0 && gpu.Device != nint.Zero && state->HasRenderablePacket != 0)
+            {
+                int readSlot = state->WriteSlot ^ 1;
+                ref readonly RenderPacket pending = ref (readSlot == 0 ? ref state->Packet0 : ref state->Packet1);
+                if (pending.Valid != 0 && pending.TextureUploads.Count > 0)
+                {
+                    BatchRenderer.FlushTextureSubUploadsStandalone(ref gpu, in pending.TextureUploads);
+                }
+            }
+
             state->Packet0.Valid = 0;
             state->Packet1.Valid = 0;
             state->HasRenderablePacket = 0;
         }
         if (gpu.Initialized != 0 && gpu.Device != nint.Zero)
+        {
             SDL3.SDL.WaitForGPUIdle(gpu.Device);
+        }
     }
 
     public static void Stop(EnginePipelineState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
-        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0)
+        {
+            return;
+        }
+
         Volatile.Write(ref state->Active, 0);
         int slot = state->SyncSlot;
 

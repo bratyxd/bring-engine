@@ -24,9 +24,14 @@ public unsafe struct Rig2DRangePool
     public static Rig2DRangePool Create(ref LinearArena arena, int totalCapacity, int maxFreeRanges)
     {
         if (totalCapacity < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(totalCapacity));
+        }
+
         if (maxFreeRanges < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxFreeRanges));
+        }
 
         int* starts = arena.AllocUninitialized<int>(maxFreeRanges, 16);
         int* counts = arena.AllocUninitialized<int>(maxFreeRanges, 16);
@@ -50,11 +55,18 @@ public unsafe struct Rig2DRangePool
 
     public int Allocate(int count)
     {
-        if (count <= 0) return 0;
+        if (count <= 0)
+        {
+            return 0;
+        }
+
         for (int i = 0; i < FreeRangeCount; i++)
         {
             int c = FreeCounts[i];
-            if (c < count) continue;
+            if (c < count)
+            {
+                continue;
+            }
 
             int start = FreeStarts[i];
             if (c == count)
@@ -80,17 +92,27 @@ public unsafe struct Rig2DRangePool
 
     public void Free(int start, int count)
     {
-        if (count <= 0 || start < 0 || start > TotalCapacity - count) return;
+        if (count <= 0 || start < 0 || start > TotalCapacity - count)
+        {
+            return;
+        }
 
         int pos = 0;
         while (pos < FreeRangeCount && FreeStarts[pos] < start)
+        {
             pos++;
+        }
 
         // Reject overlapping or already-free ranges (safe double-free no-op)
         if (pos > 0 && FreeStarts[pos - 1] + FreeCounts[pos - 1] > start)
+        {
             return;
+        }
+
         if (pos < FreeRangeCount && start + count > FreeStarts[pos])
+        {
             return;
+        }
 
         bool mergeLeft = pos > 0 && (FreeStarts[pos - 1] + FreeCounts[pos - 1] == start);
         bool mergeRight = pos < FreeRangeCount && (start + count == FreeStarts[pos]);
@@ -135,7 +157,10 @@ public unsafe struct Rig2DRangePool
         if (freed)
         {
             UsedCount -= count;
-            if (UsedCount < 0) UsedCount = 0;
+            if (UsedCount < 0)
+            {
+                UsedCount = 0;
+            }
         }
     }
 }
@@ -203,27 +228,50 @@ public unsafe struct Rig2DTable
         int maxPooledOverrides = 512,
         int maxFiredEvents = 512)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxAssets < 1 || maxAssets > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxAssets), maxAssets, $"Capacity must be in [1, {maxCap}].");
-        if (maxInstances < 1 || maxInstances > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxInstances), maxInstances, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxAssets < 1 || maxAssets > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxAssets), maxAssets, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxInstances < 1 || maxInstances > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxInstances), maxInstances, $"Capacity must be in [1, {MaxCap}].");
+        }
+
         if (maxPooledBones < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxPooledBones));
+        }
+
         if (maxPooledSlots < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxPooledSlots));
+        }
+
         if (maxPooledSprings < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxPooledSprings));
+        }
+
         if (maxPooledOverrides < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxPooledOverrides));
+        }
+
         if (maxFiredEvents < 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxFiredEvents));
+        }
 
         ArenaMarker mark = persistentArena.SaveMarker();
         try
         {
             uint* assetGens = persistentArena.AllocUninitialized<uint>(maxAssets, 16);
-            for (int i = 0; i < maxAssets; i++) assetGens[i] = 1u;
+            for (int i = 0; i < maxAssets; i++)
+            {
+                assetGens[i] = 1u;
+            }
 
             int* slotToDense = persistentArena.AllocUninitialized<int>(maxInstances, 64);
             uint* instGens = persistentArena.AllocUninitialized<uint>(maxInstances, 64);
@@ -234,7 +282,10 @@ public unsafe struct Rig2DTable
             }
 
             int* slotOverrides = persistentArena.AllocUninitialized<int>(maxPooledSlots, 64);
-            for (int i = 0; i < maxPooledSlots; i++) slotOverrides[i] = -1;
+            for (int i = 0; i < maxPooledSlots; i++)
+            {
+                slotOverrides[i] = -1;
+            }
 
             int rangeCap = Math.Max(64, maxInstances + 1);
 

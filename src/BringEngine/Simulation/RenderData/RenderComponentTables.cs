@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using BringEngine.Assets;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
@@ -83,10 +84,18 @@ public struct SpriteData
     public byte FlipY;
     public byte Visible;
     public byte DepthTest;       // 1 = depth test with 3D world, 0 = always on top (HUD)
+    public Vec4 ClipRect;        // Optional camera-space scissor rect (x, y, width, height) in UI Y-up pixels
+    public byte HasClipRect;     // 1 = clip sprite to ClipRect
 }
 
-public enum TextAlignmentH : byte { Left = 0, Center = 1, Right = 2 }
-public enum TextAlignmentV : byte { Top = 0, Middle = 1, Bottom = 2 }
+public enum TextAlignmentH : byte
+{
+    Left = 0, Center = 1, Right = 2
+}
+public enum TextAlignmentV : byte
+{
+    Top = 0, Middle = 1, Bottom = 2
+}
 
 [Flags]
 public enum TextAnimFlags : uint
@@ -149,6 +158,244 @@ public struct TextData
 
     public uint LayerMask;
     public short SortingOrder;
+
+    // Optional long-text UTF-8 buffer range (> 252 bytes) inside RenderComponentTables.LongTextBuffer
+    public int LongTextOffset;   // -1 when using inline FixedString256 Content
+    public int LongTextLength;
+    public int LongTextCapacity;
+    public byte RichTextEnabled; // 1 = parse inline rich-text tags (<color=...>, <scale=...>, <glow=...>, etc.)
+
+    // Optional camera-space scissor clip rect (x, y, width, height) in UI Y-up pixels
+    public Vec4 ClipRect;
+    public byte HasClipRect;
+}
+
+/// <summary>
+/// Unmanaged coalescing byte-range pool backed by a LinearArena for long UTF-8 text buffers (0 GC, 0 native leaks).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct TextByteRangePool
+{
+    public int* FreeStarts;
+    public int* FreeCounts;
+    public int FreeRangeCount;
+    public int FreeRangeCap;
+    public int TotalCapacity;
+    public int UsedCount;
+
+    public static TextByteRangePool Create(ref LinearArena arena, int totalCapacity, int maxFreeRanges)
+    {
+        if (totalCapacity < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(totalCapacity));
+        }
+
+        if (maxFreeRanges < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxFreeRanges));
+        }
+
+        int* starts = arena.AllocUninitialized<int>(maxFreeRanges, 16);
+        int* counts = arena.AllocUninitialized<int>(maxFreeRanges, 16);
+        int initCount = 0;
+        if (totalCapacity > 0)
+        {
+            starts[0] = 0;
+            counts[0] = totalCapacity;
+            initCount = 1;
+        }
+
+        return new TextByteRangePool
+        {
+            FreeStarts = starts,
+            FreeCounts = counts,
+            FreeRangeCount = initCount,
+            FreeRangeCap = maxFreeRanges,
+            TotalCapacity = totalCapacity,
+            UsedCount = 0,
+        };
+    }
+
+    public int Allocate(int count)
+    {
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        for (int i = 0; i < FreeRangeCount; i++)
+        {
+            int c = FreeCounts[i];
+            if (c < count)
+            {
+                continue;
+            }
+
+            int start = FreeStarts[i];
+            if (c == count)
+            {
+                int tail = FreeRangeCount - 1 - i;
+                for (int k = 0; k < tail; k++)
+                {
+                    FreeStarts[i + k] = FreeStarts[i + k + 1];
+                    FreeCounts[i + k] = FreeCounts[i + k + 1];
+                }
+
+                FreeRangeCount--;
+            }
+            else
+            {
+                FreeStarts[i] = start + count;
+                FreeCounts[i] = c - count;
+            }
+
+            UsedCount += count;
+            return start;
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Checks without mutating the pool whether neededCount bytes can be allocated either from an existing free
+    /// range or after reclaiming and coalescing (oldStart, oldCount) with immediately adjacent free ranges.
+    /// </summary>
+    public readonly bool CanAllocateWithReclaim(int oldStart, int oldCount, int neededCount)
+    {
+        if (neededCount <= 0)
+        {
+            return true;
+        }
+
+        if (neededCount > TotalCapacity)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < FreeRangeCount; i++)
+        {
+            if (FreeCounts[i] >= neededCount)
+            {
+                return true;
+            }
+        }
+
+        if (oldCount <= 0 || oldStart < 0 || oldStart > TotalCapacity - oldCount)
+        {
+            return false;
+        }
+
+        int pos = 0;
+        while (pos < FreeRangeCount && FreeStarts[pos] < oldStart)
+        {
+            pos++;
+        }
+
+        if (pos > 0 && FreeStarts[pos - 1] + FreeCounts[pos - 1] > oldStart)
+        {
+            return false;
+        }
+
+        if (pos < FreeRangeCount && oldStart + oldCount > FreeStarts[pos])
+        {
+            return false;
+        }
+
+        bool mergeLeft = pos > 0 && (FreeStarts[pos - 1] + FreeCounts[pos - 1] == oldStart);
+        bool mergeRight = pos < FreeRangeCount && (oldStart + oldCount == FreeStarts[pos]);
+        if (!mergeLeft && !mergeRight && FreeRangeCount >= FreeRangeCap)
+        {
+            return false;
+        }
+
+        long mergedCount = oldCount;
+        if (mergeLeft)
+        {
+            mergedCount += FreeCounts[pos - 1];
+        }
+
+        if (mergeRight)
+        {
+            mergedCount += FreeCounts[pos];
+        }
+
+        return mergedCount >= neededCount;
+    }
+
+    public void Free(int start, int count)
+    {
+        if (count <= 0 || start < 0 || start > TotalCapacity - count)
+        {
+            return;
+        }
+
+        int pos = 0;
+        while (pos < FreeRangeCount && FreeStarts[pos] < start)
+        {
+            pos++;
+        }
+
+        if (pos > 0 && FreeStarts[pos - 1] + FreeCounts[pos - 1] > start)
+        {
+            return;
+        }
+
+        if (pos < FreeRangeCount && start + count > FreeStarts[pos])
+        {
+            return;
+        }
+
+        bool mergeLeft = pos > 0 && (FreeStarts[pos - 1] + FreeCounts[pos - 1] == start);
+        bool mergeRight = pos < FreeRangeCount && (start + count == FreeStarts[pos]);
+        bool freed = false;
+
+        if (mergeLeft && mergeRight)
+        {
+            FreeCounts[pos - 1] += count + FreeCounts[pos];
+            int tail = FreeRangeCount - 1 - pos;
+            for (int k = 0; k < tail; k++)
+            {
+                FreeStarts[pos + k] = FreeStarts[pos + k + 1];
+                FreeCounts[pos + k] = FreeCounts[pos + k + 1];
+            }
+
+            FreeRangeCount--;
+            freed = true;
+        }
+        else if (mergeLeft)
+        {
+            FreeCounts[pos - 1] += count;
+            freed = true;
+        }
+        else if (mergeRight)
+        {
+            FreeStarts[pos] = start;
+            FreeCounts[pos] += count;
+            freed = true;
+        }
+        else if (FreeRangeCount < FreeRangeCap)
+        {
+            for (int k = FreeRangeCount; k > pos; k--)
+            {
+                FreeStarts[k] = FreeStarts[k - 1];
+                FreeCounts[k] = FreeCounts[k - 1];
+            }
+
+            FreeStarts[pos] = start;
+            FreeCounts[pos] = count;
+            FreeRangeCount++;
+            freed = true;
+        }
+
+        if (freed)
+        {
+            UsedCount -= count;
+            if (UsedCount < 0)
+            {
+                UsedCount = 0;
+            }
+        }
+    }
 }
 
 /// <summary>
@@ -183,27 +430,57 @@ public unsafe struct RenderComponentTables
     public int TextNextSlot;
     public int TextCount;
 
+    // Pooled long UTF-8 text backing storage (arena-backed, coalescing reuse, 0 GC, 0 leaks)
+    public byte* LongTextBuffer;
+    public TextByteRangePool LongTextPool;
+
     public static RenderComponentTables Create(
         ref LinearArena arena,
         int maxMeshRenderers = 8192,
         int maxSprites = 4096,
-        int maxTexts = 1024)
+        int maxTexts = 1024,
+        int maxLongTextBytes = 65536)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxMeshRenderers < 1 || maxMeshRenderers > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxMeshRenderers), maxMeshRenderers, $"Capacity must be in [1, {maxCap}].");
-        if (maxSprites < 1 || maxSprites > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxSprites), maxSprites, $"Capacity must be in [1, {maxCap}].");
-        if (maxTexts < 1 || maxTexts > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxTexts), maxTexts, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxMeshRenderers < 1 || maxMeshRenderers > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxMeshRenderers), maxMeshRenderers, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxSprites < 1 || maxSprites > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSprites), maxSprites, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxTexts < 1 || maxTexts > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxTexts), maxTexts, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxLongTextBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxLongTextBytes), maxLongTextBytes, "maxLongTextBytes must be >= 0.");
+        }
 
         int* s2d = arena.AllocUninitialized<int>(maxSprites, 64);
         uint* sGens = arena.AllocUninitialized<uint>(maxSprites, 64);
-        for (int i = 0; i < maxSprites; i++) { s2d[i] = -1; sGens[i] = 1; }
+        for (int i = 0; i < maxSprites; i++)
+        {
+            s2d[i] = -1;
+            sGens[i] = 1;
+        }
 
         int* t2d = arena.AllocUninitialized<int>(maxTexts, 64);
         uint* tGens = arena.AllocUninitialized<uint>(maxTexts, 64);
-        for (int i = 0; i < maxTexts; i++) { t2d[i] = -1; tGens[i] = 1; }
+        for (int i = 0; i < maxTexts; i++)
+        {
+            t2d[i] = -1;
+            tGens[i] = 1;
+        }
+
+        byte* longTextBuf = maxLongTextBytes > 0 ? arena.Alloc<byte>(maxLongTextBytes, 64) : null;
+        int rangeCap = maxTexts > 64 ? maxTexts + 1 : 64;
+        TextByteRangePool longTextPool = TextByteRangePool.Create(ref arena, maxLongTextBytes, rangeCap);
 
         return new RenderComponentTables
         {
@@ -222,6 +499,9 @@ public unsafe struct RenderComponentTables
             TextGens = tGens,
             TextFreeSlots = arena.AllocUninitialized<uint>(maxTexts, 64),
             TextCapacity = maxTexts,
+
+            LongTextBuffer = longTextBuf,
+            LongTextPool = longTextPool,
         };
     }
 }
@@ -243,7 +523,10 @@ public static unsafe class RenderComponentSystem
         AnimPlayerHandle animPlayer = default)
     {
         if (t.MeshRendererCount >= t.MaxMeshRenderers)
+        {
             throw new OutOfMemoryException("MeshRenderers capacity exceeded.");
+        }
+
         int idx = t.MeshRendererCount++;
         t.MeshRenderers[idx] = new MeshRendererData
         {
@@ -270,7 +553,10 @@ public static unsafe class RenderComponentSystem
         else
         {
             if (t.SpriteNextSlot >= t.SpriteCapacity)
+            {
                 throw new OutOfMemoryException("SpriteTable capacity exceeded.");
+            }
+
             slot = (uint)t.SpriteNextSlot++;
         }
 
@@ -280,9 +566,15 @@ public static unsafe class RenderComponentSystem
         t.Sprites[d] = template;
         t.Sprites[d].Handle = h;
         if (t.Sprites[d].UvRect.Z == 0f && t.Sprites[d].UvRect.W == 0f)
+        {
             t.Sprites[d].UvRect = new Vec4(0f, 0f, 1f, 1f);
+        }
+
         if (t.Sprites[d].Size.X == 0f && t.Sprites[d].Size.Y == 0f)
+        {
             t.Sprites[d].Size = Vec2.One;
+        }
+
         return h;
     }
 
@@ -339,7 +631,11 @@ public static unsafe class RenderComponentSystem
     {
         SpriteData sp = SpriteFromRegion(entity, in region, size, scene, layerMask: 1u << 31, orderInLayer: orderInLayer, depthTest: 0);
         sp.Pivot = Vec2.Zero;
-        if (overrideBorders.HasValue) sp.SliceBorders = overrideBorders.Value;
+        if (overrideBorders.HasValue)
+        {
+            sp.SliceBorders = overrideBorders.Value;
+        }
+
         sp.SliceScale = sliceScale > 0f ? sliceScale : 1f;
         sp.DrawMode = SpriteDrawMode.Sliced;
         return sp;
@@ -348,8 +644,16 @@ public static unsafe class RenderComponentSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SpriteData* TryGetSprite(in RenderComponentTables t, SpriteHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)t.SpriteCapacity) return null;
-        if (t.SpriteGens[h.Index] != h.Generation) return null;
+        if (!h.IsValid || h.Index >= (uint)t.SpriteCapacity)
+        {
+            return null;
+        }
+
+        if (t.SpriteGens[h.Index] != h.Generation)
+        {
+            return null;
+        }
+
         int d = t.SpriteSlotToDense[h.Index];
         return (d >= 0 && d < t.SpriteCount) ? t.Sprites + d : null;
     }
@@ -357,7 +661,11 @@ public static unsafe class RenderComponentSystem
     public static bool RemoveSprite(ref RenderComponentTables t, SpriteHandle h)
     {
         SpriteData* ptr = TryGetSprite(in t, h);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         int d = (int)(ptr - t.Sprites);
         uint slot = h.Index;
         uint g = (t.SpriteGens[slot] + 1) & HandlePacking.GenerationMask;
@@ -384,7 +692,10 @@ public static unsafe class RenderComponentSystem
         else
         {
             if (t.TextNextSlot >= t.TextCapacity)
+            {
                 throw new OutOfMemoryException("TextTable capacity exceeded.");
+            }
+
             slot = (uint)t.TextNextSlot++;
         }
 
@@ -393,14 +704,238 @@ public static unsafe class RenderComponentSystem
         t.TextSlotToDense[slot] = d;
         t.Texts[d] = template;
         t.Texts[d].Handle = h;
+        t.Texts[d].LongTextOffset = -1;
+        t.Texts[d].LongTextLength = 0;
+        t.Texts[d].LongTextCapacity = 0;
         return h;
+    }
+
+    /// <summary>
+    /// Sets text content of any length (UTF-16 -> UTF-8, 0 GC). Uses inline FixedString256 when <= 252 UTF-8 bytes
+    /// and automatically upgrades to the coalescing LongTextBuffer pool when > 252 UTF-8 bytes.
+    /// Returns false only if the handle is invalid or LongTextPool is exhausted.
+    /// </summary>
+    public static bool SetText(ref RenderComponentTables t, TextHandle h, ReadOnlySpan<char> text)
+    {
+        TextData* ptr = TryGetText(in t, h);
+        if (ptr == null)
+        {
+            return false;
+        }
+
+        if (text.IsEmpty)
+        {
+            FreeLongTextSlot(ref t, ptr);
+            ptr->Content = default;
+            return true;
+        }
+
+        int byteCount = Encoding.UTF8.GetByteCount(text);
+        if (byteCount <= FixedString256.MaxBytes)
+        {
+            FreeLongTextSlot(ref t, ptr);
+            ptr->Content = FixedString256.From(text);
+            return true;
+        }
+
+        if (t.LongTextBuffer == null || byteCount > t.LongTextPool.TotalCapacity)
+        {
+            return false;
+        }
+
+        if (ptr->LongTextOffset >= 0 && ptr->LongTextCapacity >= byteCount)
+        {
+            Span<byte> dst = new Span<byte>(t.LongTextBuffer + ptr->LongTextOffset, ptr->LongTextCapacity);
+            int written = Encoding.UTF8.GetBytes(text, dst);
+            ptr->LongTextLength = written;
+            ptr->Content = default;
+            return true;
+        }
+
+        int allocSize = (byteCount + 15) & ~15;
+        if (allocSize > t.LongTextPool.TotalCapacity)
+        {
+            allocSize = byteCount;
+        }
+
+        int oldOff = ptr->LongTextOffset;
+        int oldCap = ptr->LongTextCapacity;
+        int newOff = t.LongTextPool.Allocate(allocSize);
+        if (newOff < 0 && oldOff >= 0)
+        {
+            if (!t.LongTextPool.CanAllocateWithReclaim(oldOff, oldCap, allocSize))
+            {
+                return false;
+            }
+
+            // Free old range first and retry allocation since coalescing provides contiguous space
+            t.LongTextPool.Free(oldOff, oldCap);
+            oldOff = -1;
+            oldCap = 0;
+            ptr->LongTextOffset = -1;
+            ptr->LongTextLength = 0;
+            ptr->LongTextCapacity = 0;
+            newOff = t.LongTextPool.Allocate(allocSize);
+        }
+
+        if (newOff < 0)
+        {
+            return false;
+        }
+
+        if (oldOff >= 0)
+        {
+            t.LongTextPool.Free(oldOff, oldCap);
+        }
+
+        Span<byte> outSpan = new Span<byte>(t.LongTextBuffer + newOff, allocSize);
+        int bytesWritten = Encoding.UTF8.GetBytes(text, outSpan);
+        ptr->LongTextOffset = newOff;
+        ptr->LongTextLength = bytesWritten;
+        ptr->LongTextCapacity = allocSize;
+        ptr->Content = default;
+        return true;
+    }
+
+    /// <summary>
+    /// Sets raw UTF-8 text content of any length (0 GC). Uses FixedString256 when <= 252 bytes,
+    /// or the coalescing LongTextBuffer pool when > 252 bytes.
+    /// </summary>
+    public static bool SetTextUtf8(ref RenderComponentTables t, TextHandle h, ReadOnlySpan<byte> utf8)
+    {
+        TextData* ptr = TryGetText(in t, h);
+        if (ptr == null)
+        {
+            return false;
+        }
+
+        if (utf8.IsEmpty)
+        {
+            FreeLongTextSlot(ref t, ptr);
+            ptr->Content = default;
+            return true;
+        }
+
+        if (utf8.Length <= FixedString256.MaxBytes)
+        {
+            FreeLongTextSlot(ref t, ptr);
+            ptr->Content = FixedString256.FromUtf8(utf8);
+            return true;
+        }
+
+        if (t.LongTextBuffer == null || utf8.Length > t.LongTextPool.TotalCapacity)
+        {
+            return false;
+        }
+
+        if (ptr->LongTextOffset >= 0 && ptr->LongTextCapacity >= utf8.Length)
+        {
+            utf8.CopyTo(new Span<byte>(t.LongTextBuffer + ptr->LongTextOffset, ptr->LongTextCapacity));
+            ptr->LongTextLength = utf8.Length;
+            ptr->Content = default;
+            return true;
+        }
+
+        int allocSize = (utf8.Length + 15) & ~15;
+        if (allocSize > t.LongTextPool.TotalCapacity)
+        {
+            allocSize = utf8.Length;
+        }
+
+        int oldOff = ptr->LongTextOffset;
+        int oldCap = ptr->LongTextCapacity;
+        int newOff = t.LongTextPool.Allocate(allocSize);
+        if (newOff < 0 && oldOff >= 0)
+        {
+            if (!t.LongTextPool.CanAllocateWithReclaim(oldOff, oldCap, allocSize))
+            {
+                return false;
+            }
+
+            t.LongTextPool.Free(oldOff, oldCap);
+            oldOff = -1;
+            oldCap = 0;
+            ptr->LongTextOffset = -1;
+            ptr->LongTextLength = 0;
+            ptr->LongTextCapacity = 0;
+            newOff = t.LongTextPool.Allocate(allocSize);
+        }
+
+        if (newOff < 0)
+        {
+            return false;
+        }
+
+        if (oldOff >= 0)
+        {
+            t.LongTextPool.Free(oldOff, oldCap);
+        }
+
+        utf8.CopyTo(new Span<byte>(t.LongTextBuffer + newOff, allocSize));
+        ptr->LongTextOffset = newOff;
+        ptr->LongTextLength = utf8.Length;
+        ptr->LongTextCapacity = allocSize;
+        ptr->Content = default;
+        return true;
+    }
+
+    public static void ClearLongText(ref RenderComponentTables t, TextHandle h)
+    {
+        TextData* ptr = TryGetText(in t, h);
+        if (ptr != null)
+        {
+            FreeLongTextSlot(ref t, ptr);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int GetTextUtf8Length(in RenderComponentTables t, in TextData td)
+    {
+        if (td.LongTextOffset >= 0 && td.LongTextLength > 0 && t.LongTextBuffer != null)
+        {
+            return td.LongTextLength;
+        }
+
+        return td.Content.Length > 0 ? td.Content.Length : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ReadOnlySpan<byte> GetTextUtf8Span(in RenderComponentTables t, in TextData td)
+    {
+        if (td.LongTextOffset >= 0 && td.LongTextLength > 0 && t.LongTextBuffer != null &&
+            td.LongTextOffset + td.LongTextLength <= t.LongTextPool.TotalCapacity)
+        {
+            return new ReadOnlySpan<byte>(t.LongTextBuffer + td.LongTextOffset, td.LongTextLength);
+        }
+
+        return td.Content.AsUtf8Span();
+    }
+
+    private static void FreeLongTextSlot(ref RenderComponentTables t, TextData* ptr)
+    {
+        if (ptr->LongTextOffset >= 0 && ptr->LongTextCapacity > 0)
+        {
+            t.LongTextPool.Free(ptr->LongTextOffset, ptr->LongTextCapacity);
+        }
+
+        ptr->LongTextOffset = -1;
+        ptr->LongTextLength = 0;
+        ptr->LongTextCapacity = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TextData* TryGetText(in RenderComponentTables t, TextHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)t.TextCapacity) return null;
-        if (t.TextGens[h.Index] != h.Generation) return null;
+        if (!h.IsValid || h.Index >= (uint)t.TextCapacity)
+        {
+            return null;
+        }
+
+        if (t.TextGens[h.Index] != h.Generation)
+        {
+            return null;
+        }
+
         int d = t.TextSlotToDense[h.Index];
         return (d >= 0 && d < t.TextCount) ? t.Texts + d : null;
     }
@@ -408,8 +943,13 @@ public static unsafe class RenderComponentSystem
     public static bool RemoveText(ref RenderComponentTables t, TextHandle h)
     {
         TextData* ptr = TryGetText(in t, h);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         int d = (int)(ptr - t.Texts);
+        FreeLongTextSlot(ref t, ptr);
         uint slot = h.Index;
         uint g = (t.TextGens[slot] + 1) & HandlePacking.GenerationMask;
         t.TextGens[slot] = g == 0 ? 1u : g;
@@ -451,6 +991,7 @@ public static unsafe class RenderComponentSystem
         AnimAmplitude = 0.12f,
         AnimFrequency = 0.65f,
         LayerMask = 1u,
+        LongTextOffset = -1,
     };
 
     public static TextData DefaultHudText(EntityId entity, FontHandle font, ReadOnlySpan<char> text, SceneId scene = default)
@@ -470,7 +1011,9 @@ public static unsafe class RenderComponentSystem
     public static void StepTextAnimClocks(ref RenderComponentTables t, float dt)
     {
         for (int i = 0; i < t.TextCount; i++)
+        {
             t.Texts[i].AnimTime += dt;
+        }
     }
 
     public static void RemoveByEntity(ref RenderComponentTables t, EntityId entity)
@@ -478,17 +1021,23 @@ public static unsafe class RenderComponentSystem
         for (int i = t.MeshRendererCount - 1; i >= 0; i--)
         {
             if (t.MeshRenderers[i].Entity == entity)
+            {
                 t.MeshRenderers[i] = t.MeshRenderers[--t.MeshRendererCount];
+            }
         }
         for (int i = t.SpriteCount - 1; i >= 0; i--)
         {
             if (t.Sprites[i].Entity == entity)
+            {
                 RemoveSprite(ref t, t.Sprites[i].Handle);
+            }
         }
         for (int i = t.TextCount - 1; i >= 0; i--)
         {
             if (t.Texts[i].Entity == entity)
+            {
                 RemoveText(ref t, t.Texts[i].Handle);
+            }
         }
     }
 
@@ -497,17 +1046,23 @@ public static unsafe class RenderComponentSystem
         for (int i = t.MeshRendererCount - 1; i >= 0; i--)
         {
             if (t.MeshRenderers[i].OwnerScene == scene)
+            {
                 t.MeshRenderers[i] = t.MeshRenderers[--t.MeshRendererCount];
+            }
         }
         for (int i = t.SpriteCount - 1; i >= 0; i--)
         {
             if (t.Sprites[i].OwnerScene == scene)
+            {
                 RemoveSprite(ref t, t.Sprites[i].Handle);
+            }
         }
         for (int i = t.TextCount - 1; i >= 0; i--)
         {
             if (t.Texts[i].OwnerScene == scene)
+            {
                 RemoveText(ref t, t.Texts[i].Handle);
+            }
         }
     }
 }

@@ -209,7 +209,9 @@ public static unsafe class RenderTests
             // 12 meshes + 6 sprites + 80 particles + 22 text glyphs = 120 objects in JUST 4 draw calls!!
             Assert.Equal(4, st.DrawCalls, $"Expected exactly 4 batched draw calls for 120+ objects, got {st.DrawCalls}");
             if (gpu->ShadowMapSupported != 0)
+            {
                 Assert.Equal(1, st.ShadowDrawCalls, $"Expected 1 instanced shadow draw call for all 12 glTF heroes, got {st.ShadowDrawCalls}");
+            }
 
             string pngPath = Path.Combine(AppContext.BaseDirectory, "verify_engine_test.png");
             GpuSystem.SaveCaptureTextureToPng(ref *gpu, pngPath);
@@ -247,7 +249,7 @@ public static unsafe class RenderTests
 
             // Compile a legacy 1-sampler custom 3D shader (original FrameUniforms prefix, 1 fragment sampler s0/t0)
             // to guarantee 100% backwards compatibility with user shaders like hologram_energy.hlsl!
-            const string legacyCustomShader = """
+            const string LegacyCustomShader = """
                 #pragma pack_matrix(column_major)
                 struct Instance3D { float4x4 Model; float4 BaseColor; float4 EmissiveMeta; float4 Extra; float4 CustomParams; };
                 StructuredBuffer<Instance3D> Instances : register(t0, space0);
@@ -280,11 +282,11 @@ public static unsafe class RenderTests
                 };
                 float4 PSMain(PSIn i) : SV_Target0 { return AlbedoTex.Sample(AlbedoSamp, i.Uv) * i.BaseCol; }
                 """;
-            ShaderHandle custom1Sampler = ShaderSystem.CompileFromSource(ref *gpu, legacyCustomShader, "legacy_custom_1samp", ShaderVertexLayout.Mesh3D);
+            ShaderHandle custom1Sampler = ShaderSystem.CompileFromSource(ref *gpu, LegacyCustomShader, "legacy_custom_1samp", ShaderVertexLayout.Mesh3D);
             GpuShaderSlot* customSlot = ShaderSystem.TryGetShader(in *gpu, custom1Sampler);
             GpuShaderSlot* pbrSlot = ShaderSystem.TryGetShader(in *gpu, gpu->BuiltinPbrShader);
             Assert.True(customSlot != null && customSlot->FragmentSamplerCount == 1, "Legacy custom shader reflected 1 fragment sampler");
-            Assert.True(pbrSlot != null && pbrSlot->FragmentSamplerCount == 2, "Builtin PBR shader reflected 2 fragment samplers (Albedo + ShadowMap)");
+            Assert.True(pbrSlot != null && pbrSlot->FragmentSamplerCount == 6, "Builtin PBR shader reflected 6 fragment samplers (Albedo + ShadowMap + Normal + MR + Occlusion + Emissive)");
 
             // Build unit cube mesh via GlbBuilder (1 primitive)
             var boxSpec = GlbBuilder.CreateBoxSpec(Vec3.One, ColorF.White);
@@ -467,7 +469,10 @@ public static unsafe class RenderTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string logDir = Path.Combine(AppContext.BaseDirectory, "test_render_logs_cap");
-        if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        if (Directory.Exists(logDir))
+        {
+            Directory.Delete(logDir, recursive: true);
+        }
 
         var alloc = EngineAllocators.Create(20 * 1024 * 1024, 12 * 1024 * 1024, 8 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 17000, maxParticles: 64);
@@ -501,18 +506,25 @@ public static unsafe class RenderTests
             // F4: CastShadow = 0 must exclude mesh from ShadowBatches3D
             MaterialHandle matA = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bundleId, BaseColorFactor = ColorF.White, AlphaMode = MaterialAlphaMode.Opaque,
+                OwnerBundle = bundleId,
+                BaseColorFactor = ColorF.White,
+                AlphaMode = MaterialAlphaMode.Opaque,
                 CustomShader = ShaderHandle.Create(1, 1),
             });
             MaterialHandle matB = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bundleId, BaseColorFactor = ColorF.White, AlphaMode = MaterialAlphaMode.Opaque,
+                OwnerBundle = bundleId,
+                BaseColorFactor = ColorF.White,
+                AlphaMode = MaterialAlphaMode.Opaque,
                 CustomShader = ShaderHandle.Create(1, 2), // Same index 1, different generation!
             });
             MaterialHandle matDouble = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bundleId, BaseColorFactor = ColorF.White, AlphaMode = MaterialAlphaMode.Opaque,
-                CustomShader = ShaderHandle.Create(1, 1), DoubleSided = 1,
+                OwnerBundle = bundleId,
+                BaseColorFactor = ColorF.White,
+                AlphaMode = MaterialAlphaMode.Opaque,
+                CustomShader = ShaderHandle.Create(1, 1),
+                DoubleSided = 1,
             });
 
             EntityId e1 = EntitySystem.Spawn(ref world.Entities);
@@ -533,14 +545,26 @@ public static unsafe class RenderTests
             // F5: SortingOrder test with RemoveText swap-back
             EntityId te = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, te, Vec3.Zero);
-            var td10 = RenderComponentSystem.DefaultHudText(te, fontH, "Z", default); td10.SortingOrder = 10; td10.ShadowColor = ColorF.Transparent; td10.ShadowOffset = Vec2.Zero;
-            var td5 = RenderComponentSystem.DefaultHudText(te, fontH, "MM", default); td5.SortingOrder = 5; td5.ShadowColor = ColorF.Transparent; td5.ShadowOffset = Vec2.Zero;
-            var td1 = RenderComponentSystem.DefaultHudText(te, fontH, "AAA", default); td1.SortingOrder = 1; td1.ShadowColor = ColorF.Transparent; td1.ShadowOffset = Vec2.Zero;
+            var td10 = RenderComponentSystem.DefaultHudText(te, fontH, "Z", default);
+            td10.SortingOrder = 10;
+            td10.ShadowColor = ColorF.Transparent;
+            td10.ShadowOffset = Vec2.Zero;
+            var td5 = RenderComponentSystem.DefaultHudText(te, fontH, "MM", default);
+            td5.SortingOrder = 5;
+            td5.ShadowColor = ColorF.Transparent;
+            td5.ShadowOffset = Vec2.Zero;
+            var td1 = RenderComponentSystem.DefaultHudText(te, fontH, "AAA", default);
+            td1.SortingOrder = 1;
+            td1.ShadowColor = ColorF.Transparent;
+            td1.ShadowOffset = Vec2.Zero;
             RenderComponentSystem.AddText(ref world.RenderComponents, in td10);
             TextHandle hMid = RenderComponentSystem.AddText(ref world.RenderComponents, in td5);
             RenderComponentSystem.AddText(ref world.RenderComponents, in td1);
             RenderComponentSystem.RemoveText(ref world.RenderComponents, hMid);
-            var td2 = RenderComponentSystem.DefaultHudText(te, fontH, "BBBB", default); td2.SortingOrder = 2; td2.ShadowColor = ColorF.Transparent; td2.ShadowOffset = Vec2.Zero;
+            var td2 = RenderComponentSystem.DefaultHudText(te, fontH, "BBBB", default);
+            td2.SortingOrder = 2;
+            td2.ShadowColor = ColorF.Transparent;
+            td2.ShadowOffset = Vec2.Zero;
             RenderComponentSystem.AddText(ref world.RenderComponents, in td2);
 
             CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 2f, 12f), Vec3.Zero);
@@ -568,7 +592,12 @@ public static unsafe class RenderTests
                 RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, me, meshH, matA, default, ColorF.White, 1u, AnimPlayerHandle.Invalid);
                 RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
                 {
-                    Entity = me, Texture = whiteH, Size = Vec2.One, Color = ColorF.White, LayerMask = 1u, Visible = 1,
+                    Entity = me,
+                    Texture = whiteH,
+                    Size = Vec2.One,
+                    Color = ColorF.White,
+                    LayerMask = 1u,
+                    Visible = 1,
                 });
             }
             TransformSystem.PropagateHierarchy(ref world.Transforms);
@@ -596,7 +625,10 @@ public static unsafe class RenderTests
             LogSystem.Stop(log);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+            if (Directory.Exists(logDir))
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after capacity cap test");
@@ -636,8 +668,12 @@ public static unsafe class RenderTests
                 "shadow_depth.hlsl",
                 "shadow_depth_mask.hlsl",
                 "sprite_3d.hlsl",
+                "rig_2d.hlsl",
                 "sdf_text.hlsl",
                 "particle.hlsl",
+                "postfx_bloom_extract.hlsl",
+                "postfx_blur.hlsl",
+                "postfx_composite.hlsl",
             };
 
             foreach (string file in files)
@@ -725,7 +761,10 @@ public static unsafe class RenderTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string logDir = Path.Combine(AppContext.BaseDirectory, "test_render_logs_non4x4");
-        if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        if (Directory.Exists(logDir))
+        {
+            Directory.Delete(logDir, recursive: true);
+        }
 
         var alloc = EngineAllocators.Create(8 * 1024 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
@@ -752,15 +791,26 @@ public static unsafe class RenderTests
             byte[] rgbaAlpha = new byte[w * h * 4];
             for (int i = 0; i < w * h; i++)
             {
-                rgbaOpaque[i * 4 + 0] = 200; rgbaOpaque[i * 4 + 1] = 120; rgbaOpaque[i * 4 + 2] = 40; rgbaOpaque[i * 4 + 3] = 255;
-                rgbaAlpha[i * 4 + 0] = 40; rgbaAlpha[i * 4 + 1] = 200; rgbaAlpha[i * 4 + 2] = 220; rgbaAlpha[i * 4 + 3] = 180;
+                rgbaOpaque[i * 4 + 0] = 200;
+                rgbaOpaque[i * 4 + 1] = 120;
+                rgbaOpaque[i * 4 + 2] = 40;
+                rgbaOpaque[i * 4 + 3] = 255;
+                rgbaAlpha[i * 4 + 0] = 40;
+                rgbaAlpha[i * 4 + 1] = 200;
+                rgbaAlpha[i * 4 + 2] = 220;
+                rgbaAlpha[i * 4 + 3] = 180;
             }
             byte[] brtxBc1;
             byte[] brtxBc3;
             fixed (byte* p1 = rgbaOpaque)
+            {
                 brtxBc1 = TextureCompressionSystem.EncodeBrtxBytes(p1, w, h, TextureCompressionPolicy.Bc1);
+            }
+
             fixed (byte* p3 = rgbaAlpha)
+            {
                 brtxBc3 = TextureCompressionSystem.EncodeBrtxBytes(p3, w, h, TextureCompressionPolicy.Bc3);
+            }
 
             TextureHandle tBc1 = TextureLoader.LoadBrtxFromMemory(brtxBc1, ref bundle1Arena, ref world.Assets, b1, StringId.Hash("non4_bc1"));
             TextureHandle tBc3 = TextureLoader.LoadBrtxFromMemory(brtxBc3, ref bundle1Arena, ref world.Assets, b1, StringId.Hash("non4_bc3"));
@@ -821,7 +871,10 @@ public static unsafe class RenderTests
             bundle1Arena.Dispose();
             bundle2Arena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+            if (Directory.Exists(logDir))
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after non-4x4 and bundle lifecycle test");
@@ -831,7 +884,10 @@ public static unsafe class RenderTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string logDir = Path.Combine(AppContext.BaseDirectory, "test_render_logs_shaders");
-        if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        if (Directory.Exists(logDir))
+        {
+            Directory.Delete(logDir, recursive: true);
+        }
 
         var alloc = EngineAllocators.Create(8 * 1024 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
@@ -851,12 +907,15 @@ public static unsafe class RenderTests
 
             // SHD-01 / SHD-10: Missing file error path
             bool threwMissing = false;
-            try { ShaderSystem.CompileFromFile(ref *gpu, Path.Combine(AppContext.BaseDirectory, "nonexistent_shader_xyz.hlsl"), "missing"); }
+            try
+            {
+                ShaderSystem.CompileFromFile(ref *gpu, Path.Combine(AppContext.BaseDirectory, "nonexistent_shader_xyz.hlsl"), "missing");
+            }
             catch (FileNotFoundException) { threwMissing = true; }
             Assert.True(threwMissing, "Missing shader file throws FileNotFoundException");
 
             // SHD-01 / SHD-10: Valid VS + broken PS must release VS cleanly and throw
-            const string brokenPs = """
+            const string BrokenPs = """
                 #pragma pack_matrix(column_major)
                 struct VSIn { float3 Pos : TEXCOORD0; };
                 struct PSIn { float4 Clip : SV_Position; };
@@ -864,12 +923,15 @@ public static unsafe class RenderTests
                 float4 PSMain(PSIn i) : SV_Target0 { return THIS_IS_NOT_VALID_HLSL; }
                 """;
             bool threwBroken = false;
-            try { ShaderSystem.CompileFromSource(ref *gpu, brokenPs, "broken_ps", ShaderVertexLayout.InstancedQuad); }
+            try
+            {
+                ShaderSystem.CompileFromSource(ref *gpu, BrokenPs, "broken_ps", ShaderVertexLayout.InstancedQuad);
+            }
             catch (InvalidOperationException) { threwBroken = true; }
             Assert.True(threwBroken, "Invalid PSMain throws InvalidOperationException and cleans up VS");
 
             // F8 / SHD-10 / SHD-12: Custom 0-sampler InstancedQuad sprite shader reading b0, space3 fragment uniform
-            const string customQuad0Samp = """
+            const string CustomQuad0Samp = """
                 #pragma pack_matrix(column_major)
                 struct SpriteGpuInstance { float4x4 Model; float4 UvRect; float4 Color; float4 CustomParams; };
                 StructuredBuffer<SpriteGpuInstance> Sprites : register(t0, space0);
@@ -885,11 +947,11 @@ public static unsafe class RenderTests
                 cbuffer CamPS : register(b0, space3) { float4x4 PS_ViewProj; float4 PS_CameraPosTime; };
                 float4 PSMain(PSIn i) : SV_Target0 { return float4(i.Col.rgb, 1.0) + PS_CameraPosTime * 0.0; }
                 """;
-            ShaderHandle customSprite0 = ShaderSystem.CompileFromSource(ref *gpu, customQuad0Samp, "custom_sprite_0samp", ShaderVertexLayout.InstancedQuad);
+            ShaderHandle customSprite0 = ShaderSystem.CompileFromSource(ref *gpu, CustomQuad0Samp, "custom_sprite_0samp", ShaderVertexLayout.InstancedQuad);
             Assert.Equal((byte)0, ShaderSystem.TryGetShader(in *gpu, customSprite0)->FragmentSamplerCount, "Custom sprite shader reflected 0 samplers");
 
             // Custom 2-sampler 3D shader (Albedo + ShadowMap)
-            const string custom3D2Samp = """
+            const string Custom3D2Samp = """
                 #pragma pack_matrix(column_major)
                 struct Instance3D { float4x4 Model; float4 BaseColor; float4 EmissiveMeta; float4 Extra; float4 CustomParams; };
                 StructuredBuffer<Instance3D> Instances : register(t0, space0);
@@ -912,7 +974,7 @@ public static unsafe class RenderTests
                 SamplerState S1 : register(s1, space2); Texture2D T1 : register(t1, space2);
                 float4 PSMain(PSIn i) : SV_Target0 { return T0.Sample(S0, i.Uv) * i.Col * (0.99 + 0.01 * T1.SampleLevel(S1, float2(0.5, 0.5), 0).r); }
                 """;
-            ShaderHandle custom3d2 = ShaderSystem.CompileFromSource(ref *gpu, custom3D2Samp, "custom_3d_2samp", ShaderVertexLayout.Mesh3D);
+            ShaderHandle custom3d2 = ShaderSystem.CompileFromSource(ref *gpu, Custom3D2Samp, "custom_3d_2samp", ShaderVertexLayout.Mesh3D);
             Assert.Equal((byte)2, ShaderSystem.TryGetShader(in *gpu, custom3d2)->FragmentSamplerCount, "Custom 3D shader reflected 2 samplers");
 
             // Custom Text & Particle shaders + StretchedBillboard particle emitter
@@ -966,11 +1028,24 @@ public static unsafe class RenderTests
             Assert.True(ShaderSystem.TryGetShader(in *gpu, customSprite0) == null, "Released shader handle is now invalid");
 
             int freeRemaining = 0;
-            for (int i = 0; i < gpu->MaxShaders; i++) if (gpu->Shaders[i].Alive == 0) freeRemaining++;
+            for (int i = 0; i < gpu->MaxShaders; i++)
+            {
+                if (gpu->Shaders[i].Alive == 0)
+                {
+                    freeRemaining++;
+                }
+            }
+
             for (int i = 0; i < freeRemaining; i++)
-                ShaderSystem.CompileFromSource(ref *gpu, customQuad0Samp, $"fill_{i}", ShaderVertexLayout.InstancedQuad);
+            {
+                ShaderSystem.CompileFromSource(ref *gpu, CustomQuad0Samp, $"fill_{i}", ShaderVertexLayout.InstancedQuad);
+            }
+
             bool threwExhaust = false;
-            try { ShaderSystem.CompileFromSource(ref *gpu, customQuad0Samp, "overflow", ShaderVertexLayout.InstancedQuad); }
+            try
+            {
+                ShaderSystem.CompileFromSource(ref *gpu, CustomQuad0Samp, "overflow", ShaderVertexLayout.InstancedQuad);
+            }
             catch (OutOfMemoryException) { threwExhaust = true; }
             Assert.True(threwExhaust, "Shader slot exhaustion throws OutOfMemoryException");
 
@@ -986,7 +1061,10 @@ public static unsafe class RenderTests
             LogSystem.Stop(log);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+            if (Directory.Exists(logDir))
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after shader error & custom shader tests");
@@ -996,7 +1074,10 @@ public static unsafe class RenderTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string logDir = Path.Combine(AppContext.BaseDirectory, "test_render_logs_features");
-        if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        if (Directory.Exists(logDir))
+        {
+            Directory.Delete(logDir, recursive: true);
+        }
 
         var alloc = EngineAllocators.Create(16 * 1024 * 1024, 12 * 1024 * 1024, 4 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
@@ -1020,31 +1101,48 @@ public static unsafe class RenderTests
             MeshHandle cubeMesh = AssetSystem.TryGetGltf(in world.Assets, boxGltf)->Primitives[0].Mesh;
 
             // Create 64x64 split cutout texture: left half (x < 32) alpha=255, right half (x >= 32) alpha=0
-            int texSz = 64;
-            byte* maskPx = bundleArena.AllocUninitialized<byte>(texSz * texSz * 4, 16);
-            for (int y = 0; y < texSz; y++)
+            const int TexSz = 64;
+            byte* maskPx = bundleArena.AllocUninitialized<byte>(TexSz * TexSz * 4, 16);
+            for (int y = 0; y < TexSz; y++)
             {
-                for (int x = 0; x < texSz; x++)
+                for (int x = 0; x < TexSz; x++)
                 {
-                    int o = (y * texSz + x) * 4;
-                    maskPx[o + 0] = 255; maskPx[o + 1] = 255; maskPx[o + 2] = 255;
+                    int o = (y * TexSz + x) * 4;
+                    maskPx[o + 0] = 255;
+                    maskPx[o + 1] = 255;
+                    maskPx[o + 2] = 255;
                     maskPx[o + 3] = (byte)(x < 32 ? 255 : 0);
                 }
             }
             TextureHandle maskTex = AssetSystem.RegisterTexture(ref world.Assets, new TextureAssetData
             {
-                OwnerBundle = bId, Name = StringId.Hash("mask_tex"), Pixels = maskPx,
-                Width = texSz, Height = texSz, Format = TexturePixelFormat.Rgba8, Channels = 4, ClampEdge = 1, NearestFilter = 1,
+                OwnerBundle = bId,
+                Name = StringId.Hash("mask_tex"),
+                Pixels = maskPx,
+                Width = TexSz,
+                Height = TexSz,
+                Format = TexturePixelFormat.Rgba8,
+                Channels = 4,
+                ClampEdge = 1,
+                NearestFilter = 1,
             });
 
             MaterialHandle floorMat = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bId, BaseColorFactor = ColorF.White, RoughnessFactor = 0.9f, MetallicFactor = 0f, AlphaMode = MaterialAlphaMode.Opaque,
+                OwnerBundle = bId,
+                BaseColorFactor = ColorF.White,
+                RoughnessFactor = 0.9f,
+                MetallicFactor = 0f,
+                AlphaMode = MaterialAlphaMode.Opaque,
             });
             MaterialHandle maskMat = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bId, BaseColorFactor = ColorF.White, BaseColorTexture = maskTex,
-                AlphaMode = MaterialAlphaMode.Mask, AlphaCutoff = 0.5f, DoubleSided = 1,
+                OwnerBundle = bId,
+                BaseColorFactor = ColorF.White,
+                BaseColorTexture = maskTex,
+                AlphaMode = MaterialAlphaMode.Mask,
+                AlphaCutoff = 0.5f,
+                DoubleSided = 1,
             });
 
             // Floor at y = -0.25
@@ -1068,8 +1166,14 @@ public static unsafe class RenderTests
             TransformSystem.Add(ref world.Transforms, spEnt, new Vec3(10f, 10f, 0f));
             RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
             {
-                Entity = spEnt, Texture = whiteH, Size = new Vec2(20f, 20f), Color = new ColorF(0f, 0.5f, 0.5f, 1f),
-                BlendMode = SpriteBlendMode.Additive, DepthTest = 0, LayerMask = 1u << 31, Visible = 1,
+                Entity = spEnt,
+                Texture = whiteH,
+                Size = new Vec2(20f, 20f),
+                Color = new ColorF(0f, 0.5f, 0.5f, 1f),
+                BlendMode = SpriteBlendMode.Additive,
+                DepthTest = 0,
+                LayerMask = 1u << 31,
+                Visible = 1,
             });
 
             EntityId txtEnt = EntitySystem.Spawn(ref world.Entities);
@@ -1126,7 +1230,10 @@ public static unsafe class RenderTests
             LogSystem.Stop(log);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+            if (Directory.Exists(logDir))
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after builtin features & dynamic grow test");
@@ -1291,7 +1398,9 @@ public static unsafe class RenderTests
 
             MaterialHandle matH = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = bundleId, BaseColorFactor = ColorF.White, AlphaMode = MaterialAlphaMode.Opaque,
+                OwnerBundle = bundleId,
+                BaseColorFactor = ColorF.White,
+                AlphaMode = MaterialAlphaMode.Opaque,
             });
 
             // 8,200 visible shadow-casting meshes * 2 cameras = 16,400 main instances (previously filled the 16,384 cap and starved shadows!)
@@ -1364,8 +1473,14 @@ public static unsafe class RenderTests
                         short layer = (short)((i & 1) == 0 ? (N - i) % 1024 : (i % 1024));
                         RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
                         {
-                            Entity = e, Texture = texH, Size = Vec2.One, Color = ColorF.White,
-                            SortingLayer = layer, OrderInLayer = (short)(N - i), LayerMask = 1u, Visible = 1,
+                            Entity = e,
+                            Texture = texH,
+                            Size = Vec2.One,
+                            Color = ColorF.White,
+                            SortingLayer = layer,
+                            OrderInLayer = (short)(N - i),
+                            LayerMask = 1u,
+                            Visible = 1,
                         });
                     }
 
@@ -1407,7 +1522,9 @@ public static unsafe class RenderTests
         t.Start();
         t.Join();
         if (threadEx != null)
+        {
             throw new Exception($"Anti-quicksort 256KB stack thread failed: {threadEx.Message}", threadEx);
+        }
     }
 
     private static void TestSpriteDepthTestNormalization()
@@ -1431,13 +1548,29 @@ public static unsafe class RenderTests
 
             RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
             {
-                Entity = e1, Texture = texH, Size = Vec2.One, Color = ColorF.White,
-                SortingLayer = 0, OrderInLayer = 0, BlendMode = SpriteBlendMode.AlphaBlend, DepthTest = 1, LayerMask = 1u, Visible = 1,
+                Entity = e1,
+                Texture = texH,
+                Size = Vec2.One,
+                Color = ColorF.White,
+                SortingLayer = 0,
+                OrderInLayer = 0,
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 1,
+                LayerMask = 1u,
+                Visible = 1,
             });
             RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
             {
-                Entity = e2, Texture = texH, Size = Vec2.One, Color = ColorF.White,
-                SortingLayer = 0, OrderInLayer = 0, BlendMode = SpriteBlendMode.AlphaBlend, DepthTest = 255, LayerMask = 1u, Visible = 1,
+                Entity = e2,
+                Texture = texH,
+                Size = Vec2.One,
+                Color = ColorF.White,
+                SortingLayer = 0,
+                OrderInLayer = 0,
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 255,
+                LayerMask = 1u,
+                Visible = 1,
             });
 
             CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 5f), Vec3.Zero);
@@ -1464,7 +1597,10 @@ public static unsafe class RenderTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string logDir = Path.Combine(AppContext.BaseDirectory, "test_render_logs_latch");
-        if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+        if (Directory.Exists(logDir))
+        {
+            Directory.Delete(logDir, recursive: true);
+        }
 
         var alloc = EngineAllocators.Create(8 * 1024 * 1024, 1 * 1024 * 1024, 2 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 2048, maxParticles: 64);
@@ -1515,7 +1651,10 @@ public static unsafe class RenderTests
             tinyFrame.Dispose();
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true);
+            if (Directory.Exists(logDir))
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after XMOD-07 warning latch test");
     }
@@ -1537,7 +1676,11 @@ public static unsafe class RenderTests
             for (int p = 0; p < model->PrimitiveCount; p++)
             {
                 MeshAssetData* mp = AssetSystem.TryGetMesh(in world.Assets, model->Primitives[p].Mesh);
-                if (mp != null) { mp->GpuSlot = p; mp->GpuSlotGen = 1; }
+                if (mp != null)
+                {
+                    mp->GpuSlot = p;
+                    mp->GpuSlotGen = 1;
+                }
             }
 
             GltfLoader.Instantiate(ref world, ref alloc.Scratch, heroGltf, Vec3.Zero, Quat.Identity, Vec3.One);
@@ -1559,7 +1702,9 @@ public static unsafe class RenderTests
             Assert.Equal(0, pStale.JointPalette.Length, "Frame 2 without StepAll returns empty JointPalette (no stale alias)");
             Assert.True(pStale.Instances3D.Count > 0, "Skinned meshes still extract cleanly as static fallback");
             for (int i = 0; i < pStale.Instances3D.Count; i++)
+            {
                 Assert.True(pStale.Instances3D[i].Extra.Z < 0f, "Stale joint palette forces jointOffset = -1 static fallback");
+            }
         }
         finally
         {
@@ -1637,8 +1782,13 @@ public static unsafe class RenderTests
         byte* tinyBuf = stackalloc byte[4];
         var underTex = new TextureAssetData
         {
-            GpuSlot = -1, Width = 16, Height = 16, Format = TexturePixelFormat.Rgba8, Channels = 4,
-            Pixels = tinyBuf, DataBytes = 4, // needs 16*16*4 = 1024
+            GpuSlot = -1,
+            Width = 16,
+            Height = 16,
+            Format = TexturePixelFormat.Rgba8,
+            Channels = 4,
+            Pixels = tinyBuf,
+            DataBytes = 4, // needs 16*16*4 = 1024
         };
         Assert.Equal(-1, GpuSystem.EnsureTextureUploaded(ref dummyCtx, ref underTex), "Undersized TextureAssetData.DataBytes rejected with -1");
 
@@ -1687,7 +1837,10 @@ public static unsafe class RenderTests
             TextureHandle tex1 = TextureLoader.CreateSolidColor(Color32.White, ref b1Arena, ref world.Assets, b1, StringId.Hash("def_tex1"));
             MaterialHandle mat1 = AssetSystem.RegisterMaterial(ref world.Assets, new MaterialAssetData
             {
-                OwnerBundle = b1, BaseColorFactor = ColorF.White, BaseColorTexture = tex1, AlphaMode = MaterialAlphaMode.Opaque,
+                OwnerBundle = b1,
+                BaseColorFactor = ColorF.White,
+                BaseColorTexture = tex1,
+                AlphaMode = MaterialAlphaMode.Opaque,
             });
 
             EntityId e1 = EntitySystem.Spawn(ref world.Entities);
@@ -1842,7 +1995,10 @@ public static unsafe class RenderTests
                 int b = rgba[i * 4 + 2];
                 // Fill is white (r == b) and background is green (r == 0, b == 0), so r - b detects any red outline fringe!
                 int excess = r - b;
-                if (excess > maxRedExcess) maxRedExcess = excess;
+                if (excess > maxRedExcess)
+                {
+                    maxRedExcess = excess;
+                }
             }
             Assert.True(maxRedExcess <= 8, $"OutlineColor.a == 0 must produce zero red fringe (max R-B excess={maxRedExcess})");
         }
@@ -1889,14 +2045,25 @@ public static unsafe class RenderTests
             for (int i = 0; i < 256 * 2; i++)
             {
                 float a = DetMath.Abs(mixBuf[i]);
-                if (a > maxAbs) maxAbs = a;
+                if (a > maxAbs)
+                {
+                    maxAbs = a;
+                }
             }
             Assert.True(maxAbs > 0.05f, $"AudioSystem continues mixing cleanly after PlatformSystem.Shutdown (peak={maxAbs:F3})");
         }
         finally
         {
-            if (window.Initialized != 0) PlatformSystem.Shutdown(ref window);
-            if (audio != null) AudioSystem.Stop(audio);
+            if (window.Initialized != 0)
+            {
+                PlatformSystem.Shutdown(ref window);
+            }
+
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
             alloc.Dispose();
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after RENDER-03 audio isolation test");
@@ -1945,9 +2112,15 @@ public static unsafe class RenderTests
             TransformSystem.Add(ref world.Transforms, se, new Vec3(W * 0.5f, H * 0.5f, 0f));
             RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
             {
-                Entity = se, Texture = whiteH, Size = new Vec2(W * 2f, H * 2f), Pivot = new Vec2(0.5f, 0.5f),
-                Color = new ColorF(1f, 0f, 0f, 1f), BlendMode = SpriteBlendMode.AlphaBlend,
-                DepthTest = 0, LayerMask = 1u << 31, Visible = 1,
+                Entity = se,
+                Texture = whiteH,
+                Size = new Vec2(W * 2f, H * 2f),
+                Pivot = new Vec2(0.5f, 0.5f),
+                Color = new ColorF(1f, 0f, 0f, 1f),
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 0,
+                LayerMask = 1u << 31,
+                Visible = 1,
             });
 
             byte[] rgba = new byte[W * H * 4];
@@ -1996,25 +2169,52 @@ public static unsafe class RenderTests
             // - Outside bottom-right quadrant: solid Magenta (255, 0, 255, 255) decoy
             // - Bottom-right sub-rect BaseUvRect = (0.5, 0.5, 0.5, 0.5) holds a 2x2 flipbook:
             //   Cell 0 (TL): Red (255,0,0), Cell 1 (TR): Green (0,255,0), Cell 2 (BL): Blue (0,0,255), Cell 3 (BR): Yellow (255,255,0)
-            const int texSz = 64;
-            byte* pix = bundleArena.AllocUninitialized<byte>(texSz * texSz * 4, 16);
-            for (int y = 0; y < texSz; y++)
+            const int TexSz = 64;
+            byte* pix = bundleArena.AllocUninitialized<byte>(TexSz * TexSz * 4, 16);
+            for (int y = 0; y < TexSz; y++)
             {
-                for (int x = 0; x < texSz; x++)
+                for (int x = 0; x < TexSz; x++)
                 {
-                    int o = (y * texSz + x) * 4;
+                    int o = (y * TexSz + x) * 4;
                     if (x >= 32 && y >= 32)
                     {
                         bool rightCell = x >= 48;
                         bool bottomCell = y >= 48;
-                        if (!bottomCell && !rightCell) { pix[o] = 255; pix[o + 1] = 0; pix[o + 2] = 0; pix[o + 3] = 255; }       // Red
-                        else if (!bottomCell && rightCell) { pix[o] = 0; pix[o + 1] = 255; pix[o + 2] = 0; pix[o + 3] = 255; }   // Green
-                        else if (bottomCell && !rightCell) { pix[o] = 0; pix[o + 1] = 0; pix[o + 2] = 255; pix[o + 3] = 255; }   // Blue
-                        else { pix[o] = 255; pix[o + 1] = 255; pix[o + 2] = 0; pix[o + 3] = 255; }                               // Yellow
+                        if (!bottomCell && !rightCell)
+                        {
+                            pix[o] = 255;
+                            pix[o + 1] = 0;
+                            pix[o + 2] = 0;
+                            pix[o + 3] = 255;
+                        }       // Red
+                        else if (!bottomCell && rightCell)
+                        {
+                            pix[o] = 0;
+                            pix[o + 1] = 255;
+                            pix[o + 2] = 0;
+                            pix[o + 3] = 255;
+                        }   // Green
+                        else if (bottomCell && !rightCell)
+                        {
+                            pix[o] = 0;
+                            pix[o + 1] = 0;
+                            pix[o + 2] = 255;
+                            pix[o + 3] = 255;
+                        }   // Blue
+                        else
+                        {
+                            pix[o] = 255;
+                            pix[o + 1] = 255;
+                            pix[o + 2] = 0;
+                            pix[o + 3] = 255;
+                        }                               // Yellow
                     }
                     else
                     {
-                        pix[o] = 255; pix[o + 1] = 0; pix[o + 2] = 255; pix[o + 3] = 255; // Magenta decoy outside BaseUvRect
+                        pix[o] = 255;
+                        pix[o + 1] = 0;
+                        pix[o + 2] = 255;
+                        pix[o + 3] = 255; // Magenta decoy outside BaseUvRect
                     }
                 }
             }
@@ -2024,9 +2224,9 @@ public static unsafe class RenderTests
                 OwnerBundle = bundleId,
                 Name = StringId.Hash("flipbook_atlas_64"),
                 Pixels = pix,
-                Width = texSz,
-                Height = texSz,
-                DataBytes = texSz * texSz * 4,
+                Width = TexSz,
+                Height = TexSz,
+                DataBytes = TexSz * TexSz * 4,
                 Format = TexturePixelFormat.Rgba8,
                 Channels = 4,
                 Srgb = 0,
@@ -2055,12 +2255,18 @@ public static unsafe class RenderTests
             emCfg.Shape = ParticleShape.Point;
             emCfg.BlendMode = ParticleBlendMode.Alpha;
             emCfg.EmitRate = 0f;
-            emCfg.SpeedMin = 0f; emCfg.SpeedMax = 0f;
-            emCfg.Gravity = Vec3.Zero; emCfg.Turbulence = 0f;
-            emCfg.AngularVelMin = 0f; emCfg.AngularVelMax = 0f;
-            emCfg.StartSizeMin = 64f; emCfg.StartSizeMax = 64f;
-            emCfg.EndSizeMin = 64f; emCfg.EndSizeMax = 64f;
-            emCfg.LifetimeMin = 3.0f; emCfg.LifetimeMax = 3.0f;
+            emCfg.SpeedMin = 0f;
+            emCfg.SpeedMax = 0f;
+            emCfg.Gravity = Vec3.Zero;
+            emCfg.Turbulence = 0f;
+            emCfg.AngularVelMin = 0f;
+            emCfg.AngularVelMax = 0f;
+            emCfg.StartSizeMin = 64f;
+            emCfg.StartSizeMax = 64f;
+            emCfg.EndSizeMin = 64f;
+            emCfg.EndSizeMax = 64f;
+            emCfg.LifetimeMin = 3.0f;
+            emCfg.LifetimeMax = 3.0f;
             emCfg.StartColor = ColorF.White;
             emCfg.EndColor = ColorF.White;
             emCfg.LayerMask = 1u << 31;

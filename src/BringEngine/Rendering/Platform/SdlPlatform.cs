@@ -69,12 +69,18 @@ public static unsafe class PlatformSystem
             gamepadReady = 0;
             initFlags = SDL.InitFlags.Video | SDL.InitFlags.Events;
             if (log != null)
+            {
                 LogSystem.Warn(log, $"SDL_InitSubSystem with Gamepad failed ({SDL.GetError()}); retrying without Gamepad subsystem");
+            }
+
             if (!SDL.InitSubSystem(initFlags))
             {
                 string err = SDL.GetError();
                 if (log != null)
+                {
                     LogSystem.Error(log, $"SDL_InitSubSystem failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_InitSubSystem failed: {err}");
             }
         }
@@ -101,7 +107,10 @@ public static unsafe class PlatformSystem
         {
             string err = SDL.GetError();
             if (log != null)
+            {
                 LogSystem.Error(log, $"SDL_CreateWindow('{title}', {width}x{height}) failed: {err}");
+            }
+
             SDL.QuitSubSystem(initFlags);
             throw new InvalidOperationException($"SDL_CreateWindow failed: {err}");
         }
@@ -113,12 +122,26 @@ public static unsafe class PlatformSystem
         }
 
         SDL.GetWindowSize(win, out int lw, out int lh);
-        if (lw <= 0) lw = width;
-        if (lh <= 0) lh = height;
+        if (lw <= 0)
+        {
+            lw = width;
+        }
+
+        if (lh <= 0)
+        {
+            lh = height;
+        }
 
         SDL.GetWindowSizeInPixels(win, out int pw, out int ph);
-        if (pw <= 0) pw = lw;
-        if (ph <= 0) ph = lh;
+        if (pw <= 0)
+        {
+            pw = lw;
+        }
+
+        if (ph <= 0)
+        {
+            ph = lh;
+        }
 
         if (log != null)
         {
@@ -155,10 +178,17 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static bool SetMouseLock(ref PlatformWindow win, bool locked)
     {
-        if (win.Window == nint.Zero) return false;
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
         bool ok = SDL.SetWindowRelativeMouseMode(win.Window, locked);
         if (ok)
+        {
             win.MouseLocked = (byte)(locked ? 1 : 0);
+        }
+
         return ok;
     }
 
@@ -170,7 +200,10 @@ public static unsafe class PlatformSystem
     {
         bool ok = visible ? SDL.ShowCursor() : SDL.HideCursor();
         if (ok)
+        {
             win.CursorHidden = (byte)(visible ? 0 : 1);
+        }
+
         return ok;
     }
 
@@ -185,9 +218,17 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static bool StartTextInput(ref PlatformWindow win)
     {
-        if (win.Window == nint.Zero) return false;
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
         bool ok = SDL.StartTextInput(win.Window);
-        if (ok) win.TextInputActive = 1;
+        if (ok)
+        {
+            win.TextInputActive = 1;
+        }
+
         return ok;
     }
 
@@ -197,7 +238,11 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static bool StopTextInput(ref PlatformWindow win)
     {
-        if (win.Window == nint.Zero) return false;
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
         bool ok = SDL.StopTextInput(win.Window);
         win.TextInputActive = 0;
         return ok;
@@ -208,7 +253,11 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static void SetWindowMode(ref PlatformWindow win, WindowMode mode)
     {
-        if (win.Window == nint.Zero) return;
+        if (win.Window == nint.Zero)
+        {
+            return;
+        }
+
         if (mode == WindowMode.BorderlessFullscreen)
         {
             SDL.SetWindowFullscreenMode(win.Window, nint.Zero);
@@ -220,7 +269,9 @@ public static unsafe class PlatformSystem
             SDL.SetWindowBordered(win.Window, true);
             SDL.SetWindowResizable(win.Window, true);
             if (win.WindowedWidth > 0 && win.WindowedHeight > 0)
+            {
                 SDL.SetWindowSize(win.Window, win.WindowedWidth, win.WindowedHeight);
+            }
         }
 
         win.Mode = mode;
@@ -250,7 +301,11 @@ public static unsafe class PlatformSystem
 
     public static void SyncPixelSize(ref PlatformWindow win)
     {
-        if (win.Window == nint.Zero) return;
+        if (win.Window == nint.Zero)
+        {
+            return;
+        }
+
         SDL.GetWindowSize(win.Window, out int lw, out int lh);
         if (lw > 0 && lh > 0)
         {
@@ -304,7 +359,9 @@ public static unsafe class PlatformSystem
                         if (win.MouseLocked != 0)
                         {
                             if (!SDL.SetWindowRelativeMouseMode(win.Window, true))
+                            {
                                 win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
+                            }
                         }
                         else
                         {
@@ -364,7 +421,10 @@ public static unsafe class PlatformSystem
 
                 case SDL.EventType.TextInput:
                     if (ev.Text.Text != nint.Zero)
+                    {
                         input.AppendTextInputUtf8((byte*)ev.Text.Text);
+                    }
+
                     break;
 
                 case SDL.EventType.MouseMotion:
@@ -377,12 +437,18 @@ public static unsafe class PlatformSystem
 
                 case SDL.EventType.MouseButtonDown:
                     if (ev.Button.Button >= 1 && ev.Button.Button <= 8)
+                    {
                         input.MouseButtonsDown |= 1u << (ev.Button.Button - 1);
+                    }
+
                     break;
 
                 case SDL.EventType.MouseButtonUp:
                     if (ev.Button.Button >= 1 && ev.Button.Button <= 8)
+                    {
                         input.MouseButtonsDown &= ~(1u << (ev.Button.Button - 1));
+                    }
+
                     break;
 
                 case SDL.EventType.MouseWheel:
@@ -402,7 +468,10 @@ public static unsafe class PlatformSystem
                 {
                     int slot = FindGamepadSlot(in win, ev.GButton.Which);
                     if (slot >= 0 && TryMapGamepadButton((SDL.GamepadButton)ev.GButton.Button, out GamepadButton mapped))
+                    {
                         input.SetGamepadButton(slot, mapped, type == SDL.EventType.GamepadButtonDown);
+                    }
+
                     break;
                 }
 
@@ -410,7 +479,10 @@ public static unsafe class PlatformSystem
                 {
                     int slot = FindGamepadSlot(in win, ev.GAxis.Which);
                     if (slot >= 0 && TryMapGamepadAxis((SDL.GamepadAxis)ev.GAxis.Axis, ev.GAxis.Value, out GamepadAxis axis, out float norm))
+                    {
                         input.SetGamepadAxis(slot, axis, norm);
+                    }
+
                     break;
                 }
             }
@@ -425,9 +497,17 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static bool RumbleGamepad(ref PlatformWindow win, int slot, float lowFreq01, float highFreq01, uint durationMs)
     {
-        if ((uint)slot >= InputState.MaxGamepads) return false;
+        if ((uint)slot >= InputState.MaxGamepads)
+        {
+            return false;
+        }
+
         nint handle = (nint)win.GamepadHandles[slot];
-        if (handle == nint.Zero) return false;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
         ushort low = (ushort)(DetMath.Clamp01(lowFreq01) * 65535f);
         ushort high = (ushort)(DetMath.Clamp01(highFreq01) * 65535f);
         return SDL.RumbleGamepad(handle, low, high, durationMs);
@@ -438,9 +518,17 @@ public static unsafe class PlatformSystem
     /// </summary>
     public static bool RumbleGamepadTriggers(ref PlatformWindow win, int slot, float left01, float right01, uint durationMs)
     {
-        if ((uint)slot >= InputState.MaxGamepads) return false;
+        if ((uint)slot >= InputState.MaxGamepads)
+        {
+            return false;
+        }
+
         nint handle = (nint)win.GamepadHandles[slot];
-        if (handle == nint.Zero) return false;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
         ushort left = (ushort)(DetMath.Clamp01(left01) * 65535f);
         ushort right = (ushort)(DetMath.Clamp01(right01) * 65535f);
         return SDL.RumbleGamepadTriggers(handle, left, right, durationMs);
@@ -448,23 +536,41 @@ public static unsafe class PlatformSystem
 
     public static string? GetGamepadName(in PlatformWindow win, int slot)
     {
-        if ((uint)slot >= InputState.MaxGamepads) return null;
+        if ((uint)slot >= InputState.MaxGamepads)
+        {
+            return null;
+        }
+
         nint handle = (nint)win.GamepadHandles[slot];
         return handle != nint.Zero ? SDL.GetGamepadName(handle) : null;
     }
 
     private static void HandleGamepadAdded(ref PlatformWindow win, ref InputState input, uint instanceId)
     {
-        if (instanceId == 0 || FindGamepadSlot(in win, instanceId) >= 0) return;
+        if (instanceId == 0 || FindGamepadSlot(in win, instanceId) >= 0)
+        {
+            return;
+        }
+
         int freeSlot = -1;
         for (int i = 0; i < InputState.MaxGamepads; i++)
         {
-            if (win.GamepadHandles[i] == 0) { freeSlot = i; break; }
+            if (win.GamepadHandles[i] == 0)
+            {
+                freeSlot = i;
+                break;
+            }
         }
-        if (freeSlot < 0) return;
+        if (freeSlot < 0)
+        {
+            return;
+        }
 
         nint pad = SDL.OpenGamepad(instanceId);
-        if (pad == nint.Zero) return;
+        if (pad == nint.Zero)
+        {
+            return;
+        }
 
         win.GamepadHandles[freeSlot] = pad;
         win.GamepadIds[freeSlot] = instanceId;
@@ -474,10 +580,17 @@ public static unsafe class PlatformSystem
     private static void HandleGamepadRemoved(ref PlatformWindow win, ref InputState input, uint instanceId)
     {
         int slot = FindGamepadSlot(in win, instanceId);
-        if (slot < 0) return;
+        if (slot < 0)
+        {
+            return;
+        }
 
         nint pad = (nint)win.GamepadHandles[slot];
-        if (pad != nint.Zero) SDL.CloseGamepad(pad);
+        if (pad != nint.Zero)
+        {
+            SDL.CloseGamepad(pad);
+        }
+
         win.GamepadHandles[slot] = 0;
         win.GamepadIds[slot] = 0;
         input.SetGamepadConnected(slot, false, 0);
@@ -488,7 +601,9 @@ public static unsafe class PlatformSystem
         for (int i = 0; i < InputState.MaxGamepads; i++)
         {
             if (win.GamepadHandles[i] != 0 && win.GamepadIds[i] == instanceId)
+            {
                 return i;
+            }
         }
         return -1;
     }
@@ -497,28 +612,72 @@ public static unsafe class PlatformSystem
     {
         switch (sdlBtn)
         {
-            case SDL.GamepadButton.South: mapped = GamepadButton.South; return true;
-            case SDL.GamepadButton.East: mapped = GamepadButton.East; return true;
-            case SDL.GamepadButton.West: mapped = GamepadButton.West; return true;
-            case SDL.GamepadButton.North: mapped = GamepadButton.North; return true;
-            case SDL.GamepadButton.Back: mapped = GamepadButton.Back; return true;
-            case SDL.GamepadButton.Guide: mapped = GamepadButton.Guide; return true;
-            case SDL.GamepadButton.Start: mapped = GamepadButton.Start; return true;
-            case SDL.GamepadButton.LeftStick: mapped = GamepadButton.LeftStick; return true;
-            case SDL.GamepadButton.RightStick: mapped = GamepadButton.RightStick; return true;
-            case SDL.GamepadButton.LeftShoulder: mapped = GamepadButton.LeftShoulder; return true;
-            case SDL.GamepadButton.RightShoulder: mapped = GamepadButton.RightShoulder; return true;
-            case SDL.GamepadButton.DPadUp: mapped = GamepadButton.DPadUp; return true;
-            case SDL.GamepadButton.DPadDown: mapped = GamepadButton.DPadDown; return true;
-            case SDL.GamepadButton.DPadLeft: mapped = GamepadButton.DPadLeft; return true;
-            case SDL.GamepadButton.DPadRight: mapped = GamepadButton.DPadRight; return true;
-            case SDL.GamepadButton.Misc1: mapped = GamepadButton.Misc1; return true;
-            case SDL.GamepadButton.RightPaddle1: mapped = GamepadButton.RightPaddle1; return true;
-            case SDL.GamepadButton.LeftPaddle1: mapped = GamepadButton.LeftPaddle1; return true;
-            case SDL.GamepadButton.RightPaddle2: mapped = GamepadButton.RightPaddle2; return true;
-            case SDL.GamepadButton.LeftPaddle2: mapped = GamepadButton.LeftPaddle2; return true;
-            case SDL.GamepadButton.Touchpad: mapped = GamepadButton.Touchpad; return true;
-            default: mapped = default; return false;
+            case SDL.GamepadButton.South:
+                mapped = GamepadButton.South;
+                return true;
+            case SDL.GamepadButton.East:
+                mapped = GamepadButton.East;
+                return true;
+            case SDL.GamepadButton.West:
+                mapped = GamepadButton.West;
+                return true;
+            case SDL.GamepadButton.North:
+                mapped = GamepadButton.North;
+                return true;
+            case SDL.GamepadButton.Back:
+                mapped = GamepadButton.Back;
+                return true;
+            case SDL.GamepadButton.Guide:
+                mapped = GamepadButton.Guide;
+                return true;
+            case SDL.GamepadButton.Start:
+                mapped = GamepadButton.Start;
+                return true;
+            case SDL.GamepadButton.LeftStick:
+                mapped = GamepadButton.LeftStick;
+                return true;
+            case SDL.GamepadButton.RightStick:
+                mapped = GamepadButton.RightStick;
+                return true;
+            case SDL.GamepadButton.LeftShoulder:
+                mapped = GamepadButton.LeftShoulder;
+                return true;
+            case SDL.GamepadButton.RightShoulder:
+                mapped = GamepadButton.RightShoulder;
+                return true;
+            case SDL.GamepadButton.DPadUp:
+                mapped = GamepadButton.DPadUp;
+                return true;
+            case SDL.GamepadButton.DPadDown:
+                mapped = GamepadButton.DPadDown;
+                return true;
+            case SDL.GamepadButton.DPadLeft:
+                mapped = GamepadButton.DPadLeft;
+                return true;
+            case SDL.GamepadButton.DPadRight:
+                mapped = GamepadButton.DPadRight;
+                return true;
+            case SDL.GamepadButton.Misc1:
+                mapped = GamepadButton.Misc1;
+                return true;
+            case SDL.GamepadButton.RightPaddle1:
+                mapped = GamepadButton.RightPaddle1;
+                return true;
+            case SDL.GamepadButton.LeftPaddle1:
+                mapped = GamepadButton.LeftPaddle1;
+                return true;
+            case SDL.GamepadButton.RightPaddle2:
+                mapped = GamepadButton.RightPaddle2;
+                return true;
+            case SDL.GamepadButton.LeftPaddle2:
+                mapped = GamepadButton.LeftPaddle2;
+                return true;
+            case SDL.GamepadButton.Touchpad:
+                mapped = GamepadButton.Touchpad;
+                return true;
+            default:
+                mapped = default;
+                return false;
         }
     }
 
@@ -579,7 +738,10 @@ public static unsafe class PlatformSystem
         {
             SDL.InitFlags quitFlags = SDL.InitFlags.Video | SDL.InitFlags.Events;
             if (win.GamepadSubsystemActive != 0)
+            {
                 quitFlags |= SDL.InitFlags.Gamepad;
+            }
+
             SDL.QuitSubSystem(quitFlags);
             win.Initialized = 0;
             win.GamepadSubsystemActive = 0;

@@ -57,7 +57,10 @@ public static unsafe class TickInputLatchSystem
     {
         latch = default;
         for (int w = 0; w < 8; w++)
+        {
             latch.PrevTickKeysDown[w] = initial.KeysDown[w];
+        }
+
         latch.PrevTickMouseDown = initial.MouseButtonsDown;
         latch.PrevTickPadDown[0] = initial.Gamepad0.ButtonsDown;
         latch.PrevTickPadDown[1] = initial.Gamepad1.ButtonsDown;
@@ -91,37 +94,66 @@ public static unsafe class TickInputLatchSystem
             latch.PadReleased[g] |= ~gp.ButtonsDown & gp.ButtonsPrev;
         }
 
-        if (float.IsFinite(src.MouseDeltaX)) latch.MouseDeltaX += src.MouseDeltaX;
-        if (float.IsFinite(src.MouseDeltaY)) latch.MouseDeltaY += src.MouseDeltaY;
-        if (float.IsFinite(src.MouseWheelY)) latch.MouseWheelY += src.MouseWheelY;
+        if (float.IsFinite(src.MouseDeltaX))
+        {
+            latch.MouseDeltaX += src.MouseDeltaX;
+        }
+
+        if (float.IsFinite(src.MouseDeltaY))
+        {
+            latch.MouseDeltaY += src.MouseDeltaY;
+        }
+
+        if (float.IsFinite(src.MouseWheelY))
+        {
+            latch.MouseWheelY += src.MouseWheelY;
+        }
 
         int srcLen = src.TextInputLength;
         if (srcLen > InputState.MaxTextInputBytes)
+        {
             srcLen = InputState.MaxTextInputBytes;
+        }
+
         if (srcLen > 0)
         {
             int startLen = latch.TextInputLength;
             if (startLen > InputState.MaxTextInputBytes)
+            {
                 startLen = InputState.MaxTextInputBytes;
+            }
+
             int avail = InputState.MaxTextInputBytes - startLen;
             if (avail > 0)
             {
                 bool truncated = srcLen > avail;
                 int copy = truncated ? avail : srcLen;
                 for (int i = 0; i < copy; i++)
+                {
                     latch.TextInputUtf8[startLen + i] = src.TextInputUtf8[i];
+                }
+
                 int newLen = startLen + copy;
                 if (truncated)
                 {
                     fixed (byte* buf = latch.TextInputUtf8)
+                    {
                         newLen = TrimToUtf8RuneBoundary(buf, startLen, newLen);
+                    }
                 }
                 latch.TextInputLength = (byte)newLen;
             }
         }
 
-        if (src.WasWindowFocusLost) latch.FocusLost = 1;
-        if (src.WasWindowFocusGained) latch.FocusGained = 1;
+        if (src.WasWindowFocusLost)
+        {
+            latch.FocusLost = 1;
+        }
+
+        if (src.WasWindowFocusGained)
+        {
+            latch.FocusGained = 1;
+        }
     }
 
     /// <summary>
@@ -170,10 +202,16 @@ public static unsafe class TickInputLatchSystem
 
         byte textLen = latch.TextInputLength;
         if (textLen > InputState.MaxTextInputBytes)
+        {
             textLen = InputState.MaxTextInputBytes;
+        }
+
         tick.TextInputLength = textLen;
         for (int i = 0; i < textLen; i++)
+        {
             tick.TextInputUtf8[i] = latch.TextInputUtf8[i];
+        }
+
         latch.TextInputLength = 0;
 
         if (latch.PrevTickWindowUnfocused == 0 && latch.FocusLost != 0)
@@ -231,25 +269,62 @@ public static unsafe class TickInputLatchSystem
 
     private static int TrimToUtf8RuneBoundary(byte* buf, int start, int end)
     {
-        if (end <= start) return start;
+        if (end <= start)
+        {
+            return start;
+        }
+
         int minSearch = end - 4;
-        if (minSearch < start) minSearch = start;
+        if (minSearch < start)
+        {
+            minSearch = start;
+        }
+
         int idx = end - 1;
         while (idx >= minSearch && (buf[idx] & 0xC0) == 0x80)
+        {
             idx--;
-        if (idx < minSearch) return minSearch;
+        }
+
+        if (idx < minSearch)
+        {
+            return minSearch;
+        }
 
         byte lead = buf[idx];
         int expected;
-        if ((lead & 0x80) == 0) expected = 1;
-        else if ((lead & 0xE0) == 0xC0) expected = 2;
-        else if ((lead & 0xF0) == 0xE0) expected = 3;
-        else if ((lead & 0xF8) == 0xF0) expected = 4;
-        else return idx;
+        if ((lead & 0x80) == 0)
+        {
+            expected = 1;
+        }
+        else if ((lead & 0xE0) == 0xC0)
+        {
+            expected = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expected = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expected = 4;
+        }
+        else
+        {
+            return idx;
+        }
 
         int actual = end - idx;
-        if (actual < expected) return idx;
-        if (actual > expected) return idx + expected;
+        if (actual < expected)
+        {
+            return idx;
+        }
+
+        if (actual > expected)
+        {
+            return idx + expected;
+        }
+
         return end;
     }
 }

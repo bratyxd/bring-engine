@@ -35,14 +35,22 @@ public unsafe struct TransformTable
 
     public static TransformTable Create(ref LinearArena arena, int maxEntities, int transformCapacity)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxEntities < 1 || maxEntities > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxEntities), maxEntities, $"Capacity must be in [1, {maxCap}].");
-        if (transformCapacity < 1 || transformCapacity > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(transformCapacity), transformCapacity, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxEntities < 1 || maxEntities > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntities), maxEntities, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (transformCapacity < 1 || transformCapacity > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(transformCapacity), transformCapacity, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         int* sparse = arena.AllocUninitialized<int>(maxEntities, 64);
-        for (int i = 0; i < maxEntities; i++) sparse[i] = -1;
+        for (int i = 0; i < maxEntities; i++)
+        {
+            sparse[i] = -1;
+        }
 
         return new TransformTable
         {
@@ -71,26 +79,50 @@ public static unsafe class TransformSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int GetDenseIndex(in TransformTable table, EntityId entity)
     {
-        if (!entity.IsValid) return -1;
+        if (!entity.IsValid)
+        {
+            return -1;
+        }
+
         uint idx = entity.Index;
-        if (idx >= (uint)table.MaxEntities) return -1;
+        if (idx >= (uint)table.MaxEntities)
+        {
+            return -1;
+        }
+
         int d = table.EntityToDense[idx];
         return (d >= 0 && d < table.Count && table.DenseEntity[d] == entity) ? d : -1;
     }
 
     private static bool WouldCreateCycle(in TransformTable table, EntityId entity, EntityId parent)
     {
-        if (!parent.IsValid) return false;
-        if (parent == entity) return true;
+        if (!parent.IsValid)
+        {
+            return false;
+        }
+
+        if (parent == entity)
+        {
+            return true;
+        }
+
         EntityId cur = parent;
         int steps = 0;
         int maxSteps = table.Count;
         while (cur.IsValid && steps <= maxSteps)
         {
             int cd = GetDenseIndex(in table, cur);
-            if (cd < 0) return false;
+            if (cd < 0)
+            {
+                return false;
+            }
+
             cur = table.Parent[cd];
-            if (cur == entity) return true;
+            if (cur == entity)
+            {
+                return true;
+            }
+
             steps++;
         }
         return cur.IsValid;
@@ -105,10 +137,14 @@ public static unsafe class TransformSystem
         EntityId parent = default)
     {
         if (!entity.IsValid || entity.Index >= (uint)table.MaxEntities)
+        {
             return -1;
+        }
 
         if (WouldCreateCycle(in table, entity, parent))
+        {
             parent = EntityId.Invalid;
+        }
 
         int existing = GetDenseIndex(in table, entity);
         if (existing >= 0)
@@ -122,14 +158,19 @@ public static unsafe class TransformSystem
             if (oldParent != parent)
             {
                 if (parent.IsValid && GetDenseIndex(in table, parent) < 0)
+                {
                     table.HasUnresolvedParents = 1;
+                }
+
                 RecomputeAllDepths(ref table);
             }
             return existing;
         }
 
         if (table.Count >= table.Capacity)
+        {
             throw new OutOfMemoryException($"TransformTable capacity ({table.Capacity}) exceeded.");
+        }
 
         int d = table.Count++;
         table.EntityToDense[entity.Index] = d;
@@ -154,7 +195,9 @@ public static unsafe class TransformSystem
             // Adding this entity may resolve a previously missing parent; recompute on next PropagateHierarchy
             table.NeedsDepthRecompute = 1;
             if (RecomputeDepth(ref table, d))
+            {
                 table.HasUnresolvedParents = 1;
+            }
         }
         else if (RecomputeDepth(ref table, d))
         {
@@ -171,7 +214,10 @@ public static unsafe class TransformSystem
     public static bool Remove(ref TransformTable table, EntityId entity)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return false;
+        if (d < 0)
+        {
+            return false;
+        }
 
         byte removedDepth = table.Depth[d];
 
@@ -204,7 +250,10 @@ public static unsafe class TransformSystem
         }
         table.EntityToDense[entity.Index] = -1;
         if (detachedAny || (removedDepth > 0 && removedDepth == table.MaxDepth))
+        {
             RecomputeAllDepths(ref table);
+        }
+
         return true;
     }
 
@@ -212,7 +261,11 @@ public static unsafe class TransformSystem
     public static void SetLocalPosition(ref TransformTable table, EntityId entity, Vec3 pos)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return;
+        if (d < 0)
+        {
+            return;
+        }
+
         table.LocalPosition[d] = pos;
         table.Dirty[d] = 1;
     }
@@ -221,7 +274,11 @@ public static unsafe class TransformSystem
     public static void SetLocalRotation(ref TransformTable table, EntityId entity, Quat rot)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return;
+        if (d < 0)
+        {
+            return;
+        }
+
         table.LocalRotation[d] = rot;
         table.Dirty[d] = 1;
     }
@@ -230,7 +287,11 @@ public static unsafe class TransformSystem
     public static void SetLocalScale(ref TransformTable table, EntityId entity, Vec3 scale)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return;
+        if (d < 0)
+        {
+            return;
+        }
+
         table.LocalScale[d] = scale;
         table.Dirty[d] = 1;
     }
@@ -238,8 +299,16 @@ public static unsafe class TransformSystem
     public static void SetParent(ref TransformTable table, EntityId entity, EntityId parent)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return;
-        if (WouldCreateCycle(in table, entity, parent)) return;
+        if (d < 0)
+        {
+            return;
+        }
+
+        if (WouldCreateCycle(in table, entity, parent))
+        {
+            return;
+        }
+
         table.Parent[d] = parent;
         table.Dirty[d] = 1;
         RecomputeAllDepths(ref table);
@@ -265,7 +334,11 @@ public static unsafe class TransformSystem
             guard++;
         }
         table.Depth[denseIdx] = depth;
-        if (depth > table.MaxDepth) table.MaxDepth = depth;
+        if (depth > table.MaxDepth)
+        {
+            table.MaxDepth = depth;
+        }
+
         return hasUnresolved;
     }
 
@@ -276,7 +349,9 @@ public static unsafe class TransformSystem
         for (int i = 0; i < table.Count; i++)
         {
             if (RecomputeDepth(ref table, i))
+            {
                 anyUnresolved = true;
+            }
         }
         table.HasUnresolvedParents = (byte)(anyUnresolved ? 1 : 0);
         table.NeedsDepthRecompute = 0;
@@ -301,7 +376,11 @@ public static unsafe class TransformSystem
         ref TransformTable table = ref *((TransformLevelJobCtx*)userData)->Table;
         for (int i = begin; i < end; i++)
         {
-            if (table.Depth[i] != 0) continue;
+            if (table.Depth[i] != 0)
+            {
+                continue;
+            }
+
             Mat4 local = Mat4.CreateTRS(table.LocalPosition[i], table.LocalRotation[i], table.LocalScale[i]);
             table.WorldMatrix[i] = local;
             table.WorldPosition[i] = new Vec3(local.C3.X, local.C3.Y, local.C3.Z);
@@ -318,7 +397,11 @@ public static unsafe class TransformSystem
 
         for (int i = begin; i < end; i++)
         {
-            if (table.Depth[i] != level) continue;
+            if (table.Depth[i] != level)
+            {
+                continue;
+            }
+
             Mat4 local = Mat4.CreateTRS(table.LocalPosition[i], table.LocalRotation[i], table.LocalScale[i]);
             int pd = GetDenseIndex(in table, table.Parent[i]);
             Mat4 world = pd >= 0 ? Mat4.Multiply(in table.WorldMatrix[pd], in local) : local;
@@ -336,9 +419,15 @@ public static unsafe class TransformSystem
     public static void PropagateHierarchy(ref TransformTable table, JobScheduler* jobs = null)
     {
         int count = table.Count;
-        if (count == 0) return;
+        if (count == 0)
+        {
+            return;
+        }
+
         if (table.NeedsDepthRecompute != 0)
+        {
             RecomputeAllDepths(ref table);
+        }
 
         // Depth >= 254 clamps in byte storage, so fall back to serial propagation to avoid parallel read/write races
         JobScheduler* effectiveJobs = table.MaxDepth >= 254 ? null : jobs;
@@ -386,7 +475,11 @@ public static unsafe class TransformSystem
     public static Vec3 GetWorldForward(in TransformTable table, EntityId entity)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return Vec3.Forward;
+        if (d < 0)
+        {
+            return Vec3.Forward;
+        }
+
         Vec4 c2 = table.WorldMatrix[d].C2;
         return new Vec3(-c2.X, -c2.Y, -c2.Z).Normalized();
     }
@@ -395,7 +488,11 @@ public static unsafe class TransformSystem
     public static Vec3 GetWorldRight(in TransformTable table, EntityId entity)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return Vec3.Right;
+        if (d < 0)
+        {
+            return Vec3.Right;
+        }
+
         Vec4 c0 = table.WorldMatrix[d].C0;
         return new Vec3(c0.X, c0.Y, c0.Z).Normalized();
     }
@@ -404,7 +501,11 @@ public static unsafe class TransformSystem
     public static Vec3 GetWorldUp(in TransformTable table, EntityId entity)
     {
         int d = GetDenseIndex(in table, entity);
-        if (d < 0) return Vec3.Up;
+        if (d < 0)
+        {
+            return Vec3.Up;
+        }
+
         Vec4 c1 = table.WorldMatrix[d].C1;
         return new Vec3(c1.X, c1.Y, c1.Z).Normalized();
     }

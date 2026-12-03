@@ -122,24 +122,50 @@ public struct GamepadState
     public void SetButton(GamepadButton button, bool down)
     {
         byte idx = (byte)button;
-        if (idx >= (byte)GamepadButton.Count) return;
+        if (idx >= (byte)GamepadButton.Count)
+        {
+            return;
+        }
+
         uint bit = 1u << idx;
-        if (down) ButtonsDown |= bit;
-        else ButtonsDown &= ~bit;
+        if (down)
+        {
+            ButtonsDown |= bit;
+        }
+        else
+        {
+            ButtonsDown &= ~bit;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SetAxis(GamepadAxis axis, float value)
     {
-        if (!float.IsFinite(value)) value = 0f;
+        if (!float.IsFinite(value))
+        {
+            value = 0f;
+        }
+
         switch (axis)
         {
-            case GamepadAxis.LeftX: LeftX = DetMath.Clamp(value, -1f, 1f); break;
-            case GamepadAxis.LeftY: LeftY = DetMath.Clamp(value, -1f, 1f); break;
-            case GamepadAxis.RightX: RightX = DetMath.Clamp(value, -1f, 1f); break;
-            case GamepadAxis.RightY: RightY = DetMath.Clamp(value, -1f, 1f); break;
-            case GamepadAxis.LeftTrigger: LeftTrigger = DetMath.Clamp01(value); break;
-            case GamepadAxis.RightTrigger: RightTrigger = DetMath.Clamp01(value); break;
+            case GamepadAxis.LeftX:
+                LeftX = DetMath.Clamp(value, -1f, 1f);
+                break;
+            case GamepadAxis.LeftY:
+                LeftY = DetMath.Clamp(value, -1f, 1f);
+                break;
+            case GamepadAxis.RightX:
+                RightX = DetMath.Clamp(value, -1f, 1f);
+                break;
+            case GamepadAxis.RightY:
+                RightY = DetMath.Clamp(value, -1f, 1f);
+                break;
+            case GamepadAxis.LeftTrigger:
+                LeftTrigger = DetMath.Clamp01(value);
+                break;
+            case GamepadAxis.RightTrigger:
+                RightTrigger = DetMath.Clamp01(value);
+                break;
         }
     }
 
@@ -154,7 +180,11 @@ public struct GamepadState
     public readonly bool IsButtonPressed(GamepadButton button)
     {
         byte idx = (byte)button;
-        if (Connected == 0 || idx >= (byte)GamepadButton.Count) return false;
+        if (Connected == 0 || idx >= (byte)GamepadButton.Count)
+        {
+            return false;
+        }
+
         uint bit = 1u << idx;
         return (ButtonsDown & bit) != 0 && (ButtonsPrev & bit) == 0;
     }
@@ -163,7 +193,11 @@ public struct GamepadState
     public readonly bool IsButtonReleased(GamepadButton button)
     {
         byte idx = (byte)button;
-        if (Connected == 0 || idx >= (byte)GamepadButton.Count) return false;
+        if (Connected == 0 || idx >= (byte)GamepadButton.Count)
+        {
+            return false;
+        }
+
         uint bit = 1u << idx;
         return (ButtonsDown & bit) == 0 && (ButtonsPrev & bit) != 0;
     }
@@ -178,7 +212,11 @@ public struct GamepadState
 
     public readonly Vec2 GetDPadAxis()
     {
-        if (Connected == 0) return Vec2.Zero;
+        if (Connected == 0)
+        {
+            return Vec2.Zero;
+        }
+
         float x = (IsButtonDown(GamepadButton.DPadRight) ? 1f : 0f) - (IsButtonDown(GamepadButton.DPadLeft) ? 1f : 0f);
         float y = (IsButtonDown(GamepadButton.DPadUp) ? 1f : 0f) - (IsButtonDown(GamepadButton.DPadDown) ? 1f : 0f);
         float len = DetMath.Sqrt(x * x + y * y);
@@ -191,13 +229,29 @@ public struct GamepadState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec2 ApplyRadialDeadzone(float x, float y, float deadzone)
     {
-        if (!float.IsFinite(x)) x = 0f;
-        if (!float.IsFinite(y)) y = 0f;
+        if (!float.IsFinite(x))
+        {
+            x = 0f;
+        }
+
+        if (!float.IsFinite(y))
+        {
+            y = 0f;
+        }
+
         float dz = DetMath.Clamp(deadzone, 0f, 0.95f);
         float mag = DetMath.Sqrt(x * x + y * y);
-        if (!(mag > dz) || mag <= 1e-5f) return Vec2.Zero;
+        if (!(mag > dz) || mag <= 1e-5f)
+        {
+            return Vec2.Zero;
+        }
+
         float scaled = (mag - dz) / (1f - dz);
-        if (scaled > 1f) scaled = 1f;
+        if (scaled > 1f)
+        {
+            scaled = 1f;
+        }
+
         float factor = scaled / mag;
         return new Vec2(x * factor, y * factor);
     }
@@ -245,7 +299,10 @@ public unsafe struct InputState
     public void BeginFrame()
     {
         for (int i = 0; i < 8; i++)
+        {
             KeysPrev[i] = KeysDown[i];
+        }
+
         MouseButtonsPrev = MouseButtonsDown;
         MouseDeltaX = 0f;
         MouseDeltaY = 0f;
@@ -261,11 +318,21 @@ public unsafe struct InputState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SetKey(int scancode, bool down)
     {
-        if ((uint)scancode >= 512u) return;
+        if ((uint)scancode >= 512u)
+        {
+            return;
+        }
+
         int word = scancode >> 6;
         ulong bit = 1UL << (scancode & 63);
-        if (down) KeysDown[word] |= bit;
-        else KeysDown[word] &= ~bit;
+        if (down)
+        {
+            KeysDown[word] |= bit;
+        }
+        else
+        {
+            KeysDown[word] &= ~bit;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -275,7 +342,11 @@ public unsafe struct InputState
     public readonly bool IsKeyDown(KeyCode key)
     {
         int s = (int)key;
-        if ((uint)s >= 512u) return false;
+        if ((uint)s >= 512u)
+        {
+            return false;
+        }
+
         return (KeysDown[s >> 6] & (1UL << (s & 63))) != 0;
     }
 
@@ -283,7 +354,11 @@ public unsafe struct InputState
     public readonly bool IsKeyPressed(KeyCode key)
     {
         int s = (int)key;
-        if ((uint)s >= 512u) return false;
+        if ((uint)s >= 512u)
+        {
+            return false;
+        }
+
         ulong bit = 1UL << (s & 63);
         int w = s >> 6;
         return (KeysDown[w] & bit) != 0 && (KeysPrev[w] & bit) == 0;
@@ -293,7 +368,11 @@ public unsafe struct InputState
     public readonly bool IsKeyReleased(KeyCode key)
     {
         int s = (int)key;
-        if ((uint)s >= 512u) return false;
+        if ((uint)s >= 512u)
+        {
+            return false;
+        }
+
         ulong bit = 1UL << (s & 63);
         int w = s >> 6;
         return (KeysDown[w] & bit) == 0 && (KeysPrev[w] & bit) != 0;
@@ -306,7 +385,11 @@ public unsafe struct InputState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool IsMousePressed(int buttonIndex)
     {
-        if ((uint)buttonIndex >= 32u) return false;
+        if ((uint)buttonIndex >= 32u)
+        {
+            return false;
+        }
+
         uint bit = 1u << buttonIndex;
         return (MouseButtonsDown & bit) != 0 && (MouseButtonsPrev & bit) == 0;
     }
@@ -314,7 +397,11 @@ public unsafe struct InputState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool IsMouseReleased(int buttonIndex)
     {
-        if ((uint)buttonIndex >= 32u) return false;
+        if ((uint)buttonIndex >= 32u)
+        {
+            return false;
+        }
+
         uint bit = 1u << buttonIndex;
         return (MouseButtonsDown & bit) == 0 && (MouseButtonsPrev & bit) != 0;
     }
@@ -347,7 +434,10 @@ public unsafe struct InputState
     {
         SetWindowFocused(false);
         for (int i = 0; i < 8; i++)
+        {
             KeysDown[i] = 0;
+        }
+
         MouseButtonsDown = 0;
         ClearGamepadFocusState(ref Gamepad0);
         ClearGamepadFocusState(ref Gamepad1);
@@ -369,25 +459,62 @@ public unsafe struct InputState
 
     private static int TrimToUtf8RuneBoundary(byte* buf, int start, int end)
     {
-        if (end <= start) return start;
+        if (end <= start)
+        {
+            return start;
+        }
+
         int minSearch = end - 4;
-        if (minSearch < start) minSearch = start;
+        if (minSearch < start)
+        {
+            minSearch = start;
+        }
+
         int idx = end - 1;
         while (idx >= minSearch && (buf[idx] & 0xC0) == 0x80)
+        {
             idx--;
-        if (idx < minSearch) return minSearch;
+        }
+
+        if (idx < minSearch)
+        {
+            return minSearch;
+        }
 
         byte lead = buf[idx];
         int expected;
-        if ((lead & 0x80) == 0) expected = 1;
-        else if ((lead & 0xE0) == 0xC0) expected = 2;
-        else if ((lead & 0xF0) == 0xE0) expected = 3;
-        else if ((lead & 0xF8) == 0xF0) expected = 4;
-        else return idx; // invalid lead byte at boundary
+        if ((lead & 0x80) == 0)
+        {
+            expected = 1;
+        }
+        else if ((lead & 0xE0) == 0xC0)
+        {
+            expected = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expected = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expected = 4;
+        }
+        else
+        {
+            return idx; // invalid lead byte at boundary
+        }
 
         int actual = end - idx;
-        if (actual < expected) return idx;
-        if (actual > expected) return idx + expected;
+        if (actual < expected)
+        {
+            return idx;
+        }
+
+        if (actual > expected)
+        {
+            return idx + expected;
+        }
+
         return end;
     }
 
@@ -397,16 +524,25 @@ public unsafe struct InputState
     /// </summary>
     public void AppendTextInputUtf8(byte* utf8NullTerminated)
     {
-        if (utf8NullTerminated == null) return;
+        if (utf8NullTerminated == null)
+        {
+            return;
+        }
+
         int startLen = TextInputLength;
         int len = startLen;
         int i = 0;
         while (utf8NullTerminated[i] != 0 && len < MaxTextInputBytes)
+        {
             TextInputUtf8[len++] = utf8NullTerminated[i++];
+        }
+
         if (utf8NullTerminated[i] != 0)
         {
             fixed (byte* ptr = TextInputUtf8)
+            {
                 len = TrimToUtf8RuneBoundary(ptr, startLen, len);
+            }
         }
         TextInputLength = (byte)len;
     }
@@ -419,16 +555,25 @@ public unsafe struct InputState
     {
         int startLen = TextInputLength;
         int avail = MaxTextInputBytes - startLen;
-        if (avail <= 0 || utf8Bytes.IsEmpty) return;
+        if (avail <= 0 || utf8Bytes.IsEmpty)
+        {
+            return;
+        }
+
         bool truncated = utf8Bytes.Length > avail;
         int copy = truncated ? avail : utf8Bytes.Length;
         int len = startLen + copy;
         for (int i = 0; i < copy; i++)
+        {
             TextInputUtf8[startLen + i] = utf8Bytes[i];
+        }
+
         if (truncated)
         {
             fixed (byte* ptr = TextInputUtf8)
+            {
                 len = TrimToUtf8RuneBoundary(ptr, startLen, len);
+            }
         }
         TextInputLength = (byte)len;
     }
@@ -438,10 +583,17 @@ public unsafe struct InputState
     /// </summary>
     public void AppendTextInput(ReadOnlySpan<char> text)
     {
-        if (text.IsEmpty) return;
+        if (text.IsEmpty)
+        {
+            return;
+        }
+
         int len = TextInputLength;
         int avail = MaxTextInputBytes - len;
-        if (avail <= 0) return;
+        if (avail <= 0)
+        {
+            return;
+        }
 
         fixed (byte* dstBase = TextInputUtf8)
         {
@@ -457,12 +609,18 @@ public unsafe struct InputState
     public readonly int CopyTextInputUtf8(Span<byte> destination)
     {
         int len = TextInputLength;
-        if (len == 0 || destination.IsEmpty) return 0;
+        if (len == 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
         int copy = len < destination.Length ? len : destination.Length;
         fixed (byte* src = TextInputUtf8)
         {
             for (int i = 0; i < copy; i++)
+            {
                 destination[i] = src[i];
+            }
         }
         return copy;
     }
@@ -474,7 +632,11 @@ public unsafe struct InputState
     public readonly int CopyTextInputChars(Span<char> destination)
     {
         int len = TextInputLength;
-        if (len == 0 || destination.IsEmpty) return 0;
+        if (len == 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
         fixed (byte* src = TextInputUtf8)
         {
             ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(src, len);
@@ -503,11 +665,20 @@ public unsafe struct InputState
     {
         switch (slot)
         {
-            case 0: ApplyConnected(ref Gamepad0, connected, instanceId); break;
-            case 1: ApplyConnected(ref Gamepad1, connected, instanceId); break;
-            case 2: ApplyConnected(ref Gamepad2, connected, instanceId); break;
-            case 3: ApplyConnected(ref Gamepad3, connected, instanceId); break;
-            default: return;
+            case 0:
+                ApplyConnected(ref Gamepad0, connected, instanceId);
+                break;
+            case 1:
+                ApplyConnected(ref Gamepad1, connected, instanceId);
+                break;
+            case 2:
+                ApplyConnected(ref Gamepad2, connected, instanceId);
+                break;
+            case 3:
+                ApplyConnected(ref Gamepad3, connected, instanceId);
+                break;
+            default:
+                return;
         }
         RecountConnectedGamepads();
     }
@@ -529,20 +700,36 @@ public unsafe struct InputState
         bool autoConnected;
         switch (slot)
         {
-            case 0: autoConnected = ApplyButton(ref Gamepad0, button, down); break;
-            case 1: autoConnected = ApplyButton(ref Gamepad1, button, down); break;
-            case 2: autoConnected = ApplyButton(ref Gamepad2, button, down); break;
-            case 3: autoConnected = ApplyButton(ref Gamepad3, button, down); break;
-            default: return;
+            case 0:
+                autoConnected = ApplyButton(ref Gamepad0, button, down);
+                break;
+            case 1:
+                autoConnected = ApplyButton(ref Gamepad1, button, down);
+                break;
+            case 2:
+                autoConnected = ApplyButton(ref Gamepad2, button, down);
+                break;
+            case 3:
+                autoConnected = ApplyButton(ref Gamepad3, button, down);
+                break;
+            default:
+                return;
         }
-        if (autoConnected) RecountConnectedGamepads();
+        if (autoConnected)
+        {
+            RecountConnectedGamepads();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool ApplyButton(ref GamepadState pad, GamepadButton button, bool down)
     {
         bool newlyConnected = pad.Connected == 0;
-        if (newlyConnected) pad.Connected = 1;
+        if (newlyConnected)
+        {
+            pad.Connected = 1;
+        }
+
         pad.SetButton(button, down);
         return newlyConnected;
     }
@@ -553,20 +740,36 @@ public unsafe struct InputState
         bool autoConnected;
         switch (slot)
         {
-            case 0: autoConnected = ApplyAxis(ref Gamepad0, axis, value); break;
-            case 1: autoConnected = ApplyAxis(ref Gamepad1, axis, value); break;
-            case 2: autoConnected = ApplyAxis(ref Gamepad2, axis, value); break;
-            case 3: autoConnected = ApplyAxis(ref Gamepad3, axis, value); break;
-            default: return;
+            case 0:
+                autoConnected = ApplyAxis(ref Gamepad0, axis, value);
+                break;
+            case 1:
+                autoConnected = ApplyAxis(ref Gamepad1, axis, value);
+                break;
+            case 2:
+                autoConnected = ApplyAxis(ref Gamepad2, axis, value);
+                break;
+            case 3:
+                autoConnected = ApplyAxis(ref Gamepad3, axis, value);
+                break;
+            default:
+                return;
         }
-        if (autoConnected) RecountConnectedGamepads();
+        if (autoConnected)
+        {
+            RecountConnectedGamepads();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool ApplyAxis(ref GamepadState pad, GamepadAxis axis, float value)
     {
         bool newlyConnected = pad.Connected == 0;
-        if (newlyConnected) pad.Connected = 1;
+        if (newlyConnected)
+        {
+            pad.Connected = 1;
+        }
+
         pad.SetAxis(axis, value);
         return newlyConnected;
     }

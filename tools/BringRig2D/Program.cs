@@ -80,21 +80,93 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "--input" or "-i") { if (!NextVal(args, ref i, a, out input)) return 2; }
-            else if (a is "--output" or "-o") { if (!NextVal(args, ref i, a, out output)) return 2; }
-            else if (a == "--key") { if (!NextVal(args, ref i, a, out string? v)) return 2; opts.KeyMode = v!; }
-            else if (a == "--tolerance") { if (!NextFloat(args, ref i, a, out opts.Tolerance)) return 2; }
-            else if (a == "--feather") { if (!NextFloat(args, ref i, a, out opts.Feather)) return 2; }
-            else if (a == "--despill") opts.Despill = true;
-            else if (a == "--no-despill") opts.Despill = false;
-            else if (a == "--global-key") opts.GlobalKey = true;
-            else if (a == "--trim") opts.Trim = true;
-            else if (a == "--no-trim") opts.Trim = false;
-            else if (a == "--pad") { if (!NextInt(args, ref i, a, out opts.Pad)) return 2; }
-            else if (a == "--split-islands") opts.SplitIslands = true;
-            else if (a == "--min-area") { if (!NextInt(args, ref i, a, out opts.MinArea)) return 2; }
-            else if (a == "--manifest") { if (!NextVal(args, ref i, a, out opts.ManifestPath)) return 2; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown prep option '{a}'."); return 2; }
+            if (a is "--input" or "-i")
+            {
+                if (!NextVal(args, ref i, a, out input))
+                {
+                    return 2;
+                }
+            }
+            else if (a is "--output" or "-o")
+            {
+                if (!NextVal(args, ref i, a, out output))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--key")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                opts.KeyMode = v!;
+            }
+            else if (a == "--tolerance")
+            {
+                if (!NextFloat(args, ref i, a, out opts.Tolerance))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--feather")
+            {
+                if (!NextFloat(args, ref i, a, out opts.Feather))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--despill")
+            {
+                opts.Despill = true;
+            }
+            else if (a == "--no-despill")
+            {
+                opts.Despill = false;
+            }
+            else if (a == "--global-key")
+            {
+                opts.GlobalKey = true;
+            }
+            else if (a == "--trim")
+            {
+                opts.Trim = true;
+            }
+            else if (a == "--no-trim")
+            {
+                opts.Trim = false;
+            }
+            else if (a == "--pad")
+            {
+                if (!NextInt(args, ref i, a, out opts.Pad))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--split-islands")
+            {
+                opts.SplitIslands = true;
+            }
+            else if (a == "--min-area")
+            {
+                if (!NextInt(args, ref i, a, out opts.MinArea))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--manifest")
+            {
+                if (!NextVal(args, ref i, a, out opts.ManifestPath))
+                {
+                    return 2;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown prep option '{a}'.");
+                return 2;
+            }
         }
 
         if (string.IsNullOrEmpty(input) || string.IsNullOrEmpty(output))
@@ -114,13 +186,53 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "--rig" or "-r") { if (!NextVal(args, ref i, a, out rig)) return 2; }
-            else if (a == "--images") { if (!NextVal(args, ref i, a, out images)) return 2; }
-            else if (a == "--density") { if (!NextFloat(args, ref i, a, out density)) return 2; }
-            else if (a == "--margin") { if (!NextInt(args, ref i, a, out margin)) return 2; }
-            else if (a == "--smooth") { if (!NextInt(args, ref i, a, out smooth)) return 2; }
-            else if (a is "--out" or "-o") { if (!NextVal(args, ref i, a, out outPath)) return 2; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown mesh option '{a}'."); return 2; }
+            if (a is "--rig" or "-r")
+            {
+                if (!NextVal(args, ref i, a, out rig))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--images")
+            {
+                if (!NextVal(args, ref i, a, out images))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--density")
+            {
+                if (!NextFloat(args, ref i, a, out density))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--margin")
+            {
+                if (!NextInt(args, ref i, a, out margin))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--smooth")
+            {
+                if (!NextInt(args, ref i, a, out smooth))
+                {
+                    return 2;
+                }
+            }
+            else if (a is "--out" or "-o")
+            {
+                if (!NextVal(args, ref i, a, out outPath))
+                {
+                    return 2;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown mesh option '{a}'.");
+                return 2;
+            }
         }
 
         if (string.IsNullOrEmpty(rig))
@@ -137,9 +249,25 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "--rig" or "-r") { if (!NextVal(args, ref i, a, out rig)) return 2; }
-            else if (a == "--images") { if (!NextVal(args, ref i, a, out images)) return 2; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown validate option '{a}'."); return 2; }
+            if (a is "--rig" or "-r")
+            {
+                if (!NextVal(args, ref i, a, out rig))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--images")
+            {
+                if (!NextVal(args, ref i, a, out images))
+                {
+                    return 2;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown validate option '{a}'.");
+                return 2;
+            }
         }
         if (string.IsNullOrEmpty(rig))
         {
@@ -173,22 +301,110 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "--rig" or "-r") { if (!NextVal(args, ref i, a, out rig)) return 2; }
-            else if (a is "--out" or "-o") { if (!NextVal(args, ref i, a, out outDir)) return 2; }
-            else if (a == "--images") { if (!NextVal(args, ref i, a, out opts.ImagesDir)) return 2; }
-            else if (a == "--anim") { if (!NextVal(args, ref i, a, out string? v)) return 2; opts.AnimFilter = v!; }
-            else if (a == "--skin") { if (!NextVal(args, ref i, a, out opts.SkinName)) return 2; }
-            else if (a == "--width") { if (!NextInt(args, ref i, a, out opts.Width)) return 2; }
-            else if (a == "--height") { if (!NextInt(args, ref i, a, out opts.Height)) return 2; }
-            else if (a == "--frames") { if (!NextInt(args, ref i, a, out opts.StripFrames)) return 2; }
-            else if (a == "--fps") { if (!NextInt(args, ref i, a, out opts.GifFps)) return 2; }
-            else if (a == "--bg") { if (!NextVal(args, ref i, a, out string? v)) return 2; opts.BgColor = SoftwareRenderer.ParseBgHex(v!, opts.BgColor); }
-            else if (a == "--clean") { opts.EmitClean = true; explicitMode = true; }
-            else if (a == "--overlay") { opts.EmitOverlay = true; explicitMode = true; }
-            else if (a == "--weights") { opts.EmitWeights = true; explicitMode = true; }
-            else if (a == "--strip") { opts.EmitStrip = true; explicitMode = true; }
-            else if (a == "--gif") { opts.EmitGif = true; explicitMode = true; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown render option '{a}'."); return 2; }
+            if (a is "--rig" or "-r")
+            {
+                if (!NextVal(args, ref i, a, out rig))
+                {
+                    return 2;
+                }
+            }
+            else if (a is "--out" or "-o")
+            {
+                if (!NextVal(args, ref i, a, out outDir))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--images")
+            {
+                if (!NextVal(args, ref i, a, out opts.ImagesDir))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--anim")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                opts.AnimFilter = v!;
+            }
+            else if (a == "--skin")
+            {
+                if (!NextVal(args, ref i, a, out opts.SkinName))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--width")
+            {
+                if (!NextInt(args, ref i, a, out opts.Width))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--height")
+            {
+                if (!NextInt(args, ref i, a, out opts.Height))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--frames")
+            {
+                if (!NextInt(args, ref i, a, out opts.StripFrames))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--fps")
+            {
+                if (!NextInt(args, ref i, a, out opts.GifFps))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--bg")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                opts.BgColor = SoftwareRenderer.ParseBgHex(v!, opts.BgColor);
+            }
+            else if (a == "--clean")
+            {
+                opts.EmitClean = true;
+                explicitMode = true;
+            }
+            else if (a == "--overlay")
+            {
+                opts.EmitOverlay = true;
+                explicitMode = true;
+            }
+            else if (a == "--weights")
+            {
+                opts.EmitWeights = true;
+                explicitMode = true;
+            }
+            else if (a == "--strip")
+            {
+                opts.EmitStrip = true;
+                explicitMode = true;
+            }
+            else if (a == "--gif")
+            {
+                opts.EmitGif = true;
+                explicitMode = true;
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown render option '{a}'.");
+                return 2;
+            }
         }
 
         if (string.IsNullOrEmpty(rig) || string.IsNullOrEmpty(outDir))
@@ -214,10 +430,38 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a == "--type") { if (!NextVal(args, ref i, a, out string? v)) return 2; type = v!; }
-            else if (a == "--name") { if (!NextVal(args, ref i, a, out string? v)) return 2; name = v!; }
-            else if (a is "--out" or "-o") { if (!NextVal(args, ref i, a, out string? v)) return 2; outPath = v!; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown template option '{a}'."); return 2; }
+            if (a == "--type")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                type = v!;
+            }
+            else if (a == "--name")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                name = v!;
+            }
+            else if (a is "--out" or "-o")
+            {
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                outPath = v!;
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown template option '{a}'.");
+                return 2;
+            }
         }
         if (string.IsNullOrEmpty(outPath))
         {
@@ -237,21 +481,68 @@ public static unsafe class Program
         for (int i = 1; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "--input" or "-i") { if (!NextVal(args, ref i, a, out inputDir)) return 2; }
-            else if (a is "--output" or "-o") { if (!NextVal(args, ref i, a, out outputPack)) return 2; }
+            if (a is "--input" or "-i")
+            {
+                if (!NextVal(args, ref i, a, out inputDir))
+                {
+                    return 2;
+                }
+            }
+            else if (a is "--output" or "-o")
+            {
+                if (!NextVal(args, ref i, a, out outputPack))
+                {
+                    return 2;
+                }
+            }
             else if (a == "--compression")
             {
-                if (!NextVal(args, ref i, a, out string? v)) return 2;
-                comp = v!.ToLowerInvariant() switch { "none" => PackCompressionMode.None, "lz4" => PackCompressionMode.Lz4, _ => PackCompressionMode.Brotli };
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                comp = v!.ToLowerInvariant() switch
+                {
+                    "none" => PackCompressionMode.None,
+                    "lz4" => PackCompressionMode.Lz4,
+                    _ => PackCompressionMode.Brotli
+                };
             }
             else if (a == "--atlas-compression")
             {
-                if (!NextVal(args, ref i, a, out string? v)) return 2;
-                atlasComp = v!.ToLowerInvariant() switch { "bc1" => TextureCompressionPolicy.Bc1, "bc3" => TextureCompressionPolicy.Bc3, "none" or "rgba8" => TextureCompressionPolicy.None, _ => TextureCompressionPolicy.Auto };
+                if (!NextVal(args, ref i, a, out string? v))
+                {
+                    return 2;
+                }
+
+                atlasComp = v!.ToLowerInvariant() switch
+                {
+                    "bc1" => TextureCompressionPolicy.Bc1,
+                    "bc3" => TextureCompressionPolicy.Bc3,
+                    "none" or "rgba8" => TextureCompressionPolicy.None,
+                    _ => TextureCompressionPolicy.Auto
+                };
             }
-            else if (a == "--max-atlas") { if (!NextInt(args, ref i, a, out maxAtlas)) return 2; }
-            else if (a == "--padding") { if (!NextInt(args, ref i, a, out padding)) return 2; }
-            else { Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown pack option '{a}'."); return 2; }
+            else if (a == "--max-atlas")
+            {
+                if (!NextInt(args, ref i, a, out maxAtlas))
+                {
+                    return 2;
+                }
+            }
+            else if (a == "--padding")
+            {
+                if (!NextInt(args, ref i, a, out padding))
+                {
+                    return 2;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"[BringRig2D] ERROR: Unknown pack option '{a}'.");
+                return 2;
+            }
         }
 
         if (string.IsNullOrEmpty(inputDir) || string.IsNullOrEmpty(outputPack))

@@ -22,16 +22,26 @@ public static unsafe class Rig2DLoader
         TextureHandle defaultAtlas = default)
     {
         if (brigBytes.Length < sizeof(BrigHeader))
+        {
             throw new InvalidDataException("Truncated BRIG header.");
+        }
 
         BrigHeader hdr = MemoryMarshal.Read<BrigHeader>(brigBytes);
         if (hdr.Magic != BrigHeader.MagicValue)
+        {
             throw new InvalidDataException($"Invalid BRIG magic 0x{hdr.Magic:X8}.");
+        }
+
         if (hdr.Version != BrigHeader.CurrentVersion)
+        {
             throw new InvalidDataException($"Unsupported BRIG version {hdr.Version}.");
+        }
+
         if (!float.IsFinite(hdr.OriginOffset.X) || !float.IsFinite(hdr.OriginOffset.Y) ||
             !float.IsFinite(hdr.BoundsSize.X) || !float.IsFinite(hdr.BoundsSize.Y))
+        {
             throw new InvalidDataException("Corrupt BRIG header: non-finite OriginOffset or BoundsSize.");
+        }
 
         if (hdr.BoneCount < 0 || hdr.BoneCount > Rig2DAssetData.MaxBonesPerRig ||
             hdr.SlotCount < 0 || hdr.AttachmentCount < 0 ||
@@ -67,7 +77,9 @@ public static unsafe class Rig2DLoader
             + (ulong)hdr.DrawOrderPoolCount * (ulong)sizeof(int);
 
         if (expectedBytes != (ulong)brigBytes.Length)
+        {
             throw new InvalidDataException($"Corrupt BRIG payload length ({brigBytes.Length}B != expected {expectedBytes}B).");
+        }
 
         ArenaMarker mark = bundleArena.SaveMarker();
         try
@@ -99,56 +111,83 @@ public static unsafe class Rig2DLoader
             {
                 int p = bones[i].ParentIndex;
                 if (p < -1 || p >= i)
+                {
                     throw new InvalidDataException($"Corrupt BRIG bone {i} parent index {p} (must be in [-1, {i - 1}]).");
+                }
             }
             for (int i = 0; i < hdr.SlotCount; i++)
             {
                 if ((uint)slots[i].BoneIndex >= (uint)hdr.BoneCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG slot {i} bone index {slots[i].BoneIndex}.");
+                }
             }
             for (int i = 0; i < hdr.AttachmentCount; i++)
             {
                 ref readonly Rig2DAttachmentData a = ref attachments[i];
                 if ((uint)a.SlotIndex >= (uint)hdr.SlotCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} slot index {a.SlotIndex}.");
+                }
+
                 if (a.VertexStart < 0 || a.VertexCount < 0 || a.VertexStart + a.VertexCount > hdr.MeshVertexCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} vertex range.");
+                }
+
                 if (a.IndexStart < 0 || a.IndexCount < 0 || (a.IndexCount % 3) != 0 || a.IndexStart + a.IndexCount > hdr.MeshIndexCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} index range.");
+                }
+
                 for (int k = 0; k < a.IndexCount; k++)
                 {
                     if (meshIndices[a.IndexStart + k] >= (uint)a.VertexCount)
+                    {
                         throw new InvalidDataException($"Corrupt BRIG attachment {i} triangle index out of range.");
+                    }
                 }
                 if (a.SeqFrameStart < 0 || a.SeqFrameCount < 0 || a.SeqFrameStart + a.SeqFrameCount > hdr.SequenceFrameNameCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} sequence range.");
+                }
             }
             for (int i = 0; i < hdr.SkinCount; i++)
             {
                 if (skins[i].EntryStart < 0 || skins[i].EntryCount < 0 || skins[i].EntryStart + skins[i].EntryCount > hdr.SkinEntryCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG skin {i} entry range.");
+                }
             }
             for (int i = 0; i < hdr.SkinEntryCount; i++)
             {
                 if ((uint)skinEntries[i].SlotIndex >= (uint)hdr.SlotCount || (uint)skinEntries[i].AttachmentIndex >= (uint)hdr.AttachmentCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG skin entry {i}.");
+                }
             }
             for (int i = 0; i < hdr.IkConstraintCount; i++)
             {
                 if ((uint)iks[i].BoneA >= (uint)hdr.BoneCount ||
                     (iks[i].BoneB != -1 && ((uint)iks[i].BoneB >= (uint)hdr.BoneCount || iks[i].BoneB == iks[i].BoneA)) ||
                     (uint)iks[i].TargetBone >= (uint)hdr.BoneCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG IK constraint {i}.");
+                }
             }
             for (int i = 0; i < hdr.TransformConstraintCount; i++)
             {
                 if ((uint)tcs[i].BoneIndex >= (uint)hdr.BoneCount || (uint)tcs[i].TargetBone >= (uint)hdr.BoneCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG transform constraint {i}.");
+                }
             }
             for (int i = 0; i < hdr.SpringConstraintCount; i++)
             {
                 if ((uint)springs[i].BoneIndex >= (uint)hdr.BoneCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG spring constraint {i}.");
+                }
             }
             for (int i = 0; i < hdr.ConstraintOrderCount; i++)
             {
@@ -159,20 +198,30 @@ public static unsafe class Rig2DLoader
                     Rig2DConstraintKind.Spring => (uint)order[i].Index < (uint)hdr.SpringConstraintCount,
                     _ => false,
                 };
-                if (!ok) throw new InvalidDataException($"Corrupt BRIG constraint order entry {i}.");
+                if (!ok)
+                {
+                    throw new InvalidDataException($"Corrupt BRIG constraint order entry {i}.");
+                }
             }
             for (int i = 0; i < hdr.ClipCount; i++)
             {
                 if (clips[i].TimelineStart < 0 || clips[i].TimelineCount < 0 || clips[i].TimelineStart + clips[i].TimelineCount > hdr.TimelineCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG clip {i} timeline range.");
+                }
+
                 if (clips[i].EventStart < 0 || clips[i].EventCount < 0 || clips[i].EventStart + clips[i].EventCount > hdr.EventKeyCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG clip {i} event range.");
+                }
             }
             for (int i = 0; i < hdr.TimelineCount; i++)
             {
                 ref readonly Rig2DTimelineData tl = ref timelines[i];
                 if (tl.KeyStart < 0 || tl.KeyCount < 0 || tl.KeyStart + tl.KeyCount > hdr.KeyframeCount)
+                {
                     throw new InvalidDataException($"Corrupt BRIG timeline {i} keyframe range.");
+                }
 
                 switch (tl.Target)
                 {
@@ -181,7 +230,10 @@ public static unsafe class Rig2DLoader
                     case Rig2DTimelineTarget.BoneScale:
                     case Rig2DTimelineTarget.BoneShear:
                         if ((uint)tl.TargetIndex >= (uint)hdr.BoneCount)
+                        {
                             throw new InvalidDataException($"Corrupt BRIG bone timeline {i} bone index {tl.TargetIndex}.");
+                        }
+
                         break;
 
                     case Rig2DTimelineTarget.SlotAttachment:
@@ -189,12 +241,18 @@ public static unsafe class Rig2DLoader
                     case Rig2DTimelineTarget.SlotDarkColor:
                     case Rig2DTimelineTarget.SlotSequenceFrame:
                         if ((uint)tl.TargetIndex >= (uint)hdr.SlotCount)
+                        {
                             throw new InvalidDataException($"Corrupt BRIG slot timeline {i} slot index {tl.TargetIndex}.");
+                        }
+
                         break;
 
                     case Rig2DTimelineTarget.ConstraintMix:
                         if ((uint)tl.TargetIndex >= (uint)hdr.ConstraintOrderCount)
+                        {
                             throw new InvalidDataException($"Corrupt BRIG constraint timeline {i} constraint index {tl.TargetIndex}.");
+                        }
+
                         break;
 
                     case Rig2DTimelineTarget.DrawOrder:
@@ -202,25 +260,37 @@ public static unsafe class Rig2DLoader
                         {
                             int off = keyframes[tl.KeyStart + k].IntVal;
                             if (off != -1 && (off < 0 || off + hdr.SlotCount > hdr.DrawOrderPoolCount))
+                            {
                                 throw new InvalidDataException($"Corrupt BRIG drawOrder keyframe pool offset {off}.");
+                            }
+
                             if (off >= 0)
                             {
                                 for (int s = 0; s < hdr.SlotCount; s++)
+                                {
                                     if ((uint)drawOrderPool[off + s] >= (uint)hdr.SlotCount)
+                                    {
                                         throw new InvalidDataException($"Corrupt BRIG drawOrder slot index.");
+                                    }
+                                }
                             }
                         }
                         break;
 
                     case Rig2DTimelineTarget.MeshDeform:
                         if ((uint)tl.TargetIndex >= (uint)hdr.AttachmentCount)
+                        {
                             throw new InvalidDataException($"Corrupt BRIG deform timeline {i} attachment index {tl.TargetIndex}.");
+                        }
+
                         int vc = attachments[tl.TargetIndex].VertexCount;
                         for (int k = 0; k < tl.KeyCount; k++)
                         {
                             int off = keyframes[tl.KeyStart + k].IntVal;
                             if (off < 0 || off + vc > hdr.DeformPoolCount)
+                            {
                                 throw new InvalidDataException($"Corrupt BRIG deform keyframe pool offset {off}.");
+                            }
                         }
                         break;
 
@@ -288,7 +358,11 @@ public static unsafe class Rig2DLoader
 
     private static T* ReadArray<T>(ReadOnlySpan<byte> src, ref int cursor, int count, ref LinearArena arena) where T : unmanaged
     {
-        if (count <= 0) return null;
+        if (count <= 0)
+        {
+            return null;
+        }
+
         int bytes = checked(count * sizeof(T));
         T* dst = arena.AllocUninitialized<T>(count, 64);
         src.Slice(cursor, bytes).CopyTo(new Span<byte>((byte*)dst, bytes));

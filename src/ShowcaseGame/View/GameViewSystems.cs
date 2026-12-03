@@ -78,7 +78,12 @@ public static unsafe class GameViewSystems
         SpriteAnimClipHandle runeClip = AnimationSystem.RegisterSpriteClip(ref w.Animations, new SpriteAnimClipData
         {
             Name = StringId.Hash("title_rune"),
-            StartFrame = 4, FrameCount = 4, Columns = 4, Rows = 2, Fps = 6f, Loop = 1,
+            StartFrame = 4,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 2,
+            Fps = 6f,
+            Loop = 1,
         });
         v->TitleRuneAnim = AnimationSystem.AddSpritePlayer(ref w.Animations, v->TitleRuneEntity, runeClip, sc);
 
@@ -121,11 +126,13 @@ public static unsafe class GameViewSystems
         em.Shape = ParticleShape.CircleXZ;
         em.ShapeExtents = new Vec3(5.5f, 0f, 5.5f);
         em.EmitRate = 45f;
-        em.SpeedMin = 0.8f; em.SpeedMax = 2.2f;
+        em.SpeedMin = 0.8f;
+        em.SpeedMax = 2.2f;
         em.Gravity = new Vec3(0, 0.5f, 0);
         em.StartColor = ColorF.Cyan;
         em.EndColor = new ColorF(1f, 0.75f, 0.2f, 0f);
-        em.LifetimeMin = 1.2f; em.LifetimeMax = 2.4f;
+        em.LifetimeMin = 1.2f;
+        em.LifetimeMax = 2.4f;
         var emH = ParticleSystem.CreateEmitter(ref w.Particles, in em, sc);
         ParticleSystem.Burst(ref w.Particles, emH, 50);
 
@@ -159,10 +166,14 @@ public static unsafe class GameViewSystems
         SpriteData* runeSp = RenderComponentSystem.TryGetSprite(in w.RenderComponents, v->TitleRuneSprite);
         SpriteAnimPlayerData* runeAnim = AnimationSystem.TryGetSpritePlayer(in w.Animations, v->TitleRuneAnim);
         if (runeSp != null && runeAnim != null)
+        {
             runeSp->UvRect = runeAnim->CurrentUvRect;
+        }
 
         if (w.Input.IsKeyPressed(KeyCode.Return) || w.Input.IsKeyPressed(KeyCode.Space))
+        {
             v->RequestStartArena = 1;
+        }
     }
 
     // =========================================================================
@@ -179,10 +190,27 @@ public static unsafe class GameViewSystems
         v->LastConsumedEventSeq = v->Sim->EventWriteSeq;
 
         // Clear view handle tables
-        for (int i = 0; i < GameSimState.MaxEnemies; i++) { v->EnemyEntities[i] = EntityId.Invalid; v->EnemyHpBarEntities[i] = EntityId.Invalid; v->EnemyHpBars[i] = SpriteHandle.Invalid; }
-        for (int i = 0; i < GameSimState.MaxProjectiles; i++) { v->ProjEntities[i] = EntityId.Invalid; v->ProjSprites[i] = SpriteHandle.Invalid; }
-        for (int i = 0; i < GameSimState.MaxPickups; i++) { v->PickupEntities[i] = EntityId.Invalid; v->PickupSprites[i] = SpriteHandle.Invalid; v->PickupSpriteAnims[i] = SpriteAnimPlayerHandle.Invalid; }
-        for (int i = 0; i < GameViewState.MaxFloatingTexts; i++) v->FloatingTexts[i] = default;
+        for (int i = 0; i < GameSimState.MaxEnemies; i++)
+        {
+            v->EnemyEntities[i] = EntityId.Invalid;
+            v->EnemyHpBarEntities[i] = EntityId.Invalid;
+            v->EnemyHpBars[i] = SpriteHandle.Invalid;
+        }
+        for (int i = 0; i < GameSimState.MaxProjectiles; i++)
+        {
+            v->ProjEntities[i] = EntityId.Invalid;
+            v->ProjSprites[i] = SpriteHandle.Invalid;
+        }
+        for (int i = 0; i < GameSimState.MaxPickups; i++)
+        {
+            v->PickupEntities[i] = EntityId.Invalid;
+            v->PickupSprites[i] = SpriteHandle.Invalid;
+            v->PickupSpriteAnims[i] = SpriteAnimPlayerHandle.Invalid;
+        }
+        for (int i = 0; i < GameViewState.MaxFloatingTexts; i++)
+        {
+            v->FloatingTexts[i] = default;
+        }
 
         // 1. Checkered PBR Arena Floor
         var floorEnt = EntitySystem.Spawn(ref w.Entities, sc);
@@ -228,14 +256,24 @@ public static unsafe class GameViewSystems
         SpriteAnimClipHandle runeClip = AnimationSystem.RegisterSpriteClip(ref w.Animations, new SpriteAnimClipData
         {
             Name = StringId.Hash("arena_rune"),
-            StartFrame = 4, FrameCount = 4, Columns = 4, Rows = 2, Fps = 7f, Loop = 1,
+            StartFrame = 4,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 2,
+            Fps = 7f,
+            Loop = 1,
         });
         v->FloorRuneAnim = AnimationSystem.AddSpritePlayer(ref w.Animations, v->FloorRuneEntity, runeClip, sc);
 
         v->PickupStarClip = AnimationSystem.RegisterSpriteClip(ref w.Animations, new SpriteAnimClipData
         {
             Name = StringId.Hash("pickup_star"),
-            StartFrame = 0, FrameCount = 4, Columns = 4, Rows = 2, Fps = 8f, Loop = 1,
+            StartFrame = 0,
+            FrameCount = 4,
+            Columns = 4,
+            Rows = 2,
+            Fps = 8f,
+            Loop = 1,
         });
 
         // 5. Player Skinned Animated Hero Mech (.glb)
@@ -252,10 +290,12 @@ public static unsafe class GameViewSystems
         trailCfg.Shape = ParticleShape.Sphere;
         trailCfg.ShapeExtents = new Vec3(0.25f, 0.25f, 0.25f);
         trailCfg.Gravity = new Vec3(0, 1.2f, 0);
-        trailCfg.SpeedMin = 0.3f; trailCfg.SpeedMax = 1.0f;
+        trailCfg.SpeedMin = 0.3f;
+        trailCfg.SpeedMax = 1.0f;
         trailCfg.StartColor = ColorF.Cyan;
         trailCfg.EndColor = new ColorF(0.1f, 0.3f, 1f, 0f);
-        trailCfg.StartSizeMin = 0.22f; trailCfg.StartSizeMax = 0.35f;
+        trailCfg.StartSizeMin = 0.22f;
+        trailCfg.StartSizeMax = 0.35f;
         v->PlayerTrailEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in trailCfg, sc);
 
         var ambCfg = ParticleSystem.DefaultEmitter(new Vec3(0, 0.2f, 0), seed: 202);
@@ -264,8 +304,10 @@ public static unsafe class GameViewSystems
         ambCfg.ShapeExtents = new Vec3(10.5f, 0, 10.5f);
         ambCfg.EmitRate = 25f;
         ambCfg.Gravity = new Vec3(0, 0.8f, 0);
-        ambCfg.SpeedMin = 0.4f; ambCfg.SpeedMax = 1.2f;
-        ambCfg.LifetimeMin = 1.4f; ambCfg.LifetimeMax = 2.8f;
+        ambCfg.SpeedMin = 0.4f;
+        ambCfg.SpeedMax = 1.2f;
+        ambCfg.LifetimeMin = 1.4f;
+        ambCfg.LifetimeMax = 2.8f;
         ambCfg.StartColor = new ColorF(0.4f, 0.9f, 1f, 0.85f);
         ambCfg.EndColor = new ColorF(1f, 0.8f, 0.3f, 0f);
         v->AmbientEmbersEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in ambCfg, sc);
@@ -276,15 +318,18 @@ public static unsafe class GameViewSystems
         hitCfg.Shape = ParticleShape.Sphere;
         hitCfg.ShapeExtents = new Vec3(0.2f, 0.2f, 0.2f);
         hitCfg.SpreadAngleRad = DetMath.Pi;
-        hitCfg.SpeedMin = 3.5f; hitCfg.SpeedMax = 8.5f;
+        hitCfg.SpeedMin = 3.5f;
+        hitCfg.SpeedMax = 8.5f;
         hitCfg.StartColor = ColorF.Gold;
         hitCfg.EndColor = new ColorF(1f, 0.2f, 0.1f, 0f);
         v->BurstHitEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in hitCfg, sc);
 
         var killCfg = hitCfg;
         killCfg.Rng = DetRng.Create(204);
-        killCfg.SpeedMin = 4.5f; killCfg.SpeedMax = 11.5f;
-        killCfg.StartSizeMin = 0.35f; killCfg.StartSizeMax = 0.65f;
+        killCfg.SpeedMin = 4.5f;
+        killCfg.SpeedMax = 11.5f;
+        killCfg.StartSizeMin = 0.35f;
+        killCfg.StartSizeMax = 0.65f;
         killCfg.StartColor = ColorF.Magenta;
         killCfg.EndColor = new ColorF(0.2f, 0.95f, 1f, 0f);
         v->BurstKillEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in killCfg, sc);
@@ -324,7 +369,9 @@ public static unsafe class GameViewSystems
         SpriteData* runeSp = RenderComponentSystem.TryGetSprite(in w.RenderComponents, v->FloorRuneSprite);
         SpriteAnimPlayerData* runeAnim = AnimationSystem.TryGetSpritePlayer(in w.Animations, v->FloorRuneAnim);
         if (runeSp != null && runeAnim != null)
+        {
             runeSp->UvRect = runeAnim->CurrentUvRect;
+        }
 
         // 2. Sync Enemies (skinned glTF models + 3D billboarded 2D health bar sprites!)
         GltfHandle chaserGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_chaser"));
@@ -461,7 +508,9 @@ public static unsafe class GameViewSystems
                 SpriteData* psp = RenderComponentSystem.TryGetSprite(in w.RenderComponents, v->PickupSprites[i]);
                 SpriteAnimPlayerData* pickupAnim = AnimationSystem.TryGetSpritePlayer(in w.Animations, v->PickupSpriteAnims[i]);
                 if (psp != null && pickupAnim != null)
+                {
                     psp->UvRect = pickupAnim->CurrentUvRect;
+                }
             }
             else if (v->PickupEntities[i].IsValid)
             {
@@ -475,9 +524,14 @@ public static unsafe class GameViewSystems
         // 5. Consume Simulation Events via monotonic ring cursor (never mutates sim, 0 GC formatting!)
         ulong writeSeq = sim.EventWriteSeq;
         if (v->LastConsumedEventSeq > writeSeq)
+        {
             v->LastConsumedEventSeq = 0;
+        }
+
         if (writeSeq - v->LastConsumedEventSeq > (ulong)GameSimState.EventRingCapacity)
+        {
             v->LastConsumedEventSeq = writeSeq - (ulong)GameSimState.EventRingCapacity;
+        }
 
         byte* textBuf = stackalloc byte[32];
         Span<byte> utf8Buf = new Span<byte>(textBuf, 32);
@@ -526,7 +580,11 @@ public static unsafe class GameViewSystems
         // 6. Expire floating 3D SDF texts
         for (int i = 0; i < GameViewState.MaxFloatingTexts; i++)
         {
-            if (v->FloatingTexts[i].Alive == 0) continue;
+            if (v->FloatingTexts[i].Alive == 0)
+            {
+                continue;
+            }
+
             v->FloatingTexts[i].LifeRemaining -= ctx.DeltaTime;
             if (v->FloatingTexts[i].LifeRemaining <= 0f)
             {
@@ -536,7 +594,9 @@ public static unsafe class GameViewSystems
         }
 
         if (w.Input.IsKeyPressed(KeyCode.Num1))
+        {
             v->RequestReturnTitle = 1;
+        }
     }
 
     // =========================================================================
@@ -575,10 +635,17 @@ public static unsafe class GameViewSystems
         TransformSystem.Add(ref w.Transforms, ctrlBgEnt, new Vec3(14f, 10f, -1f));
         RenderComponentSystem.AddSprite(ref w.RenderComponents, new SpriteData
         {
-            Entity = ctrlBgEnt, OwnerScene = sc, Texture = white,
-            Size = new Vec2(820f, 34f), Pivot = Vec2.Zero,
+            Entity = ctrlBgEnt,
+            OwnerScene = sc,
+            Texture = white,
+            Size = new Vec2(820f, 34f),
+            Pivot = Vec2.Zero,
             Color = new ColorF(0.04f, 0.06f, 0.11f, 0.96f),
-            LayerMask = 1u << 31, SortingLayer = 0, OrderInLayer = 0, DepthTest = 0, Visible = 1,
+            LayerMask = 1u << 31,
+            SortingLayer = 0,
+            OrderInLayer = 0,
+            DepthTest = 0,
+            Visible = 1,
         });
 
         var ctrlEnt = EntitySystem.Spawn(ref w.Entities, sc);
@@ -598,20 +665,34 @@ public static unsafe class GameViewSystems
         TransformSystem.Add(ref w.Transforms, bgEnt, new Vec3(24f, 626f, -1f));
         RenderComponentSystem.AddSprite(ref w.RenderComponents, new SpriteData
         {
-            Entity = bgEnt, OwnerScene = sc, Texture = white,
-            Size = new Vec2(248f, 22f), Pivot = Vec2.Zero,
+            Entity = bgEnt,
+            OwnerScene = sc,
+            Texture = white,
+            Size = new Vec2(248f, 22f),
+            Pivot = Vec2.Zero,
             Color = new ColorF(0.05f, 0.07f, 0.13f, 1.0f),
-            LayerMask = 1u << 31, SortingLayer = 0, OrderInLayer = 1, DepthTest = 0, Visible = 1,
+            LayerMask = 1u << 31,
+            SortingLayer = 0,
+            OrderInLayer = 1,
+            DepthTest = 0,
+            Visible = 1,
         });
 
         v->HudHpFillEntity = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, v->HudHpFillEntity, new Vec3(28f, 630f, 0f));
         v->HudHpFillSprite = RenderComponentSystem.AddSprite(ref w.RenderComponents, new SpriteData
         {
-            Entity = v->HudHpFillEntity, OwnerScene = sc, Texture = white,
-            Size = new Vec2(240f, 14f), Pivot = Vec2.Zero,
+            Entity = v->HudHpFillEntity,
+            OwnerScene = sc,
+            Texture = white,
+            Size = new Vec2(240f, 14f),
+            Pivot = Vec2.Zero,
             Color = ColorF.Cyan,
-            LayerMask = 1u << 31, SortingLayer = 0, OrderInLayer = 2, DepthTest = 0, Visible = 1,
+            LayerMask = 1u << 31,
+            SortingLayer = 0,
+            OrderInLayer = 2,
+            DepthTest = 0,
+            Visible = 1,
         });
     }
 
@@ -627,7 +708,9 @@ public static unsafe class GameViewSystems
 
         TextData* scoreTxt = RenderComponentSystem.TryGetText(in w.RenderComponents, v->HudScoreText);
         if (scoreTxt != null && span.TryWrite($"SCORE: {sim.Score}   WAVE: {sim.Wave}   COMBO x{sim.Combo}", out int len1))
+        {
             scoreTxt->Content = FixedString256.From(span.Slice(0, len1));
+        }
 
         SpriteData* hpBar = RenderComponentSystem.TryGetSprite(in w.RenderComponents, v->HudHpFillSprite);
         if (hpBar != null)
@@ -645,7 +728,11 @@ public static unsafe class GameViewSystems
     private static MaterialHandle ApplyHologramShaderToGltf(ref EngineWorld w, GltfHandle gltf, ShaderHandle holoShader, SceneId sc)
     {
         GltfModelAssetData* model = AssetSystem.TryGetGltf(in w.Assets, gltf);
-        if (model == null || model->PrimitiveCount <= 0) return MaterialHandle.Invalid;
+        if (model == null || model->PrimitiveCount <= 0)
+        {
+            return MaterialHandle.Invalid;
+        }
+
         MaterialHandle mh = model->Primitives[0].Material;
         MaterialAssetData* mat = AssetSystem.TryGetMaterial(in w.Assets, mh);
         if (mat != null)
@@ -664,7 +751,11 @@ public static unsafe class GameViewSystems
     private static void EmitBurstAt(ref ParticleTable pt, EmitterHandle emitter, Vec3 pos, int count)
     {
         ParticleEmitterData* em = ParticleSystem.TryGetEmitter(in pt, emitter);
-        if (em == null) return;
+        if (em == null)
+        {
+            return;
+        }
+
         em->Position = pos;
         em->PendingBurst += count;
     }
@@ -679,7 +770,10 @@ public static unsafe class GameViewSystems
             pos += prefix.Length;
         }
         if (Utf8Formatter.TryFormat(value, buf.Slice(pos), out int written))
+        {
             pos += written;
+        }
+
         if (!suffix.IsEmpty && pos + suffix.Length <= buf.Length)
         {
             suffix.CopyTo(buf.Slice(pos));
@@ -693,11 +787,24 @@ public static unsafe class GameViewSystems
     {
         int slot = -1;
         for (int i = 0; i < GameViewState.MaxFloatingTexts; i++)
-            if (v->FloatingTexts[i].Alive == 0) { slot = i; break; }
-        if (slot < 0) return;
+        {
+            if (v->FloatingTexts[i].Alive == 0)
+            {
+                slot = i;
+                break;
+            }
+        }
+
+        if (slot < 0)
+        {
+            return;
+        }
 
         FontHandle font = AssetSystem.FindFont(in w.Assets, StringId.Hash("main_font"));
-        if (!font.IsValid) return;
+        if (!font.IsValid)
+        {
+            return;
+        }
 
         EntityId e = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, e, pos);

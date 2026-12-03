@@ -26,9 +26,11 @@ public unsafe struct EntityTable
 
     public static EntityTable Create(ref LinearArena arena, int maxEntities)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxEntities < 1 || maxEntities > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxEntities), maxEntities, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxEntities < 1 || maxEntities > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntities), maxEntities, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         uint* gens = arena.AllocUninitialized<uint>(maxEntities, 64);
         byte* alive = arena.Alloc<byte>(maxEntities, 64);
@@ -72,7 +74,10 @@ public static unsafe class EntitySystem
         else
         {
             if (table.NextSlot >= table.Capacity)
+            {
                 throw new OutOfMemoryException($"EntityTable capacity ({table.Capacity}) exceeded.");
+            }
+
             slot = (uint)table.NextSlot++;
         }
 
@@ -90,22 +95,38 @@ public static unsafe class EntitySystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsAlive(in EntityTable table, EntityId id)
     {
-        if (!id.IsValid) return false;
+        if (!id.IsValid)
+        {
+            return false;
+        }
+
         uint slot = id.Index;
-        if (slot >= (uint)table.Capacity) return false;
+        if (slot >= (uint)table.Capacity)
+        {
+            return false;
+        }
+
         return table.AliveFlags[slot] != 0 && table.Generations[slot] == id.Generation;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SceneId GetOwnerScene(in EntityTable table, EntityId id)
     {
-        if (!IsAlive(in table, id)) return SceneId.Invalid;
+        if (!IsAlive(in table, id))
+        {
+            return SceneId.Invalid;
+        }
+
         return table.OwnerScenes[id.Index];
     }
 
     public static bool Destroy(ref EntityTable table, EntityId id)
     {
-        if (!IsAlive(in table, id)) return false;
+        if (!IsAlive(in table, id))
+        {
+            return false;
+        }
+
         uint slot = id.Index;
         table.AliveFlags[slot] = 0;
         table.OwnerScenes[slot] = SceneId.Invalid;
@@ -135,17 +156,25 @@ public static unsafe class EntitySystem
         for (int i = 0; i < table.AliveCount; i++)
         {
             if (table.OwnerScenes[table.DenseAlive[i].Index] == scene)
+            {
                 count++;
+            }
         }
 
-        if (count == 0) return default;
+        if (count == 0)
+        {
+            return default;
+        }
+
         var result = tempArena.AllocSlice<EntityId>(count, 16, zeroed: false);
         int write = 0;
         for (int i = 0; i < table.AliveCount; i++)
         {
             EntityId e = table.DenseAlive[i];
             if (table.OwnerScenes[e.Index] == scene)
+            {
                 result[write++] = e;
+            }
         }
         return result;
     }

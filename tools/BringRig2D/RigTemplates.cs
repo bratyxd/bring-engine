@@ -28,7 +28,11 @@ public static class RigTemplates
         }
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
         File.WriteAllText(outPath, json, new UTF8Encoding(false));
         Console.WriteLine($"[BringRig2D] Wrote '{type}' template rig '{safeName}' -> '{outPath}'.");
         return 0;

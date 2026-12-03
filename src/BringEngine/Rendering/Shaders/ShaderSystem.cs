@@ -21,7 +21,10 @@ public static unsafe class ShaderSystem
     public static void CompileBuiltinShaders(ref GpuContext ctx, string? shadersDir = null, LogState* log = null)
     {
         LogState* activeLog = log != null ? log : ctx.Log;
-        if (ctx.Log == null && log != null) ctx.Log = log;
+        if (ctx.Log == null && log != null)
+        {
+            ctx.Log = log;
+        }
 
         string baseDir;
         if (shadersDir != null)
@@ -32,7 +35,9 @@ public static unsafe class ShaderSystem
         {
             baseDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
             if (!Directory.Exists(baseDir))
+            {
                 baseDir = Path.Combine(Directory.GetCurrentDirectory(), "Shaders");
+            }
         }
 
         ctx.BuiltinPbrShader = CompileFromFile(ref ctx, Path.Combine(baseDir, "pbr_mesh.hlsl"), "builtin_pbr", ShaderVertexLayout.Mesh3D, SDL.GPUCullMode.Back);
@@ -41,10 +46,30 @@ public static unsafe class ShaderSystem
         ctx.BuiltinSdfTextShader = CompileFromFile(ref ctx, Path.Combine(baseDir, "sdf_text.hlsl"), "builtin_sdf_text", ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
         ctx.BuiltinParticleShader = CompileFromFile(ref ctx, Path.Combine(baseDir, "particle.hlsl"), "builtin_particle", ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
 
+        string bloomExtractPath = Path.Combine(baseDir, "postfx_bloom_extract.hlsl");
+        if (File.Exists(bloomExtractPath))
+        {
+            ctx.BuiltinPostFxBloomExtractShader = CompileFromFile(ref ctx, bloomExtractPath, "builtin_postfx_bloom_extract", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
+        }
+
+        string blurPath = Path.Combine(baseDir, "postfx_blur.hlsl");
+        if (File.Exists(blurPath))
+        {
+            ctx.BuiltinPostFxBlurShader = CompileFromFile(ref ctx, blurPath, "builtin_postfx_blur", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
+        }
+
+        string compositePath = Path.Combine(baseDir, "postfx_composite.hlsl");
+        if (File.Exists(compositePath))
+        {
+            ctx.BuiltinPostFxCompositeShader = CompileFromFile(ref ctx, compositePath, "builtin_postfx_composite", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
+        }
+
         if (ctx.ShadowMapSupported == 0)
         {
             if (activeLog != null)
+            {
                 LogSystem.Warn(activeLog, "Directional shadow mapping disabled: D32Float DepthStencil+Sampler format unsupported on this GPU");
+            }
         }
         else
         {
@@ -163,7 +188,11 @@ public static unsafe class ShaderSystem
             if (pipeBack == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (ctx.Log != null) LogSystem.Error(ctx.Log, $"SDL_CreateGPUGraphicsPipeline({debugName}, CullBack) failed: {err}");
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SDL_CreateGPUGraphicsPipeline({debugName}, CullBack) failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_CreateGPUGraphicsPipeline({debugName}) failed: {err}");
             }
 
@@ -172,7 +201,11 @@ public static unsafe class ShaderSystem
             if (pipeCullNone == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (ctx.Log != null) LogSystem.Error(ctx.Log, $"SDL_CreateGPUGraphicsPipeline({debugName}, CullNone) failed: {err}");
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SDL_CreateGPUGraphicsPipeline({debugName}, CullNone) failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_CreateGPUGraphicsPipeline({debugName} CullNone) failed: {err}");
             }
 
@@ -183,10 +216,26 @@ public static unsafe class ShaderSystem
         }
         catch
         {
-            if (pipeBack != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeBack);
-            if (pipeCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeCullNone);
-            if (vs != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, vs);
-            if (ps != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ps);
+            if (pipeBack != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeBack);
+            }
+
+            if (pipeCullNone != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeCullNone);
+            }
+
+            if (vs != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, vs);
+            }
+
+            if (ps != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, ps);
+            }
+
             throw;
         }
     }
@@ -202,7 +251,11 @@ public static unsafe class ShaderSystem
     {
         if (!File.Exists(hlslFilePath))
         {
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"Shader file not found for '{shaderName}': '{hlslFilePath}'");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"Shader file not found for '{shaderName}': '{hlslFilePath}'");
+            }
+
             throw new FileNotFoundException($"Shader file not found for '{shaderName}': '{hlslFilePath}'.", hlslFilePath);
         }
         string source = File.ReadAllText(hlslFilePath);
@@ -212,7 +265,11 @@ public static unsafe class ShaderSystem
         }
         catch (Exception ex)
         {
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"Shader '{shaderName}' failed compiling file '{hlslFilePath}': {ex.Message}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"Shader '{shaderName}' failed compiling file '{hlslFilePath}': {ex.Message}");
+            }
+
             throw;
         }
     }
@@ -229,11 +286,19 @@ public static unsafe class ShaderSystem
         int slot = -1;
         for (int i = 0; i < ctx.MaxShaders; i++)
         {
-            if (ctx.Shaders[i].Alive == 0) { slot = i; break; }
+            if (ctx.Shaders[i].Alive == 0)
+            {
+                slot = i;
+                break;
+            }
         }
         if (slot < 0)
         {
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"Shader slots exhausted (MaxShaders={ctx.MaxShaders}) compiling '{shaderName}'");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"Shader slots exhausted (MaxShaders={ctx.MaxShaders}) compiling '{shaderName}'");
+            }
+
             throw new OutOfMemoryException("GpuContext shader slots exhausted.");
         }
 
@@ -243,27 +308,66 @@ public static unsafe class ShaderSystem
         nint pipeMultiply = nint.Zero, pipeMultiplyOverlay = nint.Zero;
         nint pipeOpaqueCullNone = nint.Zero, pipeAlphaCullNone = nint.Zero;
 
+        nint pipeOpaqueHdr = nint.Zero, pipeAlphaHdr = nint.Zero, pipeAddHdr = nint.Zero;
+        nint pipeOverlayHdr = nint.Zero, pipeAddOverlayHdr = nint.Zero;
+        nint pipeMultiplyHdr = nint.Zero, pipeMultiplyOverlayHdr = nint.Zero;
+        nint pipeOpaqueCullNoneHdr = nint.Zero, pipeAlphaCullNoneHdr = nint.Zero;
+
+        bool buildHdr = ctx.HdrSupported != 0 && ctx.HdrFormat != ctx.SwapchainFormat;
+
         try
         {
             vs = CompileStage(ctx.Device, hlslSource, vsEntry, ShaderCross.ShaderStage.Vertex, shaderName, out _, ctx.Log);
             ps = CompileStage(ctx.Device, hlslSource, psEntry, ShaderCross.ShaderStage.Fragment, shaderName, out uint psSamplers, ctx.Log);
 
-            pipeOpaque = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 0, depthTest: true, depthWrite: true);
-            pipeAlpha = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: true, depthWrite: false);
-            pipeAdd = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: true, depthWrite: false);
-            pipeOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: false, depthWrite: false);
-            pipeAddOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: false, depthWrite: false);
-
-            if (layout == ShaderVertexLayout.Rig2DMesh)
+            if (layout == ShaderVertexLayout.FullscreenPostFx)
             {
-                pipeMultiply = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: true, depthWrite: false);
-                pipeMultiplyOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: false, depthWrite: false);
+                pipeOpaque = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 0, depthTest: false, depthWrite: false, ctx.SwapchainFormat);
+                if (buildHdr)
+                {
+                    pipeOpaqueHdr = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 0, depthTest: false, depthWrite: false, ctx.HdrFormat);
+                }
             }
-
-            if (layout == ShaderVertexLayout.Mesh3D && cullMode != SDL.GPUCullMode.None)
+            else
             {
-                pipeOpaqueCullNone = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 0, depthTest: true, depthWrite: true);
-                pipeAlphaCullNone = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 1, depthTest: true, depthWrite: false);
+                pipeOpaque = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 0, depthTest: true, depthWrite: true, ctx.SwapchainFormat);
+                pipeAlpha = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: true, depthWrite: false, ctx.SwapchainFormat);
+                pipeAdd = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: true, depthWrite: false, ctx.SwapchainFormat);
+                pipeOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: false, depthWrite: false, ctx.SwapchainFormat);
+                pipeAddOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: false, depthWrite: false, ctx.SwapchainFormat);
+
+                if (layout == ShaderVertexLayout.Rig2DMesh)
+                {
+                    pipeMultiply = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: true, depthWrite: false, ctx.SwapchainFormat);
+                    pipeMultiplyOverlay = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: false, depthWrite: false, ctx.SwapchainFormat);
+                }
+
+                if (layout == ShaderVertexLayout.Mesh3D && cullMode != SDL.GPUCullMode.None)
+                {
+                    pipeOpaqueCullNone = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 0, depthTest: true, depthWrite: true, ctx.SwapchainFormat);
+                    pipeAlphaCullNone = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 1, depthTest: true, depthWrite: false, ctx.SwapchainFormat);
+                }
+
+                if (buildHdr)
+                {
+                    pipeOpaqueHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 0, depthTest: true, depthWrite: true, ctx.HdrFormat);
+                    pipeAlphaHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: true, depthWrite: false, ctx.HdrFormat);
+                    pipeAddHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: true, depthWrite: false, ctx.HdrFormat);
+                    pipeOverlayHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 1, depthTest: false, depthWrite: false, ctx.HdrFormat);
+                    pipeAddOverlayHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 2, depthTest: false, depthWrite: false, ctx.HdrFormat);
+
+                    if (layout == ShaderVertexLayout.Rig2DMesh)
+                    {
+                        pipeMultiplyHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: true, depthWrite: false, ctx.HdrFormat);
+                        pipeMultiplyOverlayHdr = CreatePipeline(ref ctx, vs, ps, layout, cullMode, blendMode: 3, depthTest: false, depthWrite: false, ctx.HdrFormat);
+                    }
+
+                    if (layout == ShaderVertexLayout.Mesh3D && cullMode != SDL.GPUCullMode.None)
+                    {
+                        pipeOpaqueCullNoneHdr = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 0, depthTest: true, depthWrite: true, ctx.HdrFormat);
+                        pipeAlphaCullNoneHdr = CreatePipeline(ref ctx, vs, ps, layout, SDL.GPUCullMode.None, blendMode: 1, depthTest: true, depthWrite: false, ctx.HdrFormat);
+                    }
+                }
             }
 
             var handle = ShaderHandle.Create((uint)slot, ctx.ShaderGens[slot]);
@@ -282,6 +386,15 @@ public static unsafe class ShaderSystem
                 PipelineMultiplyNoDepth = pipeMultiplyOverlay,
                 PipelineOpaqueCullNone = pipeOpaqueCullNone,
                 PipelineAlphaBlendCullNone = pipeAlphaCullNone,
+                PipelineOpaqueHdr = pipeOpaqueHdr,
+                PipelineAlphaBlendHdr = pipeAlphaHdr,
+                PipelineAdditiveHdr = pipeAddHdr,
+                PipelineOverlayNoDepthHdr = pipeOverlayHdr,
+                PipelineAdditiveNoDepthHdr = pipeAddOverlayHdr,
+                PipelineMultiplyHdr = pipeMultiplyHdr,
+                PipelineMultiplyNoDepthHdr = pipeMultiplyOverlayHdr,
+                PipelineOpaqueCullNoneHdr = pipeOpaqueCullNoneHdr,
+                PipelineAlphaBlendCullNoneHdr = pipeAlphaCullNoneHdr,
                 Layout = layout,
                 FragmentSamplerCount = (byte)(psSamplers > 255u ? 255u : psSamplers),
                 Alive = 1,
@@ -290,17 +403,106 @@ public static unsafe class ShaderSystem
         }
         catch
         {
-            if (pipeOpaque != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaque);
-            if (pipeAlpha != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlpha);
-            if (pipeAdd != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAdd);
-            if (pipeOverlay != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOverlay);
-            if (pipeAddOverlay != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAddOverlay);
-            if (pipeMultiply != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiply);
-            if (pipeMultiplyOverlay != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiplyOverlay);
-            if (pipeOpaqueCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaqueCullNone);
-            if (pipeAlphaCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlphaCullNone);
-            if (vs != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, vs);
-            if (ps != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ps);
+            if (pipeOpaque != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaque);
+            }
+
+            if (pipeAlpha != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlpha);
+            }
+
+            if (pipeAdd != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAdd);
+            }
+
+            if (pipeOverlay != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOverlay);
+            }
+
+            if (pipeAddOverlay != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAddOverlay);
+            }
+
+            if (pipeMultiply != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiply);
+            }
+
+            if (pipeMultiplyOverlay != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiplyOverlay);
+            }
+
+            if (pipeOpaqueCullNone != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaqueCullNone);
+            }
+
+            if (pipeAlphaCullNone != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlphaCullNone);
+            }
+
+            if (pipeOpaqueHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaqueHdr);
+            }
+
+            if (pipeAlphaHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlphaHdr);
+            }
+
+            if (pipeAddHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAddHdr);
+            }
+
+            if (pipeOverlayHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOverlayHdr);
+            }
+
+            if (pipeAddOverlayHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAddOverlayHdr);
+            }
+
+            if (pipeMultiplyHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiplyHdr);
+            }
+
+            if (pipeMultiplyOverlayHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeMultiplyOverlayHdr);
+            }
+
+            if (pipeOpaqueCullNoneHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeOpaqueCullNoneHdr);
+            }
+
+            if (pipeAlphaCullNoneHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, pipeAlphaCullNoneHdr);
+            }
+
+            if (vs != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, vs);
+            }
+
+            if (ps != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, ps);
+            }
+
             throw;
         }
     }
@@ -311,33 +513,134 @@ public static unsafe class ShaderSystem
     /// </summary>
     public static bool ReleaseShader(ref GpuContext ctx, ShaderHandle handle)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero) return false;
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero)
+        {
+            return false;
+        }
+
         if (handle.IsValid && (handle == ctx.BuiltinPbrShader ||
                                handle == ctx.BuiltinSpriteShader ||
                                handle == ctx.BuiltinRig2DShader ||
                                handle == ctx.BuiltinSdfTextShader ||
-                               handle == ctx.BuiltinParticleShader))
+                               handle == ctx.BuiltinParticleShader ||
+                               handle == ctx.BuiltinPostFxBloomExtractShader ||
+                               handle == ctx.BuiltinPostFxBlurShader ||
+                               handle == ctx.BuiltinPostFxCompositeShader))
         {
             if (ctx.Log != null)
+            {
                 LogSystem.Warn(ctx.Log, $"ShaderSystem.ReleaseShader refused to release built-in shader {handle}");
+            }
+
             return false;
         }
         GpuShaderSlot* s = TryGetShader(in ctx, handle);
-        if (s == null) return false;
+        if (s == null)
+        {
+            return false;
+        }
 
         SDL.WaitForGPUIdle(ctx.Device);
 
-        if (s->PipelineOpaque != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaque);
-        if (s->PipelineAlphaBlend != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlend);
-        if (s->PipelineAdditive != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditive);
-        if (s->PipelineOverlayNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOverlayNoDepth);
-        if (s->PipelineAdditiveNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditiveNoDepth);
-        if (s->PipelineMultiply != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiply);
-        if (s->PipelineMultiplyNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiplyNoDepth);
-        if (s->PipelineOpaqueCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaqueCullNone);
-        if (s->PipelineAlphaBlendCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlendCullNone);
-        if (s->VertexShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, s->VertexShader);
-        if (s->FragmentShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, s->FragmentShader);
+        if (s->PipelineOpaque != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaque);
+        }
+
+        if (s->PipelineAlphaBlend != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlend);
+        }
+
+        if (s->PipelineAdditive != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditive);
+        }
+
+        if (s->PipelineOverlayNoDepth != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOverlayNoDepth);
+        }
+
+        if (s->PipelineAdditiveNoDepth != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditiveNoDepth);
+        }
+
+        if (s->PipelineMultiply != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiply);
+        }
+
+        if (s->PipelineMultiplyNoDepth != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiplyNoDepth);
+        }
+
+        if (s->PipelineOpaqueCullNone != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaqueCullNone);
+        }
+
+        if (s->PipelineAlphaBlendCullNone != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlendCullNone);
+        }
+
+        if (s->PipelineOpaqueHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaqueHdr);
+        }
+
+        if (s->PipelineAlphaBlendHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlendHdr);
+        }
+
+        if (s->PipelineAdditiveHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditiveHdr);
+        }
+
+        if (s->PipelineOverlayNoDepthHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOverlayNoDepthHdr);
+        }
+
+        if (s->PipelineAdditiveNoDepthHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAdditiveNoDepthHdr);
+        }
+
+        if (s->PipelineMultiplyHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiplyHdr);
+        }
+
+        if (s->PipelineMultiplyNoDepthHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineMultiplyNoDepthHdr);
+        }
+
+        if (s->PipelineOpaqueCullNoneHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineOpaqueCullNoneHdr);
+        }
+
+        if (s->PipelineAlphaBlendCullNoneHdr != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s->PipelineAlphaBlendCullNoneHdr);
+        }
+
+        if (s->VertexShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, s->VertexShader);
+        }
+
+        if (s->FragmentShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, s->FragmentShader);
+        }
 
         uint idx = handle.Index;
         *s = default;
@@ -348,8 +651,16 @@ public static unsafe class ShaderSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static GpuShaderSlot* TryGetShader(in GpuContext ctx, ShaderHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)ctx.MaxShaders) return null;
-        if (ctx.Shaders[handle.Index].Alive == 0 || ctx.ShaderGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)ctx.MaxShaders)
+        {
+            return null;
+        }
+
+        if (ctx.Shaders[handle.Index].Alive == 0 || ctx.ShaderGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return ctx.Shaders + handle.Index;
     }
 
@@ -360,7 +671,11 @@ public static unsafe class ShaderSystem
         if (spirvPtr == nint.Zero || spirvSize == 0)
         {
             string err = SDL.GetError();
-            if (log != null) LogSystem.Error(log, $"ShaderCross.CompileSPIRVFromHLSL failed for '{debugName}' ({entryPoint}): {err}");
+            if (log != null)
+            {
+                LogSystem.Error(log, $"ShaderCross.CompileSPIRVFromHLSL failed for '{debugName}' ({entryPoint}): {err}");
+            }
+
             throw new InvalidOperationException($"ShaderCross.CompileSPIRVFromHLSL failed for '{debugName}' ({entryPoint}): {err}");
         }
 
@@ -370,7 +685,11 @@ public static unsafe class ShaderSystem
             if (metaPtr == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (log != null) LogSystem.Error(log, $"ShaderCross.ReflectGraphicsSPIRV failed for '{debugName}' ({entryPoint}): {err}");
+                if (log != null)
+                {
+                    LogSystem.Error(log, $"ShaderCross.ReflectGraphicsSPIRV failed for '{debugName}' ({entryPoint}): {err}");
+                }
+
                 throw new InvalidOperationException($"ShaderCross.ReflectGraphicsSPIRV failed for '{debugName}' ({entryPoint}): {err}");
             }
 
@@ -385,7 +704,11 @@ public static unsafe class ShaderSystem
                 if (shader == nint.Zero)
                 {
                     string err = SDL.GetError();
-                    if (log != null) LogSystem.Error(log, $"ShaderCross.CompileGraphicsShaderFromSPIRV failed for '{debugName}' ({entryPoint}): {err}");
+                    if (log != null)
+                    {
+                        LogSystem.Error(log, $"ShaderCross.CompileGraphicsShaderFromSPIRV failed for '{debugName}' ({entryPoint}): {err}");
+                    }
+
                     throw new InvalidOperationException($"ShaderCross.CompileGraphicsShaderFromSPIRV failed for '{debugName}' ({entryPoint}): {err}");
                 }
 
@@ -408,9 +731,10 @@ public static unsafe class ShaderSystem
         nint ps,
         ShaderVertexLayout layout,
         SDL.GPUCullMode cullMode,
-        int blendMode, // 0 = opaque, 1 = alpha blend, 2 = additive
+        int blendMode, // 0 = opaque, 1 = alpha blend, 2 = additive, 3 = multiply
         bool depthTest,
-        bool depthWrite)
+        bool depthWrite,
+        SDL.GPUTextureFormat colorFormat)
     {
         var blend = new SDL.GPUColorTargetBlendState();
         if (blendMode == 1)
@@ -447,15 +771,16 @@ public static unsafe class ShaderSystem
 
         var colorTarget = new SDL.GPUColorTargetDescription
         {
-            Format = ctx.SwapchainFormat,
+            Format = colorFormat,
             BlendState = blend,
         };
 
+        bool hasDepth = layout != ShaderVertexLayout.FullscreenPostFx;
         var depthState = new SDL.GPUDepthStencilState
         {
             CompareOp = SDL.GPUCompareOp.LessOrEqual,
-            EnableDepthTest = depthTest,
-            EnableDepthWrite = depthWrite,
+            EnableDepthTest = hasDepth && depthTest,
+            EnableDepthWrite = hasDepth && depthWrite,
         };
 
         var raster = new SDL.GPURasterizerState
@@ -463,15 +788,15 @@ public static unsafe class ShaderSystem
             FillMode = SDL.GPUFillMode.Fill,
             CullMode = cullMode,
             FrontFace = SDL.GPUFrontFace.CounterClockwise,
-            EnableDepthClip = true,
+            EnableDepthClip = hasDepth,
         };
 
         var targetInfo = new SDL.GPUGraphicsPipelineTargetInfo
         {
             NumColorTargets = 1,
             ColorTargetDescriptions = (nint)(&colorTarget),
-            DepthStencilFormat = ctx.DepthFormat,
-            HasDepthStencilTarget = true,
+            DepthStencilFormat = hasDepth ? ctx.DepthFormat : default,
+            HasDepthStencilTarget = hasDepth,
         };
 
         var vBufDesc = new SDL.GPUVertexBufferDescription
@@ -529,7 +854,10 @@ public static unsafe class ShaderSystem
 
         nint pipe = SDL.CreateGPUGraphicsPipeline(ctx.Device, in pipeInfo);
         if (pipe == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUGraphicsPipeline failed: {SDL.GetError()}");
+        }
+
         return pipe;
     }
 }

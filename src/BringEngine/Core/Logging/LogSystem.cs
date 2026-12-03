@@ -204,17 +204,43 @@ public static unsafe class LogSystem
         bool hookExceptions = true,
         bool includeCancellationExceptions = false)
     {
-        if (state == null) throw new ArgumentNullException(nameof(state));
-        if (defaultMaxLines < 1) defaultMaxLines = LogState.DefaultMaxLines;
-        if (defaultMaxLines > MaxAllowedLines) defaultMaxLines = MaxAllowedLines;
-        const int maxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
-        if (maxFiles > maxHandleCapacity)
-            throw new ArgumentOutOfRangeException(nameof(maxFiles), maxFiles, $"maxFiles exceeds 20-bit handle capacity ({maxHandleCapacity}).");
-        if (maxFiles < 1) maxFiles = 1;
-        if (queueCapacity > 0x2000_0000) queueCapacity = 0x2000_0000;
+        if (state == null)
+        {
+            throw new ArgumentNullException(nameof(state));
+        }
+
+        if (defaultMaxLines < 1)
+        {
+            defaultMaxLines = LogState.DefaultMaxLines;
+        }
+
+        if (defaultMaxLines > MaxAllowedLines)
+        {
+            defaultMaxLines = MaxAllowedLines;
+        }
+
+        const int MaxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
+        if (maxFiles > MaxHandleCapacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxFiles), maxFiles, $"maxFiles exceeds 20-bit handle capacity ({MaxHandleCapacity}).");
+        }
+
+        if (maxFiles < 1)
+        {
+            maxFiles = 1;
+        }
+
+        if (queueCapacity > 0x2000_0000)
+        {
+            queueCapacity = 0x2000_0000;
+        }
 
         long ringCapLong = 64;
-        while (ringCapLong < queueCapacity) ringCapLong <<= 1;
+        while (ringCapLong < queueCapacity)
+        {
+            ringCapLong <<= 1;
+        }
+
         int ringCap = (int)ringCapLong;
 
         string baseDir = directoryOverride.IsEmpty
@@ -245,7 +271,9 @@ public static unsafe class LogSystem
             }
         }
         if (poolSlot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent LogState instances exceeded.");
+        }
 
         ArenaMarker mark = persistentArena.SaveMarker();
         bool threadStarted = false;
@@ -296,13 +324,20 @@ public static unsafe class LogSystem
         catch
         {
             if (hooksRegistered)
+            {
                 UnregisterExceptionHooks(state);
+            }
+
             Volatile.Write(ref state->Active, 0);
             Volatile.Write(ref state->ShutdownFlag, 1);
             Thread.MemoryBarrier();
             if (threadStarted)
             {
-                try { s_pools[poolSlot].WakeEvent?.Set(); } catch { }
+                try
+                {
+                    s_pools[poolSlot].WakeEvent?.Set();
+                }
+                catch { }
                 s_pools[poolSlot].WriterThread?.Join();
             }
             CleanupPoolSlotOnStartFailure(poolSlot);
@@ -323,9 +358,19 @@ public static unsafe class LogSystem
         int maxLines = LogState.DefaultMaxLines)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || fileName.IsEmpty)
+        {
             return LogFileHandle.Invalid;
-        if (maxLines < 1) maxLines = LogState.DefaultMaxLines;
-        if (maxLines > MaxAllowedLines) maxLines = MaxAllowedLines;
+        }
+
+        if (maxLines < 1)
+        {
+            maxLines = LogState.DefaultMaxLines;
+        }
+
+        if (maxLines > MaxAllowedLines)
+        {
+            maxLines = MaxAllowedLines;
+        }
 
         string safeName = PlatformPaths.SanitizeFileName(fileName, "custom.log");
         int poolSlot = state->PoolSlot;
@@ -349,7 +394,9 @@ public static unsafe class LogSystem
         ReleaseSpinLock(ref state->FileSlotLock.Value);
 
         if (slotIdx < 0)
+        {
             return LogFileHandle.Invalid;
+        }
 
         try
         {
@@ -385,21 +432,34 @@ public static unsafe class LogSystem
     /// </summary>
     public static void CloseFile(LogState* state, LogFileHandle handle)
     {
-        if (state == null || !handle.IsValid) return;
+        if (state == null || !handle.IsValid)
+        {
+            return;
+        }
 
         bool shouldFlush = false;
         Interlocked.Increment(ref state->InFlightProducers.Value);
         try
         {
-            if (Volatile.Read(ref state->Active) == 0) return;
+            if (Volatile.Read(ref state->Active) == 0)
+            {
+                return;
+            }
+
             uint idx = handle.Index;
-            if (idx == 0 || idx >= (uint)state->MaxFiles) return;
+            if (idx == 0 || idx >= (uint)state->MaxFiles)
+            {
+                return;
+            }
 
             AcquireSpinLock(ref state->FileSlotLock.Value);
             bool canClose = Volatile.Read(ref state->Files[idx].Generation) == handle.Generation &&
                             Interlocked.CompareExchange(ref state->Files[idx].State, 2, 1) == 1;
             ReleaseSpinLock(ref state->FileSlotLock.Value);
-            if (!canClose) return;
+            if (!canClose)
+            {
+                return;
+            }
 
             LogEntry cmd = default;
             cmd.FileRaw = handle.Raw;
@@ -413,7 +473,9 @@ public static unsafe class LogSystem
         }
 
         if (shouldFlush)
+        {
             Flush(state);
+        }
     }
 
     /// <summary>
@@ -421,23 +483,41 @@ public static unsafe class LogSystem
     /// </summary>
     public static void Flush(LogState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
+
         FlushInternal(state);
     }
 
     private static void FlushInternal(LogState* state)
     {
-        if (state == null || Volatile.Read(ref state->WriterAlive) == 0) return;
-        if (Environment.CurrentManagedThreadId == Volatile.Read(ref state->WriterThreadId)) return;
+        if (state == null || Volatile.Read(ref state->WriterAlive) == 0)
+        {
+            return;
+        }
+
+        if (Environment.CurrentManagedThreadId == Volatile.Read(ref state->WriterThreadId))
+        {
+            return;
+        }
 
         int poolSlot = state->PoolSlot;
         ManualResetEventSlim? flushEvt = s_pools[poolSlot].FlushEvent;
         AutoResetEvent? wakeEvt = s_pools[poolSlot].WakeEvent;
-        try { flushEvt?.Reset(); }
+        try
+        {
+            flushEvt?.Reset();
+        }
         catch (ObjectDisposedException) { return; }
 
         long req = Interlocked.Increment(ref state->FlushRequestSeq.Value);
-        try { wakeEvt?.Set(); } catch { }
+        try
+        {
+            wakeEvt?.Set();
+        }
+        catch { }
 
         while (Volatile.Read(ref state->FlushAckSeq.Value) < req &&
                Volatile.Read(ref state->WriterAlive) != 0 &&
@@ -460,8 +540,16 @@ public static unsafe class LogSystem
     /// </summary>
     public static void Stop(LogState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
-        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0)
+        {
+            return;
+        }
+
         int poolSlot = state->PoolSlot;
 
         // 1. Detach exception hooks and wait for any active hook callback to finish before tearing down
@@ -471,7 +559,9 @@ public static unsafe class LogSystem
         Volatile.Write(ref state->Active, 0);
         Thread.MemoryBarrier();
         while (Volatile.Read(ref state->InFlightProducers.Value) > 0)
+        {
             Thread.Yield();
+        }
 
         // 3. Drain all already-enqueued entries so TotalWritten == TotalLogged and RingHead == RingTail
         FlushInternal(state);
@@ -482,14 +572,20 @@ public static unsafe class LogSystem
 
         AutoResetEvent? wakeEvt = s_pools[poolSlot].WakeEvent;
         ManualResetEventSlim? flushEvt = s_pools[poolSlot].FlushEvent;
-        try { wakeEvt?.Set(); } catch { }
+        try
+        {
+            wakeEvt?.Set();
+        }
+        catch { }
         s_pools[poolSlot].WriterThread?.Join();
 
         ManagedFileWriter[]? files = s_pools[poolSlot].Files;
         if (files != null)
         {
             for (int i = 0; i < files.Length; i++)
+            {
                 CloseManagedFile(ref files[i]);
+            }
         }
 
         wakeEvt?.Dispose();
@@ -504,7 +600,9 @@ public static unsafe class LogSystem
     public static void SetMinLevel(LogState* state, LogLevel minLevel)
     {
         if (state != null)
+        {
             Volatile.Write(ref state->MinLevelInt, (int)minLevel);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -520,11 +618,22 @@ public static unsafe class LogSystem
 
     public static string GetFilePath(LogState* state, LogFileHandle handle = default)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return string.Empty;
-        uint idx = handle.IsValid ? handle.Index : 0u;
-        if (idx >= (uint)state->MaxFiles) return string.Empty;
-        if (handle.IsValid && Volatile.Read(ref state->Files[idx].Generation) != handle.Generation)
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
             return string.Empty;
+        }
+
+        uint idx = handle.IsValid ? handle.Index : 0u;
+        if (idx >= (uint)state->MaxFiles)
+        {
+            return string.Empty;
+        }
+
+        if (handle.IsValid && Volatile.Read(ref state->Files[idx].Generation) != handle.Generation)
+        {
+            return string.Empty;
+        }
+
         return s_pools[state->PoolSlot].Files?[idx].FullPath ?? string.Empty;
     }
 
@@ -538,7 +647,11 @@ public static unsafe class LogSystem
         LogLevel level,
         [InterpolatedStringHandlerArgument("state", "level")] ref LogInterpolatedStringHandler message)
     {
-        if (!message.Enabled) return;
+        if (!message.Enabled)
+        {
+            return;
+        }
+
         EnqueueUtf8(state, LogFileHandle.Default, level, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
     }
 
@@ -549,19 +662,31 @@ public static unsafe class LogSystem
         LogLevel level,
         [InterpolatedStringHandlerArgument("state", "file", "level")] ref LogInterpolatedStringHandler message)
     {
-        if (!message.Enabled) return;
+        if (!message.Enabled)
+        {
+            return;
+        }
+
         EnqueueUtf8(state, file, level, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
     }
 
     public static void WriteUtf8(LogState* state, LogLevel level, ReadOnlySpan<byte> utf8Message, LogFileHandle file = default)
     {
-        if (!IsEnabled(state, level)) return;
+        if (!IsEnabled(state, level))
+        {
+            return;
+        }
+
         EnqueueUtf8(state, file, level, utf8Message, truncated: 0);
     }
 
     public static void WriteChars(LogState* state, LogLevel level, ReadOnlySpan<char> message, LogFileHandle file = default)
     {
-        if (!IsEnabled(state, level)) return;
+        if (!IsEnabled(state, level))
+        {
+            return;
+        }
+
         byte* stackBuf = stackalloc byte[LogEntry.MaxMessageBytes];
         var b = new LogUtf8Builder(stackBuf, LogEntry.MaxMessageBytes);
         b.AppendChars(message);
@@ -571,52 +696,112 @@ public static unsafe class LogSystem
     // Level-specific zero-GC interpolated shorthands (default file)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Trace(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogTraceInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Trace, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Trace, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Debug(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogDebugInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Debug, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Debug, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Info(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogInfoInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Info, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Info, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Warn(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogWarnInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Warn, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Warn, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Error(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogErrorInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Error, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Error, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Fatal(LogState* state, [InterpolatedStringHandlerArgument("state")] ref LogFatalInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Fatal, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, LogFileHandle.Default, LogLevel.Fatal, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     // Level-specific zero-GC interpolated shorthands (specific LogFileHandle)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Trace(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogTraceInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Trace, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Trace, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Debug(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogDebugInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Debug, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Debug, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Info(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogInfoInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Info, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Info, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Warn(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogWarnInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Warn, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Warn, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Error(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogErrorInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Error, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Error, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Fatal(LogState* state, LogFileHandle file, [InterpolatedStringHandlerArgument("state")] ref LogFatalInterpolatedStringHandler message)
-    { if (message.Enabled) EnqueueUtf8(state, file, LogLevel.Fatal, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated); }
+    {
+        if (message.Enabled)
+        {
+            EnqueueUtf8(state, file, LogLevel.Fatal, new ReadOnlySpan<byte>(message.DataPtr(), message.Length), message.Truncated);
+        }
+    }
 
     // Level-specific plain ReadOnlySpan<char> / UTF-8 shorthands (default file + specific file, 0 GC)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -683,7 +868,9 @@ public static unsafe class LogSystem
         LogFileHandle file = default)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || exception == null || !IsEnabled(state, LogLevel.Error))
+        {
             return;
+        }
 
         bool prevGuard = t_inExceptionHook;
         t_inExceptionHook = true;
@@ -696,16 +883,24 @@ public static unsafe class LogSystem
             if (!context.IsEmpty)
             {
                 if (!string.IsNullOrEmpty(topSite))
+                {
                     Error(state, file, $"[Exception] {context} | {typeName}: {msg} | at {topSite}");
+                }
                 else
+                {
                     Error(state, file, $"[Exception] {context} | {typeName}: {msg}");
+                }
             }
             else
             {
                 if (!string.IsNullOrEmpty(topSite))
+                {
                     Error(state, file, $"[Exception] {typeName}: {msg} | at {topSite}");
+                }
                 else
+                {
                     Error(state, file, $"[Exception] {typeName}: {msg}");
+                }
             }
 
             Interlocked.Increment(ref state->TotalExceptionsLogged.Value);
@@ -723,11 +918,18 @@ public static unsafe class LogSystem
     private static void RegisterExceptionHooks(LogState* state)
     {
         int slot = state->PoolSlot;
-        if ((uint)slot >= MaxInstances) return;
+        if ((uint)slot >= MaxInstances)
+        {
+            return;
+        }
+
         lock (s_exceptionHookLock)
         {
             if (Volatile.Read(ref s_exceptionHookSlots[slot].StatePtr) == nint.Zero)
+            {
                 s_hookedInstanceCount++;
+            }
+
             Interlocked.Exchange(ref s_exceptionHookSlots[slot].StatePtr, (nint)state);
             if (!s_exceptionHooksRegistered && s_hookedInstanceCount > 0)
             {
@@ -742,14 +944,22 @@ public static unsafe class LogSystem
     private static void UnregisterExceptionHooks(LogState* state)
     {
         int slot = state->PoolSlot;
-        if ((uint)slot >= MaxInstances) return;
+        if ((uint)slot >= MaxInstances)
+        {
+            return;
+        }
+
         bool detached = false;
         lock (s_exceptionHookLock)
         {
             if (Volatile.Read(ref s_exceptionHookSlots[slot].StatePtr) == (nint)state)
             {
                 Interlocked.Exchange(ref s_exceptionHookSlots[slot].StatePtr, nint.Zero);
-                if (s_hookedInstanceCount > 0) s_hookedInstanceCount--;
+                if (s_hookedInstanceCount > 0)
+                {
+                    s_hookedInstanceCount--;
+                }
+
                 if (s_hookedInstanceCount == 0 && s_exceptionHooksRegistered)
                 {
                     AppDomain.CurrentDomain.FirstChanceException -= OnFirstChanceException;
@@ -764,13 +974,19 @@ public static unsafe class LogSystem
         if (detached)
         {
             while (Volatile.Read(ref s_exceptionHookSlots[slot].ActiveHooks) > 0)
+            {
                 Thread.Yield();
+            }
         }
     }
 
     private static void OnFirstChanceException(object? sender, FirstChanceExceptionEventArgs e)
     {
-        if (t_inExceptionHook) return;
+        if (t_inExceptionHook)
+        {
+            return;
+        }
+
         t_inExceptionHook = true;
         try
         {
@@ -782,19 +998,34 @@ public static unsafe class LogSystem
             for (int i = 0; i < MaxInstances; i++)
             {
                 nint ptr = Volatile.Read(ref s_exceptionHookSlots[i].StatePtr);
-                if (ptr == nint.Zero) continue;
+                if (ptr == nint.Zero)
+                {
+                    continue;
+                }
 
                 Interlocked.Increment(ref s_exceptionHookSlots[i].ActiveHooks);
                 try
                 {
-                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr) continue;
+                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr)
+                    {
+                        continue;
+                    }
+
                     LogState* state = (LogState*)ptr;
                     if (Volatile.Read(ref state->Active) == 0 || state->HookExceptions == 0 || !IsEnabled(state, LogLevel.Error))
+                    {
                         continue;
+                    }
+
                     if (Environment.CurrentManagedThreadId == Volatile.Read(ref state->WriterThreadId))
+                    {
                         continue;
+                    }
+
                     if (state->IncludeCancellationExceptions == 0 && ex is OperationCanceledException)
+                    {
                         continue;
+                    }
 
                     try
                     {
@@ -803,9 +1034,13 @@ public static unsafe class LogSystem
                         site ??= FindTopCallSite(ex, skipLogSystemFrames: true);
 
                         if (!string.IsNullOrEmpty(site))
+                        {
                             Error(state, $"[Exception] {typeName}: {msg} | at {site}");
+                        }
                         else
+                        {
                             Error(state, $"[Exception] {typeName}: {msg}");
+                        }
 
                         Interlocked.Increment(ref state->TotalExceptionsLogged.Value);
                     }
@@ -828,24 +1063,40 @@ public static unsafe class LogSystem
 
     private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
     {
-        if (t_inExceptionHook) return;
+        if (t_inExceptionHook)
+        {
+            return;
+        }
+
         t_inExceptionHook = true;
         try
         {
             for (int i = 0; i < MaxInstances; i++)
             {
                 nint ptr = Volatile.Read(ref s_exceptionHookSlots[i].StatePtr);
-                if (ptr == nint.Zero) continue;
+                if (ptr == nint.Zero)
+                {
+                    continue;
+                }
 
                 Interlocked.Increment(ref s_exceptionHookSlots[i].ActiveHooks);
                 try
                 {
-                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr) continue;
+                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr)
+                    {
+                        continue;
+                    }
+
                     LogState* state = (LogState*)ptr;
                     if (Volatile.Read(ref state->Active) == 0 || state->HookExceptions == 0 || !IsEnabled(state, LogLevel.Error))
+                    {
                         continue;
+                    }
+
                     if (Environment.CurrentManagedThreadId == Volatile.Read(ref state->WriterThreadId))
+                    {
                         continue;
+                    }
 
                     try
                     {
@@ -883,30 +1134,48 @@ public static unsafe class LogSystem
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
-        if (t_inExceptionHook) return;
+        if (t_inExceptionHook)
+        {
+            return;
+        }
+
         t_inExceptionHook = true;
         try
         {
             for (int i = 0; i < MaxInstances; i++)
             {
                 nint ptr = Volatile.Read(ref s_exceptionHookSlots[i].StatePtr);
-                if (ptr == nint.Zero) continue;
+                if (ptr == nint.Zero)
+                {
+                    continue;
+                }
 
                 Interlocked.Increment(ref s_exceptionHookSlots[i].ActiveHooks);
                 try
                 {
-                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr) continue;
+                    if (Volatile.Read(ref s_exceptionHookSlots[i].StatePtr) != ptr)
+                    {
+                        continue;
+                    }
+
                     LogState* state = (LogState*)ptr;
                     if (Volatile.Read(ref state->Active) == 0 || state->HookExceptions == 0 || !IsEnabled(state, LogLevel.Error))
+                    {
                         continue;
+                    }
+
                     if (Environment.CurrentManagedThreadId == Volatile.Read(ref state->WriterThreadId))
+                    {
                         continue;
+                    }
 
                     try
                     {
                         AggregateException flat = e.Exception.Flatten();
                         if (state->IncludeCancellationExceptions == 0 && IsCancellationOnly(flat))
+                        {
                             continue;
+                        }
 
                         Exception root = flat.InnerException ?? e.Exception;
                         string typeName = root.GetType().Name;
@@ -935,18 +1204,28 @@ public static unsafe class LogSystem
     private static bool IsCancellationOnly(AggregateException flat)
     {
         var inners = flat.InnerExceptions;
-        if (inners.Count == 0) return false;
+        if (inners.Count == 0)
+        {
+            return false;
+        }
+
         for (int i = 0; i < inners.Count; i++)
         {
             if (inners[i] is not OperationCanceledException)
+            {
                 return false;
+            }
         }
         return true;
     }
 
     private static void LogStackFrames(LogState* state, string? stackTrace, int maxFrames)
     {
-        if (string.IsNullOrWhiteSpace(stackTrace) || maxFrames <= 0) return;
+        if (string.IsNullOrWhiteSpace(stackTrace) || maxFrames <= 0)
+        {
+            return;
+        }
+
         ReadOnlySpan<char> remaining = stackTrace.AsSpan();
         int logged = 0;
         while (!remaining.IsEmpty && logged < maxFrames)
@@ -956,7 +1235,11 @@ public static unsafe class LogSystem
             remaining = nl >= 0 ? remaining.Slice(nl + 1) : ReadOnlySpan<char>.Empty;
 
             line = line.Trim();
-            if (line.IsEmpty) continue;
+            if (line.IsEmpty)
+            {
+                continue;
+            }
+
             Error(state, $"  {line}");
             logged++;
         }
@@ -971,9 +1254,14 @@ public static unsafe class LogSystem
             int nl = span.IndexOf('\n');
             ReadOnlySpan<char> first = (nl >= 0 ? span.Slice(0, nl) : span).Trim();
             if (first.StartsWith("at ".AsSpan(), StringComparison.Ordinal))
+            {
                 first = first.Slice(3);
+            }
+
             if (!first.IsEmpty)
+            {
                 return new string(first);
+            }
         }
 
         // FirstChanceException fires before stack unwinding, so ex.StackTrace is usually null -> inspect live top frame
@@ -985,16 +1273,25 @@ public static unsafe class LogSystem
             {
                 StackFrame? f = st.GetFrame(i);
                 var method = f?.GetMethod();
-                if (method == null) continue;
+                if (method == null)
+                {
+                    continue;
+                }
+
                 var decl = method.DeclaringType;
                 if (skipLogSystemFrames && decl == typeof(LogSystem))
+                {
                     continue;
+                }
 
                 string methodName = decl != null ? $"{decl.Name}.{method.Name}()" : $"{method.Name}()";
                 string? file = f!.GetFileName();
                 int line = f.GetFileLineNumber();
                 if (!string.IsNullOrEmpty(file) && line > 0)
+                {
                     return $"{methodName} ({Path.GetFileName(file)}:{line})";
+                }
+
                 return methodName;
             }
         }
@@ -1022,11 +1319,18 @@ public static unsafe class LogSystem
 
     private static void EnqueueUtf8(LogState* state, LogFileHandle file, LogLevel level, ReadOnlySpan<byte> utf8, byte truncated)
     {
-        if (state == null) return;
+        if (state == null)
+        {
+            return;
+        }
+
         Interlocked.Increment(ref state->InFlightProducers.Value);
         try
         {
-            if (Volatile.Read(ref state->Active) == 0) return;
+            if (Volatile.Read(ref state->Active) == 0)
+            {
+                return;
+            }
 
             LogEntry entry = default;
             entry.UtcTicks = DateTime.UtcNow.Ticks;
@@ -1035,7 +1339,10 @@ public static unsafe class LogSystem
             entry.CommandKind = (byte)LogCommandKind.WriteLine;
             byte flags = truncated != 0 ? (byte)1 : (byte)0;
             if (state->AutoFlushOnError != 0 && level >= LogLevel.Error)
+            {
                 flags |= 2;
+            }
+
             entry.Flags = flags;
 
             int len = utf8.Length;
@@ -1044,12 +1351,17 @@ public static unsafe class LogSystem
                 len = LogEntry.MaxMessageBytes;
                 int minLen = len > 3 ? len - 3 : 0;
                 while (len > minLen && (utf8[len] & 0xC0) == 0x80)
+                {
                     len--;
+                }
+
                 entry.Flags |= 1;
             }
             entry.MessageLength = (ushort)len;
             if (len > 0)
+            {
                 utf8.Slice(0, len).CopyTo(new Span<byte>(entry.Message, len));
+            }
 
             EnqueueEntry(state, in entry, forceBlock: false);
         }
@@ -1081,17 +1393,26 @@ public static unsafe class LogSystem
                 state->Ring[tail & state->RingMask] = entry;
                 Volatile.Write(ref state->RingTail, tail + 1);
                 if (entry.CommandKind == (byte)LogCommandKind.WriteLine)
+                {
                     Interlocked.Increment(ref state->TotalLogged.Value);
+                }
+
                 ReleaseSpinLock(ref state->QueueLock.Value);
 
                 // Wake background writer (0 GC bytes; wakeEvt cannot be disposed while InFlightProducers > 0)
-                try { wakeEvt?.Set(); } catch { }
+                try
+                {
+                    wakeEvt?.Set();
+                }
+                catch { }
                 return;
             }
             ReleaseSpinLock(ref state->QueueLock.Value);
 
             if (Volatile.Read(ref state->Active) == 0 || Volatile.Read(ref state->ShutdownFlag) != 0)
+            {
                 return;
+            }
 
             if (!shouldBlock || Volatile.Read(ref state->WriterAlive) == 0)
             {
@@ -1099,7 +1420,11 @@ public static unsafe class LogSystem
                 return;
             }
 
-            try { wakeEvt?.Set(); } catch { }
+            try
+            {
+                wakeEvt?.Set();
+            }
+            catch { }
             Thread.Yield();
         }
     }
@@ -1127,7 +1452,11 @@ public static unsafe class LogSystem
                 }
                 catch (Exception ex)
                 {
-                    try { Console.Error.WriteLine($"[BringEngine.LogWriter] Drain error: {ex.Message}"); } catch { }
+                    try
+                    {
+                        Console.Error.WriteLine($"[BringEngine.LogWriter] Drain error: {ex.Message}");
+                    }
+                    catch { }
                 }
 
                 long reqSeq = Volatile.Read(ref state->FlushRequestSeq.Value);
@@ -1142,7 +1471,11 @@ public static unsafe class LogSystem
                     }
                     catch (Exception ex)
                     {
-                        try { Console.Error.WriteLine($"[BringEngine.LogWriter] Flush error: {ex.Message}"); } catch { }
+                        try
+                        {
+                            Console.Error.WriteLine($"[BringEngine.LogWriter] Flush error: {ex.Message}");
+                        }
+                        catch { }
                     }
                     finally
                     {
@@ -1161,13 +1494,19 @@ public static unsafe class LogSystem
                     }
                     catch (Exception ex)
                     {
-                        try { Console.Error.WriteLine($"[BringEngine.LogWriter] Shutdown flush error: {ex.Message}"); } catch { }
+                        try
+                        {
+                            Console.Error.WriteLine($"[BringEngine.LogWriter] Shutdown flush error: {ex.Message}");
+                        }
+                        catch { }
                     }
                     break;
                 }
 
                 if (!didWork)
+                {
                     wakeEvt.WaitOne(25);
+                }
             }
         }
         finally
@@ -1187,13 +1526,19 @@ public static unsafe class LogSystem
         {
             long head = Volatile.Read(ref state->RingHead);
             long tail = Volatile.Read(ref state->RingTail);
-            if (head >= tail) break;
+            if (head >= tail)
+            {
+                break;
+            }
 
             LogEntry entry = state->Ring[head & state->RingMask];
             Volatile.Write(ref state->RingHead, head + 1);
             any = true;
 
-            if (files == null) continue;
+            if (files == null)
+            {
+                continue;
+            }
 
             if (entry.CommandKind == (byte)LogCommandKind.CloseFile)
             {
@@ -1240,7 +1585,10 @@ public static unsafe class LogSystem
             lock (openLock)
             {
                 ref ManagedFileWriter fw = ref files[targetIdx];
-                if (!fw.IsOpen || fw.Stream == null) continue;
+                if (!fw.IsOpen || fw.Stream == null)
+                {
+                    continue;
+                }
 
                 long startOffset = fw.Stream.Position;
                 fw.LineOffsets[fw.Tail & fw.OffsetMask] = startOffset;
@@ -1251,15 +1599,23 @@ public static unsafe class LogSystem
 
                 bool forceExact = (entry.Flags & 2) != 0;
                 if (fw.LineCount >= fw.MaxLines + fw.CompactionSlack || (forceExact && fw.LineCount > fw.MaxLines))
+                {
                     CompactIfNeeded(state, ref fw, copyBuf, forceExact: true);
+                }
 
                 if (forceExact)
+                {
                     fw.Stream?.Flush(flushToDisk: false);
+                }
             }
 
             if (consoleOut != null)
             {
-                try { consoleOut.Write(lineBuf, 0, formattedLen); } catch { }
+                try
+                {
+                    consoleOut.Write(lineBuf, 0, formattedLen);
+                }
+                catch { }
             }
         }
 
@@ -1270,13 +1626,20 @@ public static unsafe class LogSystem
     {
         ManagedFileWriter[]? files = s_pools[poolSlot].Files;
         object? openLock = s_pools[poolSlot].FileOpenLock;
-        if (files == null || openLock == null) return;
+        if (files == null || openLock == null)
+        {
+            return;
+        }
 
         lock (openLock)
         {
             for (int i = 0; i < files.Length; i++)
             {
-                if (!files[i].IsOpen || files[i].Stream == null) continue;
+                if (!files[i].IsOpen || files[i].Stream == null)
+                {
+                    continue;
+                }
+
                 CompactIfNeeded(state, ref files[i], copyBuf, forceExact: true);
                 files[i].Stream!.Flush(flushToDisk: false);
             }
@@ -1311,7 +1674,10 @@ public static unsafe class LogSystem
         dst[p++] = (byte)'[';
 
         ReadOnlySpan<byte> tag = GetLevelTagUtf8(entry.Level);
-        for (int i = 0; i < tag.Length; i++) dst[p++] = tag[i];
+        for (int i = 0; i < tag.Length; i++)
+        {
+            dst[p++] = tag[i];
+        }
 
         dst[p++] = (byte)']';
         dst[p++] = (byte)' ';
@@ -1372,12 +1738,22 @@ public static unsafe class LogSystem
         string fullPath = Path.Combine(baseDir, fileName);
 
         int slack = maxLines / 10;
-        if (slack < 1) slack = 1;
-        if (slack > 1024) slack = 1024;
+        if (slack < 1)
+        {
+            slack = 1;
+        }
+
+        if (slack > 1024)
+        {
+            slack = 1024;
+        }
 
         int ringCap = 16;
         int minCap = maxLines + slack + 2;
-        while (ringCap < minCap) ringCap <<= 1;
+        while (ringCap < minCap)
+        {
+            ringCap <<= 1;
+        }
 
         nuint allocBytes = (nuint)sizeof(long) * (nuint)ringCap;
         long* offsets = (long*)NativeMemoryTracker.AlignedAllocZeroed(allocBytes, 64);
@@ -1405,7 +1781,9 @@ public static unsafe class LogSystem
                 byte[] scanBuf = new byte[65536];
                 ScanExistingLines(ref fw, scanBuf);
                 if (fw.LineCount > fw.MaxLines)
+                {
                     CompactIfNeeded(state, ref fw, scanBuf, forceExact: true);
+                }
             }
 
             s_pools[poolSlot].Files![slotIdx] = fw;
@@ -1425,7 +1803,10 @@ public static unsafe class LogSystem
     {
         FileStream stream = fw.Stream!;
         long fileLen = stream.Length;
-        if (fileLen <= 0) return;
+        if (fileLen <= 0)
+        {
+            return;
+        }
 
         stream.Position = 0;
         long pos = 0;
@@ -1435,14 +1816,20 @@ public static unsafe class LogSystem
         while (pos < fileLen)
         {
             int n = stream.Read(buf, 0, buf.Length);
-            if (n <= 0) break;
+            if (n <= 0)
+            {
+                break;
+            }
 
             for (int i = 0; i < n; i++)
             {
                 if (atLineStart)
                 {
                     if ((fw.Tail - fw.Head) > fw.OffsetMask)
+                    {
                         fw.Head++;
+                    }
+
                     fw.LineOffsets[fw.Tail & fw.OffsetMask] = pos + i;
                     fw.Tail++;
                     atLineStart = false;
@@ -1450,7 +1837,9 @@ public static unsafe class LogSystem
 
                 lastByte = buf[i];
                 if (lastByte == (byte)'\n')
+                {
                     atLineStart = true;
+                }
             }
             pos += n;
         }
@@ -1458,14 +1847,23 @@ public static unsafe class LogSystem
         // Ensure trailing newline if an unclean shutdown left a partial last line
         stream.Position = fileLen;
         if (lastByte != (byte)'\n')
+        {
             stream.WriteByte((byte)'\n');
+        }
     }
 
     private static void CompactIfNeeded(LogState* state, ref ManagedFileWriter fw, byte[] copyBuf, bool forceExact)
     {
         long count = fw.LineCount;
-        if (count <= fw.MaxLines) return;
-        if (!forceExact && count < fw.MaxLines + fw.CompactionSlack) return;
+        if (count <= fw.MaxLines)
+        {
+            return;
+        }
+
+        if (!forceExact && count < fw.MaxLines + fw.CompactionSlack)
+        {
+            return;
+        }
 
         FileStream stream = fw.Stream!;
         long dropCount = count - fw.MaxLines;
@@ -1494,10 +1892,17 @@ public static unsafe class LogSystem
             while (got < chunk)
             {
                 int n = stream.Read(copyBuf, got, chunk - got);
-                if (n <= 0) break;
+                if (n <= 0)
+                {
+                    break;
+                }
+
                 got += n;
             }
-            if (got <= 0) break;
+            if (got <= 0)
+            {
+                break;
+            }
 
             stream.Position = writePos;
             stream.Write(copyBuf, 0, got);
@@ -1511,7 +1916,9 @@ public static unsafe class LogSystem
 
         fw.Head += dropCount;
         for (long i = fw.Head; i < fw.Tail; i++)
+        {
             fw.LineOffsets[i & fw.OffsetMask] -= cutOffset;
+        }
 
         Interlocked.Increment(ref state->TotalCompactions.Value);
     }
@@ -1520,7 +1927,10 @@ public static unsafe class LogSystem
     {
         fw.Stream?.Dispose();
         if (fw.LineOffsets != null && fw.OffsetAllocBytes > 0)
+        {
             NativeMemoryTracker.AlignedFree(fw.LineOffsets, fw.OffsetAllocBytes);
+        }
+
         fw = default;
     }
 
@@ -1530,7 +1940,9 @@ public static unsafe class LogSystem
         if (files != null)
         {
             for (int i = 0; i < files.Length; i++)
+            {
                 CloseManagedFile(ref files[i]);
+            }
         }
         s_pools[poolSlot].WakeEvent?.Dispose();
         s_pools[poolSlot].FlushEvent?.Dispose();
@@ -1543,12 +1955,22 @@ public static unsafe class LogSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AcquireSpinLock(ref int lockWord)
     {
-        if (Interlocked.Exchange(ref lockWord, 1) == 0) return;
+        if (Interlocked.Exchange(ref lockWord, 1) == 0)
+        {
+            return;
+        }
+
         int spins = 0;
         while (Interlocked.Exchange(ref lockWord, 1) != 0)
         {
-            if (++spins < 32) Thread.SpinWait(16);
-            else Thread.Yield();
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 

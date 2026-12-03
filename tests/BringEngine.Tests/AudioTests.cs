@@ -42,7 +42,9 @@ public static unsafe class AudioTests
         Assert.Equal(1, decMono.Channels, "Mono channel count matches");
         Assert.Equal(48000, decMono.SampleRate, "Mono sample rate matches");
         for (int i = 0; i < 64; i++)
+        {
             Assert.Near(sine.Samples[i], decMono.Samples[i], 0.001f, "Mono PCM16 sample accuracy");
+        }
 
         WavDecoder.Free(ref sine);
         WavDecoder.Free(ref decMono);
@@ -105,7 +107,11 @@ public static unsafe class AudioTests
 
             // Constant DC mono clip (0.4f for 480 frames @ 48kHz = 10ms)
             float* dcBuf = stackalloc float[480];
-            for (int i = 0; i < 480; i++) dcBuf[i] = 0.4f;
+            for (int i = 0; i < 480; i++)
+            {
+                dcBuf[i] = 0.4f;
+            }
+
             AudioClipHandle dcClip = AudioSystem.CreateClipFromPcm(audio, dcBuf, 480, 1, 48000, StringId.Hash("dc"));
             Assert.True(dcClip.IsValid, "Created PCM clip");
             Assert.Equal(1, AudioSystem.GetLoadedClipCount(audio), "1 loaded clip");
@@ -204,10 +210,18 @@ public static unsafe class AudioTests
         }
         finally
         {
-            if (audio != null) AudioSystem.Stop(audio);
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
             LogSystem.Stop(log);
             alloc.Dispose();
-            try { Directory.Delete(tempDir, true); } catch { }
+            try
+            {
+                Directory.Delete(tempDir, true);
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after AudioSystem stop");
@@ -250,7 +264,10 @@ public static unsafe class AudioTests
                 AudioSystem.SetVoicePan(audio, vh, 0.1f);
                 bool playing = AudioSystem.IsVoicePlaying(audio, vh);
                 AudioSystem.RenderMixFrames(audio, mix, 128);
-                if (playing) AudioSystem.StopVoice(audio, vh);
+                if (playing)
+                {
+                    AudioSystem.StopVoice(audio, vh);
+                }
             }
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfter - gcBefore, "AudioSystem hot playback + software mix allocates 0 GC bytes");
@@ -260,7 +277,11 @@ public static unsafe class AudioTests
         }
         finally
         {
-            if (audio != null) AudioSystem.Stop(audio);
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
             alloc.Dispose();
         }
 
@@ -299,7 +320,10 @@ public static unsafe class AudioTests
         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(o + 4, 4), (uint)dataBytes);
         o += 8;
         for (int i = 0; i < samples.Length; i++)
+        {
             BinaryPrimitives.WriteInt32LittleEndian(s.Slice(o + i * 4, 4), BitConverter.SingleToInt32Bits(samples[i]));
+        }
+
         return wav;
     }
 
@@ -425,7 +449,11 @@ public static unsafe class AudioTests
 
             // Mono 22050Hz clip (220 frames -> ~479 frames at 48000Hz)
             float* mono22k = stackalloc float[220];
-            for (int i = 0; i < 220; i++) mono22k[i] = 0.5f;
+            for (int i = 0; i < 220; i++)
+            {
+                mono22k[i] = 0.5f;
+            }
+
             AudioClipHandle clip22k = AudioSystem.CreateClipFromPcm(audio, mono22k, 220, 1, 22050, StringId.Hash("m22k"));
             Assert.True(clip22k.IsValid, "Created 22050Hz mono clip");
 
@@ -532,7 +560,10 @@ public static unsafe class AudioTests
             AudioSystem.SetBusVolume(audio, AudioBus.Sfx, float.NaN);
             AudioSystem.RenderMixFrames(audio, mix, 64);
             for (int i = 0; i < 128; i++)
+            {
                 Assert.True(float.IsFinite(mix[i]), "RenderMixFrames output finite after NaN inputs");
+            }
+
             AudioSystem.SetBusVolume(audio, AudioBus.Sfx, 1f);
             AudioSystem.StopAll(audio);
 
@@ -582,9 +613,17 @@ public static unsafe class AudioTests
         }
         finally
         {
-            if (audio != null) AudioSystem.Stop(audio);
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
             alloc.Dispose();
-            try { Directory.Delete(tempDir, true); } catch { }
+            try
+            {
+                Directory.Delete(tempDir, true);
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after voice/bus/resampling tests");
@@ -693,7 +732,10 @@ public static unsafe class AudioTests
             }
             finally
             {
-                if (strictAudio != null) AudioSystem.Stop(strictAudio);
+                if (strictAudio != null)
+                {
+                    AudioSystem.Stop(strictAudio);
+                }
             }
         }
         finally
@@ -719,7 +761,11 @@ public static unsafe class AudioTests
             audio = AudioSystem.Start(ref alloc.Persistent, in cfg);
 
             float* dc = stackalloc float[256];
-            for (int i = 0; i < 256; i++) dc[i] = 0.25f;
+            for (int i = 0; i < 256; i++)
+            {
+                dc[i] = 0.25f;
+            }
+
             AudioClipHandle persistentClip = AudioSystem.CreateClipFromPcm(audio, dc, 256, 1, 48000, StringId.Hash("perm"));
 
             using var stopCts = new CancellationTokenSource();
@@ -736,7 +782,9 @@ public static unsafe class AudioTests
                         for (int i = 0; i < 256; i++)
                         {
                             if (!float.IsFinite(localMix[i]))
+                            {
                                 throw new InvalidOperationException("Non-finite audio sample in stress mix");
+                            }
                         }
                     }
                 }
@@ -756,7 +804,10 @@ public static unsafe class AudioTests
                     AudioSystem.SetVoicePan(audio, vh, 0.5f);
                     _ = AudioSystem.GetActiveVoiceCount(audio);
                     _ = AudioSystem.GetLoadedClipCount(audio);
-                    if ((i & 3) == 0) AudioSystem.StopVoice(audio, vh);
+                    if ((i & 3) == 0)
+                    {
+                        AudioSystem.StopVoice(audio, vh);
+                    }
                 }
             });
 
@@ -765,7 +816,11 @@ public static unsafe class AudioTests
                 float* tmp = (float*)NativeMemoryTracker.AlignedAlloc(64 * sizeof(float), 64);
                 try
                 {
-                    for (int i = 0; i < 64; i++) tmp[i] = 0.2f;
+                    for (int i = 0; i < 64; i++)
+                    {
+                        tmp[i] = 0.2f;
+                    }
+
                     for (int i = 0; i < 100; i++)
                     {
                         AudioClipHandle ch = AudioSystem.CreateClipFromPcm(audio, tmp, 64, 1, 48000, StringId.Hash("churn"));
@@ -791,7 +846,11 @@ public static unsafe class AudioTests
         }
         finally
         {
-            if (audio != null) AudioSystem.Stop(audio);
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
             alloc.Dispose();
         }
 
@@ -886,7 +945,11 @@ public static unsafe class AudioTests
             try
             {
                 float* dc = stackalloc float[128];
-                for (int i = 0; i < 128; i++) dc[i] = 0.3f;
+                for (int i = 0; i < 128; i++)
+                {
+                    dc[i] = 0.3f;
+                }
+
                 AudioClipHandle clip = AudioSystem.CreateClipFromPcm(stressAudio, dc, 128, 1, 48000, StringId.Hash("stress"));
                 Assert.True(clip.IsValid, "Created stress clip");
 
@@ -899,7 +962,9 @@ public static unsafe class AudioTests
                     try
                     {
                         while (!ct.IsCancellationRequested)
+                        {
                             AudioSystem.RenderMixFrames(stressAudio, buf, 128);
+                        }
                     }
                     finally
                     {
@@ -910,13 +975,17 @@ public static unsafe class AudioTests
                 Task tPause = Task.Run(() =>
                 {
                     for (int i = 0; i < 500; i++)
+                    {
                         AudioSystem.SetPaused(stressAudio, (i & 1) == 0);
+                    }
                 });
 
                 Task tPlay = Task.Run(() =>
                 {
                     for (int i = 0; i < 500; i++)
+                    {
                         _ = AudioSystem.PlayOneShot(stressAudio, clip, 0.5f);
+                    }
                 });
 
                 Task.WaitAll(tPause, tPlay);
@@ -947,7 +1016,11 @@ public static unsafe class AudioTests
             WavDecoder.Free(ref hugeSine);
 
             float* hiSamples = stackalloc float[8];
-            for (int i = 0; i < 8; i++) hiSamples[i] = 0.25f;
+            for (int i = 0; i < 8; i++)
+            {
+                hiSamples[i] = 0.25f;
+            }
+
             byte[] hiRateWav = WavDecoder.EncodeWav16(hiSamples, 4, 2, int.MaxValue);
             Assert.Equal(44 + 16, hiRateWav.Length, "High-sample-rate EncodeWav16 produced valid buffer");
             uint encodedByteRate = BinaryPrimitives.ReadUInt32LittleEndian(hiRateWav.AsSpan(28, 4));
@@ -1027,7 +1100,11 @@ public static unsafe class AudioTests
     private static byte[] BuildFloat32WavWithExtraChunks(float[] samples, int[] extraChunkSizes, bool dataBeforeFmt)
     {
         int extraTotal = 0;
-        foreach (int sz in extraChunkSizes) extraTotal += 8 + sz + (sz & 1);
+        foreach (int sz in extraChunkSizes)
+        {
+            extraTotal += 8 + sz + (sz & 1);
+        }
+
         int dataBytes = samples.Length * 4;
         byte[] wav = new byte[12 + 24 + extraTotal + (8 + dataBytes)];
         Span<byte> s = wav;
@@ -1053,9 +1130,13 @@ public static unsafe class AudioTests
         }
 
         if (!dataBeforeFmt)
+        {
             WriteDataFloat(s, ref o, samples);
+        }
         else
+        {
             WriteFmtFloat(s, ref o, samples.Length);
+        }
 
         return wav;
 
@@ -1078,7 +1159,10 @@ public static unsafe class AudioTests
             BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(o + 4, 4), (uint)(samples.Length * 4));
             o += 8;
             for (int i = 0; i < samples.Length; i++)
+            {
                 BinaryPrimitives.WriteInt32LittleEndian(s.Slice(o + i * 4, 4), BitConverter.SingleToInt32Bits(samples[i]));
+            }
+
             o += samples.Length * 4;
         }
     }

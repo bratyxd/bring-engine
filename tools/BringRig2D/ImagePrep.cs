@@ -42,7 +42,11 @@ public static class ImagePrep
         if (File.Exists(inputPath))
         {
             bool outIsDir = opts.SplitIslands || Directory.Exists(outputPath) || outputPath.EndsWith('/') || outputPath.EndsWith('\\');
-            if (outIsDir) Directory.CreateDirectory(outputPath);
+            if (outIsDir)
+            {
+                Directory.CreateDirectory(outputPath);
+            }
+
             ProcessSingleFile(inputPath, outputPath, outIsDir, in opts, manifestItems);
         }
         else if (Directory.Exists(inputPath))
@@ -53,11 +57,19 @@ public static class ImagePrep
             foreach (string f in files)
             {
                 string ext = Path.GetExtension(f).ToLowerInvariant();
-                if (ext is not (".png" or ".jpg" or ".jpeg" or ".bmp" or ".tga")) continue;
+                if (ext is not (".png" or ".jpg" or ".jpeg" or ".bmp" or ".tga"))
+                {
+                    continue;
+                }
+
                 string rel = Path.GetRelativePath(inputPath, f);
                 string dstFile = Path.Combine(outputPath, Path.ChangeExtension(rel, ".png"));
                 string? dstDir = Path.GetDirectoryName(dstFile);
-                if (!string.IsNullOrEmpty(dstDir)) Directory.CreateDirectory(dstDir);
+                if (!string.IsNullOrEmpty(dstDir))
+                {
+                    Directory.CreateDirectory(dstDir);
+                }
+
                 ProcessSingleFile(f, opts.SplitIslands ? (dstDir ?? outputPath) : dstFile, opts.SplitIslands, in opts, manifestItems);
             }
         }
@@ -106,11 +118,17 @@ public static class ImagePrep
             }
             else if (opts.KeyMode.Equals("green", StringComparison.OrdinalIgnoreCase))
             {
-                kr = 0; kg = 255; kb = 0; isGreenKey = true;
+                kr = 0;
+                kg = 255;
+                kb = 0;
+                isGreenKey = true;
             }
             else if (opts.KeyMode.Equals("magenta", StringComparison.OrdinalIgnoreCase))
             {
-                kr = 255; kg = 0; kb = 255; isMagentaKey = true;
+                kr = 255;
+                kg = 0;
+                kb = 255;
+                isMagentaKey = true;
             }
             else if (TryParseHexRgb(opts.KeyMode, out kr, out kg, out kb))
             {
@@ -149,7 +167,8 @@ public static class ImagePrep
             {
                 if (FindAlphaBounds(rgba, w, h, out int minX, out int minY, out int maxX, out int maxY))
                 {
-                    sx = minX; sy = minY;
+                    sx = minX;
+                    sy = minY;
                     CropAndPad(rgba, w, h, minX, minY, maxX, maxY, null, opts.Pad, out finalRgba, out fw, out fh);
                 }
             }
@@ -160,7 +179,11 @@ public static class ImagePrep
 
             string finalOut = outIsDir ? Path.Combine(outTarget, Path.ChangeExtension(Path.GetFileName(inFile), ".png")) : outTarget;
             string? dir = Path.GetDirectoryName(Path.GetFullPath(finalOut));
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
             SavePng(finalOut, finalRgba, fw, fh);
             manifest.Add(new ManifestItem { File = Path.GetFileName(finalOut), SrcX = sx, SrcY = sy, Width = fw, Height = fh });
             Console.WriteLine($"[BringRig2D] prep -> '{finalOut}' ({fw}x{fh}, key={(doKey ? $"#{kr:X2}{kg:X2}{kb:X2}" : "preserved")})");
@@ -173,14 +196,28 @@ public static class ImagePrep
         for (int x = 0; x < w; x++)
         {
             total += 2;
-            if (rgba[(0 * w + x) * 4 + 3] < 128) transparent++;
-            if (rgba[((h - 1) * w + x) * 4 + 3] < 128) transparent++;
+            if (rgba[(0 * w + x) * 4 + 3] < 128)
+            {
+                transparent++;
+            }
+
+            if (rgba[((h - 1) * w + x) * 4 + 3] < 128)
+            {
+                transparent++;
+            }
         }
         for (int y = 1; y < h - 1; y++)
         {
             total += 2;
-            if (rgba[(y * w + 0) * 4 + 3] < 128) transparent++;
-            if (rgba[(y * w + (w - 1)) * 4 + 3] < 128) transparent++;
+            if (rgba[(y * w + 0) * 4 + 3] < 128)
+            {
+                transparent++;
+            }
+
+            if (rgba[(y * w + (w - 1)) * 4 + 3] < 128)
+            {
+                transparent++;
+            }
         }
         return total > 0 && transparent > total * 0.25;
     }
@@ -195,7 +232,11 @@ public static class ImagePrep
         void Sample(int x, int y)
         {
             int o = (y * w + x) * 4;
-            if (rgba[o + 3] < 128) return;
+            if (rgba[o + 3] < 128)
+            {
+                return;
+            }
+
             rs.Add(rgba[o + 0]);
             gs.Add(rgba[o + 1]);
             bs.Add(rgba[o + 2]);
@@ -204,18 +245,37 @@ public static class ImagePrep
         // Sample corners heavily + border perimeter
         int cw = Math.Min(6, w), ch = Math.Min(6, h);
         for (int y = 0; y < ch; y++)
-        for (int x = 0; x < cw; x++)
         {
-            Sample(x, y);
-            Sample(w - 1 - x, y);
-            Sample(x, h - 1 - y);
-            Sample(w - 1 - x, h - 1 - y);
+            for (int x = 0; x < cw; x++)
+            {
+                Sample(x, y);
+                Sample(w - 1 - x, y);
+                Sample(x, h - 1 - y);
+                Sample(w - 1 - x, h - 1 - y);
+            }
         }
-        for (int x = 0; x < w; x += step) { Sample(x, 0); Sample(x, h - 1); }
-        for (int y = 0; y < h; y += step) { Sample(0, y); Sample(w - 1, y); }
 
-        if (rs.Count == 0) { kr = 0; kg = 255; kb = 0; return; }
-        rs.Sort(); gs.Sort(); bs.Sort();
+        for (int x = 0; x < w; x += step)
+        {
+            Sample(x, 0);
+            Sample(x, h - 1);
+        }
+        for (int y = 0; y < h; y += step)
+        {
+            Sample(0, y);
+            Sample(w - 1, y);
+        }
+
+        if (rs.Count == 0)
+        {
+            kr = 0;
+            kg = 255;
+            kb = 0;
+            return;
+        }
+        rs.Sort();
+        gs.Sort();
+        bs.Sort();
         kr = rs[rs.Count / 2];
         kg = gs[gs.Count / 2];
         kb = bs[bs.Count / 2];
@@ -239,13 +299,17 @@ public static class ImagePrep
         {
             float greenDom = g - Math.Max(r, b);
             if (greenDom > 24f && g > 80)
+            {
                 dist = MathF.Min(dist, MathF.Max(0f, 160f - greenDom * 1.35f));
+            }
         }
         else if (isMagenta)
         {
             float magDom = Math.Min(r, b) - g;
             if (magDom > 24f && Math.Min(r, b) > 80)
+            {
                 dist = MathF.Min(dist, MathF.Max(0f, 160f - magDom * 1.35f));
+            }
         }
         return dist;
     }
@@ -262,7 +326,9 @@ public static class ImagePrep
         {
             int cap = (r + b) / 2;
             if (g > cap)
+            {
                 rgba[o + 1] = (byte)Math.Clamp((int)MathF.Round(g - (g - cap) * Math.Max(spillWeight, 0.75f)), 0, 255);
+            }
         }
         else if (isMagenta)
         {
@@ -305,7 +371,11 @@ public static class ImagePrep
             {
                 int o = i * 4;
                 int a = rgba[o + 3];
-                if (a == 0) continue;
+                if (a == 0)
+                {
+                    continue;
+                }
+
                 int r = rgba[o + 0], g = rgba[o + 1], b = rgba[o + 2];
 
                 float dist = ComputeChromaDist(r, g, b, kr, kg, kb, isGreen, isMagenta, out _);
@@ -320,7 +390,9 @@ public static class ImagePrep
                 rgba[o + 3] = (byte)Math.Clamp(newA, 0, 255);
 
                 if (despill && (newA < 252 || dist < tol + fea * 2.5f))
+                {
                     ApplyDespillPixel(rgba, o, r, g, b, newA, kr, kg, kb, dist, tol, fea, isGreen, isMagenta);
+                }
             }
             return;
         }
@@ -333,7 +405,11 @@ public static class ImagePrep
         void TrySeedBorder(int x, int y)
         {
             int idx = y * w + x;
-            if (isBg[idx]) return;
+            if (isBg[idx])
+            {
+                return;
+            }
+
             int o = idx * 4;
             if (rgba[o + 3] == 0 || ComputeRgbDist(rgba[o + 0], rgba[o + 1], rgba[o + 2], kr, kg, kb) <= tol)
             {
@@ -342,8 +418,16 @@ public static class ImagePrep
             }
         }
 
-        for (int x = 0; x < w; x++) { TrySeedBorder(x, 0); TrySeedBorder(x, h - 1); }
-        for (int y = 1; y < h - 1; y++) { TrySeedBorder(0, y); TrySeedBorder(w - 1, y); }
+        for (int x = 0; x < w; x++)
+        {
+            TrySeedBorder(x, 0);
+            TrySeedBorder(x, h - 1);
+        }
+        for (int y = 1; y < h - 1; y++)
+        {
+            TrySeedBorder(0, y);
+            TrySeedBorder(w - 1, y);
+        }
 
         while (queue.Count > 0)
         {
@@ -353,9 +437,17 @@ public static class ImagePrep
 
             void CheckNeighbor(int nx, int ny)
             {
-                if ((uint)nx >= (uint)w || (uint)ny >= (uint)h) return;
+                if ((uint)nx >= (uint)w || (uint)ny >= (uint)h)
+                {
+                    return;
+                }
+
                 int nIdx = ny * w + nx;
-                if (isBg[nIdx]) return;
+                if (isBg[nIdx])
+                {
+                    return;
+                }
+
                 int o = nIdx * 4;
                 if (rgba[o + 3] == 0 || ComputeRgbDist(rgba[o + 0], rgba[o + 1], rgba[o + 2], kr, kg, kb) <= tol)
                 {
@@ -374,22 +466,36 @@ public static class ImagePrep
         float tightTol = tol * 0.65f;
         for (int i = 0; i < n; i++)
         {
-            if (isBg[i]) continue;
+            if (isBg[i])
+            {
+                continue;
+            }
+
             int o = i * 4;
-            if (rgba[o + 3] == 0) continue;
+            if (rgba[o + 3] == 0)
+            {
+                continue;
+            }
+
             if (ComputeRgbDist(rgba[o + 0], rgba[o + 1], rgba[o + 2], kr, kg, kb) <= tightTol)
+            {
                 isBg[i] = true;
+            }
         }
 
         for (int i = 0; i < n; i++)
         {
-            if (!isBg[i]) continue;
+            if (!isBg[i])
+            {
+                continue;
+            }
+
             int o = i * 4;
             rgba[o + 0] = rgba[o + 1] = rgba[o + 2] = rgba[o + 3] = 0;
         }
 
         // 3. Compute 3px edge band around keyed background (outer border + enclosed holes)
-        const int edgeBandPx = 3;
+        const int EdgeBandPx = 3;
         byte[] bandDist = new byte[n];
         Array.Fill(bandDist, (byte)255);
         for (int y = 0; y < h; y++)
@@ -397,21 +503,40 @@ public static class ImagePrep
             for (int x = 0; x < w; x++)
             {
                 int idx = y * w + x;
-                if (!isBg[idx]) continue;
+                if (!isBg[idx])
+                {
+                    continue;
+                }
+
                 bandDist[idx] = 0;
                 bool touchesFg = false;
                 for (int dy = -1; dy <= 1 && !touchesFg; dy++)
                 {
                     int ny = y + dy;
-                    if ((uint)ny >= (uint)h) continue;
+                    if ((uint)ny >= (uint)h)
+                    {
+                        continue;
+                    }
+
                     for (int dx = -1; dx <= 1; dx++)
                     {
                         int nx = x + dx;
-                        if ((uint)nx >= (uint)w) continue;
-                        if (!isBg[ny * w + nx]) { touchesFg = true; break; }
+                        if ((uint)nx >= (uint)w)
+                        {
+                            continue;
+                        }
+
+                        if (!isBg[ny * w + nx])
+                        {
+                            touchesFg = true;
+                            break;
+                        }
                     }
                 }
-                if (touchesFg) queue.Enqueue(idx);
+                if (touchesFg)
+                {
+                    queue.Enqueue(idx);
+                }
             }
         }
 
@@ -419,24 +544,43 @@ public static class ImagePrep
         {
             int cur = queue.Dequeue();
             byte d = bandDist[cur];
-            if (d >= edgeBandPx) continue;
+            if (d >= EdgeBandPx)
+            {
+                continue;
+            }
+
             int cx = cur % w;
             int cy = cur / w;
             byte nd = (byte)(d + 1);
             for (int dy = -1; dy <= 1; dy++)
             {
                 int ny = cy + dy;
-                if ((uint)ny >= (uint)h) continue;
+                if ((uint)ny >= (uint)h)
+                {
+                    continue;
+                }
+
                 for (int dx = -1; dx <= 1; dx++)
                 {
-                    if (dx == 0 && dy == 0) continue;
+                    if (dx == 0 && dy == 0)
+                    {
+                        continue;
+                    }
+
                     int nx = cx + dx;
-                    if ((uint)nx >= (uint)w) continue;
+                    if ((uint)nx >= (uint)w)
+                    {
+                        continue;
+                    }
+
                     int nIdx = ny * w + nx;
                     if (bandDist[nIdx] == 255)
                     {
                         bandDist[nIdx] = nd;
-                        if (nd < edgeBandPx) queue.Enqueue(nIdx);
+                        if (nd < EdgeBandPx)
+                        {
+                            queue.Enqueue(nIdx);
+                        }
                     }
                 }
             }
@@ -446,10 +590,18 @@ public static class ImagePrep
         for (int i = 0; i < n; i++)
         {
             byte bd = bandDist[i];
-            if (bd == 0 || bd > edgeBandPx) continue;
+            if (bd == 0 || bd > EdgeBandPx)
+            {
+                continue;
+            }
+
             int o = i * 4;
             int a = rgba[o + 3];
-            if (a == 0) continue;
+            if (a == 0)
+            {
+                continue;
+            }
+
             int r = rgba[o + 0], g = rgba[o + 1], b = rgba[o + 2];
 
             float dist = ComputeChromaDist(r, g, b, kr, kg, kb, isGreen, isMagenta, out float rgbDist);
@@ -465,28 +617,47 @@ public static class ImagePrep
             rgba[o + 3] = (byte)Math.Clamp(newA, 0, 255);
 
             if (despill && (newA < 252 || dist < tol + fea * 2.5f))
+            {
                 ApplyDespillPixel(rgba, o, r, g, b, newA, kr, kg, kb, dist, tol, fea, isGreen, isMagenta);
+            }
         }
     }
 
     private static void RemoveSpeckles(byte[] rgba, int w, int h)
     {
         byte[] alphaCopy = new byte[w * h];
-        for (int i = 0; i < w * h; i++) alphaCopy[i] = rgba[i * 4 + 3];
+        for (int i = 0; i < w * h; i++)
+        {
+            alphaCopy[i] = rgba[i * 4 + 3];
+        }
 
         for (int y = 1; y < h - 1; y++)
         {
             for (int x = 1; x < w - 1; x++)
             {
                 int idx = y * w + x;
-                if (alphaCopy[idx] == 0) continue;
+                if (alphaCopy[idx] == 0)
+                {
+                    continue;
+                }
+
                 int solidNeighbors = 0;
                 for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
                 {
-                    if (dx == 0 && dy == 0) continue;
-                    if (alphaCopy[(y + dy) * w + (x + dx)] > 24) solidNeighbors++;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dy == 0)
+                        {
+                            continue;
+                        }
+
+                        if (alphaCopy[(y + dy) * w + (x + dx)] > 24)
+                        {
+                            solidNeighbors++;
+                        }
+                    }
                 }
+
                 if (solidNeighbors <= 1)
                 {
                     int o = idx * 4;
@@ -514,7 +685,10 @@ public static class ImagePrep
             for (int x = 0; x < w; x++)
             {
                 int start = y * w + x;
-                if (labels[start] != 0 || rgba[start * 4 + 3] < 20) continue;
+                if (labels[start] != 0 || rgba[start * 4 + 3] < 20)
+                {
+                    continue;
+                }
 
                 int label = nextLabel++;
                 labels[start] = label;
@@ -527,35 +701,69 @@ public static class ImagePrep
                     int cx = cur % w;
                     int cy = cur / w;
                     area++;
-                    if (cx < minX) minX = cx;
-                    if (cx > maxX) maxX = cx;
-                    if (cy < minY) minY = cy;
-                    if (cy > maxY) maxY = cy;
+                    if (cx < minX)
+                    {
+                        minX = cx;
+                    }
+
+                    if (cx > maxX)
+                    {
+                        maxX = cx;
+                    }
+
+                    if (cy < minY)
+                    {
+                        minY = cy;
+                    }
+
+                    if (cy > maxY)
+                    {
+                        maxY = cy;
+                    }
 
                     for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++)
                     {
-                        if (dx == 0 && dy == 0) continue;
-                        int nx = cx + dx, ny = cy + dy;
-                        if ((uint)nx >= (uint)w || (uint)ny >= (uint)h) continue;
-                        int nIdx = ny * w + nx;
-                        if (labels[nIdx] == 0 && rgba[nIdx * 4 + 3] >= 12)
+                        for (int dx = -1; dx <= 1; dx++)
                         {
-                            labels[nIdx] = label;
-                            queue.Enqueue(nIdx);
+                            if (dx == 0 && dy == 0)
+                            {
+                                continue;
+                            }
+
+                            int nx = cx + dx, ny = cy + dy;
+                            if ((uint)nx >= (uint)w || (uint)ny >= (uint)h)
+                            {
+                                continue;
+                            }
+
+                            int nIdx = ny * w + nx;
+                            if (labels[nIdx] == 0 && rgba[nIdx * 4 + 3] >= 12)
+                            {
+                                labels[nIdx] = label;
+                                queue.Enqueue(nIdx);
+                            }
                         }
                     }
                 }
 
-                if (area < minArea) continue;
+                if (area < minArea)
+                {
+                    continue;
+                }
 
                 int bw = maxX - minX + 1;
                 int bh = maxY - minY + 1;
                 byte[] mask = new byte[bw * bh];
                 for (int py = minY; py <= maxY; py++)
-                for (int px = minX; px <= maxX; px++)
-                    if (labels[py * w + px] == label)
-                        mask[(py - minY) * bw + (px - minX)] = 1;
+                {
+                    for (int px = minX; px <= maxX; px++)
+                    {
+                        if (labels[py * w + px] == label)
+                        {
+                            mask[(py - minY) * bw + (px - minX)] = 1;
+                        }
+                    }
+                }
 
                 islands.Add(new IslandInfo { MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY, Area = area, Mask = mask });
             }
@@ -572,18 +780,39 @@ public static class ImagePrep
 
     private static bool FindAlphaBounds(byte[] rgba, int w, int h, out int minX, out int minY, out int maxX, out int maxY)
     {
-        minX = w; minY = h; maxX = -1; maxY = -1;
+        minX = w;
+        minY = h;
+        maxX = -1;
+        maxY = -1;
         for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
         {
-            if (rgba[(y * w + x) * 4 + 3] > 8)
+            for (int x = 0; x < w; x++)
             {
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
+                if (rgba[(y * w + x) * 4 + 3] > 8)
+                {
+                    if (x < minX)
+                    {
+                        minX = x;
+                    }
+
+                    if (x > maxX)
+                    {
+                        maxX = x;
+                    }
+
+                    if (y < minY)
+                    {
+                        minY = y;
+                    }
+
+                    if (y > maxY)
+                    {
+                        maxY = y;
+                    }
+                }
             }
         }
+
         return maxX >= minX && maxY >= minY;
     }
 
@@ -605,7 +834,11 @@ public static class ImagePrep
         {
             for (int x = 0; x < cw; x++)
             {
-                if (localMask != null && localMask[y * cw + x] == 0) continue;
+                if (localMask != null && localMask[y * cw + x] == 0)
+                {
+                    continue;
+                }
+
                 int so = ((minY + y) * sw + (minX + x)) * 4;
                 int doff = ((y + p) * dw + (x + p)) * 4;
                 dst[doff + 0] = src[so + 0];
@@ -620,7 +853,11 @@ public static class ImagePrep
     {
         r = g = b = 0;
         string hex = s.Trim().TrimStart('#');
-        if (hex.Length != 6) return false;
+        if (hex.Length != 6)
+        {
+            return false;
+        }
+
         return byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, null, out r)
             && byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, null, out g)
             && byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, null, out b);
@@ -636,7 +873,11 @@ public static class ImagePrep
     private static void WriteManifest(string path, List<ManifestItem> items)
     {
         string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
         var sb = new StringBuilder();
         sb.AppendLine("{");
         sb.AppendLine("  \"parts\": [");

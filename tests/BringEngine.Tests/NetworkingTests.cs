@@ -130,7 +130,10 @@ public static class NetworkingTests
             ReadOnlySpan<byte> rPayload = reader.ReadBytes();
             Assert.Equal(payload.Length, rPayload.Length, "Payload length");
             for (int i = 0; i < payload.Length; i++)
+            {
                 Assert.Equal(payload[i], rPayload[i], $"Payload[{i}]");
+            }
+
             Assert.True(reader.ReadFixedString64().Equals(s64), "FixedString64");
             FixedString256 rS256 = reader.ReadFixedString256();
             Assert.Equal(s256.Length, rS256.Length, "FixedString256 length");
@@ -264,8 +267,14 @@ public static class NetworkingTests
                     var r = NetReader.Create(ev.PayloadPtr, ev.PayloadLength);
                     byte tag = r.ReadByte();
                     _ = r.ReadInt32();
-                    if (tag == 1) relCount2++;
-                    else if (tag == 2) unrelCount2++;
+                    if (tag == 1)
+                    {
+                        relCount2++;
+                    }
+                    else if (tag == 2)
+                    {
+                        unrelCount2++;
+                    }
                 }
             }
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
@@ -388,7 +397,9 @@ public static class NetworkingTests
             HttpRequestHandle hZero = HttpSystem.Get(http, $"{baseUrl}/hello");
             Stopwatch sw = Stopwatch.StartNew();
             while (HttpSystem.IsPending(http, hZero) && sw.ElapsedMilliseconds < 5000)
+            {
                 Thread.Sleep(2);
+            }
 
             long gcBefore = GC.GetAllocatedBytesForCurrentThread();
             bool got = HttpSystem.PollCompleted(http, out HttpResponse rZero);
@@ -404,14 +415,20 @@ public static class NetworkingTests
             HttpRequestHandle hUnpolled = HttpSystem.Get(http, $"{baseUrl}/hello");
             sw.Restart();
             while (HttpSystem.IsPending(http, hUnpolled) && sw.ElapsedMilliseconds < 5000)
+            {
                 Thread.Sleep(2);
+            }
         }
         finally
         {
             HttpSystem.Stop(http);
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             alloc.Dispose();
         }
 
@@ -427,7 +444,10 @@ public static class NetworkingTests
             if (HttpSystem.PollCompleted(http, out HttpResponse r))
             {
                 if (r.Handle == handle)
+                {
                     return r;
+                }
+
                 HttpSystem.ReleaseResponse(ref r);
             }
             Thread.Sleep(2);
@@ -457,10 +477,17 @@ public static class NetworkingTests
                     try
                     {
                         string headersText = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
-                        if (string.IsNullOrEmpty(headersText)) return;
+                        if (string.IsNullOrEmpty(headersText))
+                        {
+                            return;
+                        }
 
                         string[] lines = headersText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-                        if (lines.Length == 0) return;
+                        if (lines.Length == 0)
+                        {
+                            return;
+                        }
+
                         string[] reqParts = lines[0].Split(' ');
                         string method = reqParts.Length > 0 ? reqParts[0] : "GET";
                         string path = reqParts.Length > 1 ? reqParts[1] : "/";
@@ -470,13 +497,21 @@ public static class NetworkingTests
                         for (int i = 1; i < lines.Length; i++)
                         {
                             int colon = lines[i].IndexOf(':');
-                            if (colon <= 0) continue;
+                            if (colon <= 0)
+                            {
+                                continue;
+                            }
+
                             string k = lines[i].Substring(0, colon).Trim();
                             string v = lines[i].Substring(colon + 1).Trim();
                             if (k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                            {
                                 int.TryParse(v, out contentLength);
+                            }
                             else if (k.Equals("X-Bring-Token", StringComparison.OrdinalIgnoreCase) && v == "secret-42")
+                            {
                                 hasToken = true;
+                            }
                         }
 
                         byte[] bodyBytes = contentLength > 0 ? new byte[contentLength] : Array.Empty<byte>();
@@ -484,7 +519,11 @@ public static class NetworkingTests
                         while (read < contentLength)
                         {
                             int n = await stream.ReadAsync(bodyBytes.AsMemory(read, contentLength - read), ct).ConfigureAwait(false);
-                            if (n <= 0) break;
+                            if (n <= 0)
+                            {
+                                break;
+                            }
+
                             read += n;
                         }
 
@@ -495,9 +534,13 @@ public static class NetworkingTests
                         else if (path == "/echo" && method == "POST")
                         {
                             if (!hasToken)
+                            {
                                 await WriteHttpResponseAsync(stream, 401, "Unauthorized", "missing header"u8.ToArray(), ct).ConfigureAwait(false);
+                            }
                             else
+                            {
                                 await WriteHttpResponseAsync(stream, 200, "OK", bodyBytes, ct).ConfigureAwait(false);
+                            }
                         }
                         else if (path == "/slow")
                         {
@@ -526,13 +569,20 @@ public static class NetworkingTests
         while (ms.Length < 16384)
         {
             int n = await stream.ReadAsync(one.AsMemory(0, 1), ct).ConfigureAwait(false);
-            if (n <= 0) break;
+            if (n <= 0)
+            {
+                break;
+            }
+
             byte b = one[0];
             ms.WriteByte(b);
             if ((match == 0 && b == '\r') || (match == 1 && b == '\n') || (match == 2 && b == '\r') || (match == 3 && b == '\n'))
             {
                 match++;
-                if (match == 4) break;
+                if (match == 4)
+                {
+                    break;
+                }
             }
             else
             {
@@ -548,7 +598,10 @@ public static class NetworkingTests
         byte[] hBytes = Encoding.ASCII.GetBytes(header);
         await stream.WriteAsync(hBytes, ct).ConfigureAwait(false);
         if (body.Length > 0)
+        {
             await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
@@ -631,7 +684,9 @@ public static class NetworkingTests
                 Assert.Equal(12, evFrag.DataLength, "Reassembled 3x4 = 12 bytes");
                 ReadOnlySpan<byte> span = evFrag.AsDataSpan();
                 for (int i = 0; i < 12; i++)
+                {
                     Assert.Equal((byte)(i + 1), span[i], $"Fragment byte[{i}]");
+                }
             }
             finally
             {
@@ -680,7 +735,11 @@ public static class NetworkingTests
             WebSocketSystem.Stop(ws);
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             alloc.Dispose();
         }
 
@@ -696,7 +755,10 @@ public static class NetworkingTests
             if (WebSocketSystem.PollEvent(ws, out WebSocketEvent ev))
             {
                 if (ev.Handle == handle)
+                {
                     return ev;
+                }
+
                 WebSocketSystem.ReleaseEvent(ref ev);
             }
             Thread.Sleep(2);
@@ -733,15 +795,25 @@ public static class NetworkingTests
                         foreach (string line in headers.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
                         {
                             int colon = line.IndexOf(':');
-                            if (colon <= 0) continue;
+                            if (colon <= 0)
+                            {
+                                continue;
+                            }
+
                             string k = line.Substring(0, colon).Trim();
                             string v = line.Substring(colon + 1).Trim();
                             if (k.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+                            {
                                 secKey = v;
+                            }
                             else if (k.Equals("Sec-WebSocket-Protocol", StringComparison.OrdinalIgnoreCase))
+                            {
                                 proto = v;
+                            }
                             else if (k.Equals("X-Bring-Client", StringComparison.OrdinalIgnoreCase) && v == "test-suite")
+                            {
                                 hasClientHeader = true;
+                            }
                         }
 
                         if (string.IsNullOrEmpty(secKey) || !hasClientHeader)
@@ -759,7 +831,10 @@ public static class NetworkingTests
                         sb.Append("Connection: Upgrade\r\n");
                         sb.Append($"Sec-WebSocket-Accept: {acceptKey}\r\n");
                         if (!string.IsNullOrEmpty(proto))
+                        {
                             sb.Append($"Sec-WebSocket-Protocol: {proto}\r\n");
+                        }
+
                         sb.Append("\r\n");
 
                         byte[] upgradeBytes = Encoding.ASCII.GetBytes(sb.ToString());
@@ -844,7 +919,11 @@ public static class NetworkingTests
         _ = rTrunc.ReadVarUInt32();
         Assert.True(rTrunc.HasOverflow, "Truncated varint flags overflow");
 
-        for (int i = 0; i < 5; i++) badVar[i] = 0x80;
+        for (int i = 0; i < 5; i++)
+        {
+            badVar[i] = 0x80;
+        }
+
         var rOverlong = NetReader.Create(badVar, 5);
         _ = rOverlong.ReadVarUInt32();
         Assert.True(rOverlong.HasOverflow, "5th-byte continuation overlong varint flags overflow");
@@ -946,25 +1025,38 @@ public static class NetworkingTests
             // Send delayed US(1), then immediate US(2): US(2) arrives first and drops older US(1)
             byte* pkt = stackalloc byte[4];
             link->Config.OneWayLatencyTicks = 3;
-            pkt[0] = 1; Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send delayed US1");
+            pkt[0] = 1;
+            Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send delayed US1");
             link->Config.OneWayLatencyTicks = 0;
-            pkt[0] = 2; Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send immediate US2");
-            pkt[0] = 3; Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableUnordered), "Send RU3");
+            pkt[0] = 2;
+            Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send immediate US2");
+            pkt[0] = 3;
+            Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableUnordered), "Send RU3");
 
             Assert.True(b.TryPoll(out NetTransportEvent evUs2) && evUs2.AsPayloadSpan()[0] == 2, "US2 arrived first");
             Assert.True(b.TryPoll(out NetTransportEvent evRu3) && evRu3.AsPayloadSpan()[0] == 3, "RU3 arrived");
-            for (int t = 0; t < 3; t++) LoopbackTransportSystem.AdvanceTick(link);
+            for (int t = 0; t < 3; t++)
+            {
+                LoopbackTransportSystem.AdvanceTick(link);
+            }
+
             Assert.True(!b.TryPoll(out _), "Older US1 dropped relative to US2");
             long droppedBefore = link->TotalDropped;
             Assert.True(droppedBefore >= 1, "US1 counted as dropped");
 
             // Now send delayed US(10), then immediate RO(11): RO(11) MUST NOT poison UnreliableSequenced (N-07)!
             link->Config.OneWayLatencyTicks = 3;
-            pkt[0] = 10; Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send delayed US10");
+            pkt[0] = 10;
+            Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced), "Send delayed US10");
             link->Config.OneWayLatencyTicks = 0;
-            pkt[0] = 11; Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableOrdered), "Send immediate RO11");
+            pkt[0] = 11;
+            Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableOrdered), "Send immediate RO11");
             Assert.True(b.TryPoll(out NetTransportEvent evRo11) && evRo11.AsPayloadSpan()[0] == 11, "RO11 arrived first");
-            for (int t = 0; t < 3; t++) LoopbackTransportSystem.AdvanceTick(link);
+            for (int t = 0; t < 3; t++)
+            {
+                LoopbackTransportSystem.AdvanceTick(link);
+            }
+
             Assert.True(b.TryPoll(out NetTransportEvent evUs10) && evUs10.AsPayloadSpan()[0] == 10, "US10 NOT falsely dropped by RO11 (N-07)");
 
             // 3. Oversized payload rejection & queue saturation
@@ -972,7 +1064,10 @@ public static class NetworkingTests
             Assert.True(!a.TrySend(1, new ReadOnlySpan<byte>(big, 128), NetDeliveryMode.ReliableOrdered), "Oversized payload rejected");
 
             for (int i = 0; i < 8; i++)
+            {
                 Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableOrdered), $"Fill queue {i}");
+            }
+
             Assert.True(!a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.ReliableOrdered), "Full queue TrySend returns false");
             Assert.True(b.QueryStats().PacketsDropped > droppedBefore, "Full queue drop incremented PacketsDropped");
 
@@ -1027,9 +1122,13 @@ public static class NetworkingTests
                 {
                     Assert.True(mr.IsSuccess, $"Method {m} succeeded");
                     if (m == HttpMethodKind.Head)
+                    {
                         Assert.Equal(0, mr.BodyLength, "HEAD empty body");
+                    }
                     else
+                    {
                         Assert.Equal(m.ToString().ToUpperInvariant(), mr.BodyAsUtf8String(), $"Method {m} echoed");
+                    }
                 }
                 finally
                 {
@@ -1088,7 +1187,11 @@ public static class NetworkingTests
             HttpRequestHandle overflowH = HttpSystem.Get(http, $"{baseUrl}/method");
             Assert.True(!overflowH.IsValid, "5th concurrent request returns Invalid on full pool");
 
-            for (int i = 0; i < 4; i++) HttpSystem.Cancel(http, held[i]);
+            for (int i = 0; i < 4; i++)
+            {
+                HttpSystem.Cancel(http, held[i]);
+            }
+
             bool[] gotHeld = new bool[4];
             int heldDone = 0;
             Stopwatch heldSw = Stopwatch.StartNew();
@@ -1128,10 +1231,18 @@ public static class NetworkingTests
             HttpSystem.Stop(http);
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             LogSystem.Stop(log);
             alloc.Dispose();
-            try { Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                Directory.Delete(logDir, true);
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after HttpSystem edge cases");
@@ -1143,7 +1254,10 @@ public static class NetworkingTests
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
             catch { break; }
 
             _ = Task.Run(async () =>
@@ -1154,7 +1268,11 @@ public static class NetworkingTests
                     try
                     {
                         string headersText = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
-                        if (string.IsNullOrEmpty(headersText)) return;
+                        if (string.IsNullOrEmpty(headersText))
+                        {
+                            return;
+                        }
+
                         string[] lines = headersText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
                         string[] reqParts = lines[0].Split(' ');
                         string method = reqParts.Length > 0 ? reqParts[0] : "GET";
@@ -1165,7 +1283,9 @@ public static class NetworkingTests
                         {
                             int colon = lines[i].IndexOf(':');
                             if (colon > 0 && lines[i].Substring(0, colon).Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                            {
                                 int.TryParse(lines[i].Substring(colon + 1).Trim(), out contentLength);
+                            }
                         }
                         if (contentLength > 0)
                         {
@@ -1174,7 +1294,11 @@ public static class NetworkingTests
                             while (r < contentLength)
                             {
                                 int n = await stream.ReadAsync(sink.AsMemory(r, contentLength - r), ct).ConfigureAwait(false);
-                                if (n <= 0) break;
+                                if (n <= 0)
+                                {
+                                    break;
+                                }
+
                                 r += n;
                             }
                         }
@@ -1184,7 +1308,10 @@ public static class NetworkingTests
                             byte[] body = method == "HEAD" ? Array.Empty<byte>() : Encoding.ASCII.GetBytes(method);
                             string hdr = $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
                             await stream.WriteAsync(Encoding.ASCII.GetBytes(hdr), ct).ConfigureAwait(false);
-                            if (body.Length > 0) await stream.WriteAsync(body, ct).ConfigureAwait(false);
+                            if (body.Length > 0)
+                            {
+                                await stream.WriteAsync(body, ct).ConfigureAwait(false);
+                            }
                         }
                         else if (path == "/big-cl")
                         {
@@ -1280,7 +1407,10 @@ public static class NetworkingTests
             while (!c2.IsValid && reclaimSw.ElapsedMilliseconds < 200)
             {
                 c2 = WebSocketSystem.Connect(ws, $"{baseWsUrl}/echo");
-                if (!c2.IsValid) Thread.Sleep(1);
+                if (!c2.IsValid)
+                {
+                    Thread.Sleep(1);
+                }
             }
             Assert.True(c1.IsValid && c2.IsValid, "Both slots acquired after timeout slot reclaimed");
             WebSocketHandle cOver = WebSocketSystem.Connect(ws, $"{baseWsUrl}/echo");
@@ -1294,9 +1424,14 @@ public static class NetworkingTests
                 if (WebSocketSystem.PollEvent(ws, out WebSocketEvent evConn))
                 {
                     if (evConn.Handle == c1 && evConn.Kind == WebSocketEventKind.Connected)
+                    {
                         c1Connected = true;
+                    }
                     else if (evConn.Handle == c2 && evConn.Kind == WebSocketEventKind.Connected)
+                    {
                         c2Connected = true;
+                    }
+
                     WebSocketSystem.ReleaseEvent(ref evConn);
                 }
                 else
@@ -1335,7 +1470,10 @@ public static class NetworkingTests
             // 5. Server sends Close while client is sending frames (N-02)
             Assert.True(WebSocketSystem.SendText(ws, c1, "CLOSE_SOON"u8), "Trigger server close during active sends");
             for (int i = 0; i < 10; i++)
+            {
                 _ = WebSocketSystem.SendBinary(ws, c1, "ping"u8);
+            }
+
             WebSocketEvent evSrvClose = WaitWsEventKind(ws, c1, WebSocketEventKind.Closed);
             Assert.Equal((byte)WebSocketEventKind.Closed, (byte)evSrvClose.Kind, "Server close during active sends finished cleanly (N-02)");
             WebSocketSystem.ReleaseEvent(ref evSrvClose);
@@ -1368,7 +1506,10 @@ public static class NetworkingTests
             // Wait briefly for server flood to overflow EventQueue (16)
             Stopwatch sw = Stopwatch.StartNew();
             while (Interlocked.Read(ref ws->DroppedEvents.Value) == 0 && sw.ElapsedMilliseconds < 2000)
+            {
                 Thread.Sleep(5);
+            }
+
             Assert.True(Interlocked.Read(ref ws->DroppedEvents.Value) > 0, "EventQueue overflow counted DroppedEvents");
 
             // Also test SendText(>1024 chars) path with a second larger-limit WebSocketClientState
@@ -1388,7 +1529,9 @@ public static class NetworkingTests
 
                 // Saturate outbound queue (capacity == 16) and leave queued/unpolled before Stop()
                 for (int i = 0; i < 32; i++)
+                {
                     _ = WebSocketSystem.SendBinary(wsBig, cBig, "payload"u8);
+                }
             }
             finally
             {
@@ -1400,10 +1543,18 @@ public static class NetworkingTests
             WebSocketSystem.Stop(ws);
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             LogSystem.Stop(log);
             alloc.Dispose();
-            try { Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                Directory.Delete(logDir, true);
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after WebSocketSystem edge cases");
@@ -1418,7 +1569,10 @@ public static class NetworkingTests
             if (WebSocketSystem.PollEvent(ws, out WebSocketEvent ev))
             {
                 if (ev.Handle == handle && ev.Kind == expected)
+                {
                     return ev;
+                }
+
                 WebSocketSystem.ReleaseEvent(ref ev);
             }
             Thread.Sleep(2);
@@ -1431,7 +1585,10 @@ public static class NetworkingTests
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
             catch { break; }
 
             _ = Task.Run(async () =>
@@ -1456,9 +1613,14 @@ public static class NetworkingTests
                         {
                             int colon = line.IndexOf(':');
                             if (colon > 0 && line.Substring(0, colon).Trim().Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+                            {
                                 secKey = line.Substring(colon + 1).Trim();
+                            }
                         }
-                        if (string.IsNullOrEmpty(secKey)) return;
+                        if (string.IsNullOrEmpty(secKey))
+                        {
+                            return;
+                        }
 
                         string acceptKey = Convert.ToBase64String(
                             SHA1.HashData(Encoding.ASCII.GetBytes(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
@@ -1485,7 +1647,10 @@ public static class NetworkingTests
                         {
                             byte[] msg = "flood"u8.ToArray();
                             for (int i = 0; i < 32; i++)
+                            {
                                 await srvWs.SendAsync(msg, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                            }
+
                             await Task.Delay(500, ct).ConfigureAwait(false);
                             return;
                         }
@@ -1565,12 +1730,18 @@ public static class NetworkingTests
             Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 1), NetDeliveryMode.UnreliableSequenced, channel: 1), "Send immediate US on ch1");
 
             Assert.True(b.TryPoll(out NetTransportEvent evCh1) && evCh1.Channel == 1 && evCh1.AsPayloadSpan()[0] == 0xB1, "Immediate ch1 US arrived");
-            for (int t = 0; t < 3; t++) LoopbackTransportSystem.AdvanceTick(link);
+            for (int t = 0; t < 3; t++)
+            {
+                LoopbackTransportSystem.AdvanceTick(link);
+            }
+
             Assert.True(b.TryPoll(out NetTransportEvent evCh0) && evCh0.Channel == 0 && evCh0.AsPayloadSpan()[0] == 0xA0, "Delayed ch0 US arrived without being dropped by ch1");
 
             // 4. Queue-full rejection does NOT bump PacketsSent / BytesSent
             for (int i = 0; i < 8; i++)
+            {
                 Assert.True(a.TrySend(1, new ReadOnlySpan<byte>(pkt, 4), NetDeliveryMode.ReliableOrdered), $"Fill queue slot {i}");
+            }
 
             NetTransportStats statsBeforeFull = a.QueryStats();
             Assert.True(!a.TrySend(1, new ReadOnlySpan<byte>(pkt, 4), NetDeliveryMode.ReliableOrdered), "Full queue TrySend returns false");
@@ -1655,9 +1826,16 @@ public static class NetworkingTests
                 for (int i = 0; i < 8; i++)
                 {
                     HttpRequestHandle h = HttpSystem.PostJson(http, $"{baseUrl}/ok", largePayload);
-                    if (h.IsValid) Interlocked.Increment(ref totalDispatched);
+                    if (h.IsValid)
+                    {
+                        Interlocked.Increment(ref totalDispatched);
+                    }
+
                     HttpRequestHandle hb = HttpSystem.Get(http, "://bad url");
-                    if (hb.IsValid) Interlocked.Increment(ref totalDispatched);
+                    if (hb.IsValid)
+                    {
+                        Interlocked.Increment(ref totalDispatched);
+                    }
                 }
             });
             Task tSend2 = Task.Run(() =>
@@ -1665,7 +1843,10 @@ public static class NetworkingTests
                 for (int i = 0; i < 8; i++)
                 {
                     HttpRequestHandle h = HttpSystem.PostJson(http, $"{baseUrl}/ok", largePayload);
-                    if (h.IsValid) Interlocked.Increment(ref totalDispatched);
+                    if (h.IsValid)
+                    {
+                        Interlocked.Increment(ref totalDispatched);
+                    }
                 }
             });
 
@@ -1703,10 +1884,18 @@ public static class NetworkingTests
             HttpSystem.Stop(http);
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             LogSystem.Stop(log);
             alloc.Dispose();
-            try { Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                Directory.Delete(logDir, true);
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after HttpSystem regression tests");
@@ -1718,7 +1907,10 @@ public static class NetworkingTests
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
             catch { break; }
 
             _ = Task.Run(async () =>
@@ -1729,7 +1921,11 @@ public static class NetworkingTests
                     try
                     {
                         string headersText = await ReadHttpHeadersAsync(stream, ct).ConfigureAwait(false);
-                        if (string.IsNullOrEmpty(headersText)) return;
+                        if (string.IsNullOrEmpty(headersText))
+                        {
+                            return;
+                        }
+
                         string[] lines = headersText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
                         string[] reqParts = lines[0].Split(' ');
                         string path = reqParts.Length > 1 ? reqParts[1] : "/";
@@ -1739,7 +1935,9 @@ public static class NetworkingTests
                         {
                             int colon = lines[i].IndexOf(':');
                             if (colon > 0 && lines[i].Substring(0, colon).Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                            {
                                 int.TryParse(lines[i].Substring(colon + 1).Trim(), out contentLength);
+                            }
                         }
                         if (contentLength > 0)
                         {
@@ -1748,7 +1946,11 @@ public static class NetworkingTests
                             while (rem > 0)
                             {
                                 int n = await stream.ReadAsync(sink.AsMemory(0, Math.Min(rem, sink.Length)), ct).ConfigureAwait(false);
-                                if (n <= 0) break;
+                                if (n <= 0)
+                                {
+                                    break;
+                                }
+
                                 rem -= n;
                             }
                         }
@@ -1810,7 +2012,10 @@ public static class NetworkingTests
                 Assert.Equal((byte)WebSocketEventKind.Connected, (byte)evSc.Kind, "hSrvClose connected");
                 WebSocketSystem.ReleaseEvent(ref evSc);
                 for (int i = 0; i < 8; i++)
+                {
                     _ = WebSocketSystem.SendBinary(ws1, hSrvClose, "queued-payload"u8);
+                }
+
                 WebSocketEvent evSrvClosed = WaitWsEventKind(ws1, hSrvClose, WebSocketEventKind.Closed);
                 Assert.Equal((byte)WebSocketEventKind.Closed, (byte)evSrvClosed.Kind, "Reciprocal close completed cleanly with queued sends (AUDIONET-07)");
                 WebSocketSystem.ReleaseEvent(ref evSrvClosed);
@@ -1840,7 +2045,10 @@ public static class NetworkingTests
                 while (!hNew.IsValid && sw.ElapsedMilliseconds < 1000)
                 {
                     hNew = WebSocketSystem.Connect(wsSingle, $"{baseWsUrl}/echo");
-                    if (!hNew.IsValid) Thread.Sleep(1);
+                    if (!hNew.IsValid)
+                    {
+                        Thread.Sleep(1);
+                    }
                 }
                 Assert.True(hNew.IsValid && hNew.Index == hOld.Index && hNew.Generation != hOld.Generation, "Slot 0 reused with new generation");
 
@@ -1887,8 +2095,14 @@ public static class NetworkingTests
                         $"Connect did not block on slow-closing slot (took {connectTimer.ElapsedMilliseconds}ms)");
                     if (candidate.IsValid)
                     {
-                        if (!hFast.IsValid) hFast = candidate;
-                        else WebSocketSystem.Close(wsSlow, candidate);
+                        if (!hFast.IsValid)
+                        {
+                            hFast = candidate;
+                        }
+                        else
+                        {
+                            WebSocketSystem.Close(wsSlow, candidate);
+                        }
                     }
                 }
                 Assert.True(hFast.IsValid, "Acquired free slot while other slot was slow-closing");
@@ -1917,14 +2131,19 @@ public static class NetworkingTests
                 {
                     byte[] payload = "race-frame"u8.ToArray();
                     while (!rct.IsCancellationRequested)
+                    {
                         _ = WebSocketSystem.SendBinary(wsRace, hMain, payload);
+                    }
                 });
                 Task tConn = Task.Run(() =>
                 {
                     while (!rct.IsCancellationRequested)
                     {
                         WebSocketHandle hc = WebSocketSystem.Connect(wsRace, $"{baseWsUrl}/echo");
-                        if (hc.IsValid) WebSocketSystem.Close(wsRace, hc);
+                        if (hc.IsValid)
+                        {
+                            WebSocketSystem.Close(wsRace, hc);
+                        }
                     }
                 });
 
@@ -1943,7 +2162,11 @@ public static class NetworkingTests
         {
             serverCts.Cancel();
             listener.Stop();
-            try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+            try
+            {
+                serverTask.Wait(TimeSpan.FromSeconds(3));
+            }
+            catch { }
             alloc.Dispose();
         }
 
@@ -1956,7 +2179,10 @@ public static class NetworkingTests
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
             catch { break; }
 
             _ = Task.Run(async () =>
@@ -1975,9 +2201,14 @@ public static class NetworkingTests
                         {
                             int colon = line.IndexOf(':');
                             if (colon > 0 && line.Substring(0, colon).Trim().Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+                            {
                                 secKey = line.Substring(colon + 1).Trim();
+                            }
                         }
-                        if (string.IsNullOrEmpty(secKey)) return;
+                        if (string.IsNullOrEmpty(secKey))
+                        {
+                            return;
+                        }
 
                         string acceptKey = Convert.ToBase64String(
                             SHA1.HashData(Encoding.ASCII.GetBytes(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
@@ -2000,7 +2231,10 @@ public static class NetworkingTests
                             if (res.MessageType == WebSocketMessageType.Close)
                             {
                                 if (path == "/slow-close")
+                                {
                                     await Task.Delay(350, ct).ConfigureAwait(false);
+                                }
+
                                 await srvWs.CloseOutputAsync(
                                     res.CloseStatus ?? WebSocketCloseStatus.NormalClosure,
                                     res.CloseStatusDescription ?? string.Empty,

@@ -67,7 +67,9 @@ public static unsafe class JobSystemTests
     {
         ParallelSquareCtx* ctx = (ParallelSquareCtx*)userData;
         if ((uint)workerIndex < (uint)ctx->MaxSlots)
+        {
             Interlocked.Increment(ref ctx->WorkerHits[workerIndex]);
+        }
 
         for (int i = begin; i < end; i++)
         {
@@ -93,29 +95,43 @@ public static unsafe class JobSystemTests
             int* hits = alloc.Persistent.Alloc<int>(sched->TotalThreadSlots, 64);
 
             for (int i = 0; i < N; i++)
+            {
                 input[i] = Fix32.FromRatio(i - 2048, 128);
+            }
 
             // 1. Below minParallelCount -> MUST run strictly inline on caller thread (workerIndex 0)
             var smallCtx = new ParallelSquareCtx { Input = input, Output = serialOut, WorkerHits = hits, MaxSlots = sched->TotalThreadSlots };
             JobSystem.ParallelFor(sched, count: 128, batchSize: 64, &smallCtx, &ParallelSquareKernel, minParallelCount: 512);
             Assert.Equal(1, hits[0], "Small loop below minParallelCount ran inline on caller thread");
             for (int w = 1; w < sched->TotalThreadSlots; w++)
+            {
                 Assert.Equal(0, hits[w], $"Worker {w} stayed idle for small loop below minParallelCount");
+            }
 
             // Compute full serial reference (sched = null)
             JobSystem.ParallelFor(null, count: N, batchSize: 256, &smallCtx, &ParallelSquareKernel);
 
             // 2. Above minParallelCount -> fans out across pool & produces bit-exact identical Fix32 outputs
-            for (int w = 0; w < sched->TotalThreadSlots; w++) hits[w] = 0;
+            for (int w = 0; w < sched->TotalThreadSlots; w++)
+            {
+                hits[w] = 0;
+            }
+
             var parCtx = new ParallelSquareCtx { Input = input, Output = parallelOut, WorkerHits = hits, MaxSlots = sched->TotalThreadSlots };
             JobSystem.ParallelFor(sched, count: N, batchSize: 128, &parCtx, &ParallelSquareKernel, minParallelCount: 256);
 
             int totalChunks = 0;
-            for (int w = 0; w < sched->TotalThreadSlots; w++) totalChunks += hits[w];
+            for (int w = 0; w < sched->TotalThreadSlots; w++)
+            {
+                totalChunks += hits[w];
+            }
+
             Assert.Equal(N / 128, totalChunks, "Every chunk executed exactly once");
 
             for (int i = 0; i < N; i++)
+            {
                 Assert.Equal(serialOut[i].Raw, parallelOut[i].Raw, $"Bit-exact Fix32 match at index {i}");
+            }
         }
         finally
         {
@@ -259,9 +275,14 @@ public static unsafe class JobSystemTests
         int len = end - begin;
         long* temp = scratch->AllocUninitialized<long>(len, 16);
         for (int k = 0; k < len; k++)
+        {
             temp[k] = (long)(begin + k) * 3L + 1L;
+        }
+
         for (int k = 0; k < len; k++)
+        {
             ctx->Output[begin + k] = temp[k];
+        }
 
         scratch->Rollback(mark);
     }
@@ -281,7 +302,9 @@ public static unsafe class JobSystemTests
 
             // Warmup 2 iterations
             for (int w = 0; w < 2; w++)
+            {
                 JobSystem.ParallelFor(sched, N, batchSize: 128, &ctx, &ScratchKernel, minParallelCount: 256);
+            }
 
             long gcBefore = GC.GetAllocatedBytesForCurrentThread();
             for (int iter = 0; iter < 50; iter++)
@@ -293,7 +316,9 @@ public static unsafe class JobSystemTests
 
             Assert.Equal(0L, gcAfter - gcBefore, "JobSystem ParallelFor + per-worker scratch hot loop allocates 0 GC bytes");
             for (int i = 0; i < N; i++)
+            {
                 Assert.Equal((long)i * 3L + 1L, output[i], $"Per-worker scratch result valid at {i}");
+            }
         }
         finally
         {
@@ -319,8 +344,8 @@ public static unsafe class JobSystemTests
             var worldP = EngineWorld.Create(ref allocPar.Persistent, maxEntities: 4096, maxParticles: 8192);
 
             // 1. Build identical 2048-node 3-level transform hierarchies (> TransformSystem.ParallelThreshold)
-            const int rootCount = 512;
-            for (int r = 0; r < rootCount; r++)
+            const int RootCount = 512;
+            for (int r = 0; r < RootCount; r++)
             {
                 var rS = EntitySystem.Spawn(ref worldS.Entities);
                 var rP = EntitySystem.Spawn(ref worldP.Entities);
@@ -412,12 +437,16 @@ public static unsafe class JobSystemTests
     {
         _ = w;
         int* arr = (int*)ud;
-        for (int i = begin; i < end; i++) arr[i] = i + 1;
+        for (int i = begin; i < end; i++)
+        {
+            arr[i] = i + 1;
+        }
     }
 
     private static void ThrowWorkerJob(void* ud, int w)
     {
-        _ = ud; _ = w;
+        _ = ud;
+        _ = w;
         throw new InvalidOperationException("worker-fault-99");
     }
 
@@ -426,7 +455,9 @@ public static unsafe class JobSystemTests
         _ = w;
         int* gate = (int*)ud;
         while (Volatile.Read(ref *gate) == 0)
+        {
             Thread.Yield();
+        }
     }
 
     private static void TestZeroWorkersCombineSpanAndCompleteAll()
@@ -602,7 +633,10 @@ public static unsafe class JobSystemTests
             // CORE-10: maxJobs > 20-bit handle limit throws ArgumentOutOfRangeException
             JobScheduler* badSched = alloc.Persistent.Alloc<JobScheduler>(1, 64);
             bool threwCap = false;
-            try { JobSystem.Start(badSched, ref alloc.Persistent, workerCount: 1, maxJobs: int.MaxValue); }
+            try
+            {
+                JobSystem.Start(badSched, ref alloc.Persistent, workerCount: 1, maxJobs: int.MaxValue);
+            }
             catch (ArgumentOutOfRangeException) { threwCap = true; }
             Assert.True(threwCap, "JobSystem.Start rejects maxJobs=int.MaxValue");
 
@@ -613,7 +647,10 @@ public static unsafe class JobSystemTests
                 JobScheduler* oomSched = tightArena.Alloc<JobScheduler>(1, 64);
                 nuint beforeOom = tightArena.Offset;
                 bool threwOom = false;
-                try { JobSystem.Start(oomSched, ref tightArena, workerCount: 1, maxJobs: 1024, maxDepLinks: 2048); }
+                try
+                {
+                    JobSystem.Start(oomSched, ref tightArena, workerCount: 1, maxJobs: 1024, maxDepLinks: 2048);
+                }
                 catch (OutOfMemoryException) { threwOom = true; }
                 Assert.True(threwOom && tightArena.Offset == beforeOom, "JobSystem.Start mid-way OOM restores arena.Offset");
             }
@@ -694,7 +731,10 @@ public static unsafe class JobSystemTests
                     JobHandle c = JobSystem.CombineDependencies(schedHot, a, b);
                     JobHandle d = JobSystem.Schedule(schedHot, counter, &InlineCounterJob, dependency: c);
                     if ((iter & 3) == 3)
+                    {
                         JobSystem.Complete(schedHot, d);
+                    }
+
                     stale = prev;
                     prev = d;
                 }
@@ -724,7 +764,11 @@ public static unsafe class JobSystemTests
                     });
                     threads[t].Start();
                 }
-                for (int t = 0; t < 4; t++) threads[t].Join();
+                for (int t = 0; t < 4; t++)
+                {
+                    threads[t].Join();
+                }
+
                 Assert.True(stopErr == null, $"Concurrent JobSystem.Stop had 0 exceptions ({stopErr?.Message})");
             }
         }

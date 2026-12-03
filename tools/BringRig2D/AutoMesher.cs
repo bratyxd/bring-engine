@@ -47,7 +47,9 @@ public static class AutoMesher
 
         byte[] jsonBytes = File.ReadAllBytes(rigPath);
         if (jsonBytes.Length >= 3 && jsonBytes[0] == 0xEF && jsonBytes[1] == 0xBB && jsonBytes[2] == 0xBF)
+        {
             jsonBytes = jsonBytes[3..];
+        }
 
         JsonNode? rootNode = JsonNode.Parse(jsonBytes, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         if (rootNode is not JsonObject root)
@@ -69,19 +71,33 @@ public static class AutoMesher
         int meshedCount = 0;
         foreach (var skinKv in skinsObj)
         {
-            if (skinKv.Value is not JsonObject skinSlots) continue;
+            if (skinKv.Value is not JsonObject skinSlots)
+            {
+                continue;
+            }
+
             foreach (var slotKv in skinSlots)
             {
-                if (slotKv.Value is not JsonObject attsObj) continue;
+                if (slotKv.Value is not JsonObject attsObj)
+                {
+                    continue;
+                }
+
                 string ownerBoneName = slotBoneByName.TryGetValue(slotKv.Key, out string? ob) ? ob : (boneList.Count > 0 ? boneList[0].Name : "");
 
                 foreach (var attKv in attsObj)
                 {
-                    if (attKv.Value is not JsonObject att) continue;
+                    if (attKv.Value is not JsonObject att)
+                    {
+                        continue;
+                    }
+
                     string type = att["type"]?.GetValue<string>() ?? "region";
                     bool hasAutoMesh = att["autoMesh"] is JsonObject;
                     if (!type.Equals("mesh", StringComparison.OrdinalIgnoreCase) && !type.Equals("weightedMesh", StringComparison.OrdinalIgnoreCase) && !hasAutoMesh)
+                    {
                         continue;
+                    }
 
                     string imgRel = att["image"]?.GetValue<string>() ?? att["path"]?.GetValue<string>() ?? attKv.Key;
                     string? imgPath = ResolveImagePath(imgBase, rigDir, imgRel);
@@ -103,11 +119,15 @@ public static class AutoMesher
                         {
                             string? s = bn?.GetValue<string>();
                             if (!string.IsNullOrEmpty(s) && boneByName.ContainsKey(s))
+                            {
                                 candidateBones.Add(s);
+                            }
                         }
                     }
                     if (candidateBones.Count == 0 && !string.IsNullOrEmpty(ownerBoneName) && boneByName.ContainsKey(ownerBoneName))
+                    {
                         candidateBones.Add(ownerBoneName);
+                    }
 
                     var pins = ParseWeightPins(am?["weightPins"] as JsonArray);
 
@@ -141,17 +161,26 @@ public static class AutoMesher
 
                     var vJson = new JsonArray();
                     for (int i = 0; i < verts.Count; i++)
+                    {
                         vJson.Add(new JsonArray(MathF.Round(verts[i].X, 2), MathF.Round(verts[i].Y, 2)));
+                    }
+
                     att["vertices"] = vJson;
 
                     var uvJson = new JsonArray();
                     for (int i = 0; i < uvs.Count; i++)
+                    {
                         uvJson.Add(new JsonArray(MathF.Round(uvs[i].X, 4), MathF.Round(uvs[i].Y, 4)));
+                    }
+
                     att["uvs"] = uvJson;
 
                     var tJson = new JsonArray();
                     for (int i = 0; i < tris.Count; i++)
+                    {
                         tJson.Add(tris[i]);
+                    }
+
                     att["triangles"] = tJson;
 
                     var wJson = new JsonArray();
@@ -159,7 +188,10 @@ public static class AutoMesher
                     {
                         var vw = new JsonArray();
                         foreach (var (bn, wt) in weights[i])
+                        {
                             vw.Add(new JsonArray(bn, MathF.Round(wt, 4)));
+                        }
+
                         wJson.Add(vw);
                     }
                     att["weights"] = wJson;
@@ -211,7 +243,9 @@ public static class AutoMesher
                 float dist = (b - a).Length();
                 int subs = (int)MathF.Floor(dist / (step * 1.15f));
                 for (int s = 1; s <= subs; s++)
+                {
                     pointsPx.Add(Vec2.Lerp(a, b, (float)s / (subs + 1)));
+                }
             }
         }
 
@@ -236,17 +270,26 @@ public static class AutoMesher
             {
                 int ix = Math.Clamp((int)MathF.Round(x), 0, w - 1);
                 int iy = Math.Clamp((int)MathF.Round(y), 0, h - 1);
-                if (!mask[iy * w + ix]) continue;
+                if (!mask[iy * w + ix])
+                {
+                    continue;
+                }
 
                 bool tooClose = false;
                 for (int bi = 0; bi < boundaryCount; bi++)
                 {
                     float dx = pointsPx[bi].X - x;
                     float dy = pointsPx[bi].Y - y;
-                    if (dx * dx + dy * dy < minBoundaryDistSq) { tooClose = true; break; }
+                    if (dx * dx + dy * dy < minBoundaryDistSq)
+                    {
+                        tooClose = true;
+                        break;
+                    }
                 }
                 if (!tooClose)
+                {
                     pointsPx.Add(new Vec2(x, y));
+                }
             }
             rowIdx++;
         }
@@ -261,9 +304,16 @@ public static class AutoMesher
             {
                 float dx = cleanPts[j].X - p.X;
                 float dy = cleanPts[j].Y - p.Y;
-                if (dx * dx + dy * dy < 1.5f) { dup = true; break; }
+                if (dx * dx + dy * dy < 1.5f)
+                {
+                    dup = true;
+                    break;
+                }
             }
-            if (!dup) cleanPts.Add(p);
+            if (!dup)
+            {
+                cleanPts.Add(p);
+            }
         }
 
         // 3. Deterministic Bowyer-Watson Delaunay Triangulation
@@ -279,21 +329,33 @@ public static class AutoMesher
             float cy = (pa.Y + pb.Y + pc.Y) / 3f;
             int ix = Math.Clamp((int)MathF.Round(cx), 0, w - 1);
             int iy = Math.Clamp((int)MathF.Round(cy), 0, h - 1);
-            if (!mask[iy * w + ix]) continue;
+            if (!mask[iy * w + ix])
+            {
+                continue;
+            }
 
             // Check non-degenerate area
             float area2 = (pb.X - pa.X) * (pc.Y - pa.Y) - (pb.Y - pa.Y) * (pc.X - pa.X);
-            if (MathF.Abs(area2) < 1e-2f) continue;
+            if (MathF.Abs(area2) < 1e-2f)
+            {
+                continue;
+            }
 
             // Note: Y flips from image top-down to skeleton Y-up, so CW in image space == CCW in skeleton space!
             if (area2 > 0f)
+            {
                 keptTris.Add((a, c, b));
+            }
             else
+            {
                 keptTris.Add((a, b, c));
+            }
         }
 
         if (keptTris.Count == 0 && rawTris.Count > 0)
+        {
             keptTris.AddRange(rawTris);
+        }
 
         // Compact only referenced vertices
         var remap = new int[cleanPts.Count];
@@ -329,7 +391,11 @@ public static class AutoMesher
         outWeights = new List<List<(string, float)>>(vc);
         if (nb == 0)
         {
-            for (int v = 0; v < vc; v++) outWeights.Add(new List<(string, float)>());
+            for (int v = 0; v < vc; v++)
+            {
+                outWeights.Add(new List<(string, float)>());
+            }
+
             return;
         }
 
@@ -357,31 +423,52 @@ public static class AutoMesher
                 sum += wt;
             }
             if (sum > 1e-8f)
-                for (int b = 0; b < nb; b++) wMat[v, b] /= sum;
+            {
+                for (int b = 0; b < nb; b++)
+                {
+                    wMat[v, b] /= sum;
+                }
+            }
 
             // Apply explicit weightPins
             for (int pi = 0; pi < pins.Count; pi++)
             {
                 var pin = pins[pi];
                 int targetCol = candidateBones.IndexOf(pin.Bone);
-                if (targetCol < 0) continue;
-                if (!PointInPin(p, in pin)) continue;
+                if (targetCol < 0)
+                {
+                    continue;
+                }
+
+                if (!PointInPin(p, in pin))
+                {
+                    continue;
+                }
 
                 float pw = Math.Clamp(pin.Weight, 0f, 1f);
                 for (int b = 0; b < nb; b++)
+                {
                     wMat[v, b] = b == targetCol ? DetMath.Lerp(wMat[v, b], 1f, pw) : wMat[v, b] * (1f - pw);
+                }
             }
         }
 
         // Build vertex adjacency for Laplacian smoothing
         var adj = new List<int>[vc];
-        for (int v = 0; v < vc; v++) adj[v] = new List<int>(6);
+        for (int v = 0; v < vc; v++)
+        {
+            adj[v] = new List<int>(6);
+        }
+
         for (int t = 0; t + 2 < outTris.Count; t += 3)
         {
             int a = outTris[t], b = outTris[t + 1], c = outTris[t + 2];
-            AddUnique(adj[a], b); AddUnique(adj[a], c);
-            AddUnique(adj[b], a); AddUnique(adj[b], c);
-            AddUnique(adj[c], a); AddUnique(adj[c], b);
+            AddUnique(adj[a], b);
+            AddUnique(adj[a], c);
+            AddUnique(adj[b], a);
+            AddUnique(adj[b], c);
+            AddUnique(adj[c], a);
+            AddUnique(adj[c], b);
         }
 
         int iters = Math.Clamp(smoothIters, 0, 16);
@@ -393,18 +480,28 @@ public static class AutoMesher
                 var nbrs = adj[v];
                 if (nbrs.Count == 0)
                 {
-                    for (int b = 0; b < nb; b++) nextMat[v, b] = wMat[v, b];
+                    for (int b = 0; b < nb; b++)
+                    {
+                        nextMat[v, b] = wMat[v, b];
+                    }
+
                     continue;
                 }
                 float invN = 1f / nbrs.Count;
                 for (int b = 0; b < nb; b++)
                 {
                     float avg = 0f;
-                    for (int k = 0; k < nbrs.Count; k++) avg += wMat[nbrs[k], b];
+                    for (int k = 0; k < nbrs.Count; k++)
+                    {
+                        avg += wMat[nbrs[k], b];
+                    }
+
                     nextMat[v, b] = wMat[v, b] * 0.5f + (avg * invN) * 0.5f;
                 }
             }
-            var tmp = wMat; wMat = nextMat; nextMat = tmp;
+            var tmp = wMat;
+            wMat = nextMat;
+            nextMat = tmp;
         }
 
         // Prune to top 4 bones per vertex & normalize
@@ -412,15 +509,31 @@ public static class AutoMesher
         {
             var list = new List<(string Bone, float Weight)>(nb);
             for (int b = 0; b < nb; b++)
-                if (wMat[v, b] > 0.005f) list.Add((candidateBones[b], wMat[v, b]));
+            {
+                if (wMat[v, b] > 0.005f)
+                {
+                    list.Add((candidateBones[b], wMat[v, b]));
+                }
+            }
+
             list.Sort((x, y) => y.Weight.CompareTo(x.Weight));
-            if (list.Count > 4) list.RemoveRange(4, list.Count - 4);
+            if (list.Count > 4)
+            {
+                list.RemoveRange(4, list.Count - 4);
+            }
+
             float s = 0f;
-            for (int k = 0; k < list.Count; k++) s += list[k].Weight;
+            for (int k = 0; k < list.Count; k++)
+            {
+                s += list[k].Weight;
+            }
+
             if (s > 1e-6f)
             {
                 for (int k = 0; k < list.Count; k++)
+                {
                     list[k] = (list[k].Bone, list[k].Weight / s);
+                }
             }
             else if (nb > 0)
             {
@@ -434,8 +547,15 @@ public static class AutoMesher
     private static bool[] BuildDilatedAlphaMask(byte[] rgba, int w, int h, int radius)
     {
         bool[] raw = new bool[w * h];
-        for (int i = 0; i < w * h; i++) raw[i] = rgba[i * 4 + 3] > 16;
-        if (radius <= 0) return raw;
+        for (int i = 0; i < w * h; i++)
+        {
+            raw[i] = rgba[i * 4 + 3] > 16;
+        }
+
+        if (radius <= 0)
+        {
+            return raw;
+        }
 
         bool[] dst = new bool[w * h];
         int r2 = radius * radius;
@@ -443,18 +563,38 @@ public static class AutoMesher
         {
             for (int x = 0; x < w; x++)
             {
-                if (raw[y * w + x]) { dst[y * w + x] = true; continue; }
+                if (raw[y * w + x])
+                {
+                    dst[y * w + x] = true;
+                    continue;
+                }
                 bool hit = false;
                 for (int dy = -radius; dy <= radius && !hit; dy++)
                 {
                     int ny = y + dy;
-                    if ((uint)ny >= (uint)h) continue;
+                    if ((uint)ny >= (uint)h)
+                    {
+                        continue;
+                    }
+
                     for (int dx = -radius; dx <= radius; dx++)
                     {
-                        if (dx * dx + dy * dy > r2) continue;
+                        if (dx * dx + dy * dy > r2)
+                        {
+                            continue;
+                        }
+
                         int nx = x + dx;
-                        if ((uint)nx >= (uint)w) continue;
-                        if (raw[ny * w + nx]) { hit = true; break; }
+                        if ((uint)nx >= (uint)w)
+                        {
+                            continue;
+                        }
+
+                        if (raw[ny * w + nx])
+                        {
+                            hit = true;
+                            break;
+                        }
                     }
                 }
                 dst[y * w + x] = hit;
@@ -473,7 +613,11 @@ public static class AutoMesher
 
         for (int i = 0; i < n; i++)
         {
-            if (!mask[i] || labels[i] != 0) continue;
+            if (!mask[i] || labels[i] != 0)
+            {
+                continue;
+            }
+
             int label = compAreas.Count;
             int area = 0;
             labels[i] = label;
@@ -488,12 +632,24 @@ public static class AutoMesher
                 for (int dy = -1; dy <= 1; dy++)
                 {
                     int ny = cy + dy;
-                    if ((uint)ny >= (uint)h) continue;
+                    if ((uint)ny >= (uint)h)
+                    {
+                        continue;
+                    }
+
                     for (int dx = -1; dx <= 1; dx++)
                     {
-                        if (dx == 0 && dy == 0) continue;
+                        if (dx == 0 && dy == 0)
+                        {
+                            continue;
+                        }
+
                         int nx = cx + dx;
-                        if ((uint)nx >= (uint)w) continue;
+                        if ((uint)nx >= (uint)w)
+                        {
+                            continue;
+                        }
+
                         int nIdx = ny * w + nx;
                         if (mask[nIdx] && labels[nIdx] == 0)
                         {
@@ -508,7 +664,10 @@ public static class AutoMesher
             totalOpaque += area;
         }
 
-        if (compAreas.Count <= 1) return mask;
+        if (compAreas.Count <= 1)
+        {
+            return mask;
+        }
 
         int largestLabel = 1;
         int largestArea = compAreas[1];
@@ -527,11 +686,19 @@ public static class AutoMesher
         for (int i = 0; i < n; i++)
         {
             int l = labels[i];
-            if (l == 0) continue;
+            if (l == 0)
+            {
+                continue;
+            }
+
             if (l == largestLabel)
+            {
                 largestMask[i] = true;
+            }
             else if (compAreas[l] < minKeepArea)
+            {
                 mask[i] = false;
+            }
         }
         return largestMask;
     }
@@ -541,11 +708,23 @@ public static class AutoMesher
         // Moore-Neighbor boundary tracing starting at topmost-leftmost opaque pixel
         int startX = -1, startY = -1;
         for (int y = 0; y < h && startX < 0; y++)
-        for (int x = 0; x < w; x++)
-            if (mask[y * w + x]) { startX = x; startY = y; break; }
+        {
+            for (int x = 0; x < w; x++)
+            {
+                if (mask[y * w + x])
+                {
+                    startX = x;
+                    startY = y;
+                    break;
+                }
+            }
+        }
 
         var pts = new List<Vec2>();
-        if (startX < 0) return pts;
+        if (startX < 0)
+        {
+            return pts;
+        }
 
         // 8-neighbor clockwise offsets starting from West (-1, 0)
         int[] dx = { -1, -1, 0, 1, 1, 1, 0, -1 };
@@ -570,12 +749,19 @@ public static class AutoMesher
                     break;
                 }
             }
-            if (foundDir < 0) break;
+            if (foundDir < 0)
+            {
+                break;
+            }
 
             cx += dx[foundDir];
             cy += dy[foundDir];
             backDir = (foundDir + 4) & 7;
-            if (cx == startX && cy == startY && pts.Count > 2) break;
+            if (cx == startX && cy == startY && pts.Count > 2)
+            {
+                break;
+            }
+
             pts.Add(new Vec2(cx + 0.5f, cy + 0.5f));
         }
 
@@ -584,7 +770,10 @@ public static class AutoMesher
 
     private static List<Vec2> SimplifyClosedContour(List<Vec2> pts, float eps)
     {
-        if (pts.Count <= 4) return new List<Vec2>(pts);
+        if (pts.Count <= 4)
+        {
+            return new List<Vec2>(pts);
+        }
 
         // Split closed ring at farthest pair so RDP preserves overall silhouette cleanly
         int idxA = 0, idxB = pts.Count / 2;
@@ -592,32 +781,56 @@ public static class AutoMesher
         for (int i = 1; i < pts.Count; i++)
         {
             float d = (pts[i] - pts[0]).Length();
-            if (d > maxD) { maxD = d; idxB = i; }
+            if (d > maxD)
+            {
+                maxD = d;
+                idxB = i;
+            }
         }
 
         var half1 = pts.GetRange(idxA, idxB - idxA + 1);
         var half2 = new List<Vec2>(pts.Count - idxB + 1);
-        for (int i = idxB; i < pts.Count; i++) half2.Add(pts[i]);
+        for (int i = idxB; i < pts.Count; i++)
+        {
+            half2.Add(pts[i]);
+        }
+
         half2.Add(pts[idxA]);
 
         var r1 = Rdp(half1, eps);
         var r2 = Rdp(half2, eps);
         var combined = new List<Vec2>(r1.Count + r2.Count);
-        for (int i = 0; i < r1.Count - 1; i++) combined.Add(r1[i]);
-        for (int i = 0; i < r2.Count - 1; i++) combined.Add(r2[i]);
+        for (int i = 0; i < r1.Count - 1; i++)
+        {
+            combined.Add(r1[i]);
+        }
+
+        for (int i = 0; i < r2.Count - 1; i++)
+        {
+            combined.Add(r2[i]);
+        }
+
         return combined;
     }
 
     private static List<Vec2> Rdp(List<Vec2> pts, float eps)
     {
-        if (pts.Count <= 2) return new List<Vec2>(pts);
+        if (pts.Count <= 2)
+        {
+            return new List<Vec2>(pts);
+        }
+
         float maxDistSq = -1f;
         int splitIdx = 0;
         Vec2 a = pts[0], b = pts[pts.Count - 1];
         for (int i = 1; i < pts.Count - 1; i++)
         {
             float dSq = PointToSegmentDistSq(pts[i], a, b);
-            if (dSq > maxDistSq) { maxDistSq = dSq; splitIdx = i; }
+            if (dSq > maxDistSq)
+            {
+                maxDistSq = dSq;
+                splitIdx = i;
+            }
         }
         if (maxDistSq > eps * eps)
         {
@@ -633,15 +846,33 @@ public static class AutoMesher
     private static List<(int A, int B, int C)> DelaunayTriangulate(List<Vec2> pts)
     {
         int n = pts.Count;
-        if (n < 3) return new List<(int, int, int)>();
+        if (n < 3)
+        {
+            return new List<(int, int, int)>();
+        }
 
         float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
         for (int i = 0; i < n; i++)
         {
-            if (pts[i].X < minX) minX = pts[i].X;
-            if (pts[i].Y < minY) minY = pts[i].Y;
-            if (pts[i].X > maxX) maxX = pts[i].X;
-            if (pts[i].Y > maxY) maxY = pts[i].Y;
+            if (pts[i].X < minX)
+            {
+                minX = pts[i].X;
+            }
+
+            if (pts[i].Y < minY)
+            {
+                minY = pts[i].Y;
+            }
+
+            if (pts[i].X > maxX)
+            {
+                maxX = pts[i].X;
+            }
+
+            if (pts[i].Y > maxY)
+            {
+                maxY = pts[i].Y;
+            }
         }
         float dx = maxX - minX, dy = maxY - minY;
         float dMax = MathF.Max(dx, dy) * 4f + 100f;
@@ -682,7 +913,9 @@ public static class AutoMesher
             }
 
             for (int ei = 0; ei < edges.Count; ei++)
+            {
                 tris.Add((edges[ei].U, edges[ei].V, pi));
+            }
         }
 
         tris.RemoveAll(t => t.A >= n || t.B >= n || t.C >= n);
@@ -745,14 +978,20 @@ public static class AutoMesher
                 return p.X >= pin.X - hw && p.X <= pin.X + hw && p.Y >= pin.Y - hh && p.Y <= pin.Y + hh;
             }
             case "polygon":
-                if (pin.Polygon == null || pin.Polygon.Count < 3) return false;
+                if (pin.Polygon == null || pin.Polygon.Count < 3)
+                {
+                    return false;
+                }
+
                 bool inside = false;
                 for (int i = 0, j = pin.Polygon.Count - 1; i < pin.Polygon.Count; j = i++)
                 {
                     Vec2 pi = pin.Polygon[i], pj = pin.Polygon[j];
                     if (((pi.Y > p.Y) != (pj.Y > p.Y)) &&
                         (p.X < (pj.X - pi.X) * (p.Y - pi.Y) / (pj.Y - pi.Y + 1e-7f) + pi.X))
+                    {
                         inside = !inside;
+                    }
                 }
                 return inside;
             default:
@@ -763,7 +1002,13 @@ public static class AutoMesher
     private static void AddUnique(List<int> list, int val)
     {
         for (int i = 0; i < list.Count; i++)
-            if (list[i] == val) return;
+        {
+            if (list[i] == val)
+            {
+                return;
+            }
+        }
+
         list.Add(val);
     }
 
@@ -771,12 +1016,19 @@ public static class AutoMesher
     {
         byName = new Dictionary<string, int>(StringComparer.Ordinal);
         var list = new List<BoneInfo>();
-        if (root["bones"] is not JsonArray arr) return list;
+        if (root["bones"] is not JsonArray arr)
+        {
+            return list;
+        }
 
         var raw = new List<(string Name, string Parent, float X, float Y, float Rot, float Sx, float Sy, float Shx, float Shy, float Len, Rig2DInheritMode Inherit)>();
         foreach (var n in arr)
         {
-            if (n is not JsonObject o) continue;
+            if (n is not JsonObject o)
+            {
+                continue;
+            }
+
             raw.Add((
                 o["name"]?.GetValue<string>() ?? "",
                 o["parent"]?.GetValue<string>() ?? "",
@@ -798,12 +1050,19 @@ public static class AutoMesher
             bool progress = false;
             for (int i = 0; i < raw.Count; i++)
             {
-                if (resolved[i]) continue;
+                if (resolved[i])
+                {
+                    continue;
+                }
+
                 var b = raw[i];
                 int pIdx = -1;
                 if (!string.IsNullOrEmpty(b.Parent))
                 {
-                    if (!byName.TryGetValue(b.Parent, out pIdx)) continue;
+                    if (!byName.TryGetValue(b.Parent, out pIdx))
+                    {
+                        continue;
+                    }
                 }
                 Rig2DAffine2D bw;
                 if (pIdx >= 0)
@@ -820,7 +1079,10 @@ public static class AutoMesher
                 resolved[i] = true;
                 progress = true;
             }
-            if (!progress) break;
+            if (!progress)
+            {
+                break;
+            }
         }
         return list;
     }
@@ -828,14 +1090,24 @@ public static class AutoMesher
     private static Dictionary<string, string> ParseSlotBones(JsonObject root)
     {
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (root["slots"] is not JsonArray arr) return map;
+        if (root["slots"] is not JsonArray arr)
+        {
+            return map;
+        }
+
         foreach (var n in arr)
         {
-            if (n is not JsonObject o) continue;
+            if (n is not JsonObject o)
+            {
+                continue;
+            }
+
             string? name = o["name"]?.GetValue<string>();
             string? bone = o["bone"]?.GetValue<string>();
             if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(bone))
+            {
                 map[name] = bone;
+            }
         }
         return map;
     }
@@ -843,10 +1115,18 @@ public static class AutoMesher
     private static List<WeightPin> ParseWeightPins(JsonArray? arr)
     {
         var list = new List<WeightPin>();
-        if (arr == null) return list;
+        if (arr == null)
+        {
+            return list;
+        }
+
         foreach (var n in arr)
         {
-            if (n is not JsonObject o) continue;
+            if (n is not JsonObject o)
+            {
+                continue;
+            }
+
             var pin = new WeightPin
             {
                 Bone = o["bone"]?.GetValue<string>() ?? "",
@@ -864,7 +1144,9 @@ public static class AutoMesher
                 foreach (var p in ptsArr)
                 {
                     if (p is JsonArray pair && pair.Count >= 2)
+                    {
                         pin.Polygon.Add(new Vec2(pair[0]!.GetValue<float>(), pair[1]!.GetValue<float>()));
+                    }
                 }
             }
             list.Add(pin);
@@ -882,7 +1164,10 @@ public static class AutoMesher
             foreach (string ext in exts)
             {
                 string cand = Path.Combine(b, norm + ext);
-                if (File.Exists(cand)) return cand;
+                if (File.Exists(cand))
+                {
+                    return cand;
+                }
             }
         }
         return null;

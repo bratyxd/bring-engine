@@ -1,6 +1,9 @@
 using System;
+using System.Buffers;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
 using BringEngine.Core.Math;
@@ -10,14 +13,150 @@ using StbTrueTypeSharp;
 namespace BringEngine.Assets.Fonts;
 
 /// <summary>
-/// TrueType (.ttf) Signed Distance Field (SDF) font atlas baker.
-/// Bakes crisp zoom-independent R8 SDF glyph atlases + exact kerning tables directly into a BundleArena.
-/// 100% NativeAOT compatible (zero reflection).
+/// Inclusive Unicode codepoint range [StartCodepoint .. EndCodepoint] for optional upfront SDF prebaking.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct UnicodeRange
+{
+    public readonly int StartCodepoint;
+    public readonly int EndCodepoint;
+
+    public UnicodeRange(int startCodepoint, int endCodepoint)
+    {
+        StartCodepoint = startCodepoint;
+        EndCodepoint = endCodepoint;
+    }
+
+    public static UnicodeRange Latin1Supplement => new UnicodeRange(0x00A0, 0x00FF);
+    public static UnicodeRange LatinExtendedA => new UnicodeRange(0x0100, 0x017F);
+    public static UnicodeRange Greek => new UnicodeRange(0x0370, 0x03FF);
+    public static UnicodeRange Cyrillic => new UnicodeRange(0x0400, 0x04FF);
+    public static UnicodeRange GeneralPunctuation => new UnicodeRange(0x2000, 0x206F);
+}
+
+/// <summary>
+/// TrueType (.ttf/.ttc) Signed Distance Field (SDF) font atlas baker with on-demand dynamic Unicode glyph baking.
+/// Bakes crisp zoom-independent R8 SDF glyph atlases + kerning directly into a BundleArena with 0-GC hot lookups.
 /// </summary>
 public static unsafe class SdfFontLoader
 {
     public const int FirstAscii = 32;
     public const int AsciiCount = 96; // [32..127]
+    public const int DefaultMaxUnicodeGlyphs = 512;
+
+    private const int MaxRuntimeFontSlots = 256;
+
+    private struct ManagedFontRuntimeSlot
+    {
+        public byte[]? TtfBytes;
+        public StbTrueType.stbtt_fontinfo? FontInfo;
+        public int FontOffset;
+        public uint Generation;
+        public bool InUse;
+    }
+
+    private static readonly ManagedFontRuntimeSlot[] s_fontSlots = new ManagedFontRuntimeSlot[MaxRuntimeFontSlots];
+    private static readonly object s_fontSlotLock = new();
+
+    private static int AllocFontRuntimeSlot(byte[] ownedTtfBytes, StbTrueType.stbtt_fontinfo fontInfo, int fontOffset, out uint generation)
+    {
+        lock (s_fontSlotLock)
+        {
+            for (int i = 0; i < MaxRuntimeFontSlots; i++)
+            {
+                if (!s_fontSlots[i].InUse)
+                {
+                    uint gen = s_fontSlots[i].Generation == 0u ? 1u : s_fontSlots[i].Generation;
+                    s_fontSlots[i].InUse = true;
+                    s_fontSlots[i].TtfBytes = ownedTtfBytes;
+                    s_fontSlots[i].FontInfo = fontInfo;
+                    s_fontSlots[i].FontOffset = fontOffset;
+                    s_fontSlots[i].Generation = gen;
+                    generation = gen;
+                    return i;
+                }
+            }
+        }
+
+        generation = 0u;
+        return -1;
+    }
+
+    private static bool BindFontInfoPointers(StbTrueType.stbtt_fontinfo fontInfo, byte* ttfPtr, int fontOffset)
+    {
+        fontInfo.data = ttfPtr;
+        if (fontInfo.cff.size > 0)
+        {
+            return StbTrueType.stbtt_InitFont(fontInfo, ttfPtr, fontOffset) != 0;
+        }
+
+        return true;
+    }
+
+    private static void ClearFontInfoPointers(StbTrueType.stbtt_fontinfo fontInfo)
+    {
+        fontInfo.data = null;
+        if (fontInfo.cff.size > 0)
+        {
+            fontInfo.cff.data = null;
+            fontInfo.charstrings.data = null;
+            fontInfo.gsubrs.data = null;
+            fontInfo.subrs.data = null;
+            fontInfo.fontdicts.data = null;
+            fontInfo.fdselect.data = null;
+        }
+    }
+
+    private static nuint CalcUnicodeCacheBytes(int unicodeCap)
+    {
+        if (unicodeCap <= 0)
+        {
+            return 0u;
+        }
+
+        long target = (long)unicodeCap * 2L;
+        if (target > 0x4000_0000L)
+        {
+            return nuint.MaxValue;
+        }
+
+        long mapCap = 16L;
+        while (mapCap < target)
+        {
+            mapCap <<= 1;
+        }
+
+        ulong glyphsBytes = (ulong)unicodeCap * (ulong)sizeof(GlyphMetrics);
+        ulong mapBytes = (ulong)mapCap * 13UL + 256UL;
+        ulong total = glyphsBytes + mapBytes;
+        return total > (ulong)nuint.MaxValue ? nuint.MaxValue : (nuint)total;
+    }
+
+    internal static void ReleaseFontRuntime(ref FontAssetData font)
+    {
+        int slot = font.FontInfoSlot;
+        uint gen = font.FontInfoGen;
+        font.FontInfoSlot = -1;
+        font.FontInfoGen = 0u;
+
+        if ((uint)slot >= (uint)MaxRuntimeFontSlots || gen == 0u)
+        {
+            return;
+        }
+
+        lock (s_fontSlotLock)
+        {
+            if (s_fontSlots[slot].InUse && s_fontSlots[slot].Generation == gen)
+            {
+                s_fontSlots[slot].InUse = false;
+                s_fontSlots[slot].TtfBytes = null;
+                s_fontSlots[slot].FontInfo = null;
+                s_fontSlots[slot].FontOffset = 0;
+                uint nextGen = s_fontSlots[slot].Generation + 1u;
+                s_fontSlots[slot].Generation = nextGen == 0u ? 1u : nextGen;
+            }
+        }
+    }
 
     public static FontHandle BakeSdfFromSystemOrFile(
         string? preferredTtfPath,
@@ -30,10 +169,39 @@ public static unsafe class SdfFontLoader
         int sdfPadding = 8,
         LogState* log = null)
     {
+        return BakeSdfFromSystemOrFile(
+            preferredTtfPath,
+            ref bundleArena,
+            ref assets,
+            bundle,
+            name,
+            pixelSize,
+            atlasSize,
+            sdfPadding,
+            maxUnicodeGlyphs: DefaultMaxUnicodeGlyphs,
+            prebakeRanges: default,
+            log: log);
+    }
+
+    public static FontHandle BakeSdfFromSystemOrFile(
+        string? preferredTtfPath,
+        ref LinearArena bundleArena,
+        ref AssetRegistry assets,
+        BundleId bundle,
+        StringId name,
+        float pixelSize,
+        int atlasSize,
+        int sdfPadding,
+        int maxUnicodeGlyphs,
+        ReadOnlySpan<UnicodeRange> prebakeRanges,
+        LogState* log = null)
+    {
         ValidateBakeArgs(pixelSize, atlasSize, sdfPadding);
 
         if (!string.IsNullOrEmpty(preferredTtfPath) && !File.Exists(preferredTtfPath) && log != null)
+        {
             LogSystem.Warn(log, $"Preferred TTF font '{preferredTtfPath}' not found; falling back to system/procedural font.");
+        }
 
         bool usedPreferred = !string.IsNullOrEmpty(preferredTtfPath) && File.Exists(preferredTtfPath);
         string? resolved = usedPreferred ? preferredTtfPath : ResolveTtfPath(null);
@@ -42,17 +210,20 @@ public static unsafe class SdfFontLoader
             if (usedPreferred)
             {
                 byte[] ttfBytes = File.ReadAllBytes(resolved);
-                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, log);
+                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, prebakeRanges, log);
             }
+
             try
             {
                 byte[] ttfBytes = File.ReadAllBytes(resolved);
-                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, log);
+                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, prebakeRanges, log);
             }
             catch (Exception ex) when (ex is InvalidOperationException or IOException)
             {
                 if (log != null)
+                {
                     LogSystem.Warn(log, $"System fallback TTF font '{resolved}' failed to load ({ex.Message}); falling back to procedural SDF font.");
+                }
             }
         }
 
@@ -62,17 +233,27 @@ public static unsafe class SdfFontLoader
     private static void ValidateBakeArgs(float pixelSize, int atlasSize, int sdfPadding)
     {
         if (!float.IsFinite(pixelSize) || pixelSize <= 0f)
+        {
             throw new ArgumentOutOfRangeException(nameof(pixelSize), pixelSize, "Font pixelSize must be finite and > 0.");
+        }
+
         if (atlasSize < 16 || atlasSize > 16384)
+        {
             throw new ArgumentOutOfRangeException(nameof(atlasSize), atlasSize, "Font atlasSize must be in [16, 16384].");
+        }
+
         if (sdfPadding <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(sdfPadding), sdfPadding, "Font sdfPadding must be > 0.");
+        }
     }
 
     public static string? ResolveTtfPath(string? preferredPath)
     {
         if (!string.IsNullOrEmpty(preferredPath) && File.Exists(preferredPath))
+        {
             return preferredPath;
+        }
 
         // Cross-platform system font candidates
         ReadOnlySpan<string> candidates = new[]
@@ -89,8 +270,11 @@ public static unsafe class SdfFontLoader
         for (int i = 0; i < candidates.Length; i++)
         {
             if (File.Exists(candidates[i]))
+            {
                 return candidates[i];
+            }
         }
+
         return null;
     }
 
@@ -105,20 +289,70 @@ public static unsafe class SdfFontLoader
         int sdfPadding = 8,
         LogState* log = null)
     {
+        return BakeSdfFromMemory(
+            ttfData,
+            ref bundleArena,
+            ref assets,
+            bundle,
+            name,
+            pixelSize,
+            atlasSize,
+            sdfPadding,
+            maxUnicodeGlyphs: DefaultMaxUnicodeGlyphs,
+            prebakeRanges: default,
+            log: log);
+    }
+
+    public static FontHandle BakeSdfFromMemory(
+        byte[] ttfData,
+        ref LinearArena bundleArena,
+        ref AssetRegistry assets,
+        BundleId bundle,
+        StringId name,
+        float pixelSize,
+        int atlasSize,
+        int sdfPadding,
+        int maxUnicodeGlyphs,
+        ReadOnlySpan<UnicodeRange> prebakeRanges,
+        LogState* log = null)
+    {
         if (ttfData == null || ttfData.Length == 0)
+        {
             throw new ArgumentException("TTF font buffer cannot be empty.", nameof(ttfData));
+        }
+
         ValidateBakeArgs(pixelSize, atlasSize, sdfPadding);
 
+        if (maxUnicodeGlyphs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxUnicodeGlyphs), maxUnicodeGlyphs, "maxUnicodeGlyphs must be >= 0.");
+        }
+
         // Symmetric SDF edge (128 = 0.502) gives full [128..255] interior range so small UI glyphs stay 100% opaque
-        const byte onEdgeValue = 128;
-        float pixelDistScale = onEdgeValue / (float)sdfPadding;
+        const byte OnEdgeValue = 128;
+        float pixelDistScale = OnEdgeValue / (float)sdfPadding;
+
+        // Own an immutable copy of caller's font bytes when dynamic Unicode caching may retain them
+        // so FontInfo is initialized directly from the owned slot buffer (never the caller's mutable array).
+        byte[] fontBytes = ttfData;
+        if (maxUnicodeGlyphs > 0)
+        {
+            fontBytes = new byte[ttfData.Length];
+            Buffer.BlockCopy(ttfData, 0, fontBytes, 0, ttfData.Length);
+        }
 
         var fontInfo = new StbTrueType.stbtt_fontinfo();
-        fixed (byte* ttfPtr = ttfData)
+        int runtimeSlot = -1;
+        uint runtimeGen = 0u;
+
+        fixed (byte* ttfPtr = fontBytes)
         {
             int fontOffset = StbTrueType.stbtt_GetFontOffsetForIndex(ttfPtr, 0);
             if (fontOffset < 0 || StbTrueType.stbtt_InitFont(fontInfo, ttfPtr, fontOffset) == 0)
+            {
+                ClearFontInfoPointers(fontInfo);
                 throw new InvalidOperationException("Failed to initialize TrueType font.");
+            }
 
             ArenaMarker bundleMark = bundleArena.SaveMarker();
             TextureHandle atlasTex = TextureHandle.Invalid;
@@ -128,74 +362,81 @@ public static unsafe class SdfFontLoader
                 GlyphMetrics* glyphs = bundleArena.Alloc<GlyphMetrics>(AsciiCount, 64);
                 float* kernTable = bundleArena.Alloc<float>(AsciiCount * AsciiCount, 64);
 
+                // Size dynamic Unicode glyph cache cleanly using exact power-of-2 NativeHashMap<int> bytes
+                int effectiveUnicodeCap = maxUnicodeGlyphs;
+                if (effectiveUnicodeCap > 0)
+                {
+                    const int MaxMapSafeGlyphs = 0x2000_0000;
+                    if (effectiveUnicodeCap > MaxMapSafeGlyphs)
+                    {
+                        effectiveUnicodeCap = MaxMapSafeGlyphs;
+                    }
+
+                    nuint avail = bundleArena.Remaining;
+                    if (CalcUnicodeCacheBytes(effectiveUnicodeCap) > avail)
+                    {
+                        int lo = 0;
+                        int hi = effectiveUnicodeCap;
+                        while (lo < hi)
+                        {
+                            int mid = lo + ((hi - lo + 1) >> 1);
+                            if (CalcUnicodeCacheBytes(mid) <= avail)
+                            {
+                                lo = mid;
+                            }
+                            else
+                            {
+                                hi = mid - 1;
+                            }
+                        }
+
+                        effectiveUnicodeCap = lo;
+                    }
+                }
+
+                GlyphMetrics* unicodeGlyphs = null;
+                NativeHashMap<int> codepointMap = default;
+                if (effectiveUnicodeCap > 0)
+                {
+                    unicodeGlyphs = bundleArena.Alloc<GlyphMetrics>(effectiveUnicodeCap, 64);
+                    codepointMap = NativeHashMap<int>.Create(ref bundleArena, effectiveUnicodeCap);
+                }
+
                 float scale = StbTrueType.stbtt_ScaleForPixelHeight(fontInfo, pixelSize);
-                int ascentI = 0, descentI = 0, lineGapI = 0;
+                int ascentI = 0;
+                int descentI = 0;
+                int lineGapI = 0;
                 StbTrueType.stbtt_GetFontVMetrics(fontInfo, &ascentI, &descentI, &lineGapI);
 
-                int penX = 2, penY = 2, shelfHeight = 0;
+                int penX = 2;
+                int penY = 2;
+                int shelfHeight = 0;
                 int overflowedGlyphs = 0;
                 float invAtlas = 1f / atlasSize;
 
                 for (int idx = 0; idx < AsciiCount; idx++)
                 {
                     int cp = FirstAscii + idx;
-                    int advI = 0, lsbI = 0;
-                    StbTrueType.stbtt_GetCodepointHMetrics(fontInfo, cp, &advI, &lsbI);
-
-                    int gw = 0, gh = 0, xoff = 0, yoff = 0;
-                    byte* sdf = StbTrueType.stbtt_GetCodepointSDF(
-                        fontInfo, scale, cp, sdfPadding, onEdgeValue, pixelDistScale,
-                        &gw, &gh, &xoff, &yoff);
-
-                    try
+                    if (!RasterizeCodepointIntoAtlas(
+                        fontInfo,
+                        cp,
+                        scale,
+                        sdfPadding,
+                        OnEdgeValue,
+                        pixelDistScale,
+                        atlasPixels,
+                        atlasSize,
+                        invAtlas,
+                        ref penX,
+                        ref penY,
+                        ref shelfHeight,
+                        out glyphs[idx],
+                        out _,
+                        out _))
                     {
-                        ref GlyphMetrics gm = ref glyphs[idx];
-                        gm.Codepoint = cp;
-                        gm.Advance = advI * scale;
-
-                        if (sdf != null && gw > 0 && gh > 0)
-                        {
-                            if (penX + gw + 2 >= atlasSize)
-                            {
-                                penX = 2;
-                                penY += shelfHeight + 2;
-                                shelfHeight = 0;
-                            }
-
-                            if (penY + gh + 2 < atlasSize && penX + gw + 2 < atlasSize)
-                            {
-                                for (int row = 0; row < gh; row++)
-                                {
-                                    byte* srcRow = sdf + (nint)row * gw;
-                                    byte* dstRow = atlasPixels + (nint)(penY + row) * atlasSize + penX;
-                                    Buffer.MemoryCopy(srcRow, dstRow, gw, gw);
-                                }
-
-                                gm.BearingX = xoff;
-                                gm.BearingY = -yoff; // Y-up offset from baseline to top of glyph quad
-                                gm.Width = gw;
-                                gm.Height = gh;
-                                gm.UvRect = new Vec4(penX * invAtlas, penY * invAtlas, gw * invAtlas, gh * invAtlas);
-                                gm.HasBitmap = 1;
-
-                                penX += gw + 2;
-                                if (gh > shelfHeight) shelfHeight = gh;
-                            }
-                            else
-                            {
-                                overflowedGlyphs++;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (sdf != null)
-                            StbTrueType.stbtt_FreeSDF(sdf, null);
+                        overflowedGlyphs++;
                     }
                 }
-
-                if (overflowedGlyphs > 0 && log != null)
-                    LogSystem.Warn(log, $"SDF font atlas ({atlasSize}x{atlasSize}) omitted {overflowedGlyphs} glyph(s) due to atlas overflow.");
 
                 // Precompute O(1) ASCII kerning table
                 for (int a = 0; a < AsciiCount; a++)
@@ -205,6 +446,81 @@ public static unsafe class SdfFontLoader
                         int k = StbTrueType.stbtt_GetCodepointKernAdvance(fontInfo, FirstAscii + a, FirstAscii + b);
                         kernTable[a * AsciiCount + b] = k * scale;
                     }
+                }
+
+                int unicodeCount = 0;
+                if (effectiveUnicodeCap > 0 && !prebakeRanges.IsEmpty)
+                {
+                    for (int r = 0; r < prebakeRanges.Length; r++)
+                    {
+                        int startCp = prebakeRanges[r].StartCodepoint;
+                        int endCp = prebakeRanges[r].EndCodepoint;
+                        if (endCp < startCp)
+                        {
+                            continue;
+                        }
+
+                        for (int cp = startCp; cp <= endCp; cp++)
+                        {
+                            if (cp < 0 || (cp >= FirstAscii && cp < FirstAscii + AsciiCount))
+                            {
+                                continue;
+                            }
+
+                            if (unicodeCount >= effectiveUnicodeCap)
+                            {
+                                break;
+                            }
+
+                            ulong key = (ulong)(uint)cp;
+                            if (codepointMap.TryGet(key, out _))
+                            {
+                                continue;
+                            }
+
+                            if (StbTrueType.stbtt_FindGlyphIndex(fontInfo, cp) == 0)
+                            {
+                                continue;
+                            }
+
+                            if (RasterizeCodepointIntoAtlas(
+                                fontInfo,
+                                cp,
+                                scale,
+                                sdfPadding,
+                                OnEdgeValue,
+                                pixelDistScale,
+                                atlasPixels,
+                                atlasSize,
+                                invAtlas,
+                                ref penX,
+                                ref penY,
+                                ref shelfHeight,
+                                out unicodeGlyphs[unicodeCount],
+                                out _,
+                                out _))
+                            {
+                                codepointMap.Set(key, unicodeCount);
+                                unicodeCount++;
+                            }
+                            else
+                            {
+                                overflowedGlyphs++;
+                            }
+                        }
+                    }
+                }
+
+                if (overflowedGlyphs > 0 && log != null)
+                {
+                    LogSystem.Warn(log, $"SDF font atlas ({atlasSize}x{atlasSize}) omitted {overflowedGlyphs} glyph(s) due to atlas overflow.");
+                }
+
+                // Clear all pinned pointers (including CFF stbtt__buf.data) before storing in runtime slot
+                ClearFontInfoPointers(fontInfo);
+                if (effectiveUnicodeCap > 0)
+                {
+                    runtimeSlot = AllocFontRuntimeSlot(fontBytes, fontInfo, fontOffset, out runtimeGen);
                 }
 
                 atlasTex = AssetSystem.RegisterTexture(ref assets, new TextureAssetData
@@ -232,20 +548,509 @@ public static unsafe class SdfFontLoader
                     Ascent = ascent,
                     Descent = descent,
                     LineGap = lineGap,
-                    LineHeight = (ascent - descent + lineGap),
+                    LineHeight = ascent - descent + lineGap,
                     SdfPadding = sdfPadding,
-                    SdfOnEdgeValue = onEdgeValue,
+                    SdfOnEdgeValue = OnEdgeValue,
                     SdfPixelDistScale = pixelDistScale,
                     AsciiGlyphs = glyphs,
                     AsciiKerning = kernTable,
+                    AtlasWidth = atlasSize,
+                    AtlasHeight = atlasSize,
+                    FontScale = scale,
+                    FontInfoSlot = runtimeSlot,
+                    FontInfoGen = runtimeGen,
+                    UnicodeGlyphs = unicodeGlyphs,
+                    UnicodeGlyphCount = unicodeCount,
+                    UnicodeGlyphCapacity = effectiveUnicodeCap,
+                    CodepointToGlyph = codepointMap,
+                    AtlasPenX = penX,
+                    AtlasPenY = penY,
+                    AtlasShelfHeight = shelfHeight,
+                    DirtyMinY = 0,
+                    DirtyMaxY = 0,
+                    AtlasVersion = 1u,
+                    AtlasDirty = 0,
+                    AtlasOverflowWarned = (byte)(overflowedGlyphs > 0 ? 1 : 0),
                 });
             }
             catch
             {
+                ClearFontInfoPointers(fontInfo);
+                if (runtimeSlot >= 0)
+                {
+                    FontAssetData tmp = new FontAssetData
+                    {
+                        FontInfoSlot = runtimeSlot,
+                        FontInfoGen = runtimeGen,
+                    };
+                    ReleaseFontRuntime(ref tmp);
+                }
+
                 if (atlasTex.IsValid)
+                {
                     AssetSystem.UnregisterTexture(ref assets, atlasTex);
+                }
+
                 bundleArena.Rollback(bundleMark);
                 throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Looks up a Unicode codepoint in the font's ASCII/Unicode glyph tables, dynamically baking its SDF into the
+    /// remaining atlas space on first sight (0 GC on cached hits; marks atlas dirty for GPU sub-upload on misses).
+    /// Returns true if a valid glyph (or cached missing-glyph fallback) was resolved.
+    /// </summary>
+    public static bool TryGetOrBakeGlyph(
+        ref FontAssetData font,
+        ref AssetRegistry assets,
+        int codepoint,
+        out GlyphMetrics glyph,
+        LogState* log = null)
+    {
+        int asciiIdx = codepoint - FirstAscii;
+        if ((uint)asciiIdx < (uint)AsciiCount && font.AsciiGlyphs != null)
+        {
+            glyph = font.AsciiGlyphs[asciiIdx];
+            return true;
+        }
+
+        if (codepoint < 0)
+        {
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        ulong key = (ulong)(uint)codepoint;
+        if (font.UnicodeGlyphs != null && font.CodepointToGlyph.Capacity > 0)
+        {
+            if (font.CodepointToGlyph.TryGet(key, out int existingIdx))
+            {
+                if ((uint)existingIdx < (uint)font.UnicodeGlyphCount)
+                {
+                    glyph = font.UnicodeGlyphs[existingIdx];
+                    return true;
+                }
+
+                // Cached negative entry (-1) -> return '?' fallback immediately in O(1)
+                glyph = GetFallbackGlyph(in font);
+                return false;
+            }
+        }
+
+        // Dynamic bake from retained TTF runtime slot
+        if (font.UnicodeGlyphs == null ||
+            font.CodepointToGlyph.Capacity <= 0 ||
+            font.UnicodeGlyphCount >= font.UnicodeGlyphCapacity ||
+            font.CodepointToGlyph.Count + 1 >= font.CodepointToGlyph.Capacity ||
+            (uint)font.FontInfoSlot >= (uint)MaxRuntimeFontSlots ||
+            font.FontInfoGen == 0u ||
+            font.AtlasWidth <= 0 ||
+            font.AtlasHeight <= 0)
+        {
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        TextureAssetData* atlasTex = AssetSystem.TryGetTexture(in assets, font.AtlasTexture);
+        if (atlasTex == null || atlasTex->Pixels == null)
+        {
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        bool bakedOk = false;
+        bool missingInFont = false;
+        GlyphMetrics bakedMetrics = default;
+        int dirtyTop = 0;
+        int dirtyBottom = 0;
+
+        lock (s_fontSlotLock)
+        {
+            ref ManagedFontRuntimeSlot slot = ref s_fontSlots[font.FontInfoSlot];
+            if (slot.InUse && slot.Generation == font.FontInfoGen && slot.TtfBytes != null && slot.FontInfo != null)
+            {
+                fixed (byte* ttfPtr = slot.TtfBytes)
+                {
+                    try
+                    {
+                        if (BindFontInfoPointers(slot.FontInfo, ttfPtr, slot.FontOffset))
+                        {
+                            if (StbTrueType.stbtt_FindGlyphIndex(slot.FontInfo, codepoint) == 0)
+                            {
+                                missingInFont = true;
+                            }
+                            else
+                            {
+                                float invAtlas = 1f / font.AtlasWidth;
+                                int penX = font.AtlasPenX;
+                                int penY = font.AtlasPenY;
+                                int shelfH = font.AtlasShelfHeight;
+
+                                bakedOk = RasterizeCodepointIntoAtlas(
+                                    slot.FontInfo,
+                                    codepoint,
+                                    font.FontScale,
+                                    font.SdfPadding,
+                                    font.SdfOnEdgeValue,
+                                    font.SdfPixelDistScale,
+                                    atlasTex->Pixels,
+                                    font.AtlasWidth,
+                                    invAtlas,
+                                    ref penX,
+                                    ref penY,
+                                    ref shelfH,
+                                    out bakedMetrics,
+                                    out dirtyTop,
+                                    out dirtyBottom);
+
+                                if (bakedOk)
+                                {
+                                    font.AtlasPenX = penX;
+                                    font.AtlasPenY = penY;
+                                    font.AtlasShelfHeight = shelfH;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ClearFontInfoPointers(slot.FontInfo);
+                    }
+                }
+            }
+        }
+
+        if (missingInFont)
+        {
+            // Cache negative lookup only while reserving capacity for remaining valid Unicode glyphs + slack
+            int remainingValid = Math.Max(0, font.UnicodeGlyphCapacity - font.UnicodeGlyphCount);
+            if (font.CodepointToGlyph.Count + remainingValid + 4 < font.CodepointToGlyph.Capacity)
+            {
+                font.CodepointToGlyph.Set(key, -1);
+            }
+
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        if (!bakedOk)
+        {
+            if (font.AtlasOverflowWarned == 0 && log != null)
+            {
+                font.AtlasOverflowWarned = 1;
+                LogSystem.Warn(log, $"Dynamic SDF font atlas ({font.AtlasWidth}x{font.AtlasHeight}) ran out of space baking U+{codepoint:X4}; consider increasing atlasSize.");
+            }
+
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        if (font.CodepointToGlyph.Count + 1 >= font.CodepointToGlyph.Capacity)
+        {
+            glyph = GetFallbackGlyph(in font);
+            return false;
+        }
+
+        int newIdx = font.UnicodeGlyphCount++;
+        font.UnicodeGlyphs[newIdx] = bakedMetrics;
+        font.CodepointToGlyph.Set(key, newIdx);
+
+        if (bakedMetrics.HasBitmap != 0 && dirtyBottom > dirtyTop)
+        {
+            if (font.AtlasDirty == 0)
+            {
+                font.DirtyMinY = dirtyTop;
+                font.DirtyMaxY = dirtyBottom;
+                font.AtlasDirty = 1;
+            }
+            else
+            {
+                if (dirtyTop < font.DirtyMinY)
+                {
+                    font.DirtyMinY = dirtyTop;
+                }
+
+                if (dirtyBottom > font.DirtyMaxY)
+                {
+                    font.DirtyMaxY = dirtyBottom;
+                }
+            }
+
+            uint nextVersion = font.AtlasVersion + 1u;
+            font.AtlasVersion = nextVersion == 0u ? 1u : nextVersion;
+            atlasTex->NeedsGpuReupload = 1;
+        }
+
+        glyph = bakedMetrics;
+        return true;
+    }
+
+    /// <summary>
+    /// Read-only cached glyph lookup (0 GC, no dynamic baking). Used by read-only measurement or headless passes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryGetCachedGlyph(in FontAssetData font, int codepoint, out GlyphMetrics glyph)
+    {
+        int asciiIdx = codepoint - FirstAscii;
+        if ((uint)asciiIdx < (uint)AsciiCount && font.AsciiGlyphs != null)
+        {
+            glyph = font.AsciiGlyphs[asciiIdx];
+            return true;
+        }
+
+        if (codepoint >= 0 && font.UnicodeGlyphs != null && font.CodepointToGlyph.Capacity > 0)
+        {
+            if (font.CodepointToGlyph.TryGet((ulong)(uint)codepoint, out int idx) && (uint)idx < (uint)font.UnicodeGlyphCount)
+            {
+                glyph = font.UnicodeGlyphs[idx];
+                return true;
+            }
+        }
+
+        glyph = GetFallbackGlyph(in font);
+        return false;
+    }
+
+    /// <summary>
+    /// Prewarms (bakes) all Unicode glyphs present in a UTF-8 byte span into the font atlas ahead of hot loops.
+    /// Returns the number of distinct codepoints resolved or newly baked.
+    /// </summary>
+    public static int EnsureUtf8Glyphs(
+        ref FontAssetData font,
+        ref AssetRegistry assets,
+        ReadOnlySpan<byte> utf8,
+        LogState* log = null)
+    {
+        int resolved = 0;
+        int pos = 0;
+        while (pos < utf8.Length)
+        {
+            OperationStatus status = Rune.DecodeFromUtf8(utf8.Slice(pos), out Rune rune, out int bytesConsumed);
+            if (bytesConsumed <= 0)
+            {
+                pos++;
+                continue;
+            }
+
+            pos += bytesConsumed;
+            if (status != OperationStatus.Done)
+            {
+                continue;
+            }
+
+            int cp = rune.Value;
+            if (cp == '\n' || cp == '\r' || cp == '\t')
+            {
+                continue;
+            }
+
+            if (TryGetOrBakeGlyph(ref font, ref assets, cp, out _, log))
+            {
+                resolved++;
+            }
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Prewarms (bakes) all Unicode glyphs present in a UTF-16 character span into the font atlas ahead of hot loops.
+    /// </summary>
+    public static int EnsureTextGlyphs(
+        ref FontAssetData font,
+        ref AssetRegistry assets,
+        ReadOnlySpan<char> text,
+        LogState* log = null)
+    {
+        int resolved = 0;
+        int pos = 0;
+        while (pos < text.Length)
+        {
+            OperationStatus status = Rune.DecodeFromUtf16(text.Slice(pos), out Rune rune, out int charsConsumed);
+            if (charsConsumed <= 0)
+            {
+                pos++;
+                continue;
+            }
+
+            pos += charsConsumed;
+            if (status != OperationStatus.Done)
+            {
+                continue;
+            }
+
+            int cp = rune.Value;
+            if (cp == '\n' || cp == '\r' || cp == '\t')
+            {
+                continue;
+            }
+
+            if (TryGetOrBakeGlyph(ref font, ref assets, cp, out _, log))
+            {
+                resolved++;
+            }
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Returns kerning advance between two Unicode codepoints (O(1) table for ASCII; dynamic stbtt lookup for Unicode).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float GetKerning(in FontAssetData font, int prevCodepoint, int nextCodepoint)
+    {
+        if (prevCodepoint < 0 || nextCodepoint < 0)
+        {
+            return 0f;
+        }
+
+        int a = prevCodepoint - FirstAscii;
+        int b = nextCodepoint - FirstAscii;
+        if ((uint)a < (uint)AsciiCount && (uint)b < (uint)AsciiCount && font.AsciiKerning != null)
+        {
+            return font.AsciiKerning[a * AsciiCount + b];
+        }
+
+        if ((uint)font.FontInfoSlot >= (uint)MaxRuntimeFontSlots || font.FontInfoGen == 0u)
+        {
+            return 0f;
+        }
+
+        lock (s_fontSlotLock)
+        {
+            ref ManagedFontRuntimeSlot slot = ref s_fontSlots[font.FontInfoSlot];
+            if (slot.InUse && slot.Generation == font.FontInfoGen && slot.TtfBytes != null && slot.FontInfo != null)
+            {
+                fixed (byte* ttfPtr = slot.TtfBytes)
+                {
+                    try
+                    {
+                        if (BindFontInfoPointers(slot.FontInfo, ttfPtr, slot.FontOffset))
+                        {
+                            int k = StbTrueType.stbtt_GetCodepointKernAdvance(slot.FontInfo, prevCodepoint, nextCodepoint);
+                            return k * font.FontScale;
+                        }
+                    }
+                    finally
+                    {
+                        ClearFontInfoPointers(slot.FontInfo);
+                    }
+                }
+            }
+        }
+
+        return 0f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static GlyphMetrics GetFallbackGlyph(in FontAssetData font)
+    {
+        if (font.AsciiGlyphs == null)
+        {
+            return default;
+        }
+
+        int qIdx = '?' - FirstAscii;
+        return font.AsciiGlyphs[qIdx];
+    }
+
+    private static bool RasterizeCodepointIntoAtlas(
+        StbTrueType.stbtt_fontinfo fontInfo,
+        int cp,
+        float scale,
+        int sdfPadding,
+        byte onEdgeValue,
+        float pixelDistScale,
+        byte* atlasPixels,
+        int atlasSize,
+        float invAtlas,
+        ref int penX,
+        ref int penY,
+        ref int shelfHeight,
+        out GlyphMetrics gm,
+        out int dirtyTop,
+        out int dirtyBottom)
+    {
+        gm = default;
+        dirtyTop = 0;
+        dirtyBottom = 0;
+
+        int advI = 0;
+        int lsbI = 0;
+        StbTrueType.stbtt_GetCodepointHMetrics(fontInfo, cp, &advI, &lsbI);
+
+        gm.Codepoint = cp;
+        gm.Advance = advI * scale;
+
+        int gw = 0;
+        int gh = 0;
+        int xoff = 0;
+        int yoff = 0;
+        byte* sdf = StbTrueType.stbtt_GetCodepointSDF(
+            fontInfo,
+            scale,
+            cp,
+            sdfPadding,
+            onEdgeValue,
+            pixelDistScale,
+            &gw,
+            &gh,
+            &xoff,
+            &yoff);
+
+        try
+        {
+            if (sdf == null || gw <= 0 || gh <= 0)
+            {
+                return true; // Whitespace / zero-bitmap glyph succeeded
+            }
+
+            int nextPenX = penX;
+            int nextPenY = penY;
+            int nextShelf = shelfHeight;
+
+            if (nextPenX + gw + 2 >= atlasSize)
+            {
+                nextPenX = 2;
+                nextPenY += nextShelf + 2;
+                nextShelf = 0;
+            }
+
+            if (nextPenY + gh + 2 < atlasSize && nextPenX + gw + 2 < atlasSize)
+            {
+                for (int row = 0; row < gh; row++)
+                {
+                    byte* srcRow = sdf + (nint)row * gw;
+                    byte* dstRow = atlasPixels + (nint)(nextPenY + row) * atlasSize + nextPenX;
+                    Buffer.MemoryCopy(srcRow, dstRow, gw, gw);
+                }
+
+                gm.BearingX = xoff;
+                gm.BearingY = -yoff; // Y-up offset from baseline to top of glyph quad
+                gm.Width = gw;
+                gm.Height = gh;
+                gm.UvRect = new Vec4(nextPenX * invAtlas, nextPenY * invAtlas, gw * invAtlas, gh * invAtlas);
+                gm.HasBitmap = 1;
+
+                dirtyTop = nextPenY;
+                dirtyBottom = nextPenY + gh;
+
+                penX = nextPenX + gw + 2;
+                penY = nextPenY;
+                shelfHeight = gh > nextShelf ? gh : nextShelf;
+                return true;
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (sdf != null)
+            {
+                StbTrueType.stbtt_FreeSDF(sdf, null);
             }
         }
     }
@@ -331,12 +1136,21 @@ public static unsafe class SdfFontLoader
                 SdfPixelDistScale = 128f / sdfPadding,
                 AsciiGlyphs = glyphs,
                 AsciiKerning = kernTable,
+                AtlasWidth = atlasSize,
+                AtlasHeight = atlasSize,
+                FontScale = 1f,
+                FontInfoSlot = -1,
+                FontInfoGen = 0u,
+                AtlasVersion = 1u,
             });
         }
         catch
         {
             if (atlasTex.IsValid)
+            {
                 AssetSystem.UnregisterTexture(ref assets, atlasTex);
+            }
+
             bundleArena.Rollback(bundleMark);
             throw;
         }

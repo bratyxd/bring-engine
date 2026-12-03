@@ -54,10 +54,22 @@ public struct SceneLighting
         Vec4 c = new Vec4(color.R, color.G, color.B, intensity);
         switch (index)
         {
-            case 0: PointLightPos0 = p; PointLightColor0 = c; break;
-            case 1: PointLightPos1 = p; PointLightColor1 = c; break;
-            case 2: PointLightPos2 = p; PointLightColor2 = c; break;
-            case 3: PointLightPos3 = p; PointLightColor3 = c; break;
+            case 0:
+                PointLightPos0 = p;
+                PointLightColor0 = c;
+                break;
+            case 1:
+                PointLightPos1 = p;
+                PointLightColor1 = c;
+                break;
+            case 2:
+                PointLightPos2 = p;
+                PointLightColor2 = c;
+                break;
+            case 3:
+                PointLightPos3 = p;
+                PointLightColor3 = c;
+                break;
         }
     }
 }

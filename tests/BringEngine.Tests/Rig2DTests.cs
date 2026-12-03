@@ -38,7 +38,9 @@ public static unsafe class Rig2DTests
         Assert.Run("Rig2D_BpackRoundTrip_BundleUnloadRollback_PoolReuse_ZeroGc_ZeroLeak", &TestBpackBundleZeroGcAndLeaks);
         Assert.Run("Rig2D_CorruptBrigAndCycles_RejectedSafely", &TestCorruptBrigAndCycles);
         if (!headlessOnly)
+        {
             Assert.Run("Gpu_Rig2D_MultipleRigsCompressedBc3Atlas_SingleDrawCallAndPngCapture", &TestGpuBatchedRig2DRender);
+        }
     }
 
     private static void TestBoneHierarchyAndInheritModes()
@@ -51,7 +53,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "inherit_test",
               "pixelsPerUnit": 100,
@@ -67,7 +69,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle assetH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -124,7 +126,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "ik_test",
               "bones": [
@@ -157,7 +159,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle assetH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -216,7 +218,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "transform_c_test",
               "bones": [
@@ -236,7 +238,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle assetH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -272,7 +274,7 @@ public static unsafe class Rig2DTests
     private static void TestSpringPhysicsDeterminism()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        const string json = """
+        const string Json = """
         {
           "name": "spring_test",
           "bones": [
@@ -289,7 +291,7 @@ public static unsafe class Rig2DTests
         }
         """;
 
-        byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+        byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
 
         Rig2DAffine2D RunSim()
         {
@@ -385,7 +387,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "mesh_seq_test",
               "bones": [
@@ -436,7 +438,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle aH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -491,7 +493,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "hero",
               "pixelsPerUnit": 100,
@@ -559,7 +561,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle aH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, new Vec3(2f, 1f, 0f));
@@ -730,7 +732,10 @@ public static unsafe class Rig2DTests
             File.WriteAllBytes(badPack, new byte[] { 1, 2, 3, 4 });
             BundleId badB = BundleSystem.RegisterPack(ref bundles, "bad_bundle", 256 * 1024, badPack);
             bool threw = false;
-            try { BundleSystem.Acquire(ref bundles, badB, ref world, ref alloc.Scratch); }
+            try
+            {
+                BundleSystem.Acquire(ref bundles, badB, ref world, ref alloc.Scratch);
+            }
             catch (InvalidDataException) { threw = true; }
             Assert.True(threw, "Corrupt .bpack threw InvalidDataException and rolled back cleanly");
             Assert.Equal(0, world.Rigs.LiveAssetCount, "Rollback left 0 leaked Rig2D assets");
@@ -739,7 +744,10 @@ public static unsafe class Rig2DTests
         {
             BundleSystem.UnloadAll(ref bundles, ref world);
             alloc.Dispose();
-            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            if (Directory.Exists(tmpRoot))
+            {
+                Directory.Delete(tmpRoot, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after .bpack/bundle/0-GC tests");
     }
@@ -754,7 +762,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "crossfade_deform_test",
               "bones": [
@@ -827,7 +835,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle aH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -930,7 +938,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "fade_fromloop_test",
               "bones": [
@@ -974,7 +982,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle aH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             EntityId e = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -1076,7 +1084,7 @@ public static unsafe class Rig2DTests
         try
         {
             var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
-            const string json = """
+            const string Json = """
             {
               "name": "collision_weights_test",
               "bones": [
@@ -1128,7 +1136,7 @@ public static unsafe class Rig2DTests
             }
             """;
 
-            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(json));
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(Json));
             Rig2DAssetHandle aH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
             Rig2DAssetData* asset = Rig2DSystem.TryGetAsset(in world.Rigs, aH);
             Assert.True(asset != null && asset->MeshVertexCount == 3, "Compiled 5-weight mesh asset valid");
@@ -1229,16 +1237,22 @@ public static unsafe class Rig2DTests
             var bId = BundleId.Create(1, 1);
 
             // Cycle in JSON rejected by Rig2DCompiler
-            const string cycleJson = """{ "name": "cyc", "bones": [ { "name": "a", "parent": "b" }, { "name": "b", "parent": "a" } ] }""";
+            const string CycleJson = """{ "name": "cyc", "bones": [ { "name": "a", "parent": "b" }, { "name": "b", "parent": "a" } ] }""";
             bool threwCycle = false;
-            try { Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(cycleJson)); }
+            try
+            {
+                Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(CycleJson));
+            }
             catch (InvalidDataException) { threwCycle = true; }
             Assert.True(threwCycle, "Bone cycle rejected by Rig2DCompiler");
 
             // Bad magic & truncated BRIG rejected with bundleArena rollback
             nuint offBefore = bundleArena.Offset;
             bool threwTrunc = false;
-            try { Rig2DLoader.LoadFromMemory(new byte[] { 0x42, 0x52, 0x49, 0x47 }, ref bundleArena, ref rigs, bId); }
+            try
+            {
+                Rig2DLoader.LoadFromMemory(new byte[] { 0x42, 0x52, 0x49, 0x47 }, ref bundleArena, ref rigs, bId);
+            }
             catch (InvalidDataException) { threwTrunc = true; }
             Assert.True(threwTrunc, "Truncated BRIG rejected");
             Assert.Equal(offBefore, bundleArena.Offset, "Truncated BRIG rolled back bundleArena");
@@ -1247,7 +1261,10 @@ public static unsafe class Rig2DTests
             byte[] badVer = (byte[])goodBrig.Clone();
             BitConverter.TryWriteBytes(badVer.AsSpan(4, 2), (ushort)99);
             bool threwVer = false;
-            try { Rig2DLoader.LoadFromMemory(badVer, ref bundleArena, ref rigs, bId); }
+            try
+            {
+                Rig2DLoader.LoadFromMemory(badVer, ref bundleArena, ref rigs, bId);
+            }
             catch (InvalidDataException) { threwVer = true; }
             Assert.True(threwVer, "Unsupported BRIG version rejected");
 
@@ -1259,7 +1276,10 @@ public static unsafe class Rig2DTests
                 hPtr->OriginOffset.X = float.NaN;
             }
             bool threwNanOrigin = false;
-            try { Rig2DLoader.LoadFromMemory(badOrigin, ref bundleArena, ref rigs, bId); }
+            try
+            {
+                Rig2DLoader.LoadFromMemory(badOrigin, ref bundleArena, ref rigs, bId);
+            }
             catch (InvalidDataException) { threwNanOrigin = true; }
             Assert.True(threwNanOrigin, "Non-finite OriginOffset rejected by Rig2DLoader");
             Assert.Equal(offBefore, bundleArena.Offset, "Non-finite OriginOffset rolled back bundleArena");
@@ -1289,13 +1309,16 @@ public static unsafe class Rig2DTests
                 tlPtr->TargetIndex = 99;
             }
             bool threwBadTl = false;
-            try { Rig2DLoader.LoadFromMemory(badTimeline, ref bundleArena, ref rigs, bId); }
+            try
+            {
+                Rig2DLoader.LoadFromMemory(badTimeline, ref bundleArena, ref rigs, bId);
+            }
             catch (InvalidDataException) { threwBadTl = true; }
             Assert.True(threwBadTl, "Out-of-range bone timeline TargetIndex rejected by Rig2DLoader");
             Assert.Equal(offBefore, bundleArena.Offset, "Out-of-range bone timeline rolled back bundleArena");
 
             // P1-2: 2-bone IK where BoneA == BoneB rejected & rolled back
-            const string ikJson = """
+            const string IkJson = """
             {
               "name": "ik_corrupt",
               "bones": [
@@ -1313,7 +1336,7 @@ public static unsafe class Rig2DTests
               }
             }
             """;
-            byte[] badIk = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(ikJson));
+            byte[] badIk = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(IkJson));
             BrigHeader ikHdr = MemoryMarshal.Read<BrigHeader>(badIk);
             int ikByteOff = sizeof(BrigHeader)
                 + ikHdr.BoneCount * sizeof(Rig2DBoneSetupData)
@@ -1331,7 +1354,10 @@ public static unsafe class Rig2DTests
                 ikPtr->BoneB = ikPtr->BoneA;
             }
             bool threwSameIk = false;
-            try { Rig2DLoader.LoadFromMemory(badIk, ref bundleArena, ref rigs, bId); }
+            try
+            {
+                Rig2DLoader.LoadFromMemory(badIk, ref bundleArena, ref rigs, bId);
+            }
             catch (InvalidDataException) { threwSameIk = true; }
             Assert.True(threwSameIk, "2-bone IK with BoneA == BoneB rejected by Rig2DLoader");
             Assert.Equal(offBefore, bundleArena.Offset, "BoneA == BoneB IK rolled back bundleArena");
@@ -1394,8 +1420,16 @@ public static unsafe class Rig2DTests
                 Rig2DInstanceHandle rh = Rig2DSystem.AddInstance(ref world.Rigs, e, assetH, layerMask: 1u << 31, depthTest: false);
                 Rig2DInstanceData* inst = Rig2DSystem.TryGetInstance(in world.Rigs, rh);
                 inst->Scale = new Vec2(100f, 100f); // UI camera uses pixel units (1 world unit = 1 pixel)
-                if (i == 1) Rig2DSystem.SetHitFlash(ref world.Rigs, rh, 0.45f);
-                if (i == 2) Rig2DSystem.SetFlip(ref world.Rigs, rh, flipX: true, flipY: false);
+                if (i == 1)
+                {
+                    Rig2DSystem.SetHitFlash(ref world.Rigs, rh, 0.45f);
+                }
+
+                if (i == 2)
+                {
+                    Rig2DSystem.SetFlip(ref world.Rigs, rh, flipX: true, flipY: false);
+                }
+
                 Rig2DSystem.SetAnimation(ref world.Rigs, rh, "idle", track: 0, loop: true);
             }
 
@@ -1423,7 +1457,9 @@ public static unsafe class Rig2DTests
             for (int i = 0; i < 640 * 360; i++)
             {
                 if (rgba[i * 4 + 0] > 80 || rgba[i * 4 + 1] > 100)
+                {
                     litPixels++;
+                }
             }
             Assert.True(litPixels > 1000, $"Captured Rig2D frame has substantial visible character pixels (got {litPixels})");
 
@@ -1433,7 +1469,7 @@ public static unsafe class Rig2DTests
 
             // P1-5 / P0-3: Add a Multiply-blended Rig2D slot sharing the same BC3 atlas to verify alpha-safe Multiply
             // pipeline compilation, pipeline-before-buffer bind ordering, and darkening blend on WARP D3D12 / lavapipe Vulkan!
-            const string mulJson = """
+            const string MulJson = """
             {
               "name": "mul_shadow",
               "pixelsPerUnit": 100,
@@ -1448,7 +1484,7 @@ public static unsafe class Rig2DTests
               }
             }
             """;
-            byte[] mulBrig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(mulJson));
+            byte[] mulBrig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(MulJson));
             Rig2DAssetHandle mulAssetH = Rig2DLoader.LoadFromMemory(mulBrig, ref mulArena, ref world.Rigs, BundleId.Create(99, 1));
             EntityId mulEnt = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, mulEnt, new Vec3(140f, 140f, 0f));
@@ -1470,12 +1506,15 @@ public static unsafe class Rig2DTests
             Assert.True(GpuSystem.ReadCaptureTextureRgba(ref *gpu, rgbaMul), "ReadCaptureTextureRgba succeeded after Multiply pass");
             long lumBefore = 0, lumAfter = 0;
             for (int y = 0; y < 360; y++)
-            for (int x = 80; x < 200; x++)
             {
-                int o = (y * 640 + x) * 4;
-                lumBefore += rgba[o + 0] + rgba[o + 1] + rgba[o + 2];
-                lumAfter += rgbaMul[o + 0] + rgbaMul[o + 1] + rgbaMul[o + 2];
+                for (int x = 80; x < 200; x++)
+                {
+                    int o = (y * 640 + x) * 4;
+                    lumBefore += rgba[o + 0] + rgba[o + 1] + rgba[o + 2];
+                    lumAfter += rgbaMul[o + 0] + rgbaMul[o + 1] + rgbaMul[o + 2];
+                }
             }
+
             Assert.True(lumAfter < lumBefore && lumAfter > 0, $"Multiply blend darkened overlapped knight region cleanly (before={lumBefore}, after={lumAfter})");
         }
         finally
@@ -1485,7 +1524,10 @@ public static unsafe class Rig2DTests
             PlatformSystem.Shutdown(ref window);
             mulArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            if (Directory.Exists(tmpRoot))
+            {
+                Directory.Delete(tmpRoot, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GPU batched Rig2D render test");
     }
@@ -1554,15 +1596,18 @@ public static unsafe class Rig2DTests
     {
         byte[] rgba = new byte[w * h * 4];
         for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
         {
-            int o = (y * w + x) * 4;
-            bool border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
-            rgba[o + 0] = border ? (byte)255 : r;
-            rgba[o + 1] = border ? (byte)245 : g;
-            rgba[o + 2] = border ? (byte)200 : b;
-            rgba[o + 3] = a;
+            for (int x = 0; x < w; x++)
+            {
+                int o = (y * w + x) * 4;
+                bool border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+                rgba[o + 0] = border ? (byte)255 : r;
+                rgba[o + 1] = border ? (byte)245 : g;
+                rgba[o + 2] = border ? (byte)200 : b;
+                rgba[o + 3] = a;
+            }
         }
+
         using var ms = new MemoryStream();
         var writer = new ImageWriter();
         writer.WritePng(rgba, w, h, ColorComponents.RedGreenBlueAlpha, ms);

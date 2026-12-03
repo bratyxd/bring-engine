@@ -32,7 +32,10 @@ public static class DetMath
     {
         float diff = edge1 - edge0;
         if (Abs(diff) < 1e-12f || float.IsNaN(diff))
+        {
             return x >= edge1 ? 1f : 0f;
+        }
+
         float t = Clamp01((x - edge0) / diff);
         return t * t * (3f - 2f * t);
     }
@@ -54,14 +57,22 @@ public static class DetMath
     /// </summary>
     public static float Sin(float x)
     {
-        if (!float.IsFinite(x)) return 0f;
+        if (!float.IsFinite(x))
+        {
+            return 0f;
+        }
+
         return SinDouble(x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Cos(float x)
     {
-        if (!float.IsFinite(x)) return 0f;
+        if (!float.IsFinite(x))
+        {
+            return 0f;
+        }
+
         return SinDouble((double)x + 0.5 * System.Math.PI);
     }
 
@@ -78,12 +89,24 @@ public static class DetMath
         {
             r = xd % TwoPiD;
         }
-        if (r > System.Math.PI) r -= TwoPiD;
-        else if (r < -System.Math.PI) r += TwoPiD;
+        if (r > System.Math.PI)
+        {
+            r -= TwoPiD;
+        }
+        else if (r < -System.Math.PI)
+        {
+            r += TwoPiD;
+        }
 
         float x = (float)r;
-        if (x > HalfPi) x = Pi - x;
-        else if (x < -HalfPi) x = -Pi - x;
+        if (x > HalfPi)
+        {
+            x = Pi - x;
+        }
+        else if (x < -HalfPi)
+        {
+            x = -Pi - x;
+        }
 
         float x2 = x * x;
         return x * (1.0f + x2 * (-0.16666667f + x2 * (0.0083333310f + x2 * (-0.0001984090f + x2 * 0.0000027526f))));
@@ -99,7 +122,10 @@ public static class DetMath
     public static float Atan2(float y, float x)
     {
         if (float.IsNaN(y) || float.IsNaN(x))
+        {
             return float.NaN;
+        }
+
         if (float.IsInfinity(y) && float.IsInfinity(x))
         {
             float infAngle = x > 0f ? (Pi * 0.25f) : (Pi * 0.75f);
@@ -107,8 +133,16 @@ public static class DetMath
         }
         if (x == 0f)
         {
-            if (y > 0f) return HalfPi;
-            if (y < 0f) return -HalfPi;
+            if (y > 0f)
+            {
+                return HalfPi;
+            }
+
+            if (y < 0f)
+            {
+                return -HalfPi;
+            }
+
             return 0f;
         }
         float ay = Abs(y), ax = Abs(x);
@@ -116,9 +150,21 @@ public static class DetMath
         float z = swap ? ax / ay : ay / ax;
         float z2 = z * z;
         float a = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
-        if (swap) a = HalfPi - a;
-        if (x < 0f) a = Pi - a;
-        if (y < 0f) a = -a;
+        if (swap)
+        {
+            a = HalfPi - a;
+        }
+
+        if (x < 0f)
+        {
+            a = Pi - a;
+        }
+
+        if (y < 0f)
+        {
+            a = -a;
+        }
+
         return a;
     }
 
@@ -127,10 +173,17 @@ public static class DetMath
     /// </summary>
     public static float Acos(float x)
     {
-        if (float.IsNaN(x)) return HalfPi;
+        if (float.IsNaN(x))
+        {
+            return HalfPi;
+        }
+
         bool negate = x < 0f;
         float ax = negate ? -x : x;
-        if (ax >= 1f) return negate ? Pi : 0f;
+        if (ax >= 1f)
+        {
+            return negate ? Pi : 0f;
+        }
 
         double d = ax;
         double p = ((((((-0.0012624911 * d + 0.0066700901) * d - 0.0170881256) * d + 0.0308918810) * d
@@ -155,18 +208,37 @@ public static class DetMath
     /// <summary>Deterministic power function b^e (zero libm transcendental calls).</summary>
     public static float Pow(float b, float e)
     {
-        if (e == 0f || b == 1f) return 1f;
-        if (float.IsNaN(b) || float.IsNaN(e)) return float.NaN;
-        if (b == 0f) return e > 0f ? 0f : float.PositiveInfinity;
+        if (e == 0f || b == 1f)
+        {
+            return 1f;
+        }
+
+        if (float.IsNaN(b) || float.IsNaN(e))
+        {
+            return float.NaN;
+        }
+
+        if (b == 0f)
+        {
+            return e > 0f ? 0f : float.PositiveInfinity;
+        }
 
         if (b < 0f)
         {
             if (float.IsInfinity(e))
             {
-                if (b == -1f) return 1f;
+                if (b == -1f)
+                {
+                    return 1f;
+                }
+
                 return (Abs(b) > 1f) == (e > 0f) ? float.PositiveInfinity : 0f;
             }
-            if (e != MathF.Truncate(e)) return float.NaN;
+            if (e != MathF.Truncate(e))
+            {
+                return float.NaN;
+            }
+
             double ae = System.Math.Abs((double)e);
             bool odd = ae <= 16777216.0 && (((long)ae & 1L) != 0);
             float mag = (float)ExpD((double)e * LogD(-(double)b));
@@ -178,9 +250,20 @@ public static class DetMath
 
     private static double ExpD(double xd)
     {
-        if (double.IsNaN(xd)) return double.NaN;
-        if (xd >= 709.782712893384) return double.PositiveInfinity;
-        if (xd <= -745.1332191019412) return 0.0;
+        if (double.IsNaN(xd))
+        {
+            return double.NaN;
+        }
+
+        if (xd >= 709.782712893384)
+        {
+            return double.PositiveInfinity;
+        }
+
+        if (xd <= -745.1332191019412)
+        {
+            return 0.0;
+        }
 
         const double Log2E = 1.44269504088896340736;
         const double Ln2Hi = 0.69314718036912381649;
@@ -208,9 +291,20 @@ public static class DetMath
 
     private static double LogD(double xd)
     {
-        if (double.IsNaN(xd) || xd < 0.0) return double.NaN;
-        if (xd == 0.0) return double.NegativeInfinity;
-        if (double.IsPositiveInfinity(xd)) return double.PositiveInfinity;
+        if (double.IsNaN(xd) || xd < 0.0)
+        {
+            return double.NaN;
+        }
+
+        if (xd == 0.0)
+        {
+            return double.NegativeInfinity;
+        }
+
+        if (double.IsPositiveInfinity(xd))
+        {
+            return double.PositiveInfinity;
+        }
 
         long bits = BitConverter.DoubleToInt64Bits(xd);
         int exp = (int)(bits >> 52) - 1023;
@@ -255,7 +349,11 @@ public struct DetRng
         uint s1 = (uint)SplitMix(ref z);
         uint s2 = (uint)SplitMix(ref z);
         uint s3 = (uint)SplitMix(ref z);
-        if ((s0 | s1 | s2 | s3) == 0) s0 = 1;
+        if ((s0 | s1 | s2 | s3) == 0)
+        {
+            s0 = 1;
+        }
+
         return new DetRng { S0 = s0, S1 = s1, S2 = s2, S3 = s3 };
     }
 
@@ -287,9 +385,17 @@ public struct DetRng
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int NextInt(int minInclusive, int maxExclusive)
     {
-        if (maxExclusive <= minInclusive) return minInclusive;
+        if (maxExclusive <= minInclusive)
+        {
+            return minInclusive;
+        }
+
         uint range = (uint)((long)maxExclusive - minInclusive);
-        if (range <= 1) return minInclusive;
+        if (range <= 1)
+        {
+            return minInclusive;
+        }
+
         return (int)(minInclusive + (long)(NextUInt() % range));
     }
 
@@ -303,7 +409,11 @@ public struct DetRng
     public Fix32 NextFix32Range(Fix32 min, Fix32 max)
     {
         long span = (long)max.Raw - min.Raw;
-        if (span <= 0) return min;
+        if (span <= 0)
+        {
+            return min;
+        }
+
         long offset = (long)((ulong)NextUInt() % (ulong)(span + 1));
         return new Fix32((int)(min.Raw + offset));
     }
@@ -331,7 +441,11 @@ public struct Vec2 : IEquatable<Vec2>
     public static readonly Vec2 One = new Vec2(1f, 1f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Vec2(float x, float y) { X = x; Y = y; }
+    public Vec2(float x, float y)
+    {
+        X = x;
+        Y = y;
+    }
 
     public static Vec2 operator +(Vec2 a, Vec2 b) => new Vec2(a.X + b.X, a.Y + b.Y);
     public static Vec2 operator -(Vec2 a, Vec2 b) => new Vec2(a.X - b.X, a.Y - b.Y);
@@ -358,7 +472,12 @@ public struct Vec3 : IEquatable<Vec3>
     public static readonly Vec3 Right = new Vec3(1f, 0f, 0f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Vec3(float x, float y, float z) { X = x; Y = y; Z = z; }
+    public Vec3(float x, float y, float z)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vec3 operator +(Vec3 a, Vec3 b) => new Vec3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
@@ -397,7 +516,11 @@ public struct Vec3 : IEquatable<Vec3>
     public readonly Vec3 Normalized()
     {
         float lenSq = X * X + Y * Y + Z * Z;
-        if (lenSq < 1e-12f) return Zero;
+        if (lenSq < 1e-12f)
+        {
+            return Zero;
+        }
+
         float inv = 1.0f / DetMath.Sqrt(lenSq);
         return new Vec3(X * inv, Y * inv, Z * inv);
     }
@@ -423,9 +546,21 @@ public struct Vec4 : IEquatable<Vec4>
     public static readonly Vec4 One = new Vec4(1f, 1f, 1f, 1f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Vec4(float x, float y, float z, float w) { X = x; Y = y; Z = z; W = w; }
+    public Vec4(float x, float y, float z, float w)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+        W = w;
+    }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Vec4(Vec3 v, float w) { X = v.X; Y = v.Y; Z = v.Z; W = w; }
+    public Vec4(Vec3 v, float w)
+    {
+        X = v.X;
+        Y = v.Y;
+        Z = v.Z;
+        W = w;
+    }
 
     public static Vec4 Lerp(Vec4 a, Vec4 b, float t) => new Vec4(
         a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t, a.W + (b.W - a.W) * t);
@@ -448,7 +583,13 @@ public struct ColorF : IEquatable<ColorF>
     public static readonly ColorF Magenta = new ColorF(1f, 0.2f, 0.85f, 1f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ColorF(float r, float g, float b, float a = 1f) { R = r; G = g; B = b; A = a; }
+    public ColorF(float r, float g, float b, float a = 1f)
+    {
+        R = r;
+        G = g;
+        B = b;
+        A = a;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ColorF Lerp(ColorF a, ColorF b, float t) => new ColorF(
@@ -469,7 +610,13 @@ public struct Color32 : IEquatable<Color32>
     public static readonly Color32 Transparent = new Color32(0, 0, 0, 0);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Color32(byte r, byte g, byte b, byte a = 255) { R = r; G = g; B = b; A = a; }
+    public Color32(byte r, byte g, byte b, byte a = 255)
+    {
+        R = r;
+        G = g;
+        B = b;
+        A = a;
+    }
 
     public static Color32 FromFloat(float r, float g, float b, float a = 1f) => new Color32(
         (byte)(DetMath.Clamp01(r) * 255f + 0.5f),
@@ -488,12 +635,22 @@ public struct Quat : IEquatable<Quat>
     public static readonly Quat Identity = new Quat(0f, 0f, 0f, 1f);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Quat(float x, float y, float z, float w) { X = x; Y = y; Z = z; W = w; }
+    public Quat(float x, float y, float z, float w)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+        W = w;
+    }
 
     public static Quat FromAxisAngle(Vec3 axis, float angleRad)
     {
         Vec3 n = axis.Normalized();
-        if (n.LengthSq() < 1e-8f) return Identity;
+        if (n.LengthSq() < 1e-8f)
+        {
+            return Identity;
+        }
+
         float half = angleRad * 0.5f;
         float s = DetMath.Sin(half);
         float c = DetMath.Cos(half);
@@ -511,10 +668,22 @@ public struct Quat : IEquatable<Quat>
     public static Quat LookRotation(Vec3 forward, Vec3 up)
     {
         Vec3 f = forward.Normalized();
-        if (f.LengthSq() < 1e-8f) return Identity;
+        if (f.LengthSq() < 1e-8f)
+        {
+            return Identity;
+        }
+
         Vec3 r = Vec3.Cross(f, up).Normalized();
-        if (r.LengthSq() < 1e-8f) r = Vec3.Cross(f, Vec3.UnitX).Normalized();
-        if (r.LengthSq() < 1e-8f) r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
+        if (r.LengthSq() < 1e-8f)
+        {
+            r = Vec3.Cross(f, Vec3.UnitX).Normalized();
+        }
+
+        if (r.LengthSq() < 1e-8f)
+        {
+            r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
+        }
+
         Vec3 u = Vec3.Cross(r, f);
 
         // Build rotation matrix with columns (r, u, -f) and extract quaternion
@@ -563,7 +732,11 @@ public struct Quat : IEquatable<Quat>
     public readonly Quat Normalized()
     {
         float lenSq = X * X + Y * Y + Z * Z + W * W;
-        if (lenSq < 1e-12f) return Identity;
+        if (lenSq < 1e-12f)
+        {
+            return Identity;
+        }
+
         float inv = 1f / DetMath.Sqrt(lenSq);
         return new Quat(X * inv, Y * inv, Z * inv, W * inv);
     }
@@ -580,7 +753,9 @@ public struct Quat : IEquatable<Quat>
             b = new Quat(-b.X, -b.Y, -b.Z, -b.W);
         }
         if (dot > 0.9995f)
+        {
             return new Quat(DetMath.Lerp(a.X, b.X, t), DetMath.Lerp(a.Y, b.Y, t), DetMath.Lerp(a.Z, b.Z, t), DetMath.Lerp(a.W, b.W, t)).Normalized();
+        }
 
         float theta0 = DetMath.Acos(DetMath.Clamp(dot, -1f, 1f));
         float theta = theta0 * t;
@@ -645,10 +820,22 @@ public struct Mat4
     public static Mat4 CreateLookAt(Vec3 eye, Vec3 target, Vec3 up)
     {
         Vec3 f = (target - eye).Normalized();
-        if (f.LengthSq() < 1e-8f) f = Vec3.Forward;
+        if (f.LengthSq() < 1e-8f)
+        {
+            f = Vec3.Forward;
+        }
+
         Vec3 r = Vec3.Cross(f, up).Normalized();
-        if (r.LengthSq() < 1e-8f) r = Vec3.Cross(f, Vec3.UnitX).Normalized();
-        if (r.LengthSq() < 1e-8f) r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
+        if (r.LengthSq() < 1e-8f)
+        {
+            r = Vec3.Cross(f, Vec3.UnitX).Normalized();
+        }
+
+        if (r.LengthSq() < 1e-8f)
+        {
+            r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
+        }
+
         Vec3 u = Vec3.Cross(r, f);
 
         return new Mat4
@@ -816,7 +1003,11 @@ public struct Bounds3
 
     public readonly Bounds3 Transform(in Mat4 m)
     {
-        if (IsEmpty) return Empty;
+        if (IsEmpty)
+        {
+            return Empty;
+        }
+
         Vec3 c = Center;
         Vec3 e = Extents;
         Vec3 wc = Mat4.TransformPoint(in m, c);
@@ -837,7 +1028,11 @@ public struct Plane
     public static Plane FromEquation(float a, float b, float c, float d)
     {
         float len = DetMath.Sqrt(a * a + b * b + c * c);
-        if (len < 1e-8f) return new Plane { Normal = Vec3.UnitY, D = 0f };
+        if (len < 1e-8f)
+        {
+            return new Plane { Normal = Vec3.UnitY, D = 0f };
+        }
+
         float inv = 1f / len;
         return new Plane { Normal = new Vec3(a * inv, b * inv, c * inv), D = d * inv };
     }
@@ -882,26 +1077,78 @@ public struct Frustum
 
     public readonly bool IntersectsBounds(in Bounds3 bounds)
     {
-        if (bounds.IsEmpty) return false;
+        if (bounds.IsEmpty)
+        {
+            return false;
+        }
+
         Vec3 c = bounds.Center;
         Vec3 e = bounds.Extents;
-        if (IsOutside(in Left, c, e)) return false;
-        if (IsOutside(in Right, c, e)) return false;
-        if (IsOutside(in Bottom, c, e)) return false;
-        if (IsOutside(in Top, c, e)) return false;
-        if (IsOutside(in Near, c, e)) return false;
-        if (IsOutside(in Far, c, e)) return false;
+        if (IsOutside(in Left, c, e))
+        {
+            return false;
+        }
+
+        if (IsOutside(in Right, c, e))
+        {
+            return false;
+        }
+
+        if (IsOutside(in Bottom, c, e))
+        {
+            return false;
+        }
+
+        if (IsOutside(in Top, c, e))
+        {
+            return false;
+        }
+
+        if (IsOutside(in Near, c, e))
+        {
+            return false;
+        }
+
+        if (IsOutside(in Far, c, e))
+        {
+            return false;
+        }
+
         return true;
     }
 
     public readonly bool IntersectsSphere(Vec3 center, float radius)
     {
-        if (Left.DistanceToPoint(center) < -radius) return false;
-        if (Right.DistanceToPoint(center) < -radius) return false;
-        if (Bottom.DistanceToPoint(center) < -radius) return false;
-        if (Top.DistanceToPoint(center) < -radius) return false;
-        if (Near.DistanceToPoint(center) < -radius) return false;
-        if (Far.DistanceToPoint(center) < -radius) return false;
+        if (Left.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
+        if (Right.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
+        if (Bottom.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
+        if (Top.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
+        if (Near.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
+        if (Far.DistanceToPoint(center) < -radius)
+        {
+            return false;
+        }
+
         return true;
     }
 }

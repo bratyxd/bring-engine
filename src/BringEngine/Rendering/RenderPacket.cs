@@ -31,7 +31,7 @@ public struct Instance3DGpu
     public Mat4 Model;
     public ColorF BaseColor;
     public Vec4 EmissiveRough; // xyz = emissive, w = roughness
-    public Vec4 Extra;         // x = metallic, y = alphaCutoff, z = jointOffset (<0 static), w = pad
+    public Vec4 Extra;         // x = metallic, y = alphaCutoff, z = jointOffset (<0 static), w = packed (normalScale, occlusionStrength)
     public Vec4 CustomParams;
 }
 
@@ -49,6 +49,29 @@ internal struct FrameUniformsGpu
     public Vec4 PointLightColor0, PointLightColor1, PointLightColor2, PointLightColor3;
     public Mat4 LightViewProj;
     public Vec4 ShadowParams; // x = bias, y = strength (0 = disabled), z = invMapSize, w = normalBias
+    public Vec4 PostFxFlags;  // x = hdrOutputEnabled (>0.5 skips in-shader ACES tone-mapping), yzw = pad
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PostFxBloomExtractUniformsGpu
+{
+    public Vec4 ThresholdKneeTexel; // x = threshold, y = softKnee, z = invSrcW, w = invSrcH
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PostFxBlurUniformsGpu
+{
+    public Vec4 StepDir; // xy = blur step in UV space, zw = pad
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PostFxCompositeUniformsGpu
+{
+    public Vec4 ExposureGammaBloom; // x = exposure, y = gamma, z = bloomIntensity, w = toneMapMode
+    public Vec4 ColorGradeVignette; // x = saturation, y = contrast, z = vignetteIntensity, w = vignetteSmoothness
+    public Vec4 ScreenTime;         // x = width, y = height, z = time, w = pad
+    public Vec4 CustomParams0;
+    public Vec4 CustomParams1;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -118,6 +141,14 @@ public struct Batch3DCmd
     public uint MeshGpuGen;
     public int TextureGpuSlot;
     public uint TextureGpuGen;
+    public int NormalTexGpuSlot;
+    public uint NormalTexGpuGen;
+    public int MrTexGpuSlot;
+    public uint MrTexGpuGen;
+    public int OcclusionTexGpuSlot;
+    public uint OcclusionTexGpuGen;
+    public int EmissiveTexGpuSlot;
+    public uint EmissiveTexGpuGen;
     public ShaderHandle Shader;
     public MaterialAlphaMode AlphaMode;
     public byte DoubleSided;
@@ -133,6 +164,8 @@ public struct SpriteBatchCmd
     public ShaderHandle Shader;
     public SpriteBlendMode BlendMode;
     public byte DepthTest;
+    public byte HasClipRect;
+    public Vec4 ClipRect;
     public uint BaseInstance;
     public uint InstanceCount;
 }
@@ -156,6 +189,8 @@ public struct TextBatchCmd
     public uint AtlasTexGpuGen;
     public ShaderHandle Shader;
     public byte DepthTest;
+    public byte HasClipRect;
+    public Vec4 ClipRect;
     public uint BaseInstance;
     public uint InstanceCount;
 }
@@ -178,6 +213,7 @@ public struct ParticleBatchCmd
 [StructLayout(LayoutKind.Sequential)]
 public struct RenderCameraSnapshot
 {
+    public int DepthOrder;
     public Vec4 ViewportRect;
     public ColorF ClearColor;
     public CameraClearFlags ClearFlags;
@@ -193,6 +229,20 @@ public struct RenderCameraSnapshot
     public int ParticleBatchStart, ParticleBatchCount;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct TextureSubUploadCmd
+{
+    public int TextureGpuSlot;
+    public uint TextureGpuGen;
+    public uint TargetAtlasVersion;
+    public byte* Pixels;
+    public int ByteCount;
+    public int DestX;
+    public int DestY;
+    public int Width;
+    public int Height;
+}
+
 /// <summary>
 /// Thread-safe, self-contained immutable render command packet for a single frame.
 /// Produced on the Logic Thread into FrameArena[writeSlot] and consumed on the Render Thread
@@ -203,6 +253,7 @@ public struct RenderPacket
 {
     public float WorldTotalTime;
     public SceneLighting Lighting;
+    public PostFxSettings PostFx;
 
     public NativeSlice<RenderCameraSnapshot> Cameras;
     public NativeList<Instance3DGpu> Instances3D;
@@ -221,6 +272,7 @@ public struct RenderPacket
     public NativeList<TextBatchCmd> TextBatches;
     public NativeList<ParticleGpuInstance> Particles;
     public NativeList<ParticleBatchCmd> ParticleBatches;
+    public NativeList<TextureSubUploadCmd> TextureUploads;
 
     public RenderStats ExtractedStats;
     public nuint PacketArenaUsedBytes;

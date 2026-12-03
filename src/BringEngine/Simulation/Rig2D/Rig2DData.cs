@@ -25,7 +25,12 @@ public struct Rig2DAffine2D : IEquatable<Rig2DAffine2D>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Rig2DAffine2D(float a, float b, float c, float d, float tx, float ty)
     {
-        A = a; B = b; C = c; D = d; Tx = tx; Ty = ty;
+        A = a;
+        B = b;
+        C = c;
+        D = d;
+        Tx = tx;
+        Ty = ty;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

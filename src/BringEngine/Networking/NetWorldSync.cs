@@ -54,11 +54,19 @@ public static unsafe class SpatialChunkGridSystem
     public static SpatialChunkGrid Create(ref LinearArena arena, int maxEntityIndex, int maxEntities, int maxChunks)
     {
         if (maxEntityIndex <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEntityIndex), "maxEntityIndex must be positive.");
+        }
+
         if (maxEntities <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEntities), "maxEntities must be positive.");
+        }
+
         if (maxChunks <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxChunks), "maxChunks must be positive.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -69,9 +77,14 @@ public static unsafe class SpatialChunkGridSystem
             int* entityToNode = arena.AllocUninitialized<int>(maxEntityIndex, 64);
 
             for (int i = 0; i < maxEntities; i++)
+            {
                 freeStack[i] = maxEntities - 1 - i;
+            }
+
             for (int i = 0; i < maxEntityIndex; i++)
+            {
                 entityToNode[i] = -1;
+            }
 
             return new SpatialChunkGrid
             {
@@ -99,24 +112,33 @@ public static unsafe class SpatialChunkGridSystem
     public static bool Upsert(ref SpatialChunkGrid grid, EntityId entity, WorldChunkCoord chunk)
     {
         if (!grid.IsValid || !entity.IsValid)
+        {
             return false;
+        }
+
         uint eIdx = entity.Index;
         if (eIdx >= (uint)grid.MaxEntityIndex)
+        {
             return false;
+        }
 
         int nodeIdx = grid.EntityToNode[eIdx];
         if (nodeIdx >= 0)
         {
             ref SpatialGridNode existing = ref grid.Nodes[nodeIdx];
             if (existing.Entity == entity && existing.Chunk == chunk)
+            {
                 return true;
+            }
 
             // Check chunk map capacity before unlinking so failure never leaves state broken
             ulong newKey = chunk.PackKey();
             bool chunkExists = grid.ChunkHeads.TryGetPtr(newKey) != null;
             bool oldBecomesEmpty = existing.Prev < 0 && existing.Next < 0;
             if (!chunkExists && !oldBecomesEmpty && grid.ChunkHeads.Count >= grid.ChunkHeads.Capacity - 1)
+            {
                 return false;
+            }
 
             UnlinkNode(ref grid, nodeIdx);
             existing.Entity = entity;
@@ -126,11 +148,15 @@ public static unsafe class SpatialChunkGridSystem
         }
 
         if (grid.FreeTop <= 0)
+        {
             return false;
+        }
 
         ulong key = chunk.PackKey();
         if (grid.ChunkHeads.TryGetPtr(key) == null && grid.ChunkHeads.Count >= grid.ChunkHeads.Capacity - 1)
+        {
             return false;
+        }
 
         int newNode = grid.FreeStack[--grid.FreeTop];
         grid.EntityToNode[eIdx] = newNode;
@@ -153,16 +179,26 @@ public static unsafe class SpatialChunkGridSystem
     public static bool Remove(ref SpatialChunkGrid grid, EntityId entity)
     {
         if (!grid.IsValid || !entity.IsValid)
+        {
             return false;
+        }
+
         uint eIdx = entity.Index;
         if (eIdx >= (uint)grid.MaxEntityIndex)
+        {
             return false;
+        }
 
         int nodeIdx = grid.EntityToNode[eIdx];
         if (nodeIdx < 0)
+        {
             return false;
+        }
+
         if (grid.Nodes[nodeIdx].Entity != entity)
+        {
             return false;
+        }
 
         UnlinkNode(ref grid, nodeIdx);
         grid.Nodes[nodeIdx].Active = 0;
@@ -203,11 +239,15 @@ public static unsafe class SpatialChunkGridSystem
     {
         count = 0;
         if (!grid.IsValid)
+        {
             return true;
+        }
 
         int* headPtr = grid.ChunkHeads.TryGetPtr(chunk.PackKey());
         if (headPtr == null)
+        {
             return true;
+        }
 
         return AppendChunkList(in grid, *headPtr, results, ref count);
     }
@@ -225,7 +265,9 @@ public static unsafe class SpatialChunkGridSystem
     {
         count = 0;
         if (!grid.IsValid || radiusChunks < 0)
+        {
             return true;
+        }
 
         long side = (long)radiusChunks * 2L + 1L;
         if (side <= 4096L && side * side <= grid.ChunkHeads.Capacity)
@@ -233,16 +275,26 @@ public static unsafe class SpatialChunkGridSystem
             for (int dz = -radiusChunks; dz <= radiusChunks; dz++)
             {
                 long cz = (long)center.Z + dz;
-                if (cz < int.MinValue || cz > int.MaxValue) continue;
+                if (cz < int.MinValue || cz > int.MaxValue)
+                {
+                    continue;
+                }
+
                 for (int dx = -radiusChunks; dx <= radiusChunks; dx++)
                 {
                     long cx = (long)center.X + dx;
-                    if (cx < int.MinValue || cx > int.MaxValue) continue;
+                    if (cx < int.MinValue || cx > int.MaxValue)
+                    {
+                        continue;
+                    }
+
                     int* headPtr = grid.ChunkHeads.TryGetPtr(new WorldChunkCoord((int)cx, (int)cz).PackKey());
                     if (headPtr != null)
                     {
                         if (!AppendChunkList(in grid, *headPtr, results, ref count))
+                        {
                             return false;
+                        }
                     }
                 }
             }
@@ -252,21 +304,38 @@ public static unsafe class SpatialChunkGridSystem
         // Large radius fallback: iterate active chunk table buckets directly in O(ChunkHeads.Capacity)
         for (int s = 0; s < grid.ChunkHeads.Capacity; s++)
         {
-            if (grid.ChunkHeads.States[s] != 1) continue;
+            if (grid.ChunkHeads.States[s] != 1)
+            {
+                continue;
+            }
+
             WorldChunkCoord c = WorldChunkCoord.UnpackKey(grid.ChunkHeads.Keys[s]);
-            if (WorldChunkCoord.ChebyshevDistance(c, center) > radiusChunks) continue;
+            if (WorldChunkCoord.ChebyshevDistance(c, center) > radiusChunks)
+            {
+                continue;
+            }
+
             if (!AppendChunkList(in grid, grid.ChunkHeads.Values[s], results, ref count))
+            {
                 return false;
+            }
         }
         return true;
     }
 
     public static void Clear(ref SpatialChunkGrid grid)
     {
-        if (!grid.IsValid) return;
+        if (!grid.IsValid)
+        {
+            return;
+        }
+
         grid.ChunkHeads.Clear();
         for (int i = 0; i < grid.MaxEntityIndex; i++)
+        {
             grid.EntityToNode[i] = -1;
+        }
+
         for (int i = 0; i < grid.MaxEntities; i++)
         {
             grid.Nodes[i].Active = 0;
@@ -283,7 +352,10 @@ public static unsafe class SpatialChunkGridSystem
         while (cur >= 0)
         {
             if (count >= results.Length)
+            {
                 return false;
+            }
+
             results[count++] = grid.Nodes[cur].Entity;
             cur = grid.Nodes[cur].Next;
         }
@@ -298,11 +370,18 @@ public static unsafe class SpatialChunkGridSystem
         grid.Nodes[nodeIdx].Prev = -1;
         grid.Nodes[nodeIdx].Next = oldHead;
         if (oldHead >= 0)
+        {
             grid.Nodes[oldHead].Prev = nodeIdx;
+        }
+
         if (headPtr != null)
+        {
             *headPtr = nodeIdx;
+        }
         else
+        {
             grid.ChunkHeads.Set(key, nodeIdx);
+        }
     }
 
     private static void UnlinkNode(ref SpatialChunkGrid grid, int nodeIdx)
@@ -319,13 +398,19 @@ public static unsafe class SpatialChunkGridSystem
         {
             ulong key = node.Chunk.PackKey();
             if (next >= 0)
+            {
                 grid.ChunkHeads.Set(key, next);
+            }
             else
+            {
                 grid.ChunkHeads.Remove(key);
+            }
         }
 
         if (next >= 0)
+        {
             grid.Nodes[next].Prev = prev;
+        }
 
         node.Prev = -1;
         node.Next = -1;
@@ -371,19 +456,34 @@ public static unsafe class NetChunkStreamSystem
         int maxActiveChunks = 0)
     {
         if (loadRadiusChunks < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(loadRadiusChunks), "loadRadiusChunks must be non-negative.");
+        }
+
         if (unloadRadiusChunks < loadRadiusChunks)
+        {
             throw new ArgumentOutOfRangeException(nameof(unloadRadiusChunks), "unloadRadiusChunks must be >= loadRadiusChunks.");
+        }
 
         if (maxActiveChunks <= 0)
         {
             long side = (long)unloadRadiusChunks * 2L + 1L;
             if (side > 20000L)
+            {
                 throw new OutOfMemoryException("Default maxActiveChunks overflow for huge unloadRadiusChunks.");
+            }
+
             long area = side * side * 2L;
-            if (area < 16L) area = 16L;
+            if (area < 16L)
+            {
+                area = 16L;
+            }
+
             if (area > 0x1000_0000L)
+            {
                 throw new OutOfMemoryException("Default maxActiveChunks exceeds limit.");
+            }
+
             maxActiveChunks = (int)area;
         }
 
@@ -438,7 +538,9 @@ public static unsafe class NetChunkStreamSystem
         }
 
         if (tracker.HasCenter != 0 && tracker.LastCenter == center && tracker.NeedsSync == 0)
+        {
             return;
+        }
 
         // Phase 1: Leave chunks strictly beyond UnloadRadiusChunks (swap-back safe reverse scan)
         for (int i = tracker.ActiveCount - 1; i >= 0; i--)
@@ -470,16 +572,25 @@ public static unsafe class NetChunkStreamSystem
         for (int dz = -loadR; dz <= loadR && !enterStopped; dz++)
         {
             long cz = (long)center.Z + dz;
-            if (cz < int.MinValue || cz > int.MaxValue) continue;
+            if (cz < int.MinValue || cz > int.MaxValue)
+            {
+                continue;
+            }
+
             for (int dx = -loadR; dx <= loadR; dx++)
             {
                 long cx = (long)center.X + dx;
-                if (cx < int.MinValue || cx > int.MaxValue) continue;
+                if (cx < int.MinValue || cx > int.MaxValue)
+                {
+                    continue;
+                }
 
                 var c = new WorldChunkCoord((int)cx, (int)cz);
                 ulong key = c.PackKey();
                 if (tracker.ActiveIndexMap.TryGetPtr(key) != null)
+                {
                     continue;
+                }
 
                 if (enterCount >= outEnter.Length ||
                     tracker.ActiveCount >= tracker.MaxActiveChunks ||
@@ -514,7 +625,11 @@ public static unsafe class NetChunkStreamSystem
 
     public static void Clear(ref NetChunkStreamTracker tracker)
     {
-        if (!tracker.IsValid) return;
+        if (!tracker.IsValid)
+        {
+            return;
+        }
+
         tracker.ActiveIndexMap.Clear();
         tracker.ActiveCount = 0;
         tracker.HasCenter = 0;
@@ -571,12 +686,20 @@ public static unsafe class NetInputWireSystem
         where TInput : unmanaged
     {
         if (minCapacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(minCapacity), "minCapacity must be positive.");
+        }
+
         if (minCapacity > 0x4000_0000)
+        {
             throw new OutOfMemoryException($"NetInputQueue capacity {minCapacity} exceeds power-of-2 limit.");
+        }
 
         int cap = 1;
-        while (cap < minCapacity) cap <<= 1;
+        while (cap < minCapacity)
+        {
+            cap <<= 1;
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -609,21 +732,27 @@ public static unsafe class NetInputWireSystem
         where TInput : unmanaged
     {
         if (equalsFn == null || writeFn == null || inputs.IsEmpty || inputs.Length > MaxInputsPerPacket)
+        {
             return false;
+        }
 
         int count = inputs.Length;
         uint repeatMask = 0u;
         for (int i = 1; i < count; i++)
         {
             if (equalsFn(in inputs[i], in inputs[i - 1]))
+            {
                 repeatMask |= 1u << i;
+            }
         }
 
         writer.WriteUInt32(firstTick);
         writer.WriteByte((byte)count);
         writer.WriteVarUInt32(repeatMask);
         if (writer.HasOverflow)
+        {
             return false;
+        }
 
         for (int i = 0; i < count; i++)
         {
@@ -631,7 +760,9 @@ public static unsafe class NetInputWireSystem
             {
                 writeFn(ref writer, in inputs[i]);
                 if (writer.HasOverflow)
+                {
                     return false;
+                }
             }
         }
 
@@ -653,7 +784,9 @@ public static unsafe class NetInputWireSystem
         firstTick = 0u;
         count = 0;
         if (readFn == null)
+        {
             return false;
+        }
 
         uint ft = reader.ReadUInt32();
         byte cnt = reader.ReadByte();
@@ -682,7 +815,9 @@ public static unsafe class NetInputWireSystem
             {
                 readFn(ref reader, out outInputs[i]);
                 if (reader.HasOverflow)
+                {
                     return false;
+                }
             }
         }
 
@@ -710,7 +845,9 @@ public static unsafe class NetInputWireSystem
     {
         leadErrorTicks = queue.LastLeadErrorTicks;
         if (!queue.IsValid || inputs.IsEmpty)
+        {
             return 0;
+        }
 
         bool hadPrev = queue.HasReceivedAny != 0;
         uint prevHighest = queue.HighestReceivedTick;
@@ -741,7 +878,9 @@ public static unsafe class NetInputWireSystem
                 for (int s = 0; s < queue.Capacity; s++)
                 {
                     if (queue.Slots[s].Valid != 0 && SimClockSystem.IsTickAfter(queue.Slots[s].Tick, newestTick))
+                    {
                         queue.Slots[s].Valid = 0;
+                    }
                 }
             }
 
@@ -758,11 +897,16 @@ public static unsafe class NetInputWireSystem
             if (diff < 0)
             {
                 if (!hadPrev || SimClockSystem.IsTickAfter(tick, prevHighest))
+                {
                     queue.DroppedOldCount = unchecked(queue.DroppedOldCount + 1u);
+                }
+
                 continue;
             }
             if (diff >= queue.Capacity)
+            {
                 continue;
+            }
 
             int slot = (int)(tick & (uint)queue.Mask);
             ref NetInputQueueSlot<TInput> entry = ref queue.Slots[slot];
@@ -794,7 +938,10 @@ public static unsafe class NetInputWireSystem
         where TInput : unmanaged
     {
         if (!queue.IsValid || queue.HasReceivedAny == 0)
+        {
             return 0f;
+        }
+
         float target = float.IsFinite(targetLeadTicks) ? targetLeadTicks : 0f;
         int actualLead = SimClockSystem.TickDiff(queue.HighestReceivedTick, currentServerTick);
         return actualLead - target;
@@ -843,7 +990,11 @@ public static unsafe class NetInputWireSystem
     public static void ClearQueue<TInput>(ref NetInputQueue<TInput> queue)
         where TInput : unmanaged
     {
-        if (!queue.IsValid) return;
+        if (!queue.IsValid)
+        {
+            return;
+        }
+
         NativeMemory.Clear(queue.Slots, (nuint)sizeof(NetInputQueueSlot<TInput>) * (nuint)queue.Capacity);
         queue.LastConsumedInput = default;
         queue.HighestReceivedTick = 0u;
@@ -943,9 +1094,14 @@ public static unsafe class NetReplicationSystem
     public static NetEntityReplicationTable CreateTable(ref LinearArena arena, int maxEntityIndex, int denseCapacity)
     {
         if (maxEntityIndex <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEntityIndex), "maxEntityIndex must be positive.");
+        }
+
         if (denseCapacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(denseCapacity), "denseCapacity must be positive.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -953,7 +1109,9 @@ public static unsafe class NetReplicationSystem
             NetReplicatedEntityRecord* records = arena.Alloc<NetReplicatedEntityRecord>(denseCapacity, 64);
             int* entityToDense = arena.AllocUninitialized<int>(maxEntityIndex, 64);
             for (int i = 0; i < maxEntityIndex; i++)
+            {
                 entityToDense[i] = -1;
+            }
 
             return new NetEntityReplicationTable
             {
@@ -974,9 +1132,14 @@ public static unsafe class NetReplicationSystem
     public static NetClientBaseline CreateBaseline(ref LinearArena arena, int maxEntityIndex, int maxKnown)
     {
         if (maxEntityIndex <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEntityIndex), "maxEntityIndex must be positive.");
+        }
+
         if (maxKnown <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxKnown), "maxKnown must be positive.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -984,7 +1147,9 @@ public static unsafe class NetReplicationSystem
             NetClientKnownEntity* known = arena.Alloc<NetClientKnownEntity>(maxKnown, 64);
             int* entityToKnown = arena.AllocUninitialized<int>(maxEntityIndex, 64);
             for (int i = 0; i < maxEntityIndex; i++)
+            {
                 entityToKnown[i] = -1;
+            }
 
             return new NetClientBaseline
             {
@@ -1011,10 +1176,15 @@ public static unsafe class NetReplicationSystem
         uint initialDirtyMask = 0xFFFF_FFFFu)
     {
         if (!table.IsValid || !entity.IsValid)
+        {
             return false;
+        }
+
         uint idx = entity.Index;
         if (idx >= (uint)table.MaxEntityIndex)
+        {
             return false;
+        }
 
         int dense = table.EntityToDense[idx];
         if (dense >= 0)
@@ -1036,7 +1206,9 @@ public static unsafe class NetReplicationSystem
         }
 
         if (table.ActiveCount >= table.DenseCapacity)
+        {
             return false;
+        }
 
         int newDense = table.ActiveCount++;
         table.EntityToDense[idx] = newDense;
@@ -1059,14 +1231,21 @@ public static unsafe class NetReplicationSystem
     public static bool UnregisterEntity(ref NetEntityReplicationTable table, EntityId entity)
     {
         if (!table.IsValid || !entity.IsValid)
+        {
             return false;
+        }
+
         uint idx = entity.Index;
         if (idx >= (uint)table.MaxEntityIndex)
+        {
             return false;
+        }
 
         int dense = table.EntityToDense[idx];
         if (dense < 0 || table.Records[dense].Entity != entity)
+        {
             return false;
+        }
 
         int last = --table.ActiveCount;
         if (dense != last)
@@ -1083,14 +1262,21 @@ public static unsafe class NetReplicationSystem
     public static bool MarkDirty(ref NetEntityReplicationTable table, EntityId entity, uint dirtyMask, uint tick)
     {
         if (!table.IsValid || !entity.IsValid || dirtyMask == 0u)
+        {
             return false;
+        }
+
         uint idx = entity.Index;
         if (idx >= (uint)table.MaxEntityIndex)
+        {
             return false;
+        }
 
         int dense = table.EntityToDense[idx];
         if (dense < 0 || table.Records[dense].Entity != entity)
+        {
             return false;
+        }
 
         ref NetReplicatedEntityRecord rec = ref table.Records[dense];
         if (rec.LastChangedTick == tick)
@@ -1111,14 +1297,21 @@ public static unsafe class NetReplicationSystem
     public static bool UpdateEntityChunk(ref NetEntityReplicationTable table, EntityId entity, WorldChunkCoord chunk)
     {
         if (!table.IsValid || !entity.IsValid)
+        {
             return false;
+        }
+
         uint idx = entity.Index;
         if (idx >= (uint)table.MaxEntityIndex)
+        {
             return false;
+        }
 
         int dense = table.EntityToDense[idx];
         if (dense < 0 || table.Records[dense].Entity != entity)
+        {
             return false;
+        }
 
         table.Records[dense].Chunk = chunk;
         return true;
@@ -1146,17 +1339,31 @@ public static unsafe class NetReplicationSystem
 
     public static void ClearTable(ref NetEntityReplicationTable table)
     {
-        if (!table.IsValid) return;
+        if (!table.IsValid)
+        {
+            return;
+        }
+
         for (int i = 0; i < table.ActiveCount; i++)
+        {
             table.EntityToDense[table.Records[i].Entity.Index] = -1;
+        }
+
         table.ActiveCount = 0;
     }
 
     public static void ClearBaseline(ref NetClientBaseline baseline)
     {
-        if (!baseline.IsValid) return;
+        if (!baseline.IsValid)
+        {
+            return;
+        }
+
         for (int i = 0; i < baseline.KnownCount; i++)
+        {
             baseline.EntityToKnown[baseline.Known[i].Entity.Index] = -1;
+        }
+
         baseline.KnownCount = 0;
         baseline.LastAckedTick = 0u;
         baseline.LastSentTick = 0u;
@@ -1172,7 +1379,11 @@ public static unsafe class NetReplicationSystem
     /// </summary>
     public static void AcknowledgeTick(ref NetClientBaseline baseline, uint ackTick, bool cumulative = false)
     {
-        if (!baseline.IsValid) return;
+        if (!baseline.IsValid)
+        {
+            return;
+        }
+
         if (baseline.HasAckedAny == 0 || SimClockSystem.IsTickAfter(ackTick, baseline.LastAckedTick))
         {
             baseline.LastAckedTick = ackTick;
@@ -1182,7 +1393,10 @@ public static unsafe class NetReplicationSystem
         for (int i = 0; i < baseline.KnownCount; i++)
         {
             ref NetClientKnownEntity k = ref baseline.Known[i];
-            if (k.HasSent == 0) continue;
+            if (k.HasSent == 0)
+            {
+                continue;
+            }
 
             int delta = SimClockSystem.TickDiff(k.LastSentServerTick, ackTick);
             bool matched;
@@ -1261,24 +1475,41 @@ public static unsafe class NetReplicationSystem
         despawnCount = 0;
 
         if (!table.IsValid || !baseline.IsValid)
+        {
             return;
+        }
 
         for (int i = 0; i < baseline.KnownCount; i++)
+        {
             baseline.Known[i].InAoiScratch = 0;
+        }
 
         // Pass 1: Match AoI entities against known baseline (Updates & Spawns)
         for (int i = 0; i < aoiEntities.Length; i++)
         {
             EntityId eid = aoiEntities[i];
-            if (!eid.IsValid) continue;
+            if (!eid.IsValid)
+            {
+                continue;
+            }
+
             uint idx = eid.Index;
             if (idx >= (uint)table.MaxEntityIndex || idx >= (uint)baseline.MaxEntityIndex)
+            {
                 continue;
+            }
 
             int dense = table.EntityToDense[idx];
-            if (dense < 0) continue;
+            if (dense < 0)
+            {
+                continue;
+            }
+
             ref NetReplicatedEntityRecord rec = ref table.Records[dense];
-            if (rec.Active == 0 || rec.Entity != eid) continue;
+            if (rec.Active == 0 || rec.Entity != eid)
+            {
+                continue;
+            }
 
             int knownIdx = baseline.EntityToKnown[idx];
             if (knownIdx >= 0)
@@ -1287,7 +1518,10 @@ public static unsafe class NetReplicationSystem
                 if (k.Entity == eid)
                 {
                     if (k.InAoiScratch != 0)
+                    {
                         continue; // Deduplicate repeated EntityIds in aoiEntities
+                    }
+
                     k.InAoiScratch = 1;
 
                     if (k.SpawnAcked == 0)
@@ -1317,7 +1551,10 @@ public static unsafe class NetReplicationSystem
                         bool missedMultiple = rec.HasPrevChanged != 0 &&
                             (k.HasAcked == 0 || SimClockSystem.IsTickAfter(rec.PrevChangedTick, k.LastAckedStateTick));
                         uint mask = (missedMultiple ? rec.CumulativeMask : rec.DirtyFieldMask) | k.PendingMask;
-                        if (mask == 0u) mask = rec.CumulativeMask != 0u ? rec.CumulativeMask : 0xFFFF_FFFFu;
+                        if (mask == 0u)
+                        {
+                            mask = rec.CumulativeMask != 0u ? rec.CumulativeMask : 0xFFFF_FFFFu;
+                        }
 
                         outUpdates[updateCount++] = new NetPlannedUpdate
                         {
@@ -1395,7 +1632,10 @@ public static unsafe class NetReplicationSystem
             if (baseline.Known[i].InAoiScratch == 0)
             {
                 if (despawnCount >= outDespawns.Length)
+                {
                     break;
+                }
+
                 outDespawns[despawnCount++] = baseline.Known[i].Entity;
                 RemoveKnownAt(ref baseline, i);
             }
@@ -1423,25 +1663,41 @@ public static unsafe class NetReplicationSystem
         delegate*<void*, ref NetWriter, EntityId, void> writeSpawnPayload,
         delegate*<void*, ref NetWriter, EntityId, uint, void> writeUpdatePayload)
     {
-        if (!spawns.IsEmpty && writeSpawnPayload == null) return false;
-        if (!updates.IsEmpty && writeUpdatePayload == null) return false;
+        if (!spawns.IsEmpty && writeSpawnPayload == null)
+        {
+            return false;
+        }
+
+        if (!updates.IsEmpty && writeUpdatePayload == null)
+        {
+            return false;
+        }
 
         writer.WriteUInt32(serverTick);
         writer.WriteUInt32(ackedClientTick);
 
         // Section 1: Despawns (always first so same-tick generational slot reuse frees client slots before Spawns)
         writer.WriteVarUInt32((uint)despawns.Length);
-        if (writer.HasOverflow) return false;
+        if (writer.HasOverflow)
+        {
+            return false;
+        }
 
         for (int i = 0; i < despawns.Length; i++)
         {
             writer.WriteEntityId(despawns[i]);
-            if (writer.HasOverflow) return false;
+            if (writer.HasOverflow)
+            {
+                return false;
+            }
         }
 
         // Section 2: Spawns
         writer.WriteVarUInt32((uint)spawns.Length);
-        if (writer.HasOverflow) return false;
+        if (writer.HasOverflow)
+        {
+            return false;
+        }
 
         for (int i = 0; i < spawns.Length; i++)
         {
@@ -1452,11 +1708,17 @@ public static unsafe class NetReplicationSystem
 
             int lenPos = writer.Position;
             writer.WriteUInt16(0); // placeholder for payload length
-            if (writer.HasOverflow) return false;
+            if (writer.HasOverflow)
+            {
+                return false;
+            }
 
             int payloadStart = writer.Position;
             writeSpawnPayload(userContext, ref writer, eid);
-            if (writer.HasOverflow) return false;
+            if (writer.HasOverflow)
+            {
+                return false;
+            }
 
             int payloadLen = writer.Position - payloadStart;
             if (payloadLen < 0 || payloadLen > ushort.MaxValue)
@@ -1469,7 +1731,10 @@ public static unsafe class NetReplicationSystem
 
         // Section 3: Updates
         writer.WriteVarUInt32((uint)updates.Length);
-        if (writer.HasOverflow) return false;
+        if (writer.HasOverflow)
+        {
+            return false;
+        }
 
         for (int i = 0; i < updates.Length; i++)
         {
@@ -1479,11 +1744,17 @@ public static unsafe class NetReplicationSystem
 
             int lenPos = writer.Position;
             writer.WriteUInt16(0); // placeholder for payload length
-            if (writer.HasOverflow) return false;
+            if (writer.HasOverflow)
+            {
+                return false;
+            }
 
             int payloadStart = writer.Position;
             writeUpdatePayload(userContext, ref writer, upd.Entity, upd.DirtyMask);
-            if (writer.HasOverflow) return false;
+            if (writer.HasOverflow)
+            {
+                return false;
+            }
 
             int payloadLen = writer.Position - payloadStart;
             if (payloadLen < 0 || payloadLen > ushort.MaxValue)
@@ -1539,9 +1810,15 @@ public static unsafe class NetReplicationSystem
         {
             EntityId eid = reader.ReadEntityId();
             if (reader.HasOverflow)
+            {
                 return false;
+            }
+
             if (onDespawn != null)
+            {
                 onDespawn(userContext, eid);
+            }
+
             despawnCount++;
         }
 
@@ -1646,9 +1923,14 @@ public static unsafe class NetReplicationSystem
         {
             k.SentHistoryMask |= 1u;
             if (SimClockSystem.IsTickAfter(k.LatestSpawnStateTick, stateTick))
+            {
                 k.LatestSpawnStateTick = stateTick;
+            }
+
             if (SimClockSystem.IsTickAfter(k.PendingStateTick, stateTick))
+            {
                 k.PendingStateTick = stateTick;
+            }
         }
     }
 

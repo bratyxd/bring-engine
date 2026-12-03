@@ -34,28 +34,53 @@ public static unsafe class GlbBuilder
     public static byte[] BuildGlb(in MeshSpec mesh, bool includeDemoAnimation = false)
     {
         if (mesh.Positions == null || mesh.Positions.Length == 0)
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Positions must be non-null and non-empty.", nameof(mesh));
+        }
+
         if (mesh.Normals == null || mesh.Normals.Length != mesh.Positions.Length)
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Normals must be non-null and match Positions length.", nameof(mesh));
+        }
+
         if (mesh.Uvs == null || mesh.Uvs.Length != mesh.Positions.Length)
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Uvs must be non-null and match Positions length.", nameof(mesh));
+        }
+
         if (mesh.Indices == null || mesh.Indices.Length == 0)
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Indices must be non-null and non-empty.", nameof(mesh));
+        }
+
         if (mesh.Colors != null && mesh.Colors.Length != mesh.Positions.Length)
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Colors length must match Positions length.", nameof(mesh));
+        }
+
         if ((mesh.Joints4 != null) != (mesh.Weights4 != null))
+        {
             throw new ArgumentException("GlbBuilder MeshSpec.Joints4 and Weights4 must both be set or both null.", nameof(mesh));
+        }
+
         if (mesh.Joints4 != null)
         {
             if (mesh.Joints4.Length != mesh.Positions.Length * 4)
+            {
                 throw new ArgumentException("GlbBuilder MeshSpec.Joints4 length must be Positions.Length * 4.", nameof(mesh));
+            }
+
             if (mesh.Weights4!.Length != mesh.Positions.Length)
+            {
                 throw new ArgumentException("GlbBuilder MeshSpec.Weights4 length must match Positions length.", nameof(mesh));
+            }
         }
         for (int i = 0; i < mesh.Indices.Length; i++)
         {
             if (mesh.Indices[i] >= (uint)mesh.Positions.Length)
+            {
                 throw new ArgumentOutOfRangeException(nameof(mesh), $"GlbBuilder index {mesh.Indices[i]} out of range [0..{mesh.Positions.Length}).");
+            }
         }
 
         using var bin = new MemoryStream();
@@ -64,39 +89,78 @@ public static unsafe class GlbBuilder
         // Helper to write aligned chunk to BIN and record (offset, length)
         (int off, int len) WriteFloats(float[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
-            for (int i = 0; i < data.Length; i++) bw.Write(data[i]);
+            for (int i = 0; i < data.Length; i++)
+            {
+                bw.Write(data[i]);
+            }
+
             return (o, data.Length * 4);
         }
 
         (int off, int len) WriteVec3s(Vec3[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
-            for (int i = 0; i < data.Length; i++) { bw.Write(data[i].X); bw.Write(data[i].Y); bw.Write(data[i].Z); }
+            for (int i = 0; i < data.Length; i++)
+            {
+                bw.Write(data[i].X);
+                bw.Write(data[i].Y);
+                bw.Write(data[i].Z);
+            }
             return (o, data.Length * 12);
         }
 
         (int off, int len) WriteVec2s(Vec2[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
-            for (int i = 0; i < data.Length; i++) { bw.Write(data[i].X); bw.Write(data[i].Y); }
+            for (int i = 0; i < data.Length; i++)
+            {
+                bw.Write(data[i].X);
+                bw.Write(data[i].Y);
+            }
             return (o, data.Length * 8);
         }
 
         (int off, int len) WriteVec4s(Vec4[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
-            for (int i = 0; i < data.Length; i++) { bw.Write(data[i].X); bw.Write(data[i].Y); bw.Write(data[i].Z); bw.Write(data[i].W); }
+            for (int i = 0; i < data.Length; i++)
+            {
+                bw.Write(data[i].X);
+                bw.Write(data[i].Y);
+                bw.Write(data[i].Z);
+                bw.Write(data[i].W);
+            }
             return (o, data.Length * 16);
         }
 
         (int off, int len) WriteBytes(byte[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
             bw.Write(data);
             return (o, data.Length);
@@ -104,9 +168,17 @@ public static unsafe class GlbBuilder
 
         (int off, int len) WriteUInts(uint[] data)
         {
-            while ((bin.Position & 3) != 0) bw.Write((byte)0);
+            while ((bin.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int o = (int)bin.Position;
-            for (int i = 0; i < data.Length; i++) bw.Write(data[i]);
+            for (int i = 0; i < data.Length; i++)
+            {
+                bw.Write(data[i]);
+            }
+
             return (o, data.Length * 4);
         }
 
@@ -133,9 +205,17 @@ public static unsafe class GlbBuilder
 
         void AddBvAcc(int off, int len, int compType, int count, string type, string? extraAcc = null)
         {
-            if (nextBv > 0) bvList.Append(',');
+            if (nextBv > 0)
+            {
+                bvList.Append(',');
+            }
+
             bvList.Append($"{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{len}}}");
-            if (nextAcc > 0) accList.Append(',');
+            if (nextAcc > 0)
+            {
+                accList.Append(',');
+            }
+
             accList.Append($"{{\"bufferView\":{nextBv},\"componentType\":{compType},\"count\":{count},\"type\":\"{type}\"{extraAcc ?? ""}}}");
             nextBv++;
             nextAcc++;
@@ -151,7 +231,11 @@ public static unsafe class GlbBuilder
         if (hasColors)
         {
             Vec4[] cols = new Vec4[mesh.Colors!.Length];
-            for (int i = 0; i < cols.Length; i++) cols[i] = mesh.Colors[i].ToVec4();
+            for (int i = 0; i < cols.Length; i++)
+            {
+                cols[i] = mesh.Colors[i].ToVec4();
+            }
+
             var bvCol = WriteVec4s(cols);
             colorAcc = nextAcc;
             AddBvAcc(bvCol.off, bvCol.len, 5126, cols.Length, "VEC4");
@@ -170,8 +254,14 @@ public static unsafe class GlbBuilder
 
             // 2 identity inverse bind matrices
             float[] ibms = new float[32];
-            ibms[0] = 1; ibms[5] = 1; ibms[10] = 1; ibms[15] = 1;
-            ibms[16] = 1; ibms[21] = 1; ibms[26] = 1; ibms[31] = 1;
+            ibms[0] = 1;
+            ibms[5] = 1;
+            ibms[10] = 1;
+            ibms[15] = 1;
+            ibms[16] = 1;
+            ibms[21] = 1;
+            ibms[26] = 1;
+            ibms[31] = 1;
             var bvIbm = WriteFloats(ibms);
             ibmAcc = nextAcc;
             AddBvAcc(bvIbm.off, bvIbm.len, 5126, 2, "MAT4");
@@ -199,12 +289,23 @@ public static unsafe class GlbBuilder
             }
         }
 
-        while ((bin.Position & 3) != 0) bw.Write((byte)0);
+        while ((bin.Position & 3) != 0)
+        {
+            bw.Write((byte)0);
+        }
+
         byte[] binBytes = bin.ToArray();
 
         var attrs = new StringBuilder("\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2");
-        if (colorAcc >= 0) attrs.Append($",\"COLOR_0\":{colorAcc}");
-        if (jointsAcc >= 0) attrs.Append($",\"JOINTS_0\":{jointsAcc},\"WEIGHTS_0\":{weightsAcc}");
+        if (colorAcc >= 0)
+        {
+            attrs.Append($",\"COLOR_0\":{colorAcc}");
+        }
+
+        if (jointsAcc >= 0)
+        {
+            attrs.Append($",\"JOINTS_0\":{jointsAcc},\"WEIGHTS_0\":{weightsAcc}");
+        }
 
         string nodesJson = hasSkin
             ? "[{\"name\":\"MeshRoot\",\"mesh\":0,\"skin\":0,\"children\":[1]},{\"name\":\"JointRoot\",\"children\":[2]},{\"name\":\"JointTop\"}]"
@@ -243,7 +344,10 @@ public static unsafe class GlbBuilder
         ow.Write((uint)jsonChunkLen);
         ow.Write(0x4E4F534Au); // "JSON"
         ow.Write(jsonBytesRaw);
-        for (int i = 0; i < jsonPad; i++) ow.Write((byte)0x20); // JSON space padding
+        for (int i = 0; i < jsonPad; i++)
+        {
+            ow.Write((byte)0x20); // JSON space padding
+        }
 
         ow.Write((uint)binBytes.Length);
         ow.Write(0x004E4942u); // "BIN\0"
@@ -255,7 +359,10 @@ public static unsafe class GlbBuilder
     private static string Fmt(float v)
     {
         if (!float.IsFinite(v))
+        {
             throw new ArgumentOutOfRangeException(nameof(v), v, "GlbBuilder cannot serialize non-finite float to glTF JSON.");
+        }
+
         return v.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture);
     }
 
@@ -362,8 +469,12 @@ public static unsafe class GlbBuilder
                 }
                 vc++;
             }
-            idx[ic++] = (uint)(b + 0); idx[ic++] = (uint)(b + 1); idx[ic++] = (uint)(b + 2);
-            idx[ic++] = (uint)(b + 0); idx[ic++] = (uint)(b + 2); idx[ic++] = (uint)(b + 3);
+            idx[ic++] = (uint)(b + 0);
+            idx[ic++] = (uint)(b + 1);
+            idx[ic++] = (uint)(b + 2);
+            idx[ic++] = (uint)(b + 0);
+            idx[ic++] = (uint)(b + 2);
+            idx[ic++] = (uint)(b + 3);
         }
 
         // +Z, -Z, +X, -X, +Y, -Y (CCW outward)
@@ -424,7 +535,10 @@ public static unsafe class GlbBuilder
                 weights[vOff + i] = new Vec4(1f - joint1Weight, joint1Weight, 0f, 0f);
             }
             for (int i = 0; i < part.Indices.Length; i++)
+            {
                 idx[iOff + i] = part.Indices[i] + (uint)vOff;
+            }
+
             vOff += part.Positions.Length;
             iOff += part.Indices.Length;
         }

@@ -199,16 +199,34 @@ public static unsafe class SaveSystem
         ReadOnlySpan<char> directoryOverride = default,
         LogState* log = null)
     {
-        if (state == null) throw new ArgumentNullException(nameof(state));
-        const int maxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
-        if (maxPendingOps > maxHandleCapacity)
-            throw new ArgumentOutOfRangeException(nameof(maxPendingOps), maxPendingOps, $"maxPendingOps exceeds 20-bit handle capacity ({maxHandleCapacity}).");
-        if (maxPendingOps < 4) maxPendingOps = 4;
-        if (maxSaveBytes < 4096) maxSaveBytes = 4096;
+        if (state == null)
+        {
+            throw new ArgumentNullException(nameof(state));
+        }
+
+        const int MaxHandleCapacity = (int)(HandlePacking.IndexMask + 1);
+        if (maxPendingOps > MaxHandleCapacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxPendingOps), maxPendingOps, $"maxPendingOps exceeds 20-bit handle capacity ({MaxHandleCapacity}).");
+        }
+
+        if (maxPendingOps < 4)
+        {
+            maxPendingOps = 4;
+        }
+
+        if (maxSaveBytes < 4096)
+        {
+            maxSaveBytes = 4096;
+        }
 
         long qCapLong = 8;
         long minQCap = (long)maxPendingOps * 2L;
-        while (qCapLong < minQCap) qCapLong <<= 1;
+        while (qCapLong < minQCap)
+        {
+            qCapLong <<= 1;
+        }
+
         int qCap = (int)qCapLong;
 
         string savesDir = directoryOverride.IsEmpty
@@ -233,7 +251,9 @@ public static unsafe class SaveSystem
             }
         }
         if (poolSlot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent SaveSystemState instances exceeded.");
+        }
 
         ArenaMarker mark = persistentArena.SaveMarker();
         *state = default;
@@ -270,12 +290,17 @@ public static unsafe class SaveSystem
             *state = default;
             persistentArena.Rollback(mark);
             s_pools[poolSlot].WakeEvent?.Dispose();
-            lock (s_poolLock) { s_pools[poolSlot] = default; }
+            lock (s_poolLock)
+            {
+                s_pools[poolSlot] = default;
+            }
             throw;
         }
 
         if (log != null && Volatile.Read(ref log->Active) != 0)
+        {
             LogSystem.Info(log, $"SaveSystem started: dir={savesDir} maxPendingOps={maxPendingOps} maxSaveBytes={maxSaveBytes}");
+        }
     }
 
     /// <summary>
@@ -284,25 +309,41 @@ public static unsafe class SaveSystem
     /// </summary>
     public static void Stop(SaveSystemState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
-        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref state->StopClaimed, 1, 0) != 0)
+        {
+            return;
+        }
+
         int poolSlot = state->PoolSlot;
 
         Volatile.Write(ref state->Active, 0);
         Volatile.Write(ref state->ShutdownFlag, 1);
         Thread.MemoryBarrier();
 
-        try { s_pools[poolSlot].WakeEvent?.Set(); } catch { }
+        try
+        {
+            s_pools[poolSlot].WakeEvent?.Set();
+        }
+        catch { }
         s_pools[poolSlot].WorkerThread?.Join();
 
         while (TryDequeueCmd(state, out SaveCommand leftoverCmd))
         {
             if (leftoverCmd.PayloadPtr != null && leftoverCmd.PayloadAllocSize > 0)
+            {
                 NativeMemoryTracker.AlignedFree(leftoverCmd.PayloadPtr, leftoverCmd.PayloadAllocSize);
+            }
         }
 
         while (TryDequeueDoneRaw(state, out SaveResult leftover))
+        {
             ReleaseResult(ref leftover);
+        }
 
         s_pools[poolSlot].WakeEvent?.Dispose();
         lock (s_poolLock)
@@ -311,7 +352,9 @@ public static unsafe class SaveSystem
         }
 
         if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+        {
             LogSystem.Info(state->Log, $"SaveSystem stopped (saves={state->TotalSavesCompleted.Value}, loads={state->TotalLoadsCompleted.Value}, backups={state->TotalBackupRecoveries.Value})");
+        }
     }
 
     // =========================================================================
@@ -333,7 +376,10 @@ public static unsafe class SaveSystem
         ulong userTag = 0)
     {
         if (kind == SavePayloadKind.Raw)
+        {
             return SaveRawAsync(state, slotName, payload, createBackup, userTag);
+        }
+
         return EnqueueSaveOp(state, SaveOpKind.Save, slotName, payload, schemaVersion, kind, compression, createBackup, userTag);
     }
 
@@ -377,10 +423,22 @@ public static unsafe class SaveSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsPending(SaveSystemState* state, SaveOpHandle handle)
     {
-        if (state == null || !handle.IsValid) return false;
+        if (state == null || !handle.IsValid)
+        {
+            return false;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxPendingOps) return false;
-        if (Volatile.Read(ref state->Slots[idx].Generation) != handle.Generation) return false;
+        if (idx >= (uint)state->MaxPendingOps)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref state->Slots[idx].Generation) != handle.Generation)
+        {
+            return false;
+        }
+
         return Volatile.Read(ref state->Slots[idx].State) == 1;
     }
 
@@ -391,9 +449,16 @@ public static unsafe class SaveSystem
     /// </summary>
     public static bool Cancel(SaveSystemState* state, SaveOpHandle handle)
     {
-        if (state == null || !handle.IsValid) return false;
+        if (state == null || !handle.IsValid)
+        {
+            return false;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxPendingOps) return false;
+        if (idx >= (uint)state->MaxPendingOps)
+        {
+            return false;
+        }
 
         bool cancelled = false;
         AcquireSpinLock(ref state->SlotLock.Value);
@@ -418,7 +483,9 @@ public static unsafe class SaveSystem
             return false;
         }
         if (!TryDequeueDoneRaw(state, out result))
+        {
             return false;
+        }
 
         uint idx = result.Handle.Index;
         if (idx < (uint)state->MaxPendingOps)
@@ -438,7 +505,10 @@ public static unsafe class SaveSystem
     public static void ReleaseResult(ref SaveResult result)
     {
         if (result.DataPtr != null && result.DataAllocSize > 0)
+        {
             NativeMemoryTracker.AlignedFree(result.DataPtr, result.DataAllocSize);
+        }
+
         result.DataPtr = null;
         result.DataLength = 0;
         result.DataAllocSize = 0;
@@ -458,12 +528,18 @@ public static unsafe class SaveSystem
         bool createBackup = true)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
             return MakeErrorResult(SaveOpKind.Save, slotName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         int poolSlot = state->PoolSlot;
         string? savesDir = s_pools[poolSlot].SavesDirectory;
         object? ioLock = s_pools[poolSlot].IoLock;
         if (savesDir == null || ioLock == null)
+        {
             return MakeErrorResult(SaveOpKind.Save, slotName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         string safeName = PlatformPaths.SanitizeFileName(slotName, "save.bsav");
         return ExecuteSaveFile(state, savesDir, ioLock, safeName, payload, schemaVersion, kind, compression, createBackup);
     }
@@ -478,12 +554,18 @@ public static unsafe class SaveSystem
     public static SaveResult LoadSync(SaveSystemState* state, ReadOnlySpan<char> slotName)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
             return MakeErrorResult(SaveOpKind.Load, slotName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         int poolSlot = state->PoolSlot;
         string? savesDir = s_pools[poolSlot].SavesDirectory;
         object? ioLock = s_pools[poolSlot].IoLock;
         if (savesDir == null || ioLock == null)
+        {
             return MakeErrorResult(SaveOpKind.Load, slotName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         string safeName = PlatformPaths.SanitizeFileName(slotName, "save.bsav");
         return ExecuteLoadFile(state, savesDir, ioLock, safeName, rawMode: false);
     }
@@ -491,36 +573,73 @@ public static unsafe class SaveSystem
     public static SaveResult LoadRawSync(SaveSystemState* state, ReadOnlySpan<char> fileName)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
             return MakeErrorResult(SaveOpKind.Load, fileName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         int poolSlot = state->PoolSlot;
         string? savesDir = s_pools[poolSlot].SavesDirectory;
         object? ioLock = s_pools[poolSlot].IoLock;
         if (savesDir == null || ioLock == null)
+        {
             return MakeErrorResult(SaveOpKind.Load, fileName, SaveStatus.IoError, "SaveSystem is not active.");
+        }
+
         string safeName = PlatformPaths.SanitizeFileName(fileName, "settings.json");
         return ExecuteLoadFile(state, savesDir, ioLock, safeName, rawMode: true);
     }
 
     public static bool Exists(SaveSystemState* state, ReadOnlySpan<char> slotName)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || slotName.IsEmpty) return false;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || slotName.IsEmpty)
+        {
+            return false;
+        }
+
         string path = GetSlotPath(state, slotName);
         return File.Exists(path) || File.Exists(path + ".bak");
     }
 
     public static bool Delete(SaveSystemState* state, ReadOnlySpan<char> slotName, bool deleteBackup = true)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || slotName.IsEmpty) return false;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || slotName.IsEmpty)
+        {
+            return false;
+        }
+
         object? ioLock = s_pools[state->PoolSlot].IoLock;
-        if (ioLock == null) return false;
+        if (ioLock == null)
+        {
+            return false;
+        }
+
         string path = GetSlotPath(state, slotName);
-        if (string.IsNullOrEmpty(path)) return false;
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
         lock (ioLock)
         {
             bool removed = false;
-            if (File.Exists(path)) { File.Delete(path); removed = true; }
-            if (deleteBackup && File.Exists(path + ".bak")) { File.Delete(path + ".bak"); removed = true; }
-            if (File.Exists(path + ".tmp")) { try { File.Delete(path + ".tmp"); } catch { } }
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                removed = true;
+            }
+            if (deleteBackup && File.Exists(path + ".bak"))
+            {
+                File.Delete(path + ".bak");
+                removed = true;
+            }
+            if (File.Exists(path + ".tmp"))
+            {
+                try
+                {
+                    File.Delete(path + ".tmp");
+                }
+                catch { }
+            }
             return removed;
         }
     }
@@ -531,7 +650,11 @@ public static unsafe class SaveSystem
     public static string GetSlotPath(SaveSystemState* state, ReadOnlySpan<char> slotName)
     {
         string dir = GetSavesDirectory(state);
-        if (string.IsNullOrEmpty(dir)) return string.Empty;
+        if (string.IsNullOrEmpty(dir))
+        {
+            return string.Empty;
+        }
+
         return Path.Combine(dir, PlatformPaths.SanitizeFileName(slotName, "save.bsav"));
     }
 
@@ -542,7 +665,9 @@ public static unsafe class SaveSystem
     {
         string dir = GetSavesDirectory(state);
         if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+        {
             return Array.Empty<string>();
+        }
 
         string[] paths = Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly);
         var list = new System.Collections.Generic.List<string>(paths.Length);
@@ -551,7 +676,10 @@ public static unsafe class SaveSystem
             string name = Path.GetFileName(paths[i]);
             if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
                 name.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
+            {
                 continue;
+            }
+
             list.Add(name);
         }
         list.Sort(StringComparer.OrdinalIgnoreCase);
@@ -574,9 +702,14 @@ public static unsafe class SaveSystem
         ulong userTag)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || slotName.IsEmpty)
+        {
             return SaveOpHandle.Invalid;
+        }
+
         if (payload.Length > state->MaxSaveBytes)
+        {
             return SaveOpHandle.Invalid;
+        }
 
         // Allocate & copy payload BEFORE claiming a slot so OOM cannot leak a slot in State == 1
         byte* payloadPtr = null;
@@ -607,7 +740,10 @@ public static unsafe class SaveSystem
         if (slotIdx < 0)
         {
             if (payloadPtr != null && payloadAlloc > 0)
+            {
                 NativeMemoryTracker.AlignedFree(payloadPtr, payloadAlloc);
+            }
+
             return SaveOpHandle.Invalid;
         }
 
@@ -643,7 +779,10 @@ public static unsafe class SaveSystem
             ReleaseSpinLock(ref state->CmdLock.Value);
             Interlocked.Decrement(ref state->PendingCount.Value);
             if (payloadPtr != null && payloadAlloc > 0)
+            {
                 NativeMemoryTracker.AlignedFree(payloadPtr, payloadAlloc);
+            }
+
             AcquireSpinLock(ref state->SlotLock.Value);
             Volatile.Write(ref state->Slots[slotIdx].CancelRequested, 0);
             Volatile.Write(ref state->Slots[slotIdx].State, 0);
@@ -655,7 +794,11 @@ public static unsafe class SaveSystem
         state->CmdTail = tail + 1;
         ReleaseSpinLock(ref state->CmdLock.Value);
 
-        try { s_pools[state->PoolSlot].WakeEvent?.Set(); } catch { }
+        try
+        {
+            s_pools[state->PoolSlot].WakeEvent?.Set();
+        }
+        catch { }
         return handle;
     }
 
@@ -710,9 +853,24 @@ public static unsafe class SaveSystem
                             string path = Path.Combine(savesDir, safeName);
                             lock (ioLock)
                             {
-                                if (File.Exists(path)) File.Delete(path);
-                                if (cmd.CreateOrDeleteBackup != 0 && File.Exists(path + ".bak")) File.Delete(path + ".bak");
-                                if (File.Exists(path + ".tmp")) { try { File.Delete(path + ".tmp"); } catch { } }
+                                if (File.Exists(path))
+                                {
+                                    File.Delete(path);
+                                }
+
+                                if (cmd.CreateOrDeleteBackup != 0 && File.Exists(path + ".bak"))
+                                {
+                                    File.Delete(path + ".bak");
+                                }
+
+                                if (File.Exists(path + ".tmp"))
+                                {
+                                    try
+                                    {
+                                        File.Delete(path + ".tmp");
+                                    }
+                                    catch { }
+                                }
                             }
                             res = new SaveResult
                             {
@@ -736,7 +894,9 @@ public static unsafe class SaveSystem
                 finally
                 {
                     if (cmd.PayloadPtr != null && cmd.PayloadAllocSize > 0)
+                    {
                         NativeMemoryTracker.AlignedFree(cmd.PayloadPtr, cmd.PayloadAllocSize);
+                    }
                 }
 
                 res.Handle = cmd.Handle;
@@ -747,7 +907,9 @@ public static unsafe class SaveSystem
             }
 
             if (Volatile.Read(ref state->ShutdownFlag) != 0)
+            {
                 break;
+            }
 
             wakeEvt.WaitOne(25);
         }
@@ -789,7 +951,11 @@ public static unsafe class SaveSystem
                 {
                     using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384))
                     {
-                        if (!payload.IsEmpty) fs.Write(payload);
+                        if (!payload.IsEmpty)
+                        {
+                            fs.Write(payload);
+                        }
+
                         fs.Flush(flushToDisk: true);
                     }
                 }
@@ -819,14 +985,20 @@ public static unsafe class SaveSystem
                     using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384))
                     {
                         fs.Write(new ReadOnlySpan<byte>(hdrBytes, sizeof(BsavHeader)));
-                        if (compressed.Length > 0) fs.Write(compressed, 0, compressed.Length);
+                        if (compressed.Length > 0)
+                        {
+                            fs.Write(compressed, 0, compressed.Length);
+                        }
+
                         fs.Flush(flushToDisk: true);
                     }
                 }
 
                 // Preserve previous good file as .bak BEFORE replacing targetPath so targetPath is always valid
                 if (createBackup && File.Exists(targetPath))
+                {
                     File.Copy(targetPath, bakPath, overwrite: true);
+                }
 
                 // Atomic same-directory rename replacing targetPath
                 File.Move(tmpPath, targetPath, overwrite: true);
@@ -840,12 +1012,21 @@ public static unsafe class SaveSystem
         {
             if (!string.IsNullOrEmpty(tmpPath))
             {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch { }
             }
             result.Status = SaveStatus.IoError;
             result.Error = FixedString256.From(ex.Message);
             if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
                 LogSystem.Error(state->Log, $"SaveSystem failed saving '{safeName}': {ex.Message}");
+            }
         }
 
         return result;
@@ -893,20 +1074,29 @@ public static unsafe class SaveSystem
                     Interlocked.Increment(ref state->TotalLoadsCompleted.Value);
                     Interlocked.Increment(ref state->TotalBackupRecoveries.Value);
                     if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+                    {
                         LogSystem.Warn(state->Log, $"SaveSystem recovered '{safeName}' from .bak backup (schema v{backup.GameSchemaVersion})");
+                    }
+
                     return backup;
                 }
                 ReleaseResult(ref backup);
                 if (!hasPrimary)
                 {
                     if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+                    {
                         LogSystem.Error(state->Log, $"SaveSystem failed loading '{safeName}': primary missing and .bak status={backup.Status}");
+                    }
+
                     return backup;
                 }
             }
 
             if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
                 LogSystem.Error(state->Log, $"SaveSystem failed loading '{safeName}': status={primary.Status}");
+            }
+
             return primary;
         }
     }
@@ -1068,7 +1258,9 @@ public static unsafe class SaveSystem
                         finally
                         {
                             if (compPtr != null && compAlloc > 0)
+                            {
                                 NativeMemoryTracker.AlignedFree(compPtr, compAlloc);
+                            }
                         }
                     }
                 }
@@ -1089,7 +1281,10 @@ public static unsafe class SaveSystem
             if (actualCrc != hdr.PayloadCrc32)
             {
                 if (outPtr != null && outAlloc > 0)
+                {
                     NativeMemoryTracker.AlignedFree(outPtr, outAlloc);
+                }
+
                 result.Status = SaveStatus.Corrupted;
                 result.Error = FixedString256.From("BSAV CRC32 checksum mismatch.");
                 return result;
@@ -1119,7 +1314,11 @@ public static unsafe class SaveSystem
         while (total < dst.Length)
         {
             int n = fs.Read(dst.Slice(total));
-            if (n <= 0) break;
+            if (n <= 0)
+            {
+                break;
+            }
+
             total += n;
         }
         return total;
@@ -1179,12 +1378,22 @@ public static unsafe class SaveSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AcquireSpinLock(ref int lockWord)
     {
-        if (Interlocked.Exchange(ref lockWord, 1) == 0) return;
+        if (Interlocked.Exchange(ref lockWord, 1) == 0)
+        {
+            return;
+        }
+
         int spins = 0;
         while (Interlocked.Exchange(ref lockWord, 1) != 0)
         {
-            if (++spins < 32) Thread.SpinWait(16);
-            else Thread.Yield();
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 

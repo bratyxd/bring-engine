@@ -102,7 +102,11 @@ public static class Easing
 
     private static float InOutCubic(float t)
     {
-        if (t < 0.5f) return 4f * t * t * t;
+        if (t < 0.5f)
+        {
+            return 4f * t * t * t;
+        }
+
         float u = -2f * t + 2f;
         return 1f - u * u * u * 0.5f;
     }
@@ -116,7 +120,11 @@ public static class Easing
 
     private static float InOutQuart(float t)
     {
-        if (t < 0.5f) return 8f * t * t * t * t;
+        if (t < 0.5f)
+        {
+            return 8f * t * t * t * t;
+        }
+
         float u = -2f * t + 2f;
         float u2 = u * u;
         return 1f - u2 * u2 * 0.5f;
@@ -131,7 +139,11 @@ public static class Easing
 
     private static float InOutQuint(float t)
     {
-        if (t < 0.5f) return 16f * t * t * t * t * t;
+        if (t < 0.5f)
+        {
+            return 16f * t * t * t * t * t;
+        }
+
         float u = -2f * t + 2f;
         float u2 = u * u;
         return 1f - u2 * u2 * u * 0.5f;
@@ -139,62 +151,98 @@ public static class Easing
 
     private static float InBack(float t)
     {
-        const float c1 = 1.70158f;
-        const float c3 = c1 + 1f;
-        return c3 * t * t * t - c1 * t * t;
+        const float C1 = 1.70158f;
+        const float C3 = C1 + 1f;
+        return C3 * t * t * t - C1 * t * t;
     }
 
     private static float OutBack(float t)
     {
-        const float c1 = 1.70158f;
-        const float c3 = c1 + 1f;
+        const float C1 = 1.70158f;
+        const float C3 = C1 + 1f;
         float u = t - 1f;
-        return 1f + c3 * u * u * u + c1 * u * u;
+        return 1f + C3 * u * u * u + C1 * u * u;
     }
 
     private static float InOutBack(float t)
     {
-        const float c1 = 1.70158f;
-        const float c2 = c1 * 1.525f;
+        const float C1 = 1.70158f;
+        const float C2 = C1 * 1.525f;
         return t < 0.5f
-            ? (4f * t * t * ((c2 + 1f) * 2f * t - c2)) * 0.5f
-            : ((2f * t - 2f) * (2f * t - 2f) * ((c2 + 1f) * (t * 2f - 2f) + c2) + 2f) * 0.5f;
+            ? (4f * t * t * ((C2 + 1f) * 2f * t - C2)) * 0.5f
+            : ((2f * t - 2f) * (2f * t - 2f) * ((C2 + 1f) * (t * 2f - 2f) + C2) + 2f) * 0.5f;
     }
 
     private static float InElastic(float t)
     {
-        if (t <= 0f) return 0f;
-        if (t >= 1f) return 1f;
-        const float c4 = DetMath.TwoPi / 3f;
-        return -DetMath.Exp2(10f * t - 10f) * DetMath.Sin((t * 10f - 10.75f) * c4);
+        if (t <= 0f)
+        {
+            return 0f;
+        }
+
+        if (t >= 1f)
+        {
+            return 1f;
+        }
+
+        const float C4 = DetMath.TwoPi / 3f;
+        return -DetMath.Exp2(10f * t - 10f) * DetMath.Sin((t * 10f - 10.75f) * C4);
     }
 
     private static float OutElastic(float t)
     {
-        if (t <= 0f) return 0f;
-        if (t >= 1f) return 1f;
-        const float c4 = DetMath.TwoPi / 3f;
-        return DetMath.Exp2(-10f * t) * DetMath.Sin((t * 10f - 0.75f) * c4) + 1f;
+        if (t <= 0f)
+        {
+            return 0f;
+        }
+
+        if (t >= 1f)
+        {
+            return 1f;
+        }
+
+        const float C4 = DetMath.TwoPi / 3f;
+        return DetMath.Exp2(-10f * t) * DetMath.Sin((t * 10f - 0.75f) * C4) + 1f;
     }
 
     private static float InOutElastic(float t)
     {
-        if (t <= 0f) return 0f;
-        if (t >= 1f) return 1f;
-        const float c5 = DetMath.TwoPi / 4.5f;
+        if (t <= 0f)
+        {
+            return 0f;
+        }
+
+        if (t >= 1f)
+        {
+            return 1f;
+        }
+
+        const float C5 = DetMath.TwoPi / 4.5f;
         return t < 0.5f
-            ? -(DetMath.Exp2(20f * t - 10f) * DetMath.Sin((20f * t - 11.125f) * c5)) * 0.5f
-            : (DetMath.Exp2(-20f * t + 10f) * DetMath.Sin((20f * t - 11.125f) * c5)) * 0.5f + 1f;
+            ? -(DetMath.Exp2(20f * t - 10f) * DetMath.Sin((20f * t - 11.125f) * C5)) * 0.5f
+            : (DetMath.Exp2(-20f * t + 10f) * DetMath.Sin((20f * t - 11.125f) * C5)) * 0.5f + 1f;
     }
 
     private static float OutBounce(float t)
     {
-        const float n1 = 7.5625f;
-        const float d1 = 2.75f;
-        if (t < 1f / d1) return n1 * t * t;
-        if (t < 2f / d1) { t -= 1.5f / d1; return n1 * t * t + 0.75f; }
-        if (t < 2.5f / d1) { t -= 2.25f / d1; return n1 * t * t + 0.9375f; }
-        t -= 2.625f / d1;
-        return n1 * t * t + 0.984375f;
+        const float N1 = 7.5625f;
+        const float D1 = 2.75f;
+        if (t < 1f / D1)
+        {
+            return N1 * t * t;
+        }
+
+        if (t < 2f / D1)
+        {
+            t -= 1.5f / D1;
+            return N1 * t * t + 0.75f;
+        }
+        if (t < 2.5f / D1)
+        {
+            t -= 2.25f / D1;
+            return N1 * t * t + 0.9375f;
+        }
+        t -= 2.625f / D1;
+        return N1 * t * t + 0.984375f;
     }
 }

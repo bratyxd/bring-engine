@@ -40,12 +40,32 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix32 FromFloat(float v)
     {
-        if (float.IsNaN(v)) return Zero;
-        if (v >= 32767.9999f) return MaxValue;
-        if (v <= -32768.0f) return MinValue;
+        if (float.IsNaN(v))
+        {
+            return Zero;
+        }
+
+        if (v >= 32767.9999f)
+        {
+            return MaxValue;
+        }
+
+        if (v <= -32768.0f)
+        {
+            return MinValue;
+        }
+
         double scaled = System.Math.Round((double)v * OneRaw);
-        if (scaled >= int.MaxValue) return MaxValue;
-        if (scaled <= int.MinValue) return MinValue;
+        if (scaled >= int.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (scaled <= int.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix32((int)scaled);
     }
 
@@ -121,11 +141,19 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     /// </summary>
     public static Fix32 Sqrt(Fix32 value)
     {
-        if (value.Raw <= 0) return Zero;
+        if (value.Raw <= 0)
+        {
+            return Zero;
+        }
+
         ulong n = (ulong)(uint)value.Raw << Shift;
         ulong res = 0;
         ulong bit = 1UL << 62;
-        while (bit > n) bit >>= 2;
+        while (bit > n)
+        {
+            bit >>= 2;
+        }
+
         while (bit != 0)
         {
             if (n >= res + bit)
@@ -145,10 +173,18 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static ulong SqrtU64(ulong n)
     {
-        if (n == 0) return 0;
+        if (n == 0)
+        {
+            return 0;
+        }
+
         ulong res = 0;
         ulong bit = 1UL << 62;
-        while (bit > n) bit >>= 2;
+        while (bit > n)
+        {
+            bit >>= 2;
+        }
+
         while (bit != 0)
         {
             if (n >= res + bit)
@@ -181,8 +217,14 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
         long halfPi = HalfPi.Raw;
 
         r %= twoPi;
-        if (r > pi) r -= twoPi;
-        else if (r < -pi) r += twoPi;
+        if (r > pi)
+        {
+            r -= twoPi;
+        }
+        else if (r < -pi)
+        {
+            r += twoPi;
+        }
 
         bool negate = false;
         if (r < 0)
@@ -191,7 +233,9 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
             r = -r;
         }
         if (r > halfPi)
+        {
             r = pi - r;
+        }
 
         // Normalize x = r / (pi/2) in Q30 [0, 1]
         long x = (r << 30) / halfPi;
@@ -211,8 +255,16 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
                - ((5027000L * x7) >> 30);
 
         int raw = (int)(y >> 14); // Q30 -> Q16
-        if (raw > OneRaw) raw = OneRaw;
-        if (raw < -OneRaw) raw = -OneRaw;
+        if (raw > OneRaw)
+        {
+            raw = OneRaw;
+        }
+
+        if (raw < -OneRaw)
+        {
+            raw = -OneRaw;
+        }
+
         return new Fix32(negate ? -raw : raw);
     }
 
@@ -220,8 +272,16 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     {
         if (x.Raw == 0)
         {
-            if (y.Raw > 0) return HalfPi;
-            if (y.Raw < 0) return -HalfPi;
+            if (y.Raw > 0)
+            {
+                return HalfPi;
+            }
+
+            if (y.Raw < 0)
+            {
+                return -HalfPi;
+            }
+
             return Zero;
         }
 
@@ -238,9 +298,21 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
         long term = 51472L + ((17891L * oneMinusZ) >> 16);
         long angle = (z * term) >> 16;
 
-        if (swap) angle = HalfPi.Raw - angle;
-        if (x.Raw < 0) angle = Pi.Raw - angle;
-        if (y.Raw < 0) angle = -angle;
+        if (swap)
+        {
+            angle = HalfPi.Raw - angle;
+        }
+
+        if (x.Raw < 0)
+        {
+            angle = Pi.Raw - angle;
+        }
+
+        if (y.Raw < 0)
+        {
+            angle = -angle;
+        }
+
         return new Fix32((int)angle);
     }
 
@@ -285,8 +357,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix64 FromInt(long v)
     {
-        if (v > int.MaxValue) return MaxValue;
-        if (v < int.MinValue) return MinValue;
+        if (v > int.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (v < int.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64(v << Shift);
     }
 
@@ -309,11 +389,17 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
 
         if (expBits == 0x7FF)
         {
-            if (mantissa != 0) return Zero; // NaN
+            if (mantissa != 0)
+            {
+                return Zero; // NaN
+            }
+
             return neg ? MinValue : MaxValue; // ±Infinity
         }
         if (expBits == 0)
+        {
             return Zero; // ±0 or subnormal (< 2^-1022 << 2^-32)
+        }
 
         ulong sig = (1UL << 52) | mantissa;
         int shift = expBits - 1043; // (expBits - 1023) - 52 + 32
@@ -321,7 +407,10 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
         if (shift >= 11)
         {
             if (shift == 11 && neg && mantissa == 0)
+            {
                 return MinValue; // Exact -2^31
+            }
+
             return neg ? MinValue : MaxValue;
         }
 
@@ -333,13 +422,17 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
 
         int rshift = -shift;
         if (rshift > 53)
+        {
             return Zero;
+        }
 
         ulong q = sig >> rshift;
         ulong halfBit = 1UL << (rshift - 1);
         ulong rem = sig & ((1UL << rshift) - 1UL);
         if (rem > halfBit || (rem == halfBit && (q & 1UL) != 0))
+        {
             q++;
+        }
 
         return new Fix64(neg ? -(long)q : (long)q);
     }
@@ -348,10 +441,21 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public static Fix64 FromRatio(long num, long den)
     {
         if (den == 0)
+        {
             return num > 0 ? MaxValue : (num < 0 ? MinValue : Zero);
+        }
+
         Int128 q = ((Int128)num << Shift) / den;
-        if (q > long.MaxValue) return MaxValue;
-        if (q < long.MinValue) return MinValue;
+        if (q > long.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (q < long.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64((long)q);
     }
 
@@ -368,8 +472,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public int ToIntRound()
     {
         long shifted = (long)(((Int128)Raw + HalfRaw) >> Shift);
-        if (shifted > int.MaxValue) return int.MaxValue;
-        if (shifted < int.MinValue) return int.MinValue;
+        if (shifted > int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+
+        if (shifted < int.MinValue)
+        {
+            return int.MinValue;
+        }
+
         return (int)shifted;
     }
 
@@ -377,8 +489,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public Fix32 ToFix32()
     {
         long shifted = Raw >> 16;
-        if (shifted > int.MaxValue) return Fix32.MaxValue;
-        if (shifted < int.MinValue) return Fix32.MinValue;
+        if (shifted > int.MaxValue)
+        {
+            return Fix32.MaxValue;
+        }
+
+        if (shifted < int.MinValue)
+        {
+            return Fix32.MinValue;
+        }
+
         return new Fix32((int)shifted);
     }
 
@@ -395,8 +515,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public static Fix64 operator *(Fix64 a, Fix64 b)
     {
         Int128 prod = ((Int128)a.Raw * (Int128)b.Raw) >> Shift;
-        if (prod > long.MaxValue) return MaxValue;
-        if (prod < long.MinValue) return MinValue;
+        if (prod > long.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (prod < long.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64((long)prod);
     }
 
@@ -404,8 +532,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public static Fix64 operator *(Fix64 a, long b)
     {
         Int128 prod = (Int128)a.Raw * b;
-        if (prod > long.MaxValue) return MaxValue;
-        if (prod < long.MinValue) return MinValue;
+        if (prod > long.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (prod < long.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64((long)prod);
     }
 
@@ -416,10 +552,21 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public static Fix64 operator /(Fix64 a, Fix64 b)
     {
         if (b.Raw == 0)
+        {
             return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        }
+
         Int128 q = ((Int128)a.Raw << Shift) / b.Raw;
-        if (q > long.MaxValue) return MaxValue;
-        if (q < long.MinValue) return MinValue;
+        if (q > long.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (q < long.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64((long)q);
     }
 
@@ -427,9 +574,15 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     public static Fix64 operator /(Fix64 a, long b)
     {
         if (b == 0)
+        {
             return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        }
+
         if (a.Raw == long.MinValue && b == -1)
+        {
             return MaxValue;
+        }
+
         return new Fix64(a.Raw / b);
     }
 
@@ -463,8 +616,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     {
         Int128 diff = (Int128)b.Raw - (Int128)a.Raw;
         Int128 res = (Int128)a.Raw + ((diff * (Int128)t.Raw) >> Shift);
-        if (res > long.MaxValue) return MaxValue;
-        if (res < long.MinValue) return MinValue;
+        if (res > long.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (res < long.MinValue)
+        {
+            return MinValue;
+        }
+
         return new Fix64((long)res);
     }
 
@@ -473,7 +634,11 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     /// </summary>
     internal static UInt128 SqrtU128(UInt128 n)
     {
-        if (n == 0) return 0;
+        if (n == 0)
+        {
+            return 0;
+        }
+
         int msb = 127 - (int)UInt128.LeadingZeroCount(n);
         UInt128 bit = (UInt128)1 << (msb & ~1);
         UInt128 res = 0;
@@ -500,7 +665,11 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     /// </summary>
     public static Fix64 Sqrt(Fix64 value)
     {
-        if (value.Raw <= 0) return Zero;
+        if (value.Raw <= 0)
+        {
+            return Zero;
+        }
+
         UInt128 n = (UInt128)(ulong)value.Raw << Shift;
         return new Fix64((long)SqrtU128(n));
     }
@@ -524,8 +693,14 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
         Int128 halfPi = HalfPi.Raw;
 
         r %= twoPi;
-        if (r > pi) r -= twoPi;
-        else if (r < -pi) r += twoPi;
+        if (r > pi)
+        {
+            r -= twoPi;
+        }
+        else if (r < -pi)
+        {
+            r += twoPi;
+        }
 
         bool negate = false;
         if (r < 0)
@@ -534,9 +709,14 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
             r = -r;
         }
         if (r > halfPi)
+        {
             r = pi - r;
+        }
+
         if (r <= 0)
+        {
             return Zero;
+        }
 
         // Normalize x = r / (pi/2) in Q60 [0, 1]
         Int128 x = (r << 60) / halfPi;
@@ -554,8 +734,16 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
         Int128 y = (x * poly) >> 60;
 
         long raw = (long)((y + (1L << 27)) >> 28); // Q60 -> Q32 rounded
-        if (raw > OneRaw) raw = OneRaw;
-        if (raw < 0) raw = 0;
+        if (raw > OneRaw)
+        {
+            raw = OneRaw;
+        }
+
+        if (raw < 0)
+        {
+            raw = 0;
+        }
+
         return new Fix64(negate ? -raw : raw);
     }
 
@@ -567,12 +755,22 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
     {
         if (x.Raw == 0)
         {
-            if (y.Raw > 0) return HalfPi;
-            if (y.Raw < 0) return -HalfPi;
+            if (y.Raw > 0)
+            {
+                return HalfPi;
+            }
+
+            if (y.Raw < 0)
+            {
+                return -HalfPi;
+            }
+
             return Zero;
         }
         if (y.Raw == 0)
+        {
             return x.Raw < 0 ? Pi : Zero;
+        }
 
         Int128 ay = y.Raw < 0 ? -(Int128)y.Raw : (Int128)y.Raw;
         Int128 ax = x.Raw < 0 ? -(Int128)x.Raw : (Int128)x.Raw;
@@ -609,13 +807,31 @@ public readonly struct Fix64 : IEquatable<Fix64>, IComparable<Fix64>
 
         Int128 angleQ60 = (u * poly) >> 60;
         if (shifted)
+        {
             angleQ60 += QuarterPiQ60;
-        if (angleQ60 < 0) angleQ60 = 0;
+        }
+
+        if (angleQ60 < 0)
+        {
+            angleQ60 = 0;
+        }
 
         long angle = (long)((angleQ60 + (1L << 27)) >> 28); // Q60 -> Q32 rounded
-        if (swap) angle = HalfPi.Raw - angle;
-        if (x.Raw < 0) angle = Pi.Raw - angle;
-        if (y.Raw < 0) angle = -angle;
+        if (swap)
+        {
+            angle = HalfPi.Raw - angle;
+        }
+
+        if (x.Raw < 0)
+        {
+            angle = Pi.Raw - angle;
+        }
+
+        if (y.Raw < 0)
+        {
+            angle = -angle;
+        }
+
         return new Fix64(angle);
     }
 
@@ -635,7 +851,11 @@ public struct FixVec2 : IEquatable<FixVec2>
     public static readonly FixVec2 One = new FixVec2(Fix32.One, Fix32.One);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public FixVec2(Fix32 x, Fix32 y) { X = x; Y = y; }
+    public FixVec2(Fix32 x, Fix32 y)
+    {
+        X = x;
+        Y = y;
+    }
 
     public static FixVec2 FromFloat(float x, float y) => new FixVec2(Fix32.FromFloat(x), Fix32.FromFloat(y));
     public readonly Vec2 ToVec2() => new Vec2(X.ToFloat(), Y.ToFloat());
@@ -681,7 +901,11 @@ public struct FixVec2 : IEquatable<FixVec2>
     {
         ulong sumSq = (ulong)((long)X.Raw * X.Raw) + (ulong)((long)Y.Raw * Y.Raw);
         ulong lenRaw = Fix32.SqrtU64(sumSq);
-        if (lenRaw == 0) return Zero;
+        if (lenRaw == 0)
+        {
+            return Zero;
+        }
+
         return new FixVec2(
             new Fix32((int)(((long)X.Raw << Fix32.Shift) / (long)lenRaw)),
             new Fix32((int)(((long)Y.Raw << Fix32.Shift) / (long)lenRaw)));
@@ -702,7 +926,12 @@ public struct FixVec3 : IEquatable<FixVec3>
     public static readonly FixVec3 UnitZ = new FixVec3(Fix32.Zero, Fix32.Zero, Fix32.One);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public FixVec3(Fix32 x, Fix32 y, Fix32 z) { X = x; Y = y; Z = z; }
+    public FixVec3(Fix32 x, Fix32 y, Fix32 z)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+    }
 
     public static FixVec3 FromFloat(float x, float y, float z) => new FixVec3(Fix32.FromFloat(x), Fix32.FromFloat(y), Fix32.FromFloat(z));
     public static FixVec3 FromVec3(Vec3 v) => new FixVec3(Fix32.FromFloat(v.X), Fix32.FromFloat(v.Y), Fix32.FromFloat(v.Z));
@@ -766,7 +995,11 @@ public struct FixVec3 : IEquatable<FixVec3>
     {
         ulong sumSq = (ulong)((long)X.Raw * X.Raw) + (ulong)((long)Y.Raw * Y.Raw) + (ulong)((long)Z.Raw * Z.Raw);
         ulong lenRaw = Fix32.SqrtU64(sumSq);
-        if (lenRaw == 0) return Zero;
+        if (lenRaw == 0)
+        {
+            return Zero;
+        }
+
         return new FixVec3(
             new Fix32((int)(((long)X.Raw << Fix32.Shift) / (long)lenRaw)),
             new Fix32((int)(((long)Y.Raw << Fix32.Shift) / (long)lenRaw)),
@@ -788,13 +1021,22 @@ public struct FixQuat : IEquatable<FixQuat>
 
     public static readonly FixQuat Identity = new FixQuat(Fix32.Zero, Fix32.Zero, Fix32.Zero, Fix32.One);
 
-    public FixQuat(Fix32 x, Fix32 y, Fix32 z, Fix32 w) { X = x; Y = y; Z = z; W = w; }
+    public FixQuat(Fix32 x, Fix32 y, Fix32 z, Fix32 w)
+    {
+        X = x;
+        Y = y;
+        Z = z;
+        W = w;
+    }
 
     public static FixQuat FromAxisAngle(FixVec3 axis, Fix32 angleRad)
     {
         FixVec3 n = axis.Normalized();
         if (n.X.Raw == 0 && n.Y.Raw == 0 && n.Z.Raw == 0)
+        {
             return Identity;
+        }
+
         Fix32 half = new Fix32(angleRad.Raw >> 1);
         Fix32 s = Fix32.Sin(half);
         Fix32 c = Fix32.Cos(half);
@@ -808,12 +1050,19 @@ public struct FixQuat : IEquatable<FixQuat>
         ulong cd = (ulong)(z * z) + (ulong)(w * w);
         if (ab > ulong.MaxValue - cd)
         {
-            x >>= 1; y >>= 1; z >>= 1; w >>= 1;
+            x >>= 1;
+            y >>= 1;
+            z >>= 1;
+            w >>= 1;
             ab = (ulong)(x * x) + (ulong)(y * y);
             cd = (ulong)(z * z) + (ulong)(w * w);
         }
         ulong lenRaw = Fix32.SqrtU64(ab + cd);
-        if (lenRaw == 0) return Identity;
+        if (lenRaw == 0)
+        {
+            return Identity;
+        }
+
         return new FixQuat(
             new Fix32((int)((x << Fix32.Shift) / (long)lenRaw)),
             new Fix32((int)((y << Fix32.Shift) / (long)lenRaw)),

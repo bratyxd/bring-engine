@@ -46,6 +46,7 @@ public unsafe struct EngineWorld
     {
         int maxAnimPlayers = maxEntities < 512 ? 128 : (maxEntities <= 1024 ? 256 : 1024);
         int maxSpritePlayers = maxEntities < 512 ? 512 : (maxEntities <= 1024 ? 1024 : 2048);
+        int maxLongTextBytes = maxEntities < 512 ? 16384 : 65536;
 
         return new EngineWorld
         {
@@ -56,7 +57,7 @@ public unsafe struct EngineWorld
             Animations = AnimationTable.Create(ref persistentArena, 256, 512, maxAnimPlayers, 256, maxSpritePlayers),
             Rigs = Rig2DTable.Create(ref persistentArena, maxRig2DAssets, maxRig2DInstances),
             Particles = ParticleTable.Create(ref persistentArena, maxParticles, 256),
-            RenderComponents = RenderComponentTables.Create(ref persistentArena, 8192, 4096, 1024),
+            RenderComponents = RenderComponentTables.Create(ref persistentArena, 8192, 4096, 1024, maxLongTextBytes),
             Assets = AssetRegistry.Create(ref persistentArena, 1024, 512, 1024, 64, 256),
             Input = default,
             TickCount = 0,
@@ -69,7 +70,10 @@ public static unsafe class EngineWorldSystem
 {
     public static void DestroyEntity(ref EngineWorld world, EntityId entity)
     {
-        if (!EntitySystem.IsAlive(in world.Entities, entity)) return;
+        if (!EntitySystem.IsAlive(in world.Entities, entity))
+        {
+            return;
+        }
 
         // Iterative zero-GC DFS over transform hierarchy so child/descendant entities (e.g. glTF sub-nodes) are destroyed too
         const int StackCap = 256;
@@ -80,7 +84,10 @@ public static unsafe class EngineWorldSystem
         while (sp > 0)
         {
             EntityId cur = stack[--sp];
-            if (!EntitySystem.IsAlive(in world.Entities, cur)) continue;
+            if (!EntitySystem.IsAlive(in world.Entities, cur))
+            {
+                continue;
+            }
 
             // Collect direct children before TransformSystem.Remove clears their Parent links
             for (int i = world.Transforms.Count - 1; i >= 0; i--)
@@ -96,7 +103,9 @@ public static unsafe class EngineWorldSystem
                     {
                         DestroyEntity(ref world, child);
                         if (i >= world.Transforms.Count)
+                        {
                             i = world.Transforms.Count;
+                        }
                     }
                 }
             }
@@ -185,9 +194,14 @@ public static unsafe class EngineWorldSystem
         uint worldLayerMask = DefaultWorldLayerMask)
     {
         if (!float.IsFinite(shiftOffset.X) || !float.IsFinite(shiftOffset.Y) || !float.IsFinite(shiftOffset.Z))
+        {
             return 0;
+        }
+
         if (shiftOffset.X == 0f && shiftOffset.Y == 0f && shiftOffset.Z == 0f)
+        {
             return 0;
+        }
 
         int shiftedTransforms = 0;
         ArenaMarker mark = tempArena.SaveMarker();
@@ -208,7 +222,9 @@ public static unsafe class EngineWorldSystem
             if (transformCount > 0)
             {
                 if (world.Transforms.NeedsDepthRecompute != 0)
+                {
                     TransformSystem.RecomputeAllDepths(ref world.Transforms);
+                }
 
                 rootFlags = tempArena.Alloc<byte>(transformCount, 16);
 
@@ -249,29 +265,48 @@ public static unsafe class EngineWorldSystem
                 {
                     for (int i = 0; i < world.Cameras.Capacity; i++)
                     {
-                        if (world.Cameras.Alive[i] == 0) continue;
+                        if (world.Cameras.Alive[i] == 0)
+                        {
+                            continue;
+                        }
+
                         ref readonly CameraData cam = ref world.Cameras.Slots[i];
                         if (cam.Entity.IsValid)
+                        {
                             ClassifyEntityRoot(in world.Transforms, rootFlags, cam.Entity, cam.LayerMask, worldLayerMask);
+                        }
+
                         if (cam.Mode != CameraMode.Manual && cam.TargetEntity.IsValid)
+                        {
                             ClassifyEntityRoot(in world.Transforms, rootFlags, cam.TargetEntity, cam.LayerMask, worldLayerMask);
+                        }
                     }
                 }
                 if (world.Particles.Emitters != null && world.Particles.EmitterAlive != null)
                 {
                     for (int i = 0; i < world.Particles.EmitterCapacity; i++)
                     {
-                        if (world.Particles.EmitterAlive[i] == 0) continue;
+                        if (world.Particles.EmitterAlive[i] == 0)
+                        {
+                            continue;
+                        }
+
                         ref readonly ParticleEmitterData em = ref world.Particles.Emitters[i];
                         if (em.FollowEntity.IsValid)
+                        {
                             ClassifyEntityRoot(in world.Transforms, rootFlags, em.FollowEntity, em.LayerMask, worldLayerMask);
+                        }
                     }
                 }
 
                 // 2a. Shift world roots & pure gameplay container roots (skip pure non-world UI/ProfilerOverlay roots)
                 for (int i = 0; i < transformCount; i++)
                 {
-                    if (world.Transforms.Depth[i] != 0) continue;
+                    if (world.Transforms.Depth[i] != 0)
+                    {
+                        continue;
+                    }
+
                     byte flags = rootFlags[i];
                     if ((flags & RootFlagHasWorld) != 0 || (flags & RootFlagHasNonWorld) == 0)
                     {
@@ -287,7 +322,11 @@ public static unsafe class EngineWorldSystem
                 // 2b. Shift cached world translation on children of shifted roots (keep parent-relative LocalPosition intact!)
                 for (int i = 0; i < transformCount; i++)
                 {
-                    if (world.Transforms.Depth[i] == 0) continue;
+                    if (world.Transforms.Depth[i] == 0)
+                    {
+                        continue;
+                    }
+
                     int rootDense = ResolveRootDenseIndexByDense(in world.Transforms, i);
                     if (rootDense >= 0 && (rootFlags[rootDense] & RootFlagShifted) != 0)
                     {
@@ -304,9 +343,16 @@ public static unsafe class EngineWorldSystem
             {
                 for (int i = 0; i < world.Cameras.Capacity; i++)
                 {
-                    if (world.Cameras.Alive[i] == 0) continue;
+                    if (world.Cameras.Alive[i] == 0)
+                    {
+                        continue;
+                    }
+
                     ref CameraData cam = ref world.Cameras.Slots[i];
-                    if ((cam.LayerMask & worldLayerMask) == 0u) continue;
+                    if ((cam.LayerMask & worldLayerMask) == 0u)
+                    {
+                        continue;
+                    }
 
                     cam.Position += shiftOffset;
                     cam.LookTarget += shiftOffset;
@@ -340,9 +386,16 @@ public static unsafe class EngineWorldSystem
             {
                 for (int s = 0; s < world.Particles.EmitterCapacity; s++)
                 {
-                    if (world.Particles.EmitterAlive[s] == 0) continue;
+                    if (world.Particles.EmitterAlive[s] == 0)
+                    {
+                        continue;
+                    }
+
                     ref ParticleEmitterData em = ref world.Particles.Emitters[s];
-                    if ((em.LayerMask & worldLayerMask) == 0u) continue;
+                    if ((em.LayerMask & worldLayerMask) == 0u)
+                    {
+                        continue;
+                    }
 
                     em.Position += shiftOffset;
                     em.PrevPosition += shiftOffset;
@@ -375,10 +428,15 @@ public static unsafe class EngineWorldSystem
                 for (int i = 0; i < world.Rigs.InstanceCount; i++)
                 {
                     ref Rig2DInstanceData inst = ref world.Rigs.Instances[i];
-                    if ((inst.LayerMask & worldLayerMask) == 0u) continue;
+                    if ((inst.LayerMask & worldLayerMask) == 0u)
+                    {
+                        continue;
+                    }
 
                     if (inst.HasPrevEntityPos != 0)
+                    {
                         inst.PrevEntityPos += shiftOffset;
+                    }
 
                     if (inst.OverrideSliceCount > 0 && world.Rigs.BoneOverrides != null)
                     {
@@ -409,7 +467,11 @@ public static unsafe class EngineWorldSystem
                     ref TweenData tw = ref world.Tweens.Dense[i];
                     if (tw.TargetKind == TweenTargetKind.TransformPosition)
                     {
-                        if (rootFlags == null) continue;
+                        if (rootFlags == null)
+                        {
+                            continue;
+                        }
+
                         int d = TransformSystem.GetDenseIndex(in world.Transforms, new EntityId(tw.TargetHandleRaw));
                         if (d >= 0 && world.Transforms.Depth[d] == 0 && (rootFlags[d] & RootFlagShifted) != 0)
                         {
@@ -428,7 +490,10 @@ public static unsafe class EngineWorldSystem
                     else if (tw.TargetKind == TweenTargetKind.CameraPosition)
                     {
                         if (world.Cameras.Slots == null || world.Cameras.Alive == null || world.Cameras.Generations == null)
+                        {
                             continue;
+                        }
+
                         CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, new CameraHandle(tw.TargetHandleRaw));
                         if (cam != null && (cam->LayerMask & worldLayerMask) != 0u)
                         {
@@ -467,21 +532,37 @@ public static unsafe class EngineWorldSystem
         uint worldLayerMask = DefaultWorldLayerMask)
     {
         if (!float.IsFinite(shiftOffset.X) || !float.IsFinite(shiftOffset.Y) || !float.IsFinite(shiftOffset.Z))
+        {
             return 0;
+        }
+
         if (shiftOffset.X == 0f && shiftOffset.Y == 0f && shiftOffset.Z == 0f)
+        {
             return 0;
+        }
 
         int shifted = ShiftRenderOrigin(ref world, shiftOffset, ref tempArena, worldLayerMask);
 
         lighting.ShadowCenter += shiftOffset;
         if (lighting.PointLightPos0.W > 0f)
+        {
             lighting.PointLightPos0 = new Vec4(lighting.PointLightPos0.X + shiftOffset.X, lighting.PointLightPos0.Y + shiftOffset.Y, lighting.PointLightPos0.Z + shiftOffset.Z, lighting.PointLightPos0.W);
+        }
+
         if (lighting.PointLightPos1.W > 0f)
+        {
             lighting.PointLightPos1 = new Vec4(lighting.PointLightPos1.X + shiftOffset.X, lighting.PointLightPos1.Y + shiftOffset.Y, lighting.PointLightPos1.Z + shiftOffset.Z, lighting.PointLightPos1.W);
+        }
+
         if (lighting.PointLightPos2.W > 0f)
+        {
             lighting.PointLightPos2 = new Vec4(lighting.PointLightPos2.X + shiftOffset.X, lighting.PointLightPos2.Y + shiftOffset.Y, lighting.PointLightPos2.Z + shiftOffset.Z, lighting.PointLightPos2.W);
+        }
+
         if (lighting.PointLightPos3.W > 0f)
+        {
             lighting.PointLightPos3 = new Vec4(lighting.PointLightPos3.X + shiftOffset.X, lighting.PointLightPos3.Y + shiftOffset.Y, lighting.PointLightPos3.Z + shiftOffset.Z, lighting.PointLightPos3.W);
+        }
 
         return shifted;
     }
@@ -495,14 +576,22 @@ public static unsafe class EngineWorldSystem
         uint worldLayerMask)
     {
         int d = TransformSystem.GetDenseIndex(in transforms, entity);
-        if (d < 0) return;
+        if (d < 0)
+        {
+            return;
+        }
+
         int rootDense = ResolveRootDenseIndexByDense(in transforms, d);
         if (rootDense >= 0)
         {
             if ((componentLayerMask & worldLayerMask) != 0u)
+            {
                 rootFlags[rootDense] |= RootFlagHasWorld;
+            }
             else
+            {
                 rootFlags[rootDense] |= RootFlagHasNonWorld;
+            }
         }
     }
 
@@ -516,10 +605,16 @@ public static unsafe class EngineWorldSystem
         {
             EntityId parent = transforms.Parent[cur];
             if (!parent.IsValid)
+            {
                 return cur;
+            }
+
             int pd = TransformSystem.GetDenseIndex(in transforms, parent);
             if (pd < 0)
+            {
                 return cur;
+            }
+
             cur = pd;
             steps++;
         }

@@ -102,34 +102,54 @@ public static unsafe class SimClockSystem
     {
         SimClockConfig cfg = config;
         if (cfg.TickRate < SimClockConfig.MinTickRate || cfg.TickRate > SimClockConfig.MaxTickRate)
+        {
             cfg.TickRate = cfg.TickRate <= 0 ? SimClockConfig.DefaultTickRate : System.Math.Clamp(cfg.TickRate, SimClockConfig.MinTickRate, SimClockConfig.MaxTickRate);
+        }
 
         if (cfg.MaxTicksPerFrame < 1)
+        {
             cfg.MaxTicksPerFrame = 4;
+        }
 
         if (!double.IsFinite(cfg.MaxFrameDtSec) || cfg.MaxFrameDtSec <= 0.0)
+        {
             cfg.MaxFrameDtSec = 0.1;
+        }
 
         if (!float.IsFinite(cfg.MinClockScale) || cfg.MinClockScale < 0.5f || cfg.MinClockScale > 1.0f)
+        {
             cfg.MinClockScale = 0.97f;
+        }
 
         if (!float.IsFinite(cfg.MaxClockScale) || cfg.MaxClockScale < 1.0f || cfg.MaxClockScale > 2.0f)
+        {
             cfg.MaxClockScale = 1.03f;
+        }
 
         if (cfg.MaxClockScale < cfg.MinClockScale)
+        {
             cfg.MaxClockScale = cfg.MinClockScale;
+        }
 
         if (!float.IsFinite(cfg.DeadbandTicks) || cfg.DeadbandTicks < 0f)
+        {
             cfg.DeadbandTicks = 0.5f;
+        }
 
         if (!float.IsFinite(cfg.CorrectionGain) || cfg.CorrectionGain < 0f)
+        {
             cfg.CorrectionGain = 0.01f;
+        }
 
         if (!float.IsFinite(cfg.EmaAlpha) || cfg.EmaAlpha <= 0f || cfg.EmaAlpha > 1f)
+        {
             cfg.EmaAlpha = 0.15f;
+        }
 
         if (!float.IsFinite(cfg.HardSnapThresholdTicks) || cfg.HardSnapThresholdTicks <= 0f)
+        {
             cfg.HardSnapThresholdTicks = 20.0f;
+        }
 
         return new SimClock
         {
@@ -174,12 +194,18 @@ public static unsafe class SimClockSystem
     {
         double fixedDt = clock.FixedDtSec;
         if (!(fixedDt > 0.0) || !double.IsFinite(fixedDt))
+        {
             return 0;
+        }
 
         if (!double.IsFinite(frameDtSec) || frameDtSec <= 0.0)
+        {
             frameDtSec = 0.0;
+        }
         else if (frameDtSec > clock.Config.MaxFrameDtSec)
+        {
             frameDtSec = clock.Config.MaxFrameDtSec;
+        }
 
         double scale = double.IsFinite(clock.ClockScale) && clock.ClockScale > 0.0 ? clock.ClockScale : 1.0;
         clock.Accumulator += frameDtSec * scale;
@@ -204,11 +230,15 @@ public static unsafe class SimClockSystem
                 clock.Accumulator -= excessWhole * fixedDt;
             }
             if (clock.Accumulator >= fixedDt)
+            {
                 clock.Accumulator = 0.0;
+            }
         }
 
         if (clock.Accumulator < 0.0)
+        {
             clock.Accumulator = 0.0;
+        }
 
         float alpha = (float)(clock.Accumulator / fixedDt);
         clock.InterpAlpha = !(alpha >= 0f) ? 0f : (alpha >= 1f ? 0.999999f : alpha);
@@ -232,14 +262,23 @@ public static unsafe class SimClockSystem
     {
         hardSnapped = false;
         if (!(clock.FixedDtSec > 0.0) || !double.IsFinite(clock.FixedDtSec))
+        {
             return;
+        }
+
         if (!float.IsFinite(leadErrorTicks))
+        {
             return;
+        }
 
         if (!float.IsFinite(targetLeadTicks) || targetLeadTicks < 0f)
+        {
             targetLeadTicks = 0f;
+        }
         else if (targetLeadTicks > 10_000f)
+        {
             targetLeadTicks = 10_000f;
+        }
 
         clock.LastServerTick = serverTick;
 
@@ -260,7 +299,10 @@ public static unsafe class SimClockSystem
             hardSnapped = true;
 
             if (log != null)
+            {
                 LogSystem.Warn(log, $"[SimClock] Hard snap: tick {prevTick} -> {snappedTick} (serverTick={serverTick}, leadErr={leadErrorTicks:F1}, targetLead={targetLeadTicks:F1}, snaps={clock.HardSnapCount})");
+            }
+
             return;
         }
 
@@ -284,8 +326,15 @@ public static unsafe class SimClockSystem
 
         float excess = smoothed > 0f ? (smoothed - deadband) : (smoothed + deadband);
         double scale = 1.0 - (double)excess * clock.Config.CorrectionGain;
-        if (scale < clock.Config.MinClockScale) scale = clock.Config.MinClockScale;
-        else if (scale > clock.Config.MaxClockScale) scale = clock.Config.MaxClockScale;
+        if (scale < clock.Config.MinClockScale)
+        {
+            scale = clock.Config.MinClockScale;
+        }
+        else if (scale > clock.Config.MaxClockScale)
+        {
+            scale = clock.Config.MaxClockScale;
+        }
+
         clock.ClockScale = scale;
     }
 
@@ -296,9 +345,21 @@ public static unsafe class SimClockSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float ComputeTargetLeadTicks(float rttMs, float jitterMs, int tickRate, float minMarginTicks = 1.5f)
     {
-        if (!float.IsFinite(rttMs) || rttMs < 0f) rttMs = 0f;
-        if (!float.IsFinite(jitterMs) || jitterMs < 0f) jitterMs = 0f;
-        if (!float.IsFinite(minMarginTicks) || minMarginTicks < 0f) minMarginTicks = 0f;
+        if (!float.IsFinite(rttMs) || rttMs < 0f)
+        {
+            rttMs = 0f;
+        }
+
+        if (!float.IsFinite(jitterMs) || jitterMs < 0f)
+        {
+            jitterMs = 0f;
+        }
+
+        if (!float.IsFinite(minMarginTicks) || minMarginTicks < 0f)
+        {
+            minMarginTicks = 0f;
+        }
+
         int rate = System.Math.Clamp(tickRate <= 0 ? SimClockConfig.DefaultTickRate : tickRate, SimClockConfig.MinTickRate, SimClockConfig.MaxTickRate);
         float oneWayAndJitterSec = (rttMs * 0.5f + jitterMs * 2.0f) * 0.001f;
         return oneWayAndJitterSec * rate + minMarginTicks;

@@ -35,18 +35,30 @@ public static unsafe class Program
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (a == "--help" || a == "-h") { showHelp = true; }
+            if (a == "--help" || a == "-h")
+            {
+                showHelp = true;
+            }
             else if (a == "--input" || a == "-i")
             {
-                if (!TryConsumeValue(args, ref i, a, out inputDir)) return 2;
+                if (!TryConsumeValue(args, ref i, a, out inputDir))
+                {
+                    return 2;
+                }
             }
             else if (a == "--output" || a == "-o")
             {
-                if (!TryConsumeValue(args, ref i, a, out outputPack)) return 2;
+                if (!TryConsumeValue(args, ref i, a, out outputPack))
+                {
+                    return 2;
+                }
             }
             else if (a == "--verify-no-loose-textures")
             {
-                if (!TryConsumeValue(args, ref i, a, out verifyDir)) return 2;
+                if (!TryConsumeValue(args, ref i, a, out verifyDir))
+                {
+                    return 2;
+                }
             }
             else if (a == "--compression")
             {
@@ -115,7 +127,10 @@ public static unsafe class Program
             }
             Console.WriteLine($"[BringPacker] FAIL: found {bad.Length} loose texture(s) in '{verifyDir}' (final builds must ship compressed atlases inside .bpack only!):");
             for (int i = 0; i < bad.Length; i++)
+            {
                 Console.WriteLine($"  - {bad[i]}");
+            }
+
             return 1;
         }
 
@@ -188,10 +203,18 @@ public static unsafe class Program
     {
         switch (s?.ToLowerInvariant())
         {
-            case "none": mode = PackCompressionMode.None; return true;
-            case "lz4": mode = PackCompressionMode.Lz4; return true;
-            case "brotli": mode = PackCompressionMode.Brotli; return true;
-            default: mode = PackCompressionMode.Brotli; return false;
+            case "none":
+                mode = PackCompressionMode.None;
+                return true;
+            case "lz4":
+                mode = PackCompressionMode.Lz4;
+                return true;
+            case "brotli":
+                mode = PackCompressionMode.Brotli;
+                return true;
+            default:
+                mode = PackCompressionMode.Brotli;
+                return false;
         }
     }
 
@@ -199,11 +222,21 @@ public static unsafe class Program
     {
         switch (s?.ToLowerInvariant())
         {
-            case "auto": policy = TextureCompressionPolicy.Auto; return true;
-            case "bc1" or "dxt1": policy = TextureCompressionPolicy.Bc1; return true;
-            case "bc3" or "dxt5": policy = TextureCompressionPolicy.Bc3; return true;
-            case "none" or "rgba8": policy = TextureCompressionPolicy.None; return true;
-            default: policy = TextureCompressionPolicy.Auto; return false;
+            case "auto":
+                policy = TextureCompressionPolicy.Auto;
+                return true;
+            case "bc1" or "dxt1":
+                policy = TextureCompressionPolicy.Bc1;
+                return true;
+            case "bc3" or "dxt5":
+                policy = TextureCompressionPolicy.Bc3;
+                return true;
+            case "none" or "rgba8":
+                policy = TextureCompressionPolicy.None;
+                return true;
+            default:
+                policy = TextureCompressionPolicy.Auto;
+                return false;
         }
     }
 }

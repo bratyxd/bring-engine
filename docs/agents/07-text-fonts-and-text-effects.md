@@ -47,3 +47,5 @@ TweenSystem.TextColor(ref tweens, txt, ColorF.White, ColorF.Gold, 0.4f, EaseType
 > **Warning**: Never pass raw pointers into `RenderComponentTables.Texts` (such as `&ptr->TypewriterProgress`) to `TweenSystem.TweenFloatPtr` — `RenderComponentTables.Texts` uses swap-back dense compaction whenever any text is removed, which would relocate the element and cause a raw-pointer tween to write into a different text's memory!
 
 You can also assign `ptr->CustomShader` (`ShaderVertexLayout.InstancedQuad`) to replace the built-in `sdf_text.hlsl` with a custom HLSL text shader; `TextData.CustomParams` is forwarded directly into each `GlyphGpuInstance` (`144` bytes, `PSInput.CustomParams : TEXCOORD6`).
+
+> **Unicode, Long Text (> 252 bytes), Rich Text & `MeasureText`**: For dynamic on-demand UTF-8 glyph baking (`UnicodeRange` pre-warm + race-free 2-thread dirty-row atlas uploads), native `TextByteRangePool` long text (`RenderComponentSystem.SetText`), zero-GC inline rich-text markup (`<color>`, `<outline>`, `<scale>`, `<glow>`), and `TextLayoutSystem.MeasureText`, see [`24-unicode-and-rich-text.md`](24-unicode-and-rich-text.md).

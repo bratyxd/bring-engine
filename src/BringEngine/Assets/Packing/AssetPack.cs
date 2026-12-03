@@ -182,7 +182,9 @@ public static unsafe class AssetPackBuilder
         JobScheduler* jobs = null)
     {
         if (!Directory.Exists(rawAssetsDir))
+        {
             throw new DirectoryNotFoundException($"Source asset directory not found: {rawAssetsDir}");
+        }
 
         var summary = new AssetPackBuildSummary();
         string fullRoot = Path.GetFullPath(rawAssetsDir);
@@ -192,12 +194,19 @@ public static unsafe class AssetPackBuilder
         FontMeta[] fontOverrides = Array.Empty<FontMeta>();
         string packJsonPath = Path.Combine(fullRoot, "pack.json");
         if (File.Exists(packJsonPath))
+        {
             ParsePackMetadata(packJsonPath, ref compression, ref atlasCompression, ref gltfTextureCompression, ref maxAtlasSize, ref atlasPadding, out metaOverrides, out fontOverrides);
+        }
 
         if (maxAtlasSize <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxAtlasSize), maxAtlasSize, "maxAtlasSize must be > 0.");
+        }
+
         if (atlasPadding < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(atlasPadding), atlasPadding, "atlasPadding must be >= 0.");
+        }
 
         string[] allFiles = Directory.GetFiles(fullRoot, "*", SearchOption.AllDirectories);
         Array.Sort(allFiles, StringComparer.OrdinalIgnoreCase);
@@ -227,14 +236,20 @@ public static unsafe class AssetPackBuilder
         {
             string file = allFiles[fi];
             string rel = NormalizeRelPath(fullRoot, file);
-            if (rel.Equals("pack.json", StringComparison.OrdinalIgnoreCase)) continue;
+            if (rel.Equals("pack.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
 
             string ext = Path.GetExtension(file).ToLowerInvariant();
             string assetKey = StripExtension(rel);
 
             if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga")
             {
-                if (IsInArray(gltfExternalTextures, Path.GetFullPath(file))) continue;
+                if (IsInArray(gltfExternalTextures, Path.GetFullPath(file)))
+                {
+                    continue;
+                }
 
                 byte[] rawBytes = File.ReadAllBytes(file);
                 summary.RawInputBytes += rawBytes.Length;
@@ -249,7 +264,9 @@ public static unsafe class AssetPackBuilder
                     TextureCompressionPolicy pol = sm.Compression != TextureCompressionPolicy.Auto ? sm.Compression : atlasCompression;
                     byte[] brtx;
                     fixed (byte* px = dec.Data)
+                    {
                         brtx = TextureCompressionSystem.EncodeBrtxBytes(px, dec.Width, dec.Height, pol, srgb: true, clampEdge: sm.ClampEdge, nearest: sm.Nearest, jobs: jobs);
+                    }
 
                     AddEntry(new PreparedEntry
                     {
@@ -302,10 +319,25 @@ public static unsafe class AssetPackBuilder
                 string fName = assetKey;
                 if (TryFindFontMeta(fontOverrides, rel, assetKey, out FontMeta fm))
                 {
-                    if (!string.IsNullOrEmpty(fm.Name)) fName = fm.Name;
-                    if (fm.PixelSize > 0f) pxSize = fm.PixelSize;
-                    if (fm.AtlasSize > 0) aSize = fm.AtlasSize;
-                    if (fm.SdfPadding > 0) sdfPad = fm.SdfPadding;
+                    if (!string.IsNullOrEmpty(fm.Name))
+                    {
+                        fName = fm.Name;
+                    }
+
+                    if (fm.PixelSize > 0f)
+                    {
+                        pxSize = fm.PixelSize;
+                    }
+
+                    if (fm.AtlasSize > 0)
+                    {
+                        aSize = fm.AtlasSize;
+                    }
+
+                    if (fm.SdfPadding > 0)
+                    {
+                        sdfPad = fm.SdfPadding;
+                    }
                 }
 
                 byte[] payload = BuildFontPayload(ttf, pxSize, aSize, sdfPad);
@@ -396,13 +428,22 @@ public static unsafe class AssetPackBuilder
             finally
             {
                 for (int i = 0; i < atlasSourceCount; i++)
-                    if (pins[i].IsAllocated) pins[i].Free();
+                {
+                    if (pins[i].IsAllocated)
+                    {
+                        pins[i].Free();
+                    }
+                }
             }
         }
 
         // Write .bpack binary archive
         string? outDir = Path.GetDirectoryName(outputBpackPath);
-        if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+        if (!string.IsNullOrEmpty(outDir))
+        {
+            Directory.CreateDirectory(outDir);
+        }
+
         WritePackFile(outputBpackPath, compression, entries.AsSpan(0, entryCount));
         summary.PackedOutputBytes = new FileInfo(outputBpackPath).Length;
         return summary;
@@ -425,7 +466,9 @@ public static unsafe class AssetPackBuilder
         for (int i = 0; i < files.Length; i++)
         {
             if (IsLooseImageExtension(Path.GetExtension(files[i])))
+            {
                 badCount++;
+            }
         }
 
         if (badCount == 0)
@@ -439,7 +482,9 @@ public static unsafe class AssetPackBuilder
         for (int i = 0; i < files.Length; i++)
         {
             if (IsLooseImageExtension(Path.GetExtension(files[i])))
+            {
                 offendingFiles[k++] = files[i];
+            }
         }
         return false;
     }
@@ -461,7 +506,12 @@ public static unsafe class AssetPackBuilder
     {
         int regionCount = 0;
         for (int i = 0; i < allRegions.Length; i++)
-            if (allRegions[i].PageIndex == pageIdx) regionCount++;
+        {
+            if (allRegions[i].PageIndex == pageIdx)
+            {
+                regionCount++;
+            }
+        }
 
         int hdrSize = sizeof(PackedAtlasPayloadHeader);
         int recSize = sizeof(PackedSpriteRegionRecord);
@@ -486,7 +536,11 @@ public static unsafe class AssetPackBuilder
             int k = 0;
             for (int i = 0; i < allRegions.Length; i++)
             {
-                if (allRegions[i].PageIndex != pageIdx) continue;
+                if (allRegions[i].PageIndex != pageIdx)
+                {
+                    continue;
+                }
+
                 recs[k++] = new PackedSpriteRegionRecord
                 {
                     NameHash = allRegions[i].Name.Value,
@@ -537,7 +591,10 @@ public static unsafe class AssetPackBuilder
             ref readonly PreparedEntry e = ref entries[i];
             long pos = fs.Position;
             if (pos > int.MaxValue || pos + e.CompressedPayload.Length > int.MaxValue)
+            {
                 throw new InvalidOperationException(".bpack archive exceeds 2GB format limit.");
+            }
+
             int offset = (int)pos;
             fs.Write(e.CompressedPayload, 0, e.CompressedPayload.Length);
             table[i] = new PackEntryHeader
@@ -555,14 +612,19 @@ public static unsafe class AssetPackBuilder
         long tablePos = fs.Position;
         long tableByteLen = (long)entries.Length * entryHdrSize;
         if (tablePos > int.MaxValue || tablePos + tableByteLen > int.MaxValue)
+        {
             throw new InvalidOperationException(".bpack archive exceeds 2GB format limit.");
+        }
 
         int tableOffset = (int)tablePos;
         byte[] tableBytes = new byte[(int)tableByteLen];
         fixed (byte* tPtr = tableBytes)
         {
             PackEntryHeader* dst = (PackEntryHeader*)tPtr;
-            for (int i = 0; i < entries.Length; i++) dst[i] = table[i];
+            for (int i = 0; i < entries.Length; i++)
+            {
+                dst[i] = table[i];
+            }
         }
         uint tableCrc = NetHash.Crc32(tableBytes);
         fs.Write(tableBytes, 0, tableBytes.Length);
@@ -578,7 +640,10 @@ public static unsafe class AssetPackBuilder
         };
         byte[] hdrBytes = new byte[hdrSize];
         fixed (byte* hPtr = hdrBytes)
+        {
             *(BringPackHeader*)hPtr = fileHdr;
+        }
+
         fs.Position = 0;
         fs.Write(hdrBytes, 0, hdrBytes.Length);
     }
@@ -603,19 +668,38 @@ public static unsafe class AssetPackBuilder
 
         for (int i = 0; i < allFiles.Length; i++)
         {
-            if (!allFiles[i].EndsWith(".gltf", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!allFiles[i].EndsWith(".gltf", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             string dir = Path.GetDirectoryName(allFiles[i]) ?? ".";
             using var doc = JsonDocument.Parse(StripUtf8Bom(File.ReadAllBytes(allFiles[i])));
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
             if (doc.RootElement.TryGetProperty("images", out var imgs) && imgs.ValueKind == JsonValueKind.Array)
             {
                 foreach (JsonElement img in imgs.EnumerateArray())
                 {
-                    if (img.ValueKind != JsonValueKind.Object || !img.TryGetProperty("uri", out var uriEl) || uriEl.ValueKind != JsonValueKind.String) continue;
+                    if (img.ValueKind != JsonValueKind.Object || !img.TryGetProperty("uri", out var uriEl) || uriEl.ValueKind != JsonValueKind.String)
+                    {
+                        continue;
+                    }
+
                     string uri = uriEl.GetString() ?? "";
-                    if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(uri)) continue;
+                    if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(uri))
+                    {
+                        continue;
+                    }
+
                     if (!PackCompressionSystem.TryResolveSafeRelativePath(dir, uri, out string full))
+                    {
                         throw new InvalidDataException($"Unsafe external glTF image URI rejected: '{uri}'.");
+                    }
+
                     AppendPath(ref foundImgs, ref imgCount, full);
                 }
             }
@@ -623,28 +707,59 @@ public static unsafe class AssetPackBuilder
             {
                 foreach (JsonElement buf in bufs.EnumerateArray())
                 {
-                    if (buf.ValueKind != JsonValueKind.Object || !buf.TryGetProperty("uri", out var uriEl) || uriEl.ValueKind != JsonValueKind.String) continue;
+                    if (buf.ValueKind != JsonValueKind.Object || !buf.TryGetProperty("uri", out var uriEl) || uriEl.ValueKind != JsonValueKind.String)
+                    {
+                        continue;
+                    }
+
                     string uri = uriEl.GetString() ?? "";
-                    if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(uri)) continue;
+                    if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(uri))
+                    {
+                        continue;
+                    }
+
                     if (!PackCompressionSystem.TryResolveSafeRelativePath(dir, uri, out string full))
+                    {
                         throw new InvalidDataException($"Unsafe external glTF buffer URI rejected: '{uri}'.");
+                    }
+
                     AppendPath(ref foundBufs, ref bufCount, full);
                 }
             }
         }
 
-        if (imgCount == foundImgs.Length) imagePaths = foundImgs;
-        else { imagePaths = new string[imgCount]; Array.Copy(foundImgs, imagePaths, imgCount); }
+        if (imgCount == foundImgs.Length)
+        {
+            imagePaths = foundImgs;
+        }
+        else
+        {
+            imagePaths = new string[imgCount];
+            Array.Copy(foundImgs, imagePaths, imgCount);
+        }
 
-        if (bufCount == foundBufs.Length) bufferPaths = foundBufs;
-        else { bufferPaths = new string[bufCount]; Array.Copy(foundBufs, bufferPaths, bufCount); }
+        if (bufCount == foundBufs.Length)
+        {
+            bufferPaths = foundBufs;
+        }
+        else
+        {
+            bufferPaths = new string[bufCount];
+            Array.Copy(foundBufs, bufferPaths, bufCount);
+        }
     }
 
     private static bool IsInArray(string[] arr, string target)
     {
         StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         for (int i = 0; i < arr.Length; i++)
-            if (arr[i].Equals(target, cmp)) return true;
+        {
+            if (arr[i].Equals(target, cmp))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -664,18 +779,34 @@ public static unsafe class AssetPackBuilder
         using var doc = JsonDocument.Parse(StripUtf8Bom(File.ReadAllBytes(packJsonPath)));
         JsonElement root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
+        {
             throw new InvalidDataException("pack.json root must be a JSON object.");
+        }
 
         if (root.TryGetProperty("compression", out var cEl) && cEl.ValueKind == JsonValueKind.String)
+        {
             compression = ParsePackCompression(cEl.GetString(), compression);
+        }
+
         if (root.TryGetProperty("atlas_compression", out var acEl) && acEl.ValueKind == JsonValueKind.String)
+        {
             atlasComp = ParseTexPolicy(acEl.GetString(), atlasComp);
+        }
+
         if (root.TryGetProperty("gltf_texture_compression", out var gcEl) && gcEl.ValueKind == JsonValueKind.String)
+        {
             gltfTexComp = ParseTexPolicy(gcEl.GetString(), gltfTexComp);
+        }
+
         if (root.TryGetProperty("max_atlas_size", out var msEl) && msEl.ValueKind == JsonValueKind.Number)
+        {
             maxAtlasSize = msEl.GetInt32();
+        }
+
         if (root.TryGetProperty("atlas_padding", out var apEl) && apEl.ValueKind == JsonValueKind.Number)
+        {
             atlasPadding = apEl.GetInt32();
+        }
 
         if (root.TryGetProperty("sprites", out var spEl) && spEl.ValueKind == JsonValueKind.Array)
         {
@@ -684,7 +815,10 @@ public static unsafe class AssetPackBuilder
             foreach (JsonElement item in spEl.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
+                {
                     throw new InvalidDataException("pack.json sprites element must be an object.");
+                }
+
                 var sm = new SpriteMeta
                 {
                     RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizeSlash(pEl.GetString() ?? "") : "",
@@ -716,7 +850,10 @@ public static unsafe class AssetPackBuilder
             foreach (JsonElement item in fEl.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
+                {
                     throw new InvalidDataException("pack.json fonts element must be an object.");
+                }
+
                 fonts[i++] = new FontMeta
                 {
                     RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizeSlash(pEl.GetString() ?? "") : "",
@@ -827,9 +964,16 @@ public static unsafe class AssetPackLoader
         entryCount = 0;
         tableOffset = 0;
 
-        if (packBytes.Length < sizeof(BringPackHeaderV1)) return false;
+        if (packBytes.Length < sizeof(BringPackHeaderV1))
+        {
+            return false;
+        }
+
         BringPackHeaderV1 v1 = MemoryMarshal.Read<BringPackHeaderV1>(packBytes);
-        if (v1.Magic != BringPackHeader.MagicValue) return false;
+        if (v1.Magic != BringPackHeader.MagicValue)
+        {
+            return false;
+        }
 
         version = v1.Version;
         if (version == BringPackHeader.LegacyVersion1)
@@ -841,7 +985,11 @@ public static unsafe class AssetPackLoader
         }
         else if (version == BringPackHeader.CurrentVersion)
         {
-            if (packBytes.Length < sizeof(BringPackHeader)) return false;
+            if (packBytes.Length < sizeof(BringPackHeader))
+            {
+                return false;
+            }
+
             BringPackHeader v2 = MemoryMarshal.Read<BringPackHeader>(packBytes);
             hdrSize = sizeof(BringPackHeader);
             entrySize = sizeof(PackEntryHeader);
@@ -850,11 +998,16 @@ public static unsafe class AssetPackLoader
 
             if (entryCount < 0 || tableOffset < hdrSize ||
                 (long)tableOffset + (long)entryCount * entrySize > packBytes.Length)
+            {
                 return false;
+            }
 
             uint tableCrc = NetHash.Crc32(packBytes.Slice(tableOffset, entryCount * entrySize));
             if (tableCrc != v2.TableCrc32)
+            {
                 return false;
+            }
+
             return true;
         }
         else
@@ -864,7 +1017,10 @@ public static unsafe class AssetPackLoader
 
         if (entryCount < 0 || tableOffset < hdrSize ||
             (long)tableOffset + (long)entryCount * entrySize > packBytes.Length)
+        {
             return false;
+        }
+
         return true;
     }
 
@@ -894,17 +1050,35 @@ public static unsafe class AssetPackLoader
     private static bool IsEntryBoundsValid(ReadOnlySpan<byte> packBytes, int hdrSize, in PackEntryHeader e, bool hasCrc)
     {
         if (e.DataOffset < hdrSize || e.CompressedBytes < 0 || e.UncompressedBytes < 0)
+        {
             return false;
+        }
+
         if ((long)e.DataOffset + e.CompressedBytes > packBytes.Length)
+        {
             return false;
+        }
+
         if (e.UncompressedBytes == 0 && e.CompressedBytes != 0)
+        {
             return false;
+        }
+
         if (e.Kind is not (PackEntryKind.CompressedAtlas or PackEntryKind.GltfModel or PackEntryKind.SdfFont or PackEntryKind.StandaloneTexture or PackEntryKind.RawBlob or PackEntryKind.Rig2D))
+        {
             return false;
+        }
+
         if (e.Compression is not (PackCompressionMode.None or PackCompressionMode.Lz4 or PackCompressionMode.Brotli))
+        {
             return false;
+        }
+
         if (hasCrc && NetHash.Crc32(packBytes.Slice(e.DataOffset, e.CompressedBytes)) != e.PayloadCrc32)
+        {
             return false;
+        }
+
         return true;
     }
 
@@ -916,14 +1090,18 @@ public static unsafe class AssetPackLoader
         BundleId bundle)
     {
         if (!TryReadHeaderAndValidateTable(packBytes, out ushort version, out int hdrSize, out int entrySize, out int entryCount, out int tableOffset))
+        {
             throw new InvalidDataException("Invalid or corrupt .bpack header/entry table.");
+        }
 
         int loaded = 0;
         for (int i = 0; i < entryCount; i++)
         {
             PackEntryHeader e = ReadEntryHeader(packBytes, version, tableOffset, entrySize, i, out bool hasCrc);
             if (!IsEntryBoundsValid(packBytes, hdrSize, in e, hasCrc))
+            {
                 throw new InvalidDataException($"Corrupt .bpack entry {i}.");
+            }
 
             ArenaMarker mark = scratchArena.SaveMarker();
             try
@@ -934,7 +1112,9 @@ public static unsafe class AssetPackLoader
                 {
                     int written = PackCompressionSystem.Decompress(packBytes.Slice(e.DataOffset, e.CompressedBytes), e.Compression, rawSpan);
                     if (written != e.UncompressedBytes)
+                    {
                         throw new InvalidDataException($"Corrupt .bpack entry {i}: decompressed size {written} != {e.UncompressedBytes}.");
+                    }
                 }
 
                 StringId nameId = new StringId(e.NameHash);
@@ -992,7 +1172,9 @@ public static unsafe class AssetPackLoader
     {
         outBytes = default;
         if (!TryReadHeaderAndValidateTable(packBytes, out ushort version, out int hdrSize, out int entrySize, out int entryCount, out int tableOffset))
+        {
             return false;
+        }
 
         for (int i = 0; i < entryCount; i++)
         {
@@ -1000,7 +1182,9 @@ public static unsafe class AssetPackLoader
             if (e.Kind == PackEntryKind.RawBlob && e.NameHash == name.Value)
             {
                 if (!IsEntryBoundsValid(packBytes, hdrSize, in e, hasCrc))
+                {
                     return false;
+                }
 
                 ArenaMarker mark = dstArena.SaveMarker();
                 try
@@ -1038,21 +1222,34 @@ public static unsafe class AssetPackLoader
     {
         int hdrSize = sizeof(PackedAtlasPayloadHeader);
         int recSize = sizeof(PackedSpriteRegionRecord);
-        if (payload.Length < hdrSize) throw new InvalidDataException("Truncated atlas payload.");
+        if (payload.Length < hdrSize)
+        {
+            throw new InvalidDataException("Truncated atlas payload.");
+        }
 
         PackedAtlasPayloadHeader ah = MemoryMarshal.Read<PackedAtlasPayloadHeader>(payload);
         if (ah.Width <= 0 || ah.Height <= 0 || ah.TextureDataBytes <= 0 || ah.RegionCount < 0)
+        {
             throw new InvalidDataException($"Invalid atlas payload dimensions/counts ({ah.Width}x{ah.Height}, {ah.TextureDataBytes}B, regions={ah.RegionCount}).");
+        }
+
         if (ah.Format is not (TexturePixelFormat.Rgba8 or TexturePixelFormat.R8 or TexturePixelFormat.Bc1Rgba or TexturePixelFormat.Bc3Rgba))
+        {
             throw new InvalidDataException($"Unsupported atlas texture format {ah.Format}.");
+        }
 
         int expectedBytes = TextureCompressionSystem.CalcByteSize(ah.Format, ah.Width, ah.Height);
         if (ah.TextureDataBytes != expectedBytes)
+        {
             throw new InvalidDataException($"Atlas TextureDataBytes ({ah.TextureDataBytes}) != expected ({expectedBytes}).");
+        }
 
         long texOffL = (long)hdrSize + (long)ah.RegionCount * recSize;
         if (texOffL > payload.Length || texOffL + ah.TextureDataBytes > payload.Length)
+        {
             throw new InvalidDataException("Truncated atlas texture data.");
+        }
+
         int texOff = (int)texOffL;
 
         byte* texDst = bundleArena.AllocUninitialized<byte>(ah.TextureDataBytes, 64);
@@ -1087,12 +1284,21 @@ public static unsafe class AssetPackLoader
         BundleId bundle)
     {
         int hdrSize = sizeof(PackedFontPayloadHeader);
-        if (payload.Length < hdrSize) throw new InvalidDataException("Truncated font payload.");
+        if (payload.Length < hdrSize)
+        {
+            throw new InvalidDataException("Truncated font payload.");
+        }
+
         PackedFontPayloadHeader fh = MemoryMarshal.Read<PackedFontPayloadHeader>(payload);
         if (fh.TtfBytes <= 0 || (long)hdrSize + fh.TtfBytes > payload.Length)
+        {
             throw new InvalidDataException("Invalid or truncated font TTF bytes.");
+        }
+
         if (!float.IsFinite(fh.PixelSize) || fh.PixelSize <= 0f || fh.AtlasSize < 16 || fh.AtlasSize > 16384 || fh.SdfPadding <= 0)
+        {
             throw new InvalidDataException($"Invalid font bake parameters (pixelSize={fh.PixelSize}, atlasSize={fh.AtlasSize}, sdfPadding={fh.SdfPadding}).");
+        }
 
         byte[] ttf = payload.Slice(hdrSize, fh.TtfBytes).ToArray();
         SdfFontLoader.BakeSdfFromMemory(ttf, ref bundleArena, ref assets, bundle, fontName, fh.PixelSize, fh.AtlasSize, fh.SdfPadding);

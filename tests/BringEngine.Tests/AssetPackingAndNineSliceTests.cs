@@ -42,7 +42,9 @@ public static unsafe class AssetPackingAndNineSliceTests
         Assert.Run("PackingAndAtlas_AuditRegressions_OpaqueBc1_Overflow_UnrefBin_EmptyBrotli_Extensions", &TestPackingAndAtlasAuditRegressions);
         Assert.Run("NineSlice_BatchRenderer_SingleDrawCallCornerSizingClampAndZeroGc", &TestNineSliceHeadlessBatching);
         if (!headlessOnly)
+        {
             Assert.Run("Gpu_CompressedBc1Bc3AtlasAndNineSliceUi_SingleDrawCallAndPngCapture", &TestGpuCompressedAtlasAndNineSlice);
+        }
     }
 
     private static void TestTextureCompressionBc1Bc3()
@@ -176,7 +178,9 @@ public static unsafe class AssetPackingAndNineSliceTests
             // 1. LZ4 & Brotli round-trip + zero-GC LZ4 decompression
             byte[] src = new byte[64 * 1024];
             for (int i = 0; i < src.Length; i++)
+            {
                 src[i] = (byte)(((i / 17) * 13 + (i % 32)) & 0xFF);
+            }
 
             byte[] lz4 = PackCompressionSystem.Compress(src, PackCompressionMode.Lz4);
             byte[] brotli = PackCompressionSystem.Compress(src, PackCompressionMode.Brotli);
@@ -195,7 +199,10 @@ public static unsafe class AssetPackingAndNineSliceTests
 
             long gcBefore = GC.GetAllocatedBytesForCurrentThread();
             for (int r = 0; r < 10; r++)
+            {
                 PackCompressionSystem.DecompressLz4Block(lz4, outBuf);
+            }
+
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfter - gcBefore, "LZ4 decompression allocates 0 GC bytes");
 
@@ -334,7 +341,7 @@ public static unsafe class AssetPackingAndNineSliceTests
             File.WriteAllBytes(Path.Combine(rawDir, "models", "crate.glb"), BuildTexturedBoxGlb(MakeTestPngBytes(32, 32, opaque: true)));
             File.WriteAllText(Path.Combine(rawDir, "tuning.json"), "{\"speed\":12}", new UTF8Encoding(false));
 
-            const string packJson = """
+            const string PackJson = """
             {
               "compression": "brotli",
               "atlas_compression": "auto",
@@ -347,7 +354,7 @@ public static unsafe class AssetPackingAndNineSliceTests
               ]
             }
             """;
-            File.WriteAllText(Path.Combine(rawDir, "pack.json"), packJson, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(rawDir, "pack.json"), PackJson, Encoding.UTF8);
 
             // Guardrail must catch loose PNGs in rawDir!
             Assert.True(!AssetPackBuilder.VerifyNoLooseTextures(rawDir, out string[] rawOffenders), "VerifyNoLooseTextures rejects raw source folder");
@@ -364,7 +371,7 @@ public static unsafe class AssetPackingAndNineSliceTests
 
             // Build LZ4 .bpack too (overriding pack.json by passing a separate dir without compression override or via direct check)
             string lz4Pack = Path.Combine(outDir, "common_lz4.bpack");
-            File.WriteAllText(Path.Combine(rawDir, "pack.json"), packJson.Replace("\"brotli\"", "\"lz4\""), Encoding.UTF8);
+            File.WriteAllText(Path.Combine(rawDir, "pack.json"), PackJson.Replace("\"brotli\"", "\"lz4\""), Encoding.UTF8);
             AssetPackBuildSummary sLz4 = AssetPackBuilder.BuildPackFromDirectory(rawDir, lz4Pack, PackCompressionMode.Lz4);
             Assert.True(sBrotli.PackedOutputBytes <= sLz4.PackedOutputBytes, $"Brotli pack ({sBrotli.PackedOutputBytes}B) <= LZ4 pack ({sLz4.PackedOutputBytes}B)");
 
@@ -421,7 +428,10 @@ public static unsafe class AssetPackingAndNineSliceTests
         {
             BundleSystem.UnloadAll(ref bundles, ref world);
             alloc.Dispose();
-            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            if (Directory.Exists(tmpRoot))
+            {
+                Directory.Delete(tmpRoot, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after .bpack end-to-end test");
     }
@@ -653,17 +663,26 @@ public static unsafe class AssetPackingAndNineSliceTests
                 if ((inLeft || inRight) && (inTop || inBot))
                 {
                     // Bright cyan corners
-                    data[o + 0] = 60; data[o + 1] = 230; data[o + 2] = 255; data[o + 3] = 255;
+                    data[o + 0] = 60;
+                    data[o + 1] = 230;
+                    data[o + 2] = 255;
+                    data[o + 3] = 255;
                 }
                 else if (inLeft || inRight || inTop || inBot)
                 {
                     // Crisp white-blue edges
-                    data[o + 0] = 170; data[o + 1] = 210; data[o + 2] = 245; data[o + 3] = 240;
+                    data[o + 0] = 170;
+                    data[o + 1] = 210;
+                    data[o + 2] = 245;
+                    data[o + 3] = 240;
                 }
                 else
                 {
                     // Semi-transparent dark interior
-                    data[o + 0] = 24; data[o + 1] = 36; data[o + 2] = 64; data[o + 3] = 190;
+                    data[o + 0] = 24;
+                    data[o + 1] = 36;
+                    data[o + 2] = 64;
+                    data[o + 3] = 190;
                 }
             }
         }
@@ -705,18 +724,52 @@ public static unsafe class AssetPackingAndNineSliceTests
         using var bw = new BinaryWriter(bin);
 
         // 4 vertices (quad)
-        float[] pos = { -0.5f, -0.5f, 0f,  0.5f, -0.5f, 0f,  0.5f, 0.5f, 0f,  -0.5f, 0.5f, 0f };
-        float[] nrm = { 0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f,  0f, 0f, 1f };
-        float[] uvs = { 0f, 1f,  1f, 1f,  1f, 0f,  0f, 0f };
+        float[] pos = { -0.5f, -0.5f, 0f, 0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f, -0.5f, 0.5f, 0f };
+        float[] nrm = { 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f };
+        float[] uvs = { 0f, 1f, 1f, 1f, 1f, 0f, 0f, 0f };
         uint[] idx = { 0, 1, 2, 0, 2, 3 };
 
-        int offPos = (int)bin.Position; foreach (float f in pos) bw.Write(f); int lenPos = pos.Length * 4;
-        int offNrm = (int)bin.Position; foreach (float f in nrm) bw.Write(f); int lenNrm = nrm.Length * 4;
-        int offUv = (int)bin.Position; foreach (float f in uvs) bw.Write(f); int lenUv = uvs.Length * 4;
-        int offIdx = (int)bin.Position; foreach (uint u in idx) bw.Write(u); int lenIdx = idx.Length * 4;
-        while ((bin.Position & 3) != 0) bw.Write((byte)0);
-        int offImg = (int)bin.Position; bw.Write(embeddedPng); int lenImg = embeddedPng.Length;
-        while ((bin.Position & 3) != 0) bw.Write((byte)0);
+        int offPos = (int)bin.Position;
+        foreach (float f in pos)
+        {
+            bw.Write(f);
+        }
+
+        int lenPos = pos.Length * 4;
+        int offNrm = (int)bin.Position;
+        foreach (float f in nrm)
+        {
+            bw.Write(f);
+        }
+
+        int lenNrm = nrm.Length * 4;
+        int offUv = (int)bin.Position;
+        foreach (float f in uvs)
+        {
+            bw.Write(f);
+        }
+
+        int lenUv = uvs.Length * 4;
+        int offIdx = (int)bin.Position;
+        foreach (uint u in idx)
+        {
+            bw.Write(u);
+        }
+
+        int lenIdx = idx.Length * 4;
+        while ((bin.Position & 3) != 0)
+        {
+            bw.Write((byte)0);
+        }
+
+        int offImg = (int)bin.Position;
+        bw.Write(embeddedPng);
+        int lenImg = embeddedPng.Length;
+        while ((bin.Position & 3) != 0)
+        {
+            bw.Write((byte)0);
+        }
+
         byte[] binBytes = bin.ToArray();
 
         string json = "{"
@@ -755,7 +808,11 @@ public static unsafe class AssetPackingAndNineSliceTests
         obw.Write((uint)jsonLen);
         obw.Write(0x4E4F534Au); // "JSON"
         obw.Write(jsonRaw);
-        for (int i = 0; i < jsonPad; i++) obw.Write((byte)0x20);
+        for (int i = 0; i < jsonPad; i++)
+        {
+            obw.Write((byte)0x20);
+        }
+
         obw.Write((uint)binBytes.Length);
         obw.Write(0x004E4942u); // "BIN\0"
         obw.Write(binBytes);
@@ -860,7 +917,11 @@ public static unsafe class AssetPackingAndNineSliceTests
 
             // CompressLz4Block undersized dst
             byte[] srcData = new byte[32];
-            for (int i = 0; i < srcData.Length; i++) srcData[i] = (byte)i;
+            for (int i = 0; i < srcData.Length; i++)
+            {
+                srcData[i] = (byte)i;
+            }
+
             AssertThrows<ArgumentException>(() => PackCompressionSystem.CompressLz4Block(srcData, new byte[4]), "CompressLz4Block rejects undersized dst");
 
             // Decompress invalid enum & None length mismatch
@@ -874,7 +935,10 @@ public static unsafe class AssetPackingAndNineSliceTests
             byte[] solid4 = MakeSolidRgba(4, 4, 1, 2, 3, 255);
             byte[] goodBrtx;
             fixed (byte* s4Ptr = solid4)
+            {
                 goodBrtx = TextureCompressionSystem.EncodeBrtxBytes(s4Ptr, 4, 4, TextureCompressionPolicy.Bc1);
+            }
+
             byte[] badVerBrtx = (byte[])goodBrtx.Clone();
             BitConverter.TryWriteBytes(badVerBrtx.AsSpan(4, 2), (ushort)99);
             AssertThrows<InvalidDataException>(() => TextureLoader.LoadBrtxFromMemory(badVerBrtx, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("brtx_badv")), "Bad BRTX version rejected");
@@ -916,7 +980,10 @@ public static unsafe class AssetPackingAndNineSliceTests
             }
             finally
             {
-                if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+                if (Directory.Exists(tmpDir))
+                {
+                    Directory.Delete(tmpDir, recursive: true);
+                }
             }
         }
         finally
@@ -995,20 +1062,26 @@ public static unsafe class AssetPackingAndNineSliceTests
             string? sysTtf = SdfFontLoader.ResolveTtfPath(null);
             bool packedTtf = sysTtf != null && sysTtf.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) && File.Exists(sysTtf);
             if (packedTtf)
+            {
                 File.Copy(sysTtf!, Path.Combine(rawDir, "ui_test.ttf"), overwrite: true);
+            }
 
             string packPath = Path.Combine(outDir, "combined.bpack");
             AssetPackBuildSummary sum = AssetPackBuilder.BuildPackFromDirectory(rawDir, packPath, PackCompressionMode.Lz4);
             Assert.Equal(2, sum.GltfModelCount, "Both loose .gltf and .bglb packed as GltfModel");
             Assert.Equal(0, sum.AtlasedSpriteCount, "glTF external PNG was inlined into GLB and NOT duplicated in 2D atlas");
             if (packedTtf)
+            {
                 Assert.Equal(1, sum.FontCount, ".ttf packed as SdfFont");
+            }
 
             AssetPackLoader.LoadIntoBundle(packPath, ref bundleArena, ref alloc.Scratch, ref world, bundleId);
             Assert.True(AssetSystem.FindGltf(in world.Assets, StringId.Hash("loose_model")).IsValid, "Loose .gltf loaded from .bpack");
             Assert.True(AssetSystem.FindGltf(in world.Assets, StringId.Hash("packed_box")).IsValid, ".bglb loaded as GltfModel from .bpack");
             if (packedTtf)
+            {
                 Assert.True(AssetSystem.FindFont(in world.Assets, StringId.Hash("ui_test")).IsValid, ".ttf SdfFont loaded from .bpack");
+            }
 
             // 3. VerifyNoLooseTextures on non-existent directory returns false
             Assert.True(!AssetPackBuilder.VerifyNoLooseTextures(Path.Combine(tmpRoot, "does_not_exist"), out _), "VerifyNoLooseTextures returns false on non-existent directory");
@@ -1030,7 +1103,10 @@ public static unsafe class AssetPackingAndNineSliceTests
             AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            if (Directory.Exists(tmpRoot))
+            {
+                Directory.Delete(tmpRoot, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after multi-page/loose-gltf/CLI tests");
     }
@@ -1044,7 +1120,13 @@ public static unsafe class AssetPackingAndNineSliceTests
             Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "..", "tools", "BringPacker", "bin", "Debug", "net10.0", "BringPacker.dll")),
         };
         for (int i = 0; i < candidates.Length; i++)
-            if (File.Exists(candidates[i])) return candidates[i];
+        {
+            if (File.Exists(candidates[i]))
+            {
+                return candidates[i];
+            }
+        }
+
         return null;
     }
 
@@ -1064,7 +1146,11 @@ public static unsafe class AssetPackingAndNineSliceTests
         Task<string> errTask = proc.StandardError.ReadToEndAsync();
         if (!proc.WaitForExit(15000))
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
+            try
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+            catch { }
             proc.WaitForExit();
         }
         Task.WaitAll(outTask, errTask);
@@ -1113,24 +1199,40 @@ public static unsafe class AssetPackingAndNineSliceTests
                 byte[] dec = new byte[pages[0].Width * pages[0].Height * 4];
                 fixed (byte* cPtr = pages[0].CompressedData)
                 fixed (byte* dPtr = dec)
+                {
                     TextureCompressionSystem.DecodeBc1ToRgba(cPtr, pages[0].Width, pages[0].Height, dPtr);
+                }
+
                 bool allAlpha255 = true;
                 for (int i = 3; i < dec.Length; i += 4)
-                    if (dec[i] != 255) { allAlpha255 = false; break; }
+                {
+                    if (dec[i] != 255)
+                    {
+                        allAlpha255 = false;
+                        break;
+                    }
+                }
+
                 Assert.True(allAlpha255, "REV-ASSETS-04: BC1 decoded page has alpha==255 everywhere (no punchthrough slack)");
 
                 // REV-ASSETS-18: Overflow padding & MaxPageSize throw cleanly
                 var overflowPadOpts = AtlasBuildOptions.Default();
                 overflowPadOpts.Padding = int.MaxValue / 2;
                 bool threwPad = false;
-                try { AtlasPacker.BuildPages(opaqueSrcs, in overflowPadOpts, out _, out _); }
+                try
+                {
+                    AtlasPacker.BuildPages(opaqueSrcs, in overflowPadOpts, out _, out _);
+                }
                 catch (ArgumentOutOfRangeException) { threwPad = true; }
                 Assert.True(threwPad, "REV-ASSETS-18: Overflow padding throws ArgumentOutOfRangeException");
 
                 var overflowPageOpts = AtlasBuildOptions.Default();
                 overflowPageOpts.MaxPageSize = int.MaxValue;
                 bool threwMaxPage = false;
-                try { AtlasPacker.BuildPages(opaqueSrcs, in overflowPageOpts, out _, out _); }
+                try
+                {
+                    AtlasPacker.BuildPages(opaqueSrcs, in overflowPageOpts, out _, out _);
+                }
                 catch (ArgumentOutOfRangeException) { threwMaxPage = true; }
                 Assert.True(threwMaxPage, "REV-ASSETS-18: Overflow MaxPageSize throws ArgumentOutOfRangeException");
             }
@@ -1197,7 +1299,10 @@ public static unsafe class AssetPackingAndNineSliceTests
             AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            if (Directory.Exists(tmpRoot))
+            {
+                Directory.Delete(tmpRoot, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after packing & atlas audit regression tests");
     }
@@ -1205,7 +1310,10 @@ public static unsafe class AssetPackingAndNineSliceTests
     private static void AssertThrows<TException>(Action act, string msg) where TException : Exception
     {
         bool threw = false;
-        try { act(); }
+        try
+        {
+            act();
+        }
         catch (TException) { threw = true; }
         Assert.True(threw, msg);
     }

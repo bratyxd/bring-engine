@@ -26,9 +26,16 @@ public static class HandlePacking
     public static uint Pack(uint index, uint generation)
     {
         if (index > IndexMask)
+        {
             throw new ArgumentOutOfRangeException(nameof(index), index, $"Handle index exceeds 20-bit max ({IndexMask}).");
+        }
+
         uint gen = generation & GenerationMask;
-        if (gen == 0) gen = 1;
+        if (gen == 0)
+        {
+            gen = 1;
+        }
+
         return (gen << GenerationShift) | index;
     }
 
@@ -477,6 +484,27 @@ public readonly struct AudioVoiceHandle : IEquatable<AudioVoiceHandle>
     public static bool operator ==(AudioVoiceHandle a, AudioVoiceHandle b) => a.Raw == b.Raw;
     public static bool operator !=(AudioVoiceHandle a, AudioVoiceHandle b) => a.Raw != b.Raw;
     public override string ToString() => IsValid ? $"AudioVoice({Index}:g{Generation})" : "AudioVoice(Invalid)";
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct AudioStreamHandle : IEquatable<AudioStreamHandle>
+{
+    public readonly uint Raw;
+    public static readonly AudioStreamHandle Invalid = default;
+    public bool IsValid => (Raw >> HandlePacking.GenerationShift) != 0;
+    public uint Index => HandlePacking.UnpackIndex(Raw);
+    public uint Generation => HandlePacking.UnpackGeneration(Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public AudioStreamHandle(uint raw) => Raw = raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static AudioStreamHandle Create(uint index, uint generation) => new AudioStreamHandle(HandlePacking.Pack(index, generation));
+    public bool Equals(AudioStreamHandle other) => Raw == other.Raw;
+    public override bool Equals(object? obj) => obj is AudioStreamHandle other && Raw == other.Raw;
+    public override int GetHashCode() => (int)Raw;
+    public static bool operator ==(AudioStreamHandle a, AudioStreamHandle b) => a.Raw == b.Raw;
+    public static bool operator !=(AudioStreamHandle a, AudioStreamHandle b) => a.Raw != b.Raw;
+    public override string ToString() => IsValid ? $"AudioStream({Index}:g{Generation})" : "AudioStream(Invalid)";
 }
 
 [StructLayout(LayoutKind.Sequential)]

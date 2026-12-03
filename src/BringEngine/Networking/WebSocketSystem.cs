@@ -161,21 +161,58 @@ public static unsafe class WebSocketSystem
         int maxMessageBytes = WebSocketClientState.DefaultMaxMessageBytes,
         LogState* log = null)
     {
-        if (state == null) throw new ArgumentNullException(nameof(state));
-        if (maxConnections < 1) maxConnections = 1;
+        if (state == null)
+        {
+            throw new ArgumentNullException(nameof(state));
+        }
+
+        if (maxConnections < 1)
+        {
+            maxConnections = 1;
+        }
+
         int maxHandleSlots = (int)HandlePacking.IndexMask + 1;
-        if (maxConnections > maxHandleSlots) maxConnections = maxHandleSlots;
-        if (maxMessageBytes < 1024) maxMessageBytes = 1024;
-        if (eventQueueCapacity < 16) eventQueueCapacity = 16;
-        if (eventQueueCapacity > 0x2000_0000) eventQueueCapacity = 0x2000_0000;
-        if (outboundQueueCapacity < 16) outboundQueueCapacity = 16;
-        if (outboundQueueCapacity > 0x2000_0000) outboundQueueCapacity = 0x2000_0000;
+        if (maxConnections > maxHandleSlots)
+        {
+            maxConnections = maxHandleSlots;
+        }
+
+        if (maxMessageBytes < 1024)
+        {
+            maxMessageBytes = 1024;
+        }
+
+        if (eventQueueCapacity < 16)
+        {
+            eventQueueCapacity = 16;
+        }
+
+        if (eventQueueCapacity > 0x2000_0000)
+        {
+            eventQueueCapacity = 0x2000_0000;
+        }
+
+        if (outboundQueueCapacity < 16)
+        {
+            outboundQueueCapacity = 16;
+        }
+
+        if (outboundQueueCapacity > 0x2000_0000)
+        {
+            outboundQueueCapacity = 0x2000_0000;
+        }
 
         int evCap = 16;
-        while (evCap < eventQueueCapacity) evCap <<= 1;
+        while (evCap < eventQueueCapacity)
+        {
+            evCap <<= 1;
+        }
 
         int outCap = 16;
-        while (outCap < outboundQueueCapacity) outCap <<= 1;
+        while (outCap < outboundQueueCapacity)
+        {
+            outCap <<= 1;
+        }
 
         var guard = new ManagedWsGuard
         {
@@ -197,7 +234,9 @@ public static unsafe class WebSocketSystem
             }
         }
         if (poolSlot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent WebSocketClientState instances exceeded.");
+        }
 
         try
         {
@@ -234,7 +273,10 @@ public static unsafe class WebSocketSystem
 
     public static void Stop(WebSocketClientState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
 
         int poolSlot;
         ManagedWsGuard? guard;
@@ -260,21 +302,45 @@ public static unsafe class WebSocketSystem
         {
             for (int i = 0; i < conns.Length; i++)
             {
-                try { conns[i].Cts?.Cancel(); } catch { }
-                try { conns[i].SendWake?.Set(); } catch { }
+                try
+                {
+                    conns[i].Cts?.Cancel();
+                }
+                catch { }
+                try
+                {
+                    conns[i].SendWake?.Set();
+                }
+                catch { }
             }
             for (int i = 0; i < conns.Length; i++)
             {
                 Task? t = conns[i].IoTask;
                 if (t != null)
                 {
-                    try { t.Wait(TimeSpan.FromSeconds(5)); } catch { }
+                    try
+                    {
+                        t.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    catch { }
                 }
                 if (t == null || t.IsCompleted)
                 {
-                    try { conns[i].Socket?.Dispose(); } catch { }
-                    try { conns[i].Cts?.Dispose(); } catch { }
-                    try { conns[i].SendWake?.Dispose(); } catch { }
+                    try
+                    {
+                        conns[i].Socket?.Dispose();
+                    }
+                    catch { }
+                    try
+                    {
+                        conns[i].Cts?.Dispose();
+                    }
+                    catch { }
+                    try
+                    {
+                        conns[i].SendWake?.Dispose();
+                    }
+                    catch { }
                 }
                 conns[i] = default;
             }
@@ -293,7 +359,9 @@ public static unsafe class WebSocketSystem
         Interlocked.Exchange(ref state->ActiveConnectionCount.Value, 0);
 
         while (PollEvent(state, out WebSocketEvent ev))
+        {
             ReleaseEvent(ref ev);
+        }
 
         if ((uint)poolSlot < MaxInstances)
         {
@@ -320,7 +388,9 @@ public static unsafe class WebSocketSystem
         int connectTimeoutMs = 10000)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || url.IsEmpty)
+        {
             return WebSocketHandle.Invalid;
+        }
 
         // Construct Uri, ClientWebSocket, headers, CTS, and AutoResetEvent BEFORE acquiring SlotLock
         Uri? uri = null;
@@ -333,22 +403,42 @@ public static unsafe class WebSocketSystem
             uri = new Uri(new string(url), UriKind.Absolute);
             ws = new ClientWebSocket();
             if (keepAliveMs > 0)
+            {
                 ws.Options.KeepAliveInterval = TimeSpan.FromMilliseconds(keepAliveMs);
+            }
+
             if (!subProtocol.IsEmpty)
+            {
                 ws.Options.AddSubProtocol(new string(subProtocol));
+            }
+
             for (int i = 0; i < headers.Length; i++)
             {
                 if (headers[i].Name.Length > 0)
+                {
                     ws.Options.SetRequestHeader(headers[i].Name.ToString(), headers[i].Value.ToString());
+                }
             }
             cts = new CancellationTokenSource();
             wake = new AutoResetEvent(false);
         }
         catch (Exception ex)
         {
-            try { ws?.Dispose(); } catch { }
-            try { cts?.Dispose(); } catch { }
-            try { wake?.Dispose(); } catch { }
+            try
+            {
+                ws?.Dispose();
+            }
+            catch { }
+            try
+            {
+                cts?.Dispose();
+            }
+            catch { }
+            try
+            {
+                wake?.Dispose();
+            }
+            catch { }
             ws = null;
             cts = null;
             wake = null;
@@ -400,7 +490,11 @@ public static unsafe class WebSocketSystem
                     WsConnectionMeta* c = state->Connections + slotIdx;
                     AcquireSpinLock(ref c->OutLock);
                     uint nextGen = (c->Generation + 1) & HandlePacking.GenerationMask;
-                    if (nextGen == 0) nextGen = 1;
+                    if (nextGen == 0)
+                    {
+                        nextGen = 1;
+                    }
+
                     c->Generation = nextGen;
                     c->InUse = setupError != null ? 0 : 1;
                     c->ConnState = setupError != null ? (int)WebSocketStateKind.Faulted : (int)WebSocketStateKind.Connecting;
@@ -454,22 +548,67 @@ public static unsafe class WebSocketSystem
             ReleaseSpinLock(ref state->SlotLock.Value);
         }
 
-        if (oldWs != null) { try { oldWs.Dispose(); } catch { } }
-        if (oldCts != null) { try { oldCts.Dispose(); } catch { } }
-        if (oldWake != null) { try { oldWake.Dispose(); } catch { } }
+        if (oldWs != null)
+        {
+            try
+            {
+                oldWs.Dispose();
+            }
+            catch { }
+        }
+        if (oldCts != null)
+        {
+            try
+            {
+                oldCts.Dispose();
+            }
+            catch { }
+        }
+        if (oldWake != null)
+        {
+            try
+            {
+                oldWake.Dispose();
+            }
+            catch { }
+        }
 
         if (inactive)
         {
-            try { ws?.Dispose(); } catch { }
-            try { cts?.Dispose(); } catch { }
-            try { wake?.Dispose(); } catch { }
+            try
+            {
+                ws?.Dispose();
+            }
+            catch { }
+            try
+            {
+                cts?.Dispose();
+            }
+            catch { }
+            try
+            {
+                wake?.Dispose();
+            }
+            catch { }
             return WebSocketHandle.Invalid;
         }
         if (poolFull)
         {
-            try { ws?.Dispose(); } catch { }
-            try { cts?.Dispose(); } catch { }
-            try { wake?.Dispose(); } catch { }
+            try
+            {
+                ws?.Dispose();
+            }
+            catch { }
+            try
+            {
+                cts?.Dispose();
+            }
+            catch { }
+            try
+            {
+                wake?.Dispose();
+            }
+            catch { }
             LogSystem.Warn(state->Log, $"WebSocketSystem connection pool full (maxConnections={state->MaxConnections})");
             return WebSocketHandle.Invalid;
         }
@@ -485,11 +624,23 @@ public static unsafe class WebSocketSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static WebSocketStateKind GetState(WebSocketClientState* state, WebSocketHandle handle)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid) return WebSocketStateKind.Disconnected;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid)
+        {
+            return WebSocketStateKind.Disconnected;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxConnections) return WebSocketStateKind.Disconnected;
+        if (idx >= (uint)state->MaxConnections)
+        {
+            return WebSocketStateKind.Disconnected;
+        }
+
         WsConnectionMeta* c = state->Connections + idx;
-        if (Volatile.Read(ref c->Generation) != handle.Generation) return WebSocketStateKind.Disconnected;
+        if (Volatile.Read(ref c->Generation) != handle.Generation)
+        {
+            return WebSocketStateKind.Disconnected;
+        }
+
         return (WebSocketStateKind)Volatile.Read(ref c->ConnState);
     }
 
@@ -542,12 +693,22 @@ public static unsafe class WebSocketSystem
         ushort closeStatus = 1000,
         ReadOnlySpan<char> reason = default)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid)
+        {
+            return;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxConnections) return;
+        if (idx >= (uint)state->MaxConnections)
+        {
+            return;
+        }
+
         WsConnectionMeta* c = state->Connections + idx;
         if (Volatile.Read(ref c->Generation) != handle.Generation || Volatile.Read(ref c->InUse) == 0)
+        {
             return;
+        }
 
         FixedString256 fixedReason = reason.IsEmpty ? default : FixedString256.From(reason);
         var frame = new WsOutboundFrame
@@ -586,16 +747,23 @@ public static unsafe class WebSocketSystem
 
                     int st = Volatile.Read(ref c->ConnState);
                     if (st == (int)WebSocketStateKind.Connecting)
+                    {
                         cancelConnect = true;
+                    }
                     else if (st == (int)WebSocketStateKind.Open)
+                    {
                         Volatile.Write(ref c->ConnState, (int)WebSocketStateKind.Closing);
+                    }
                 }
                 ReleaseSpinLock(ref c->OutLock);
 
                 if (matched)
                 {
                     if (cancelConnect)
+                    {
                         ctsToCancel = conns[idx].Cts;
+                    }
+
                     wakeToSignal = conns[idx].SendWake;
                 }
             }
@@ -607,11 +775,19 @@ public static unsafe class WebSocketSystem
 
         if (ctsToCancel != null)
         {
-            try { ctsToCancel.Cancel(); } catch { }
+            try
+            {
+                ctsToCancel.Cancel();
+            }
+            catch { }
         }
         if (wakeToSignal != null)
         {
-            try { wakeToSignal.Set(); } catch { }
+            try
+            {
+                wakeToSignal.Set();
+            }
+            catch { }
         }
     }
 
@@ -647,7 +823,10 @@ public static unsafe class WebSocketSystem
     public static void ReleaseEvent(ref WebSocketEvent ev)
     {
         if (ev.DataPtr != null && ev.DataAllocSize > 0)
+        {
             NativeMemoryTracker.AlignedFree(ev.DataPtr, ev.DataAllocSize);
+        }
+
         ev.DataPtr = null;
         ev.DataLength = 0;
         ev.DataAllocSize = 0;
@@ -659,14 +838,32 @@ public static unsafe class WebSocketSystem
 
     private static bool EnqueueOutbound(WebSocketClientState* state, WebSocketHandle handle, ReadOnlySpan<byte> payload, byte isText)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid) return false;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid)
+        {
+            return false;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxConnections) return false;
+        if (idx >= (uint)state->MaxConnections)
+        {
+            return false;
+        }
 
         WsConnectionMeta* c = state->Connections + idx;
-        if (Volatile.Read(ref c->Generation) != handle.Generation || Volatile.Read(ref c->InUse) == 0) return false;
-        if (Volatile.Read(ref c->ConnState) != (int)WebSocketStateKind.Open) return false;
-        if (payload.Length > state->MaxMessageBytes) return false;
+        if (Volatile.Read(ref c->Generation) != handle.Generation || Volatile.Read(ref c->InUse) == 0)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref c->ConnState) != (int)WebSocketStateKind.Open)
+        {
+            return false;
+        }
+
+        if (payload.Length > state->MaxMessageBytes)
+        {
+            return false;
+        }
 
         byte* ptr = null;
         nuint allocSize = 0;
@@ -700,7 +897,10 @@ public static unsafe class WebSocketSystem
         if (!queued)
         {
             if (ptr != null && allocSize > 0)
+            {
                 NativeMemoryTracker.AlignedFree(ptr, allocSize);
+            }
+
             return false;
         }
 
@@ -714,13 +914,19 @@ public static unsafe class WebSocketSystem
             ManagedWsGuard? guard = (uint)state->PoolSlot < MaxInstances ? s_pools[state->PoolSlot].Guard : null;
             ManagedConnection[]? conns = guard?.Connections;
             if (guard != null && !guard.Stopped && conns != null && idx < (uint)conns.Length)
+            {
                 wakeToSignal = conns[idx].SendWake;
+            }
         }
         ReleaseSpinLock(ref state->SlotLock.Value);
 
         if (wakeToSignal != null)
         {
-            try { wakeToSignal.Set(); } catch { }
+            try
+            {
+                wakeToSignal.Set();
+            }
+            catch { }
         }
         return true;
     }
@@ -777,11 +983,17 @@ public static unsafe class WebSocketSystem
         }
 
         if (kind == WebSocketEventKind.Connected)
+        {
             LogSystem.Info(state->Log, $"WebSocket {handle} connected");
+        }
         else if (kind == WebSocketEventKind.Closed)
+        {
             LogSystem.Info(state->Log, $"WebSocket {handle} closed (code={closeStatus}): {info}");
+        }
         else if (kind == WebSocketEventKind.Error)
+        {
             LogSystem.Warn(state->Log, $"WebSocket {handle} error: {info}");
+        }
     }
 
     internal static void FinalizeConnectionStateFromWorker(nint statePtr, int slotIdx, bool faulted)
@@ -790,9 +1002,14 @@ public static unsafe class WebSocketSystem
         WsConnectionMeta* c = state->Connections + slotIdx;
         AcquireSpinLock(ref c->OutLock);
         if (faulted)
+        {
             Volatile.Write(ref c->ConnState, (int)WebSocketStateKind.Faulted);
+        }
         else if (Volatile.Read(ref c->ConnState) != (int)WebSocketStateKind.Faulted)
+        {
             Volatile.Write(ref c->ConnState, (int)WebSocketStateKind.Closed);
+        }
+
         DrainOutboundQueueLocked(c);
         ReleaseSpinLock(ref c->OutLock);
         Interlocked.Decrement(ref state->ActiveConnectionCount.Value);
@@ -825,7 +1042,11 @@ public static unsafe class WebSocketSystem
                 {
                     if (Volatile.Read(ref c->CloseRequested) != 0)
                     {
-                        if (guard.Stopped) break;
+                        if (guard.Stopped)
+                        {
+                            break;
+                        }
+
                         if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
                         {
                             GetRequestedClose(statePtr, slotIdx, out ushort closeCode, out FixedString256 closeReason);
@@ -836,7 +1057,11 @@ public static unsafe class WebSocketSystem
                         break;
                     }
                     sendWake.WaitOne(50);
-                    if (guard.Stopped) break;
+                    if (guard.Stopped)
+                    {
+                        break;
+                    }
+
                     continue;
                 }
 
@@ -844,7 +1069,11 @@ public static unsafe class WebSocketSystem
                 {
                     if (frame.IsText == 2)
                     {
-                        if (guard.Stopped) break;
+                        if (guard.Stopped)
+                        {
+                            break;
+                        }
+
                         if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
                         {
                             WebSocketCloseStatus code = frame.CloseStatus != 0 ? (WebSocketCloseStatus)frame.CloseStatus : WebSocketCloseStatus.NormalClosure;
@@ -857,7 +1086,11 @@ public static unsafe class WebSocketSystem
 
                     if (ws.State != WebSocketState.Open)
                     {
-                        if (guard.Stopped) break;
+                        if (guard.Stopped)
+                        {
+                            break;
+                        }
+
                         if (ws.State == WebSocketState.CloseReceived)
                         {
                             WebSocketCloseStatus code = WebSocketCloseStatus.NormalClosure;
@@ -865,8 +1098,15 @@ public static unsafe class WebSocketSystem
                             if (Volatile.Read(ref c->CloseRequested) != 0)
                             {
                                 GetRequestedClose(statePtr, slotIdx, out ushort closeCode, out FixedString256 closeReason);
-                                if (closeCode != 0) code = (WebSocketCloseStatus)closeCode;
-                                if (closeReason.Length > 0) rsn = closeReason.ToString();
+                                if (closeCode != 0)
+                                {
+                                    code = (WebSocketCloseStatus)closeCode;
+                                }
+
+                                if (closeReason.Length > 0)
+                                {
+                                    rsn = closeReason.ToString();
+                                }
                             }
                             ws.CloseOutputAsync(code, rsn, ct).GetAwaiter().GetResult();
                         }
@@ -886,7 +1126,11 @@ public static unsafe class WebSocketSystem
                     {
                         while (remaining > 0)
                         {
-                            if (guard.Stopped) break;
+                            if (guard.Stopped)
+                            {
+                                break;
+                            }
+
                             int chunk = remaining < sendBuf.Length ? remaining : sendBuf.Length;
                             new ReadOnlySpan<byte>(frame.DataPtr + offset, chunk).CopyTo(sendBuf);
                             offset += chunk;
@@ -897,14 +1141,20 @@ public static unsafe class WebSocketSystem
                         }
                     }
 
-                    if (guard.Stopped) break;
+                    if (guard.Stopped)
+                    {
+                        break;
+                    }
+
                     Interlocked.Increment(ref state->TotalMessagesSent.Value);
                     Interlocked.Add(ref state->TotalBytesSent.Value, frame.DataLength);
                 }
                 finally
                 {
                     if (frame.DataPtr != null && frame.DataAllocSize > 0)
+                    {
                         NativeMemoryTracker.AlignedFree(frame.DataPtr, frame.DataAllocSize);
+                    }
                 }
             }
         }
@@ -934,9 +1184,14 @@ public static unsafe class WebSocketSystem
         {
             long dropped = Interlocked.Increment(ref state->DroppedEvents.Value);
             if (dropped == 1 || (dropped & (dropped - 1)) == 0)
+            {
                 LogSystem.Warn(state->Log, $"WebSocketSystem event queue full, dropped {ev.Kind} for {ev.Handle} (totalDropped={dropped})");
+            }
+
             if (ev.DataPtr != null && ev.DataAllocSize > 0)
+            {
                 NativeMemoryTracker.AlignedFree(ev.DataPtr, ev.DataAllocSize);
+            }
         }
         return pushed;
     }
@@ -966,7 +1221,9 @@ public static unsafe class WebSocketSystem
             WsOutboundFrame frame = c->OutQueue[head & c->OutMask];
             head++;
             if (frame.DataPtr != null && frame.DataAllocSize > 0)
+            {
                 NativeMemoryTracker.AlignedFree(frame.DataPtr, frame.DataAllocSize);
+            }
         }
         c->OutHead = head;
     }
@@ -974,12 +1231,22 @@ public static unsafe class WebSocketSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AcquireSpinLock(ref int lockWord)
     {
-        if (Interlocked.Exchange(ref lockWord, 1) == 0) return;
+        if (Interlocked.Exchange(ref lockWord, 1) == 0)
+        {
+            return;
+        }
+
         int spins = 0;
         while (Interlocked.Exchange(ref lockWord, 1) != 0)
         {
-            if (++spins < 32) Thread.SpinWait(16);
-            else Thread.Yield();
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 
@@ -1012,9 +1279,21 @@ file static class WsAsyncWorker
         {
             if (st != null)
             {
-                try { lcts?.Cancel(); } catch { }
-                try { sw.Set(); } catch { }
-                try { await st.ConfigureAwait(false); } catch { }
+                try
+                {
+                    lcts?.Cancel();
+                }
+                catch { }
+                try
+                {
+                    sw.Set();
+                }
+                catch { }
+                try
+                {
+                    await st.ConfigureAwait(false);
+                }
+                catch { }
             }
         }
 
@@ -1035,9 +1314,14 @@ file static class WsAsyncWorker
             }
 
             if (guard.Stopped || !WebSocketSystem.IsActive(statePtr))
+            {
                 return;
+            }
+
             if (cts.IsCancellationRequested)
+            {
                 throw new OperationCanceledException(cts.Token);
+            }
 
             WebSocketSystem.SetConnState(statePtr, slotIdx, WebSocketStateKind.Open);
             WebSocketSystem.PushEventFromWorker(statePtr, handle, WebSocketEventKind.Connected);
@@ -1055,8 +1339,15 @@ file static class WsAsyncWorker
                 await ReceiveLoopAsync(statePtr, guard, slotIdx, handle, ws, loopCt).ConfigureAwait(false);
 
             if (!guard.Stopped)
+            {
                 WebSocketSystem.MarkCloseRequested(statePtr, slotIdx);
-            try { sendWake.Set(); } catch { }
+            }
+
+            try
+            {
+                sendWake.Set();
+            }
+            catch { }
             await sendTask.ConfigureAwait(false);
             sendTask = null;
 
@@ -1151,11 +1442,25 @@ file static class WsAsyncWorker
             loopCts?.Dispose();
 
             if (!guard.Stopped && !stateFinalized)
+            {
                 WebSocketSystem.FinalizeConnectionStateFromWorker(statePtr, slotIdx, faulted: false);
+            }
 
-            try { ws.Dispose(); } catch { }
-            try { cts.Dispose(); } catch { }
-            try { sendWake.Dispose(); } catch { }
+            try
+            {
+                ws.Dispose();
+            }
+            catch { }
+            try
+            {
+                cts.Dispose();
+            }
+            catch { }
+            try
+            {
+                sendWake.Dispose();
+            }
+            catch { }
 
             if (terminalEvent != WebSocketEventKind.None && !guard.Stopped && WebSocketSystem.IsActive(statePtr))
             {
@@ -1165,7 +1470,9 @@ file static class WsAsyncWorker
             // Release InUse ONLY as the final atomic store right before ActiveWorkers decrement so Connect()
             // can never reclaim this slot while the worker still touches ws/cts/sendWake/statePtr.
             if (!guard.Stopped)
+            {
                 WebSocketSystem.ReleaseSlotFromWorker(statePtr, slotIdx);
+            }
 
             Interlocked.Decrement(ref guard.ActiveWorkers);
         }
@@ -1217,8 +1524,16 @@ file static class WsAsyncWorker
                     if ((nuint)needed > msgCap)
                     {
                         nuint newCap = msgCap == 0 ? (nuint)res.Count : msgCap * 2u;
-                        while (newCap < (nuint)needed) newCap *= 2u;
-                        if (newCap > (nuint)maxMsgBytes) newCap = (nuint)maxMsgBytes;
+                        while (newCap < (nuint)needed)
+                        {
+                            newCap *= 2u;
+                        }
+
+                        if (newCap > (nuint)maxMsgBytes)
+                        {
+                            newCap = (nuint)maxMsgBytes;
+                        }
+
                         msgPtr = GrowNative(msgPtr, msgLen, msgCap, newCap);
                         msgCap = newCap;
                     }
@@ -1261,7 +1576,10 @@ file static class WsAsyncWorker
     private static unsafe void FreeNative(ref nint ptr, ref nuint cap)
     {
         if (ptr != nint.Zero && cap > 0)
+        {
             NativeMemoryTracker.AlignedFree((void*)ptr, cap);
+        }
+
         ptr = nint.Zero;
         cap = 0;
     }
@@ -1272,7 +1590,10 @@ file static class WsAsyncWorker
         if (oldPtr != nint.Zero)
         {
             if (oldLen > 0)
+            {
                 Buffer.MemoryCopy((void*)oldPtr, next, (long)newCap, oldLen);
+            }
+
             NativeMemoryTracker.AlignedFree((void*)oldPtr, oldCap);
         }
         return (nint)next;
@@ -1281,6 +1602,8 @@ file static class WsAsyncWorker
     private static unsafe void CopyToNative(byte[] src, int count, nint dstPtr, int dstOffset, nuint dstCap)
     {
         fixed (byte* s = src)
+        {
             Buffer.MemoryCopy(s, (byte*)dstPtr + dstOffset, (long)(dstCap - (nuint)dstOffset), count);
+        }
     }
 }

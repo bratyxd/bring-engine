@@ -78,7 +78,13 @@ public unsafe struct BundleManager
         {
             nuint total = 0;
             for (int i = 0; i < Count; i++)
-                if (Bundles[i].Loaded != 0) total += Bundles[i].Arena.Capacity;
+            {
+                if (Bundles[i].Loaded != 0)
+                {
+                    total += Bundles[i].Arena.Capacity;
+                }
+            }
+
             return total;
         }
     }
@@ -89,7 +95,13 @@ public unsafe struct BundleManager
         {
             int c = 0;
             for (int i = 0; i < Count; i++)
-                if (Bundles[i].Loaded != 0) c++;
+            {
+                if (Bundles[i].Loaded != 0)
+                {
+                    c++;
+                }
+            }
+
             return c;
         }
     }
@@ -108,10 +120,14 @@ public static unsafe class BundleSystem
     {
         StringId id = StringId.Hash(name);
         if (mgr.NameToSlot.TryGet(id.Value, out int existing))
+        {
             return mgr.Bundles[existing].Handle;
+        }
 
         if (mgr.Count >= mgr.Capacity)
+        {
             throw new OutOfMemoryException("BundleManager capacity exceeded.");
+        }
 
         int slot = mgr.Count++;
         var handle = BundleId.Create((uint)slot, 1);
@@ -131,7 +147,9 @@ public static unsafe class BundleSystem
     private static void ValidateBundlePathLength(ReadOnlySpan<char> path, string paramName)
     {
         if (!path.IsEmpty && Encoding.UTF8.GetByteCount(path) > FixedString256.MaxBytes)
+        {
             throw new ArgumentException($"Bundle path exceeds FixedString256 limit ({FixedString256.MaxBytes} UTF-8 bytes).", paramName);
+        }
     }
 
     public static BundleId RegisterManifest(
@@ -145,7 +163,10 @@ public static unsafe class BundleSystem
         bool alreadyRegistered = mgr.NameToSlot.TryGet(id.Value, out _);
         var handle = Register(ref mgr, name, arenaCapacityBytes, null);
         if (!alreadyRegistered)
+        {
             mgr.Bundles[handle.Index].ManifestPath = FixedString256.From(manifestJsonPath);
+        }
+
         return handle;
     }
 
@@ -166,7 +187,10 @@ public static unsafe class BundleSystem
         bool alreadyRegistered = mgr.NameToSlot.TryGet(id.Value, out _);
         var handle = Register(ref mgr, name, arenaCapacityBytes, postLoadHook, userData);
         if (!alreadyRegistered)
+        {
             mgr.Bundles[handle.Index].PackPath = FixedString256.From(bpackPath);
+        }
+
         return handle;
     }
 
@@ -190,11 +214,22 @@ public static unsafe class BundleSystem
         ref LinearArena scratchArena,
         LogState* log = null)
     {
-        if (!id.IsValid || id.Index >= (uint)mgr.Count) return;
+        if (!id.IsValid || id.Index >= (uint)mgr.Count)
+        {
+            return;
+        }
+
         ref AssetBundleData b = ref mgr.Bundles[id.Index];
-        if (b.Handle != id) return;
+        if (b.Handle != id)
+        {
+            return;
+        }
+
         b.RefCount++;
-        if (b.Loaded != 0) return;
+        if (b.Loaded != 0)
+        {
+            return;
+        }
 
         LogState* activeLog = log != null ? log : mgr.Log;
         long startTicks = Stopwatch.GetTimestamp();
@@ -209,7 +244,10 @@ public static unsafe class BundleSystem
             {
                 string packPath = b.PackPath.ToString();
                 if (!File.Exists(packPath))
+                {
                     throw new FileNotFoundException($"Bundle '{b.NameText}' .bpack file not found: '{packPath}'.", packPath);
+                }
+
                 AssetPackLoader.LoadIntoBundle(packPath, ref b.Arena, ref scratchArena, ref world, b.Handle);
             }
 
@@ -217,7 +255,10 @@ public static unsafe class BundleSystem
             {
                 string path = b.ManifestPath.ToString();
                 if (!File.Exists(path))
+                {
                     throw new FileNotFoundException($"Bundle '{b.NameText}' manifest file not found: '{path}'.", path);
+                }
+
                 LoadFromManifestJson(path, b.Handle, ref b.Arena, ref scratchArena, ref world, activeLog);
             }
 
@@ -245,11 +286,17 @@ public static unsafe class BundleSystem
             AnimationSystem.UnregisterByBundle(ref world.Animations, b.Handle);
             Rig2DSystem.UnregisterByBundle(ref world.Rigs, b.Handle);
             if (b.Arena.IsValid)
+            {
                 b.Arena.Dispose();
+            }
+
             b.Loaded = 0;
             b.RefCount--;
             if (activeLog != null)
+            {
                 LogSystem.Error(activeLog, $"Bundle '{b.NameText}' acquire failed ({ex.GetType().Name}); rolled back");
+            }
+
             throw;
         }
         finally
@@ -269,12 +316,27 @@ public static unsafe class BundleSystem
     /// </summary>
     public static void Release(ref BundleManager mgr, BundleId id, ref EngineWorld world, LogState* log = null)
     {
-        if (!id.IsValid || id.Index >= (uint)mgr.Count) return;
+        if (!id.IsValid || id.Index >= (uint)mgr.Count)
+        {
+            return;
+        }
+
         ref AssetBundleData b = ref mgr.Bundles[id.Index];
-        if (b.Handle != id) return;
-        if (b.RefCount <= 0) return;
+        if (b.Handle != id)
+        {
+            return;
+        }
+
+        if (b.RefCount <= 0)
+        {
+            return;
+        }
+
         b.RefCount--;
-        if (b.RefCount > 0 || b.Loaded == 0) return;
+        if (b.RefCount > 0 || b.Loaded == 0)
+        {
+            return;
+        }
 
         LogState* activeLog = log != null ? log : mgr.Log;
         nuint reclaimedBytes = b.Arena.Capacity;
@@ -286,7 +348,9 @@ public static unsafe class BundleSystem
         b.Loaded = 0;
 
         if (activeLog != null)
+        {
             LogSystem.Info(activeLog, $"Bundle '{b.NameText}' unloaded (handle={b.Handle}, reclaimed={reclaimedBytes}B)");
+        }
     }
 
     public static void UnloadAll(ref BundleManager mgr, ref EngineWorld world, LogState* log = null)
@@ -305,7 +369,9 @@ public static unsafe class BundleSystem
                 b.Loaded = 0;
                 b.RefCount = 0;
                 if (activeLog != null)
+                {
                     LogSystem.Info(activeLog, $"Bundle '{b.NameText}' unloaded (handle={b.Handle}, reclaimed={reclaimedBytes}B)");
+                }
             }
         }
     }
@@ -325,71 +391,115 @@ public static unsafe class BundleSystem
         byte[] jsonBytes = File.ReadAllBytes(manifestPath);
         ReadOnlySpan<byte> jsonSpan = jsonBytes;
         if (jsonSpan.Length >= 3 && jsonSpan[0] == 0xEF && jsonSpan[1] == 0xBB && jsonSpan[2] == 0xBF)
+        {
             jsonSpan = jsonSpan.Slice(3);
+        }
+
         string baseDir = Path.GetDirectoryName(manifestPath) ?? ".";
         var r = new Utf8JsonReader(jsonSpan, isFinalBlock: true, state: default);
 
         if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+        {
             throw new InvalidDataException($"Bundle manifest '{manifestPath}' root must be a JSON object.");
+        }
 
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             if (r.ValueTextEquals("assets"u8))
             {
                 if (!r.Read() || r.TokenType != JsonTokenType.StartArray)
+                {
                     throw new InvalidDataException($"Bundle manifest '{manifestPath}' 'assets' must be a JSON array.");
+                }
+
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
                     if (r.TokenType != JsonTokenType.StartObject)
+                    {
                         throw new InvalidDataException($"Bundle manifest '{manifestPath}' 'assets' item must be a JSON object.");
+                    }
 
                     string type = "", name = "", relPath = "";
                     float fontSize = 48f;
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         if (r.ValueTextEquals("type"u8))
                         {
-                            if (!r.Read() || r.TokenType != JsonTokenType.String) throw new InvalidDataException("Expected string for asset.type.");
+                            if (!r.Read() || r.TokenType != JsonTokenType.String)
+                            {
+                                throw new InvalidDataException("Expected string for asset.type.");
+                            }
+
                             type = r.GetString() ?? "";
                         }
                         else if (r.ValueTextEquals("name"u8))
                         {
-                            if (!r.Read() || r.TokenType != JsonTokenType.String) throw new InvalidDataException("Expected string for asset.name.");
+                            if (!r.Read() || r.TokenType != JsonTokenType.String)
+                            {
+                                throw new InvalidDataException("Expected string for asset.name.");
+                            }
+
                             name = r.GetString() ?? "";
                         }
                         else if (r.ValueTextEquals("path"u8))
                         {
-                            if (!r.Read() || (r.TokenType != JsonTokenType.String && r.TokenType != JsonTokenType.Null)) throw new InvalidDataException("Expected string for asset.path.");
+                            if (!r.Read() || (r.TokenType != JsonTokenType.String && r.TokenType != JsonTokenType.Null))
+                            {
+                                throw new InvalidDataException("Expected string for asset.path.");
+                            }
+
                             relPath = r.TokenType == JsonTokenType.Null ? "" : (r.GetString() ?? "");
                         }
                         else if (r.ValueTextEquals("pixelSize"u8))
                         {
                             if (!r.Read() || r.TokenType != JsonTokenType.Number || !r.TryGetSingle(out fontSize))
+                            {
                                 throw new InvalidDataException("Expected number for asset.pixelSize.");
+                            }
                         }
-                        else { r.Read(); r.Skip(); }
+                        else
+                        {
+                            r.Read();
+                            r.Skip();
+                        }
                     }
 
                     string full = "";
                     if (!string.IsNullOrEmpty(relPath))
                     {
                         if (!PackCompressionSystem.TryResolveSafeRelativePath(baseDir, relPath, out full))
+                        {
                             throw new InvalidDataException($"Unsafe asset path rejected in manifest '{manifestPath}': '{relPath}'.");
+                        }
                     }
 
                     StringId nameId = StringId.Hash(name);
                     if (type == "gltf")
                     {
                         if (string.IsNullOrEmpty(full) || !File.Exists(full))
+                        {
                             throw new FileNotFoundException($"Manifest glTF asset '{name}' not found: '{full}'.", full);
+                        }
+
                         GltfLoader.LoadFromFile(full, ref bundleArena, ref scratchArena, ref world.Assets, ref world.Animations, bundle, nameId);
                     }
                     else if (type == "texture")
                     {
                         if (string.IsNullOrEmpty(full) || !File.Exists(full))
+                        {
                             throw new FileNotFoundException($"Manifest texture asset '{name}' not found: '{full}'.", full);
+                        }
+
                         TextureLoader.LoadFromFile(full, ref bundleArena, ref world.Assets, bundle, nameId);
                     }
                     else if (type == "font")
@@ -399,7 +509,10 @@ public static unsafe class BundleSystem
                     else if (type == "rig2d")
                     {
                         if (string.IsNullOrEmpty(full) || !File.Exists(full))
+                        {
                             throw new FileNotFoundException($"Manifest rig2d asset '{name}' not found: '{full}'.", full);
+                        }
+
                         byte[] brigBytes = full.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
                             ? Rig2DCompiler.CompileFromFile(full)
                             : File.ReadAllBytes(full);
@@ -413,7 +526,11 @@ public static unsafe class BundleSystem
             }
             else
             {
-                if (!r.Read()) throw new InvalidDataException($"Unexpected EOF in manifest '{manifestPath}'.");
+                if (!r.Read())
+                {
+                    throw new InvalidDataException($"Unexpected EOF in manifest '{manifestPath}'.");
+                }
+
                 r.Skip();
             }
         }

@@ -10,24 +10,34 @@ namespace BringRig2D;
 /// </summary>
 public static class GifEncoder
 {
-    private static readonly int[,] Bayer2x2 = { { -12, 12 }, { 4, -4 } };
+    private static readonly int[,] s_bayer2x2 = { { -12, 12 }, { 4, -4 } };
 
     public static void WriteAnimatedGif(string outputPath, List<byte[]> rgbaFrames, int width, int height, int fps)
     {
-        if (rgbaFrames.Count == 0 || width <= 0 || height <= 0) return;
+        if (rgbaFrames.Count == 0 || width <= 0 || height <= 0)
+        {
+            return;
+        }
 
         byte[] palette = Build256ColorPalette();
         ushort delayCs = (ushort)Math.Clamp((int)MathF.Round(100f / Math.Max(1, fps)), 2, 1000);
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
 
         using var fs = File.Create(outputPath);
         using var bw = new BinaryWriter(fs);
 
         // 1. Header ("GIF89a")
-        bw.Write((byte)'G'); bw.Write((byte)'I'); bw.Write((byte)'F');
-        bw.Write((byte)'8'); bw.Write((byte)'9'); bw.Write((byte)'a');
+        bw.Write((byte)'G');
+        bw.Write((byte)'I');
+        bw.Write((byte)'F');
+        bw.Write((byte)'8');
+        bw.Write((byte)'9');
+        bw.Write((byte)'a');
 
         // 2. Logical Screen Descriptor
         bw.Write((ushort)width);
@@ -86,14 +96,19 @@ public static class GifEncoder
         byte[] pal = new byte[256 * 3];
         int idx = 0;
         for (int r = 0; r < 6; r++)
-        for (int g = 0; g < 6; g++)
-        for (int b = 0; b < 6; b++)
         {
-            pal[idx * 3 + 0] = (byte)(r * 51);
-            pal[idx * 3 + 1] = (byte)(g * 51);
-            pal[idx * 3 + 2] = (byte)(b * 51);
-            idx++;
+            for (int g = 0; g < 6; g++)
+            {
+                for (int b = 0; b < 6; b++)
+                {
+                    pal[idx * 3 + 0] = (byte)(r * 51);
+                    pal[idx * 3 + 1] = (byte)(g * 51);
+                    pal[idx * 3 + 2] = (byte)(b * 51);
+                    idx++;
+                }
+            }
         }
+
         for (int i = 0; i < 40; i++)
         {
             byte v = (byte)Math.Clamp((int)MathF.Round(i * (255f / 39f)), 0, 255);
@@ -113,7 +128,7 @@ public static class GifEncoder
             for (int x = 0; x < width; x++)
             {
                 int o = (y * width + x) * 4;
-                int d = Bayer2x2[y2, x & 1];
+                int d = s_bayer2x2[y2, x & 1];
                 int r = Math.Clamp(rgba[o + 0] + d, 0, 255);
                 int g = Math.Clamp(rgba[o + 1] + d, 0, 255);
                 int b = Math.Clamp(rgba[o + 2] + d, 0, 255);
@@ -171,7 +186,11 @@ public static class GifEncoder
             while (bitCount >= 8)
             {
                 subBlock[subLen++] = (byte)(bitBuf & 0xFF);
-                if (subLen == 255) FlushSubBlock();
+                if (subLen == 255)
+                {
+                    FlushSubBlock();
+                }
+
                 bitBuf >>= 8;
                 bitCount -= 8;
             }
@@ -220,7 +239,10 @@ public static class GifEncoder
         if (bitCount > 0)
         {
             subBlock[subLen++] = (byte)(bitBuf & 0xFF);
-            if (subLen == 255) FlushSubBlock();
+            if (subLen == 255)
+            {
+                FlushSubBlock();
+            }
         }
         FlushSubBlock();
         bw.Write((byte)0x00); // Block terminator

@@ -39,13 +39,24 @@ public static unsafe class Rig2DSystem
     public static Rig2DAssetHandle RegisterAsset(ref Rig2DTable table, in Rig2DAssetData data)
     {
         if (data.BoneCount < 0 || data.BoneCount > Rig2DAssetData.MaxBonesPerRig)
+        {
             throw new ArgumentOutOfRangeException(nameof(data), data.BoneCount, $"Rig2D BoneCount must be in [0, {Rig2DAssetData.MaxBonesPerRig}].");
+        }
+
         if (data.SlotCount < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(data), data.SlotCount, "Rig2D SlotCount must be >= 0.");
+        }
+
         if (data.BoneCount > 0 && (data.Bones == null || data.BoneInvBind == null))
+        {
             throw new ArgumentNullException(nameof(data), "Rig2D Bones and BoneInvBind must not be null when BoneCount > 0.");
+        }
+
         if (data.SlotCount > 0 && data.Slots == null)
+        {
             throw new ArgumentNullException(nameof(data), "Rig2D Slots must not be null when SlotCount > 0.");
+        }
 
         for (int i = 0; i < table.MaxAssets; i++)
         {
@@ -57,9 +68,15 @@ public static unsafe class Rig2DSystem
                 table.Assets[i] = data;
                 table.Assets[i].Handle = h;
                 if (table.Assets[i].PixelsPerUnit <= 0f || !float.IsFinite(table.Assets[i].PixelsPerUnit))
+                {
                     table.Assets[i].PixelsPerUnit = 100f;
+                }
+
                 if (data.Name.IsValid)
+                {
                     table.AssetByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -69,15 +86,26 @@ public static unsafe class Rig2DSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Rig2DAssetData* TryGetAsset(in Rig2DTable table, Rig2DAssetHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.MaxAssets) return null;
-        if (table.AssetAlive[handle.Index] == 0 || table.AssetGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxAssets)
+        {
+            return null;
+        }
+
+        if (table.AssetAlive[handle.Index] == 0 || table.AssetGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.Assets + handle.Index;
     }
 
     public static Rig2DAssetHandle FindAsset(in Rig2DTable table, StringId name)
     {
         if (!name.IsValid || !table.AssetByName.TryGet(name.Value, out uint raw))
+        {
             return Rig2DAssetHandle.Invalid;
+        }
+
         var h = new Rig2DAssetHandle(raw);
         return TryGetAsset(in table, h) != null ? h : Rig2DAssetHandle.Invalid;
     }
@@ -87,7 +115,11 @@ public static unsafe class Rig2DSystem
 
     public static void UnregisterByBundle(ref Rig2DTable table, BundleId bundle)
     {
-        if (!bundle.IsValid) return;
+        if (!bundle.IsValid)
+        {
+            return;
+        }
+
         for (int i = 0; i < table.MaxAssets; i++)
         {
             if (table.AssetAlive[i] != 0 && table.Assets[i].OwnerBundle == bundle)
@@ -108,9 +140,19 @@ public static unsafe class Rig2DSystem
 
     public static int FindBoneIndex(Rig2DAssetData* asset, StringId name)
     {
-        if (asset == null || !name.IsValid || asset->Bones == null) return -1;
+        if (asset == null || !name.IsValid || asset->Bones == null)
+        {
+            return -1;
+        }
+
         for (int i = 0; i < asset->BoneCount; i++)
-            if (asset->Bones[i].Name == name) return i;
+        {
+            if (asset->Bones[i].Name == name)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
@@ -119,9 +161,19 @@ public static unsafe class Rig2DSystem
 
     public static int FindSlotIndex(Rig2DAssetData* asset, StringId name)
     {
-        if (asset == null || !name.IsValid || asset->Slots == null) return -1;
+        if (asset == null || !name.IsValid || asset->Slots == null)
+        {
+            return -1;
+        }
+
         for (int i = 0; i < asset->SlotCount; i++)
-            if (asset->Slots[i].Name == name) return i;
+        {
+            if (asset->Slots[i].Name == name)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
@@ -130,9 +182,19 @@ public static unsafe class Rig2DSystem
 
     public static int FindClipIndex(Rig2DAssetData* asset, StringId name)
     {
-        if (asset == null || !name.IsValid || asset->Clips == null) return -1;
+        if (asset == null || !name.IsValid || asset->Clips == null)
+        {
+            return -1;
+        }
+
         for (int i = 0; i < asset->ClipCount; i++)
-            if (asset->Clips[i].Name == name) return i;
+        {
+            if (asset->Clips[i].Name == name)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
@@ -141,9 +203,19 @@ public static unsafe class Rig2DSystem
 
     public static int FindSkinIndex(Rig2DAssetData* asset, StringId name)
     {
-        if (asset == null || !name.IsValid || asset->Skins == null) return -1;
+        if (asset == null || !name.IsValid || asset->Skins == null)
+        {
+            return -1;
+        }
+
         for (int i = 0; i < asset->SkinCount; i++)
-            if (asset->Skins[i].Name == name) return i;
+        {
+            if (asset->Skins[i].Name == name)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
@@ -153,7 +225,9 @@ public static unsafe class Rig2DSystem
     public static int FindAttachmentIndex(Rig2DAssetData* asset, int slotIndex, StringId attachmentName, int activeSkinIndex = 0)
     {
         if (asset == null || !attachmentName.IsValid || slotIndex < 0 || slotIndex >= asset->SlotCount)
+        {
             return -1;
+        }
 
         if (activeSkinIndex >= 0 && activeSkinIndex < asset->SkinCount && asset->Skins != null && asset->SkinEntries != null)
         {
@@ -162,7 +236,9 @@ public static unsafe class Rig2DSystem
             {
                 ref readonly Rig2DSkinEntry e = ref asset->SkinEntries[skin.EntryStart + i];
                 if (e.SlotIndex == slotIndex && e.AttachmentName == attachmentName)
+                {
                     return e.AttachmentIndex;
+                }
             }
         }
 
@@ -173,7 +249,9 @@ public static unsafe class Rig2DSystem
             {
                 ref readonly Rig2DSkinEntry e = ref asset->SkinEntries[defSkin.EntryStart + i];
                 if (e.SlotIndex == slotIndex && e.AttachmentName == attachmentName)
+                {
                     return e.AttachmentIndex;
+                }
             }
         }
 
@@ -182,7 +260,9 @@ public static unsafe class Rig2DSystem
             for (int i = 0; i < asset->AttachmentCount; i++)
             {
                 if (asset->Attachments[i].SlotIndex == slotIndex && asset->Attachments[i].Name == attachmentName)
+                {
                     return i;
+                }
             }
         }
         return -1;
@@ -205,10 +285,14 @@ public static unsafe class Rig2DSystem
     {
         Rig2DAssetData* asset = TryGetAsset(in table, assetHandle);
         if (asset == null)
+        {
             throw new InvalidOperationException($"Cannot add Rig2D instance: invalid Rig2DAssetHandle {assetHandle}.");
+        }
 
         if (table.InstanceFreeCount <= 0 && table.InstanceNextSlot >= table.MaxInstances)
+        {
             throw new OutOfMemoryException("Rig2DTable instance slots exhausted.");
+        }
 
         int boneCount = asset->BoneCount;
         int slotCount = asset->SlotCount;
@@ -221,15 +305,21 @@ public static unsafe class Rig2DSystem
         {
             boneStart = table.BonePool.Allocate(boneCount);
             if (boneCount > 0 && boneStart < 0)
+            {
                 throw new OutOfMemoryException("Rig2DTable pooled bone capacity exhausted.");
+            }
 
             slotStart = table.SlotPool.Allocate(slotCount);
             if (slotCount > 0 && slotStart < 0)
+            {
                 throw new OutOfMemoryException("Rig2DTable pooled slot capacity exhausted.");
+            }
 
             springStart = table.SpringPool.Allocate(springCount);
             if (springCount > 0 && springStart < 0)
+            {
                 throw new OutOfMemoryException("Rig2DTable pooled spring capacity exhausted.");
+            }
 
             overrideStart = table.OverridePool.Allocate(overrideCount);
             if (overrideStart < 0)
@@ -244,10 +334,25 @@ public static unsafe class Rig2DSystem
         {
             if (!allocated)
             {
-                if (boneCount > 0 && boneStart >= 0) table.BonePool.Free(boneStart, boneCount);
-                if (slotCount > 0 && slotStart >= 0) table.SlotPool.Free(slotStart, slotCount);
-                if (springCount > 0 && springStart >= 0) table.SpringPool.Free(springStart, springCount);
-                if (overrideCount > 0 && overrideStart >= 0) table.OverridePool.Free(overrideStart, overrideCount);
+                if (boneCount > 0 && boneStart >= 0)
+                {
+                    table.BonePool.Free(boneStart, boneCount);
+                }
+
+                if (slotCount > 0 && slotStart >= 0)
+                {
+                    table.SlotPool.Free(slotStart, slotCount);
+                }
+
+                if (springCount > 0 && springStart >= 0)
+                {
+                    table.SpringPool.Free(springStart, springCount);
+                }
+
+                if (overrideCount > 0 && overrideStart >= 0)
+                {
+                    table.OverridePool.Free(overrideStart, overrideCount);
+                }
             }
         }
 
@@ -337,9 +442,14 @@ public static unsafe class Rig2DSystem
             table.DrawOrder[slotStart + s] = s;
         }
         for (int sp = 0; sp < springCount; sp++)
+        {
             table.SpringStates[springStart + sp] = default;
+        }
+
         for (int ov = 0; ov < overrideCount; ov++)
+        {
             table.BoneOverrides[overrideStart + ov] = new Rig2DBoneOverride { BoneIndex = -1, Mode = Rig2DBoneOverrideMode.None };
+        }
 
         return handle;
     }
@@ -347,10 +457,22 @@ public static unsafe class Rig2DSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Rig2DInstanceData* TryGetInstance(in Rig2DTable table, Rig2DInstanceHandle handle)
     {
-        if (!handle.IsValid) return null;
+        if (!handle.IsValid)
+        {
+            return null;
+        }
+
         uint slot = handle.Index;
-        if (slot >= (uint)table.MaxInstances) return null;
-        if (table.InstanceGens[slot] != handle.Generation) return null;
+        if (slot >= (uint)table.MaxInstances)
+        {
+            return null;
+        }
+
+        if (table.InstanceGens[slot] != handle.Generation)
+        {
+            return null;
+        }
+
         int d = table.InstanceSlotToDense[slot];
         return (d >= 0 && d < table.InstanceCount) ? table.Instances + d : null;
     }
@@ -358,7 +480,11 @@ public static unsafe class Rig2DSystem
     public static bool RemoveInstance(ref Rig2DTable table, Rig2DInstanceHandle handle)
     {
         Rig2DInstanceData* ptr = TryGetInstance(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         RemoveInstanceDenseAt(ref table, (int)(ptr - table.Instances));
         return true;
     }
@@ -366,10 +492,25 @@ public static unsafe class Rig2DSystem
     private static void RemoveInstanceDenseAt(ref Rig2DTable table, int denseIdx)
     {
         ref Rig2DInstanceData inst = ref table.Instances[denseIdx];
-        if (inst.BoneSliceCount > 0) table.BonePool.Free(inst.BoneSliceStart, inst.BoneSliceCount);
-        if (inst.SlotSliceCount > 0) table.SlotPool.Free(inst.SlotSliceStart, inst.SlotSliceCount);
-        if (inst.SpringSliceCount > 0) table.SpringPool.Free(inst.SpringSliceStart, inst.SpringSliceCount);
-        if (inst.OverrideSliceCount > 0) table.OverridePool.Free(inst.OverrideSliceStart, inst.OverrideSliceCount);
+        if (inst.BoneSliceCount > 0)
+        {
+            table.BonePool.Free(inst.BoneSliceStart, inst.BoneSliceCount);
+        }
+
+        if (inst.SlotSliceCount > 0)
+        {
+            table.SlotPool.Free(inst.SlotSliceStart, inst.SlotSliceCount);
+        }
+
+        if (inst.SpringSliceCount > 0)
+        {
+            table.SpringPool.Free(inst.SpringSliceStart, inst.SpringSliceCount);
+        }
+
+        if (inst.OverrideSliceCount > 0)
+        {
+            table.OverridePool.Free(inst.OverrideSliceStart, inst.OverrideSliceCount);
+        }
 
         uint slot = inst.Handle.Index;
         table.InstanceGens[slot] = HandlePacking.NextGeneration(table.InstanceGens[slot]);
@@ -389,7 +530,9 @@ public static unsafe class Rig2DSystem
         for (int i = table.InstanceCount - 1; i >= 0; i--)
         {
             if (table.Instances[i].Entity == entity)
+            {
                 RemoveInstanceDenseAt(ref table, i);
+            }
         }
     }
 
@@ -398,14 +541,22 @@ public static unsafe class Rig2DSystem
         for (int i = table.InstanceCount - 1; i >= 0; i--)
         {
             if (table.Instances[i].OwnerScene == scene)
+            {
                 RemoveInstanceDenseAt(ref table, i);
+            }
         }
     }
 
     public static Rig2DInstanceHandle FindInstanceByEntity(in Rig2DTable table, EntityId entity)
     {
         for (int i = 0; i < table.InstanceCount; i++)
-            if (table.Instances[i].Entity == entity) return table.Instances[i].Handle;
+        {
+            if (table.Instances[i].Entity == entity)
+            {
+                return table.Instances[i].Handle;
+            }
+        }
+
         return Rig2DInstanceHandle.Invalid;
     }
 
@@ -425,11 +576,23 @@ public static unsafe class Rig2DSystem
         bool additive = false)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int clipIdx = FindClipIndex(asset, clipName);
-        if (clipIdx < 0) return false;
+        if (clipIdx < 0)
+        {
+            return false;
+        }
+
         return SetAnimation(ref table, handle, clipIdx, track, loop, mixDuration, speed, alpha, additive);
     }
 
@@ -444,11 +607,22 @@ public static unsafe class Rig2DSystem
         float alpha = 1f,
         bool additive = false)
     {
-        if ((uint)track >= TrackCount) return false;
+        if ((uint)track >= TrackCount)
+        {
+            return false;
+        }
+
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null || (uint)clipIndex >= (uint)asset->ClipCount) return false;
+        if (asset == null || (uint)clipIndex >= (uint)asset->ClipCount)
+        {
+            return false;
+        }
 
         ref Rig2DTrackState tr = ref inst->Tracks[track];
         bool canMix = tr.Active != 0 && tr.ClipIndex >= 0 && tr.ClipIndex != clipIndex && float.IsFinite(mixDuration) && mixDuration > 1e-5f;
@@ -486,9 +660,17 @@ public static unsafe class Rig2DSystem
 
     public static void ClearTrack(ref Rig2DTable table, Rig2DInstanceHandle handle, int track, float fadeOutDuration = 0f)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         ref Rig2DTrackState tr = ref inst->Tracks[track];
         if (tr.Active == 0 || !float.IsFinite(fadeOutDuration) || fadeOutDuration <= 1e-5f || !float.IsFinite(tr.Alpha) || tr.Alpha <= 1e-5f)
         {
@@ -512,9 +694,17 @@ public static unsafe class Rig2DSystem
 
     public static void SetTrackAlpha(ref Rig2DTable table, Rig2DInstanceHandle handle, int track, float alpha)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         ref Rig2DTrackState tr = ref inst->Tracks[track];
         tr.Alpha = DetMath.Clamp01(float.IsFinite(alpha) ? alpha : 0f);
         tr.FadeOutElapsed = 0f;
@@ -524,29 +714,57 @@ public static unsafe class Rig2DSystem
 
     public static void SetTrackSpeed(ref Rig2DTable table, Rig2DInstanceHandle handle, int track, float speed)
     {
-        if ((uint)track >= TrackCount) return;
+        if ((uint)track >= TrackCount)
+        {
+            return;
+        }
+
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         inst->Tracks[track].Speed = float.IsFinite(speed) ? speed : 1f;
     }
 
     public static bool SetSkin(ref Rig2DTable table, Rig2DInstanceHandle handle, ReadOnlySpan<char> skinName)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int idx = FindSkinIndex(asset, skinName);
-        if (idx < 0) return false;
+        if (idx < 0)
+        {
+            return false;
+        }
+
         return SetSkin(ref table, handle, idx);
     }
 
     public static bool SetSkin(ref Rig2DTable table, Rig2DInstanceHandle handle, int skinIndex)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null || skinIndex < -1 || skinIndex >= asset->SkinCount) return false;
+        if (asset == null || skinIndex < -1 || skinIndex >= asset->SkinCount)
+        {
+            return false;
+        }
+
         inst->ActiveSkinIndex = skinIndex;
 
         // Immediately refresh unoverridden slot attachments for instant visual feedback
@@ -564,20 +782,39 @@ public static unsafe class Rig2DSystem
     public static bool SetSlotAttachment(ref Rig2DTable table, Rig2DInstanceHandle handle, ReadOnlySpan<char> slotName, ReadOnlySpan<char> attachmentName)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int slotIdx = FindSlotIndex(asset, slotName);
-        if (slotIdx < 0) return false;
+        if (slotIdx < 0)
+        {
+            return false;
+        }
+
         return SetSlotAttachment(ref table, handle, slotIdx, attachmentName);
     }
 
     public static bool SetSlotAttachment(ref Rig2DTable table, Rig2DInstanceHandle handle, int slotIndex, ReadOnlySpan<char> attachmentName)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null || (uint)slotIndex >= (uint)inst->SlotSliceCount) return false;
+        if (asset == null || (uint)slotIndex >= (uint)inst->SlotSliceCount)
+        {
+            return false;
+        }
 
         if (attachmentName.IsEmpty)
         {
@@ -587,7 +824,11 @@ public static unsafe class Rig2DSystem
         }
 
         int attIdx = FindAttachmentIndex(asset, slotIndex, StringId.Hash(attachmentName), inst->ActiveSkinIndex);
-        if (attIdx < 0) return false;
+        if (attIdx < 0)
+        {
+            return false;
+        }
+
         table.SlotOverrideAttachment[inst->SlotSliceStart + slotIndex] = attIdx;
         table.SlotStates[inst->SlotSliceStart + slotIndex].ActiveAttachmentIndex = attIdx;
         return true;
@@ -596,42 +837,70 @@ public static unsafe class Rig2DSystem
     public static void ClearSlotAttachmentOverride(ref Rig2DTable table, Rig2DInstanceHandle handle, int slotIndex)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null || (uint)slotIndex >= (uint)inst->SlotSliceCount) return;
+        if (inst == null || (uint)slotIndex >= (uint)inst->SlotSliceCount)
+        {
+            return;
+        }
+
         table.SlotOverrideAttachment[inst->SlotSliceStart + slotIndex] = -1;
     }
 
     public static void ClearSlotAttachmentOverride(ref Rig2DTable table, Rig2DInstanceHandle handle, ReadOnlySpan<char> slotName)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return;
+        if (asset == null)
+        {
+            return;
+        }
+
         int slotIdx = FindSlotIndex(asset, slotName);
-        if (slotIdx >= 0) ClearSlotAttachmentOverride(ref table, handle, slotIdx);
+        if (slotIdx >= 0)
+        {
+            ClearSlotAttachmentOverride(ref table, handle, slotIdx);
+        }
     }
 
     public static void SetHitFlash(ref Rig2DTable table, Rig2DInstanceHandle handle, float amount)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst != null) inst->HitFlash = DetMath.Clamp01(amount);
+        if (inst != null)
+        {
+            inst->HitFlash = DetMath.Clamp01(amount);
+        }
     }
 
     public static void SetTint(ref Rig2DTable table, Rig2DInstanceHandle handle, ColorF tint)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst != null) inst->Tint = tint;
+        if (inst != null)
+        {
+            inst->Tint = tint;
+        }
     }
 
     public static void SetDarkTint(ref Rig2DTable table, Rig2DInstanceHandle handle, ColorF darkTint)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst != null) inst->DarkTint = darkTint;
+        if (inst != null)
+        {
+            inst->DarkTint = darkTint;
+        }
     }
 
     public static void SetFlip(ref Rig2DTable table, Rig2DInstanceHandle handle, bool flipX, bool flipY)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         inst->FlipX = (byte)(flipX ? 1 : 0);
         inst->FlipY = (byte)(flipY ? 1 : 0);
     }
@@ -646,11 +915,22 @@ public static unsafe class Rig2DSystem
         float weight = 1f)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null || inst->OverrideSliceCount <= 0) return false;
+        if (inst == null || inst->OverrideSliceCount <= 0)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int boneIdx = FindBoneIndex(asset, boneName);
-        if (boneIdx < 0) return false;
+        if (boneIdx < 0)
+        {
+            return false;
+        }
 
         return UpsertBoneOverride(ref table, inst, new Rig2DBoneOverride
         {
@@ -673,11 +953,22 @@ public static unsafe class Rig2DSystem
     {
         _ = transforms; // Evaluated live against entity world transform inside StepAll
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null || inst->OverrideSliceCount <= 0) return false;
+        if (inst == null || inst->OverrideSliceCount <= 0)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int boneIdx = FindBoneIndex(asset, targetBoneName);
-        if (boneIdx < 0) return false;
+        if (boneIdx < 0)
+        {
+            return false;
+        }
 
         return UpsertBoneOverride(ref table, inst, new Rig2DBoneOverride
         {
@@ -704,9 +995,15 @@ public static unsafe class Rig2DSystem
                 return true;
             }
             if (cur.Mode == Rig2DBoneOverrideMode.None && freeSlot < 0)
+            {
                 freeSlot = i;
+            }
         }
-        if (freeSlot < 0) return false;
+        if (freeSlot < 0)
+        {
+            return false;
+        }
+
         table.BoneOverrides[start + freeSlot] = ov;
         return true;
     }
@@ -714,9 +1011,15 @@ public static unsafe class Rig2DSystem
     public static void ClearBoneOverrides(ref Rig2DTable table, Rig2DInstanceHandle handle)
     {
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return;
+        if (inst == null)
+        {
+            return;
+        }
+
         for (int i = 0; i < inst->OverrideSliceCount; i++)
+        {
             table.BoneOverrides[inst->OverrideSliceStart + i] = new Rig2DBoneOverride { BoneIndex = -1, Mode = Rig2DBoneOverrideMode.None };
+        }
     }
 
     /// <summary>
@@ -737,11 +1040,22 @@ public static unsafe class Rig2DSystem
         worldScale = Vec2.One;
 
         Rig2DInstanceData* inst = TryGetInstance(in table, handle);
-        if (inst == null) return false;
+        if (inst == null)
+        {
+            return false;
+        }
+
         Rig2DAssetData* asset = TryGetAsset(in table, inst->Asset);
-        if (asset == null) return false;
+        if (asset == null)
+        {
+            return false;
+        }
+
         int boneIdx = FindBoneIndex(asset, boneName);
-        if (boneIdx < 0 || boneIdx >= inst->BoneSliceCount) return false;
+        if (boneIdx < 0 || boneIdx >= inst->BoneSliceCount)
+        {
+            return false;
+        }
 
         ref readonly Rig2DAffine2D bw = ref table.BoneWorld[inst->BoneSliceStart + boneIdx];
         Mat4 entMat = TransformSystem.GetWorldMatrix(in transforms, inst->Entity);
@@ -782,7 +1096,9 @@ public static unsafe class Rig2DSystem
         ref LinearArena scratchArena)
     {
         if (!float.IsFinite(dt) || dt < 0f)
+        {
             dt = 0f;
+        }
 
         table.FiredEventCount = 0;
 
@@ -808,7 +1124,10 @@ public static unsafe class Rig2DSystem
         {
             ref Rig2DInstanceData inst = ref table.Instances[ii];
             Rig2DAssetData* asset = TryGetAsset(in table, inst.Asset);
-            if (asset == null || asset->BoneCount <= 0) continue;
+            if (asset == null || asset->BoneCount <= 0)
+            {
+                continue;
+            }
 
             StepSingleInstance(ref table, ref inst, asset, in transforms, dt, ref deformCursor, ref scratchArena);
         }
@@ -821,17 +1140,28 @@ public static unsafe class Rig2DSystem
         {
             ref readonly Rig2DInstanceData inst = ref table.Instances[ii];
             Rig2DAssetData* asset = TryGetAsset(in table, inst.Asset);
-            if (asset == null || asset->ClipCount == 0 || asset->DeformPoolCount == 0) continue;
+            if (asset == null || asset->ClipCount == 0 || asset->DeformPoolCount == 0)
+            {
+                continue;
+            }
 
             for (int t = 0; t < TrackCount; t++)
             {
                 Rig2DTrackState tr = inst.Tracks[t];
-                if (tr.Active == 0 || tr.Alpha <= 1e-5f) continue;
+                if (tr.Active == 0 || tr.Alpha <= 1e-5f)
+                {
+                    continue;
+                }
 
                 if ((uint)tr.ClipIndex < (uint)asset->ClipCount)
+                {
                     total += CountClipDeformVerts(asset, tr.ClipIndex);
+                }
+
                 if (tr.FromClipIndex >= 0 && (uint)tr.FromClipIndex < (uint)asset->ClipCount && tr.MixDuration > 0f)
+                {
                     total += CountClipDeformVerts(asset, tr.FromClipIndex);
+                }
             }
         }
         return total > int.MaxValue ? 0 : (int)total;
@@ -845,7 +1175,9 @@ public static unsafe class Rig2DSystem
         {
             ref readonly Rig2DTimelineData tl = ref asset->Timelines[clip.TimelineStart + i];
             if (tl.Target == Rig2DTimelineTarget.MeshDeform && (uint)tl.TargetIndex < (uint)asset->AttachmentCount)
+            {
                 sum += asset->Attachments[tl.TargetIndex].VertexCount;
+            }
         }
         return sum;
     }
@@ -927,7 +1259,11 @@ public static unsafe class Rig2DSystem
             for (int ti = 0; ti < TrackCount; ti++)
             {
                 ref Rig2DTrackState tr = ref inst.Tracks[ti];
-                if (tr.Active == 0) continue;
+                if (tr.Active == 0)
+                {
+                    continue;
+                }
+
                 if ((uint)tr.ClipIndex >= (uint)asset->ClipCount)
                 {
                     tr.Active = 0;
@@ -936,10 +1272,21 @@ public static unsafe class Rig2DSystem
 
                 if (tr.FadeOutDuration > 1e-5f)
                 {
-                    if (!float.IsFinite(tr.FadeOutElapsed) || tr.FadeOutElapsed < 0f) tr.FadeOutElapsed = 0f;
-                    if (!float.IsFinite(tr.FadeOutStartAlpha)) tr.FadeOutStartAlpha = DetMath.Clamp01(tr.Alpha);
+                    if (!float.IsFinite(tr.FadeOutElapsed) || tr.FadeOutElapsed < 0f)
+                    {
+                        tr.FadeOutElapsed = 0f;
+                    }
+
+                    if (!float.IsFinite(tr.FadeOutStartAlpha))
+                    {
+                        tr.FadeOutStartAlpha = DetMath.Clamp01(tr.Alpha);
+                    }
+
                     if (dt > 0f)
+                    {
                         tr.FadeOutElapsed += dt;
+                    }
+
                     if (tr.FadeOutElapsed >= tr.FadeOutDuration)
                     {
                         tr = new Rig2DTrackState
@@ -959,8 +1306,15 @@ public static unsafe class Rig2DSystem
                 }
 
                 ref readonly Rig2DAnimClipData clip = ref asset->Clips[tr.ClipIndex];
-                if (!float.IsFinite(tr.Time)) tr.Time = 0f;
-                if (!float.IsFinite(tr.FromTime)) tr.FromTime = 0f;
+                if (!float.IsFinite(tr.Time))
+                {
+                    tr.Time = 0f;
+                }
+
+                if (!float.IsFinite(tr.FromTime))
+                {
+                    tr.FromTime = 0f;
+                }
 
                 float prevTime = tr.Time;
                 bool justStarted = tr.JustStarted != 0;
@@ -985,11 +1339,18 @@ public static unsafe class Rig2DSystem
                         if (fromClip.Duration > 0f && float.IsFinite(tr.Speed))
                         {
                             tr.FromTime += dt * tr.Speed;
-                            if (!float.IsFinite(tr.FromTime)) tr.FromTime = 0f;
+                            if (!float.IsFinite(tr.FromTime))
+                            {
+                                tr.FromTime = 0f;
+                            }
+
                             if (tr.FromLoop != 0)
                             {
                                 tr.FromTime %= fromClip.Duration;
-                                if (tr.FromTime < 0f) tr.FromTime += fromClip.Duration;
+                                if (tr.FromTime < 0f)
+                                {
+                                    tr.FromTime += fromClip.Duration;
+                                }
                             }
                             else
                             {
@@ -1008,7 +1369,10 @@ public static unsafe class Rig2DSystem
                 }
 
                 float alpha = DetMath.Clamp01(tr.Alpha);
-                if (alpha <= 1e-5f) continue;
+                if (alpha <= 1e-5f)
+                {
+                    continue;
+                }
 
                 bool additive = tr.Additive != 0;
 
@@ -1043,9 +1407,13 @@ public static unsafe class Rig2DSystem
             {
                 int ov = table.SlotOverrideAttachment[inst.SlotSliceStart + s];
                 if (ov == -2)
+                {
                     slotStates[s].ActiveAttachmentIndex = -1;
+                }
                 else if (ov >= 0 && ov < asset->AttachmentCount)
+                {
                     slotStates[s].ActiveAttachmentIndex = ov;
+                }
 
                 int attIdx = slotStates[s].ActiveAttachmentIndex;
                 if (attIdx >= 0 && attIdx < asset->AttachmentCount && asset->Attachments[attIdx].Kind == Rig2DAttachmentKind.Sequence)
@@ -1054,7 +1422,10 @@ public static unsafe class Rig2DSystem
                     if (seqKeyed[s] == 0)
                     {
                         if (dt > 0f && inst.PosedOnce != 0)
+                        {
                             slotStates[s].SequenceTime += dt;
+                        }
+
                         slotStates[s].SequenceFrame = EvaluateSequenceFrame(in att, slotStates[s].SequenceTime);
                     }
                 }
@@ -1064,8 +1435,16 @@ public static unsafe class Rig2DSystem
             for (int ov = 0; ov < inst.OverrideSliceCount; ov++)
             {
                 ref readonly Rig2DBoneOverride bo = ref table.BoneOverrides[inst.OverrideSliceStart + ov];
-                if (bo.Mode != Rig2DBoneOverrideMode.AdditiveLocal) continue;
-                if ((uint)bo.BoneIndex >= (uint)bc || bo.Weight <= 1e-5f) continue;
+                if (bo.Mode != Rig2DBoneOverrideMode.AdditiveLocal)
+                {
+                    continue;
+                }
+
+                if ((uint)bo.BoneIndex >= (uint)bc || bo.Weight <= 1e-5f)
+                {
+                    continue;
+                }
+
                 float w = DetMath.Clamp01(bo.Weight);
                 localPose[bo.BoneIndex].X += bo.AddX * w;
                 localPose[bo.BoneIndex].Y += bo.AddY * w;
@@ -1075,7 +1454,9 @@ public static unsafe class Rig2DSystem
             // 5. Propagate 2D bone hierarchy
             Rig2DAffine2D* worldBones = table.BoneWorld + inst.BoneSliceStart;
             for (int b = 0; b < bc; b++)
+            {
                 ComputeBoneWorld(asset, localPose, worldBones, b);
+            }
 
             // 6. Apply WorldPositionTarget overrides (e.g. world-space IK targets) BEFORE constraints run
             Mat4 entMat = TransformSystem.GetWorldMatrix(in transforms, inst.Entity);
@@ -1100,8 +1481,15 @@ public static unsafe class Rig2DSystem
                 for (int ov = 0; ov < inst.OverrideSliceCount; ov++)
                 {
                     ref readonly Rig2DBoneOverride bo = ref table.BoneOverrides[inst.OverrideSliceStart + ov];
-                    if (bo.Mode != Rig2DBoneOverrideMode.WorldPositionTarget) continue;
-                    if ((uint)bo.BoneIndex >= (uint)bc || bo.Weight <= 1e-5f) continue;
+                    if (bo.Mode != Rig2DBoneOverrideMode.WorldPositionTarget)
+                    {
+                        continue;
+                    }
+
+                    if ((uint)bo.BoneIndex >= (uint)bc || bo.Weight <= 1e-5f)
+                    {
+                        continue;
+                    }
 
                     Vec3 local3 = Mat4.TransformPoint(in invEntMat, new Vec3(bo.SetWorldTargetX, bo.SetWorldTargetY, bo.SetWorldTargetZ));
                     float skelX = local3.X * ppu * invSx + asset->OriginOffset.X;
@@ -1247,9 +1635,13 @@ public static unsafe class Rig2DSystem
             ref readonly Rig2DBoneSetupData bs = ref asset->Bones[b];
             var pose = new BoneLocalPose
             {
-                X = bs.X, Y = bs.Y, RotDeg = bs.RotationDeg,
-                ScaleX = bs.ScaleX, ScaleY = bs.ScaleY,
-                ShearX = bs.ShearX, ShearY = bs.ShearY,
+                X = bs.X,
+                Y = bs.Y,
+                RotDeg = bs.RotationDeg,
+                ScaleX = bs.ScaleX,
+                ScaleY = bs.ScaleY,
+                ShearX = bs.ShearX,
+                ShearY = bs.ShearY,
             };
             ComputeBoneWorldSingle(in bs, in pose, worldBones, b);
         }
@@ -1274,8 +1666,16 @@ public static unsafe class Rig2DSystem
     private static void UpdateBoneSubtree(Rig2DAssetData* asset, BoneLocalPose* localPose, Rig2DAffine2D* worldBones, byte* dirty, int rootBone)
     {
         int bc = asset->BoneCount;
-        if ((uint)rootBone >= (uint)bc) return;
-        for (int i = rootBone; i < bc; i++) dirty[i] = 0;
+        if ((uint)rootBone >= (uint)bc)
+        {
+            return;
+        }
+
+        for (int i = rootBone; i < bc; i++)
+        {
+            dirty[i] = 0;
+        }
+
         dirty[rootBone] = 1;
         ComputeBoneWorld(asset, localPose, worldBones, rootBone);
         for (int i = rootBone + 1; i < bc; i++)
@@ -1305,13 +1705,21 @@ public static unsafe class Rig2DSystem
         bool justStarted)
     {
         float dur = clip.Duration;
-        if (dur <= 0f) return;
+        if (dur <= 0f)
+        {
+            return;
+        }
 
         if (justStarted && delta >= 0f)
+        {
             FireEventsInRange(ref table, in inst, asset, in clip, 0f, 0f, inclusiveStart: true);
+        }
 
         float nextUnwrapped = prevTime + delta;
-        if (!float.IsFinite(nextUnwrapped)) nextUnwrapped = 0f;
+        if (!float.IsFinite(nextUnwrapped))
+        {
+            nextUnwrapped = 0f;
+        }
 
         if (delta >= 0f)
         {
@@ -1327,7 +1735,11 @@ public static unsafe class Rig2DSystem
                     // Fire tail (prevTime, dur], then wrap and fire [0, wrapped]
                     FireEventsInRange(ref table, in inst, asset, in clip, prevTime, dur, inclusiveStart: false);
                     float wrapped = nextUnwrapped % dur;
-                    if (wrapped < 0f) wrapped += dur;
+                    if (wrapped < 0f)
+                    {
+                        wrapped += dur;
+                    }
+
                     FireEventsInRange(ref table, in inst, asset, in clip, 0f, wrapped, inclusiveStart: true);
                     trackTime = wrapped;
                 }
@@ -1336,7 +1748,10 @@ public static unsafe class Rig2DSystem
             {
                 float clamped = DetMath.Clamp(nextUnwrapped, 0f, dur);
                 if (clamped > prevTime)
+                {
                     FireEventsInRange(ref table, in inst, asset, in clip, prevTime, clamped, inclusiveStart: false);
+                }
+
                 trackTime = clamped;
             }
         }
@@ -1362,7 +1777,10 @@ public static unsafe class Rig2DSystem
             {
                 float clamped = DetMath.Clamp(nextUnwrapped, 0f, dur);
                 if (clamped < prevTime)
+                {
                     FireEventsInRangeReverse(ref table, in inst, asset, in clip, prevTime, clamped);
+                }
+
                 trackTime = clamped;
             }
         }
@@ -1377,15 +1795,27 @@ public static unsafe class Rig2DSystem
         float endTime,
         bool inclusiveStart)
     {
-        if (clip.EventCount <= 0 || asset->EventKeys == null || table.FiredEvents == null) return;
+        if (clip.EventCount <= 0 || asset->EventKeys == null || table.FiredEvents == null)
+        {
+            return;
+        }
+
         for (int i = 0; i < clip.EventCount; i++)
         {
             ref readonly Rig2DEventKeyData ev = ref asset->EventKeys[clip.EventStart + i];
             bool hit = inclusiveStart
                 ? (ev.Time >= startTime && ev.Time <= endTime)
                 : (ev.Time > startTime && ev.Time <= endTime);
-            if (!hit) continue;
-            if (table.FiredEventCount >= table.MaxFiredEvents) return;
+            if (!hit)
+            {
+                continue;
+            }
+
+            if (table.FiredEventCount >= table.MaxFiredEvents)
+            {
+                return;
+            }
+
             table.FiredEvents[table.FiredEventCount++] = new Rig2DFiredEvent
             {
                 Instance = inst.Handle,
@@ -1407,13 +1837,21 @@ public static unsafe class Rig2DSystem
         float highTime,
         float lowTime)
     {
-        if (clip.EventCount <= 0 || asset->EventKeys == null || table.FiredEvents == null) return;
+        if (clip.EventCount <= 0 || asset->EventKeys == null || table.FiredEvents == null)
+        {
+            return;
+        }
+
         for (int i = clip.EventCount - 1; i >= 0; i--)
         {
             ref readonly Rig2DEventKeyData ev = ref asset->EventKeys[clip.EventStart + i];
             if (ev.Time < highTime && ev.Time >= lowTime)
             {
-                if (table.FiredEventCount >= table.MaxFiredEvents) return;
+                if (table.FiredEventCount >= table.MaxFiredEvents)
+                {
+                    return;
+                }
+
                 table.FiredEvents[table.FiredEventCount++] = new Rig2DFiredEvent
                 {
                     Instance = inst.Handle,
@@ -1435,14 +1873,24 @@ public static unsafe class Rig2DSystem
             dst[b] = new ClipPoseSample { ScaleX = 1f, ScaleY = 1f };
         }
 
-        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null) return;
+        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null)
+        {
+            return;
+        }
 
         for (int i = 0; i < clip.TimelineCount; i++)
         {
             ref readonly Rig2DTimelineData tl = ref asset->Timelines[clip.TimelineStart + i];
-            if (tl.KeyCount <= 0) continue;
+            if (tl.KeyCount <= 0)
+            {
+                continue;
+            }
+
             int bi = tl.TargetIndex;
-            if ((uint)bi >= (uint)boneCount) continue;
+            if ((uint)bi >= (uint)boneCount)
+            {
+                continue;
+            }
 
             switch (tl.Target)
             {
@@ -1574,16 +2022,31 @@ public static unsafe class Rig2DSystem
                 float by = sb.HasTranslate != 0 ? sb.Y : 0f;
                 float mx = DetMath.Lerp(ax, bx, mixT);
                 float my = DetMath.Lerp(ay, by, mixT);
-                if (additive) { p.X += mx * alpha; p.Y += my * alpha; }
-                else { p.X = DetMath.Lerp(p.X, bs.X + mx, alpha); p.Y = DetMath.Lerp(p.Y, bs.Y + my, alpha); }
+                if (additive)
+                {
+                    p.X += mx * alpha;
+                    p.Y += my * alpha;
+                }
+                else
+                {
+                    p.X = DetMath.Lerp(p.X, bs.X + mx, alpha);
+                    p.Y = DetMath.Lerp(p.Y, bs.Y + my, alpha);
+                }
             }
             if (a.HasRotate != 0 || sb.HasRotate != 0)
             {
                 float ar = a.HasRotate != 0 ? a.RotDeg : 0f;
                 float br = sb.HasRotate != 0 ? sb.RotDeg : 0f;
                 float mr = ar + WrapAngleDeg(br - ar) * mixT;
-                if (additive) { p.RotDeg += mr * alpha; }
-                else { float target = bs.RotationDeg + mr; p.RotDeg += WrapAngleDeg(target - p.RotDeg) * alpha; }
+                if (additive)
+                {
+                    p.RotDeg += mr * alpha;
+                }
+                else
+                {
+                    float target = bs.RotationDeg + mr;
+                    p.RotDeg += WrapAngleDeg(target - p.RotDeg) * alpha;
+                }
             }
             if (a.HasScale != 0 || sb.HasScale != 0)
             {
@@ -1612,8 +2075,16 @@ public static unsafe class Rig2DSystem
                 float bshy = sb.HasShear != 0 ? sb.ShearY : 0f;
                 float mshx = DetMath.Lerp(ashx, bshx, mixT);
                 float mshy = DetMath.Lerp(ashy, bshy, mixT);
-                if (additive) { p.ShearX += mshx * alpha; p.ShearY += mshy * alpha; }
-                else { p.ShearX = DetMath.Lerp(p.ShearX, bs.ShearX + mshx, alpha); p.ShearY = DetMath.Lerp(p.ShearY, bs.ShearY + mshy, alpha); }
+                if (additive)
+                {
+                    p.ShearX += mshx * alpha;
+                    p.ShearY += mshy * alpha;
+                }
+                else
+                {
+                    p.ShearX = DetMath.Lerp(p.ShearX, bs.ShearX + mshx, alpha);
+                    p.ShearY = DetMath.Lerp(p.ShearY, bs.ShearY + mshy, alpha);
+                }
             }
         }
     }
@@ -1632,11 +2103,17 @@ public static unsafe class Rig2DSystem
 
     private static bool ClipHasNonBoneTimelines(Rig2DAssetData* asset, in Rig2DAnimClipData clip)
     {
-        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null) return false;
+        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null)
+        {
+            return false;
+        }
+
         for (int i = 0; i < clip.TimelineCount; i++)
         {
             if (asset->Timelines[clip.TimelineStart + i].Target >= Rig2DTimelineTarget.SlotAttachment)
+            {
                 return true;
+            }
         }
         return false;
     }
@@ -1662,13 +2139,19 @@ public static unsafe class Rig2DSystem
         ref LinearArena scratchArena)
     {
         if (!ClipHasNonBoneTimelines(asset, in fromClip) && !ClipHasNonBoneTimelines(asset, in toClip))
+        {
             return;
+        }
 
         // 1. Apply discrete channels (SlotAttachment, SlotSequenceFrame, DrawOrder, ikBend) from active half first
         if (mixT < 0.5f)
+        {
             ApplyClipDiscreteNonBoneTimelines(in inst, asset, in fromClip, fromTime, slotStates, drawOrder, seqKeyed, ikBend);
+        }
         else
+        {
             ApplyClipDiscreteNonBoneTimelines(in inst, asset, in toClip, toTime, slotStates, drawOrder, seqKeyed, ikBend);
+        }
 
         int sc = asset->SlotCount;
         int cc = asset->ConstraintOrderCount;
@@ -1772,24 +2255,40 @@ public static unsafe class Rig2DSystem
                 {
                     int tlIdxA = deformTlA[s];
                     int tlIdxB = deformTlB[s];
-                    if (tlIdxA < 0 && tlIdxB < 0) continue;
+                    if (tlIdxA < 0 && tlIdxB < 0)
+                    {
+                        continue;
+                    }
 
                     int attIdx = slotStates[s].ActiveAttachmentIndex;
-                    if ((uint)attIdx >= (uint)asset->AttachmentCount) continue;
+                    if ((uint)attIdx >= (uint)asset->AttachmentCount)
+                    {
+                        continue;
+                    }
+
                     int vc = asset->Attachments[attIdx].VertexCount;
-                    if (vc <= 0) continue;
+                    if (vc <= 0)
+                    {
+                        continue;
+                    }
 
                     int dstOff = slotStates[s].DeformVertexOffset;
                     bool freshSlot = slotStates[s].DeformVertexCount != vc;
                     if (freshSlot)
                     {
-                        if (deformCursor + vc > table.FrameDeformDeltas.Length) continue;
+                        if (deformCursor + vc > table.FrameDeformDeltas.Length)
+                        {
+                            continue;
+                        }
+
                         dstOff = deformCursor;
                         deformCursor += vc;
                         slotStates[s].DeformVertexOffset = dstOff;
                         slotStates[s].DeformVertexCount = vc;
                         for (int v = 0; v < vc; v++)
+                        {
                             table.FrameDeformDeltas.Ptr[dstOff + v] = Vec2.Zero;
+                        }
                     }
 
                     ArenaMarker defMark = scratchArena.SaveMarker();
@@ -1816,9 +2315,13 @@ public static unsafe class Rig2DSystem
                         {
                             Vec2 mixed = Vec2.Lerp(tmpA[v], tmpB[v], mixT);
                             if (additive)
+                            {
                                 dst[v] = dst[v] + mixed * alpha;
+                            }
                             else
+                            {
                                 dst[v] = Vec2.Lerp(dst[v], mixed, alpha);
+                            }
                         }
                     }
                     finally
@@ -1844,12 +2347,19 @@ public static unsafe class Rig2DSystem
         byte* seqKeyed,
         sbyte* ikBend)
     {
-        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null) return;
+        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null)
+        {
+            return;
+        }
 
         for (int i = 0; i < clip.TimelineCount; i++)
         {
             ref readonly Rig2DTimelineData tl = ref asset->Timelines[clip.TimelineStart + i];
-            if (tl.KeyCount <= 0) continue;
+            if (tl.KeyCount <= 0)
+            {
+                continue;
+            }
+
             Rig2DKeyframeData* keys = asset->Keyframes + tl.KeyStart;
 
             switch (tl.Target)
@@ -1882,7 +2392,9 @@ public static unsafe class Rig2DSystem
                         {
                             int kIdx = FindStepKeyIndex(keys, tl.KeyCount, time);
                             if (keys[kIdx].IntVal != 0)
+                            {
                                 ikBend[ord.Index] = keys[kIdx].IntVal > 0 ? (sbyte)1 : (sbyte)-1;
+                            }
                         }
                     }
                     break;
@@ -1894,12 +2406,17 @@ public static unsafe class Rig2DSystem
                         int poolOff = keys[kIdx].IntVal;
                         if (poolOff < 0)
                         {
-                            for (int s = 0; s < asset->SlotCount; s++) drawOrder[s] = s;
+                            for (int s = 0; s < asset->SlotCount; s++)
+                            {
+                                drawOrder[s] = s;
+                            }
                         }
                         else if (asset->DrawOrderPool != null && poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
                         {
                             for (int s = 0; s < asset->SlotCount; s++)
+                            {
                                 drawOrder[s] = asset->DrawOrderPool[poolOff + s];
+                            }
                         }
                     }
                     break;
@@ -1922,13 +2439,20 @@ public static unsafe class Rig2DSystem
         byte* hasSoft,
         int* deformTlDst)
     {
-        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null) return;
+        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null)
+        {
+            return;
+        }
 
         for (int i = 0; i < clip.TimelineCount; i++)
         {
             int absTlIdx = clip.TimelineStart + i;
             ref readonly Rig2DTimelineData tl = ref asset->Timelines[absTlIdx];
-            if (tl.KeyCount <= 0) continue;
+            if (tl.KeyCount <= 0)
+            {
+                continue;
+            }
+
             Rig2DKeyframeData* keys = asset->Keyframes + tl.KeyStart;
 
             switch (tl.Target)
@@ -1976,7 +2500,9 @@ public static unsafe class Rig2DSystem
                     {
                         int slotIdx = asset->Attachments[tl.TargetIndex].SlotIndex;
                         if ((uint)slotIdx < (uint)asset->SlotCount && slotStates[slotIdx].ActiveAttachmentIndex == tl.TargetIndex)
+                        {
                             deformTlDst[slotIdx] = absTlIdx;
+                        }
                     }
                     break;
             }
@@ -2000,12 +2526,19 @@ public static unsafe class Rig2DSystem
         bool applyDiscrete,
         ref int deformCursor)
     {
-        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null) return;
+        if (clip.TimelineCount <= 0 || asset->Timelines == null || asset->Keyframes == null)
+        {
+            return;
+        }
 
         for (int i = 0; i < clip.TimelineCount; i++)
         {
             ref readonly Rig2DTimelineData tl = ref asset->Timelines[clip.TimelineStart + i];
-            if (tl.KeyCount <= 0) continue;
+            if (tl.KeyCount <= 0)
+            {
+                continue;
+            }
+
             Rig2DKeyframeData* keys = asset->Keyframes + tl.KeyStart;
 
             switch (tl.Target)
@@ -2056,9 +2589,14 @@ public static unsafe class Rig2DSystem
                         {
                             int kIdx = FindStepKeyIndex(keys, tl.KeyCount, time);
                             if (softVal >= 0f && keys[kIdx].V1 >= 0f)
+                            {
                                 ikSoftness[ord.Index] = DetMath.Lerp(ikSoftness[ord.Index], softVal, alpha);
+                            }
+
                             if (applyDiscrete && keys[kIdx].IntVal != 0)
+                            {
                                 ikBend[ord.Index] = keys[kIdx].IntVal > 0 ? (sbyte)1 : (sbyte)-1;
+                            }
                         }
                     }
                     break;
@@ -2070,12 +2608,17 @@ public static unsafe class Rig2DSystem
                         int poolOff = keys[kIdx].IntVal;
                         if (poolOff < 0)
                         {
-                            for (int s = 0; s < asset->SlotCount; s++) drawOrder[s] = s;
+                            for (int s = 0; s < asset->SlotCount; s++)
+                            {
+                                drawOrder[s] = s;
+                            }
                         }
                         else if (asset->DrawOrderPool != null && poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
                         {
                             for (int s = 0; s < asset->SlotCount; s++)
+                            {
                                 drawOrder[s] = asset->DrawOrderPool[poolOff + s];
+                            }
                         }
                     }
                     break;
@@ -2086,22 +2629,39 @@ public static unsafe class Rig2DSystem
                     {
                         ref readonly Rig2DAttachmentData att = ref asset->Attachments[tl.TargetIndex];
                         int slotIdx = att.SlotIndex;
-                        if ((uint)slotIdx >= (uint)asset->SlotCount) break;
-                        if (slotStates[slotIdx].ActiveAttachmentIndex != tl.TargetIndex) break;
+                        if ((uint)slotIdx >= (uint)asset->SlotCount)
+                        {
+                            break;
+                        }
+
+                        if (slotStates[slotIdx].ActiveAttachmentIndex != tl.TargetIndex)
+                        {
+                            break;
+                        }
+
                         int vc = att.VertexCount;
-                        if (vc <= 0) break;
+                        if (vc <= 0)
+                        {
+                            break;
+                        }
 
                         int dstOff = slotStates[slotIdx].DeformVertexOffset;
                         bool freshSlot = slotStates[slotIdx].DeformVertexCount != vc;
                         if (freshSlot)
                         {
-                            if (deformCursor + vc > table.FrameDeformDeltas.Length) break;
+                            if (deformCursor + vc > table.FrameDeformDeltas.Length)
+                            {
+                                break;
+                            }
+
                             dstOff = deformCursor;
                             deformCursor += vc;
                             slotStates[slotIdx].DeformVertexOffset = dstOff;
                             slotStates[slotIdx].DeformVertexCount = vc;
                             for (int v = 0; v < vc; v++)
+                            {
                                 table.FrameDeformDeltas.Ptr[dstOff + v] = Vec2.Zero;
+                            }
                         }
 
                         SampleDeformTimeline(keys, tl.KeyCount, time, asset->DeformPool, asset->DeformPoolCount,
@@ -2123,7 +2683,10 @@ public static unsafe class Rig2DSystem
         float alpha,
         bool accumulate)
     {
-        if (keyCount <= 0) return;
+        if (keyCount <= 0)
+        {
+            return;
+        }
 
         int k0, k1;
         float t;
@@ -2140,22 +2703,40 @@ public static unsafe class Rig2DSystem
             Vec2 d1 = valid1 ? deformPool[off1 + v] : Vec2.Zero;
             Vec2 val = (k0 == k1) ? d0 : Vec2.Lerp(d0, d1, t);
             if (accumulate)
+            {
                 dst[v] = dst[v] + val * alpha;
+            }
             else
+            {
                 dst[v] = Vec2.Lerp(dst[v], val, alpha);
+            }
         }
     }
 
     private static int FindStepKeyIndex(Rig2DKeyframeData* keys, int count, float time)
     {
-        if (count <= 1 || time <= keys[0].Time) return 0;
-        if (time >= keys[count - 1].Time) return count - 1;
+        if (count <= 1 || time <= keys[0].Time)
+        {
+            return 0;
+        }
+
+        if (time >= keys[count - 1].Time)
+        {
+            return count - 1;
+        }
+
         int lo = 0, hi = count - 1;
         while (lo + 1 < hi)
         {
             int mid = (lo + hi) >> 1;
-            if (keys[mid].Time <= time) lo = mid;
-            else hi = mid;
+            if (keys[mid].Time <= time)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid;
+            }
         }
         return lo;
     }
@@ -2179,8 +2760,14 @@ public static unsafe class Rig2DSystem
         while (lo + 1 < hi)
         {
             int mid = (lo + hi) >> 1;
-            if (keys[mid].Time <= time) lo = mid;
-            else hi = mid;
+            if (keys[mid].Time <= time)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid;
+            }
         }
         k0 = lo;
         k1 = hi;
@@ -2228,7 +2815,10 @@ public static unsafe class Rig2DSystem
         FindKeySegment(keys, count, time, out int k0, out int k1, out float f);
         if (k0 == k1)
         {
-            v0 = keys[k0].V0; v1 = keys[k0].V1; v2 = keys[k0].V2; v3 = keys[k0].V3;
+            v0 = keys[k0].V0;
+            v1 = keys[k0].V1;
+            v2 = keys[k0].V2;
+            v3 = keys[k0].V3;
             return;
         }
         v0 = DetMath.Lerp(keys[k0].V0, keys[k1].V0, f);
@@ -2242,8 +2832,15 @@ public static unsafe class Rig2DSystem
     /// </summary>
     public static float EvaluateCubicBezierY(float u, float cx1, float cy1, float cx2, float cy2)
     {
-        if (u <= 0f) return 0f;
-        if (u >= 1f) return 1f;
+        if (u <= 0f)
+        {
+            return 0f;
+        }
+
+        if (u >= 1f)
+        {
+            return 1f;
+        }
 
         cx1 = DetMath.Clamp01(cx1);
         cx2 = DetMath.Clamp01(cx2);
@@ -2254,9 +2851,17 @@ public static unsafe class Rig2DSystem
             float omt = 1f - t;
             float x = 3f * omt * omt * t * cx1 + 3f * omt * t * t * cx2 + t * t * t;
             float err = x - u;
-            if (DetMath.Abs(err) < 1e-5f) break;
+            if (DetMath.Abs(err) < 1e-5f)
+            {
+                break;
+            }
+
             float dx = 3f * omt * omt * cx1 + 6f * omt * t * (cx2 - cx1) + 3f * t * t * (1f - cx2);
-            if (DetMath.Abs(dx) < 1e-6f) break;
+            if (DetMath.Abs(dx) < 1e-6f)
+            {
+                break;
+            }
+
             t = DetMath.Clamp01(t - err / dx);
         }
 
@@ -2271,8 +2876,14 @@ public static unsafe class Rig2DSystem
                 t = 0.5f * (lo + hi);
                 float omt = 1f - t;
                 float x = 3f * omt * omt * t * cx1 + 3f * omt * t * t * cx2 + t * t * t;
-                if (x < u) lo = t;
-                else hi = t;
+                if (x < u)
+                {
+                    lo = t;
+                }
+                else
+                {
+                    hi = t;
+                }
             }
         }
 
@@ -2283,7 +2894,11 @@ public static unsafe class Rig2DSystem
     public static int EvaluateSequenceFrame(in Rig2DAttachmentData att, float seqTime)
     {
         int count = att.SeqFrameCount;
-        if (count <= 1) return 0;
+        if (count <= 1)
+        {
+            return 0;
+        }
+
         float fps = att.SeqFps > 0f ? att.SeqFps : 12f;
         int raw = att.SeqStartIndex + (int)MathF.Floor(DetMath.Max(0f, seqTime) * fps + 1e-5f);
         switch (att.SeqLoop)
@@ -2318,7 +2933,10 @@ public static unsafe class Rig2DSystem
         byte* dirtyBones)
     {
         int bc = asset->BoneCount;
-        if ((uint)ik.BoneA >= (uint)bc || (uint)ik.TargetBone >= (uint)bc) return;
+        if ((uint)ik.BoneA >= (uint)bc || (uint)ik.TargetBone >= (uint)bc)
+        {
+            return;
+        }
 
         ref readonly Rig2DAffine2D wT = ref worldBones[ik.TargetBone];
         float tx = wT.Tx;
@@ -2333,7 +2951,10 @@ public static unsafe class Rig2DSystem
             float dx = tx - ax;
             float dy = ty - ay;
             float dist = DetMath.Sqrt(dx * dx + dy * dy);
-            if (dist < 1e-5f) return;
+            if (dist < 1e-5f)
+            {
+                return;
+            }
 
             float targetRad = DetMath.Atan2(dy, dx);
             float curRad = worldBones[a].WorldRotationRad;
@@ -2344,9 +2965,13 @@ public static unsafe class Rig2DSystem
             if (lenA > 1e-4f)
             {
                 if (ik.Stretch != 0 && dist > lenA)
+                {
                     localPose[a].ScaleX *= DetMath.Lerp(1f, dist / lenA, mix);
+                }
                 else if (ik.Compress != 0 && dist < lenA)
+                {
                     localPose[a].ScaleX *= DetMath.Lerp(1f, dist / lenA, mix);
+                }
             }
             UpdateBoneSubtree(asset, localPose, worldBones, dirtyBones, a);
             return;
@@ -2355,7 +2980,10 @@ public static unsafe class Rig2DSystem
         // 2-Bone Analytic IK (Law of Cosines + Softness + BendDirection + Stretch + Compress)
         int boneA = ik.BoneA;
         int boneB = ik.BoneB;
-        if ((uint)boneB >= (uint)bc) return;
+        if ((uint)boneB >= (uint)bc)
+        {
+            return;
+        }
 
         float pAx = worldBones[boneA].Tx;
         float pAy = worldBones[boneA].Ty;
@@ -2363,15 +2991,29 @@ public static unsafe class Rig2DSystem
         float pBy = worldBones[boneB].Ty;
 
         float l1 = DetMath.Sqrt((pBx - pAx) * (pBx - pAx) + (pBy - pAy) * (pBy - pAy));
-        if (l1 < 1e-5f) l1 = asset->Bones[boneA].Length * worldBones[boneA].WorldScaleX;
+        if (l1 < 1e-5f)
+        {
+            l1 = asset->Bones[boneA].Length * worldBones[boneA].WorldScaleX;
+        }
+
         float l2 = asset->Bones[boneB].Length * worldBones[boneB].WorldScaleX;
-        if (l2 < 1e-5f) l2 = l1;
-        if (l1 < 1e-5f || l2 < 1e-5f) return;
+        if (l2 < 1e-5f)
+        {
+            l2 = l1;
+        }
+
+        if (l1 < 1e-5f || l2 < 1e-5f)
+        {
+            return;
+        }
 
         float dx2 = tx - pAx;
         float dy2 = ty - pAy;
         float d = DetMath.Sqrt(dx2 * dx2 + dy2 * dy2);
-        if (d < 1e-5f) return;
+        if (d < 1e-5f)
+        {
+            return;
+        }
 
         float maxReach = l1 + l2;
         float minReach = DetMath.Abs(l1 - l2);
@@ -2419,7 +3061,9 @@ public static unsafe class Rig2DSystem
             // otherwise boneA.ScaleX already scales both l1 and collinear l2.
             Rig2DInheritMode bInherit = asset->Bones[boneB].Inherit;
             if (bInherit == Rig2DInheritMode.NoScale || bInherit == Rig2DInheritMode.OnlyTranslation)
+            {
                 localPose[boneB].ScaleX *= scaleFactor;
+            }
         }
         UpdateBoneSubtree(asset, localPose, worldBones, dirtyBones, boneA);
 
@@ -2440,7 +3084,10 @@ public static unsafe class Rig2DSystem
         int bc = asset->BoneCount;
         int bi = tc.BoneIndex;
         int ti = tc.TargetBone;
-        if ((uint)bi >= (uint)bc || (uint)ti >= (uint)bc) return;
+        if ((uint)bi >= (uint)bc || (uint)ti >= (uint)bc)
+        {
+            return;
+        }
 
         float mRot = DetMath.Clamp01(tc.MixRotate * globalMix);
         float mX = DetMath.Clamp01(tc.MixX * globalMix);
@@ -2450,7 +3097,9 @@ public static unsafe class Rig2DSystem
         float mShY = DetMath.Clamp01(tc.MixShearY * globalMix);
 
         if (mRot <= 1e-5f && mX <= 1e-5f && mY <= 1e-5f && mSx <= 1e-5f && mSy <= 1e-5f && mShY <= 1e-5f)
+        {
             return;
+        }
 
         if (tc.Local != 0)
         {
@@ -2458,21 +3107,67 @@ public static unsafe class Rig2DSystem
             ref BoneLocalPose bPose = ref localPose[bi];
             if (tc.Relative != 0)
             {
-                if (mRot > 0f) bPose.RotDeg += (tPose.RotDeg + tc.OffsetRotateDeg) * mRot;
-                if (mX > 0f) bPose.X += (tPose.X + tc.OffsetX) * mX;
-                if (mY > 0f) bPose.Y += (tPose.Y + tc.OffsetY) * mY;
-                if (mSx > 0f) bPose.ScaleX *= 1f + (tPose.ScaleX - 1f + tc.OffsetScaleX) * mSx;
-                if (mSy > 0f) bPose.ScaleY *= 1f + (tPose.ScaleY - 1f + tc.OffsetScaleY) * mSy;
-                if (mShY > 0f) bPose.ShearY += (tPose.ShearY + tc.OffsetShearY) * mShY;
+                if (mRot > 0f)
+                {
+                    bPose.RotDeg += (tPose.RotDeg + tc.OffsetRotateDeg) * mRot;
+                }
+
+                if (mX > 0f)
+                {
+                    bPose.X += (tPose.X + tc.OffsetX) * mX;
+                }
+
+                if (mY > 0f)
+                {
+                    bPose.Y += (tPose.Y + tc.OffsetY) * mY;
+                }
+
+                if (mSx > 0f)
+                {
+                    bPose.ScaleX *= 1f + (tPose.ScaleX - 1f + tc.OffsetScaleX) * mSx;
+                }
+
+                if (mSy > 0f)
+                {
+                    bPose.ScaleY *= 1f + (tPose.ScaleY - 1f + tc.OffsetScaleY) * mSy;
+                }
+
+                if (mShY > 0f)
+                {
+                    bPose.ShearY += (tPose.ShearY + tc.OffsetShearY) * mShY;
+                }
             }
             else
             {
-                if (mRot > 0f) bPose.RotDeg += WrapAngleDeg((tPose.RotDeg + tc.OffsetRotateDeg) - bPose.RotDeg) * mRot;
-                if (mX > 0f) bPose.X = DetMath.Lerp(bPose.X, tPose.X + tc.OffsetX, mX);
-                if (mY > 0f) bPose.Y = DetMath.Lerp(bPose.Y, tPose.Y + tc.OffsetY, mY);
-                if (mSx > 0f) bPose.ScaleX = DetMath.Lerp(bPose.ScaleX, tPose.ScaleX + tc.OffsetScaleX, mSx);
-                if (mSy > 0f) bPose.ScaleY = DetMath.Lerp(bPose.ScaleY, tPose.ScaleY + tc.OffsetScaleY, mSy);
-                if (mShY > 0f) bPose.ShearY = DetMath.Lerp(bPose.ShearY, tPose.ShearY + tc.OffsetShearY, mShY);
+                if (mRot > 0f)
+                {
+                    bPose.RotDeg += WrapAngleDeg((tPose.RotDeg + tc.OffsetRotateDeg) - bPose.RotDeg) * mRot;
+                }
+
+                if (mX > 0f)
+                {
+                    bPose.X = DetMath.Lerp(bPose.X, tPose.X + tc.OffsetX, mX);
+                }
+
+                if (mY > 0f)
+                {
+                    bPose.Y = DetMath.Lerp(bPose.Y, tPose.Y + tc.OffsetY, mY);
+                }
+
+                if (mSx > 0f)
+                {
+                    bPose.ScaleX = DetMath.Lerp(bPose.ScaleX, tPose.ScaleX + tc.OffsetScaleX, mSx);
+                }
+
+                if (mSy > 0f)
+                {
+                    bPose.ScaleY = DetMath.Lerp(bPose.ScaleY, tPose.ScaleY + tc.OffsetScaleY, mSy);
+                }
+
+                if (mShY > 0f)
+                {
+                    bPose.ShearY = DetMath.Lerp(bPose.ShearY, tPose.ShearY + tc.OffsetShearY, mShY);
+                }
             }
             UpdateBoneSubtree(asset, localPose, worldBones, dirtyBones, bi);
             return;
@@ -2558,7 +3253,10 @@ public static unsafe class Rig2DSystem
     {
         int bc = asset->BoneCount;
         int bi = sp.BoneIndex;
-        if ((uint)bi >= (uint)bc) return;
+        if ((uint)bi >= (uint)bc)
+        {
+            return;
+        }
 
         float curX = worldBones[bi].Tx;
         float curY = worldBones[bi].Ty;
@@ -2580,21 +3278,55 @@ public static unsafe class Rig2DSystem
         }
 
         // Guard against any non-finite spring runtime state before integrating
-        if (!float.IsFinite(st.AngleOffsetDeg)) st.AngleOffsetDeg = 0f;
-        if (!float.IsFinite(st.AngleVelDeg)) st.AngleVelDeg = 0f;
-        if (!float.IsFinite(st.PosOffsetX)) st.PosOffsetX = 0f;
-        if (!float.IsFinite(st.PosOffsetY)) st.PosOffsetY = 0f;
-        if (!float.IsFinite(st.VelX)) st.VelX = 0f;
-        if (!float.IsFinite(st.VelY)) st.VelY = 0f;
+        if (!float.IsFinite(st.AngleOffsetDeg))
+        {
+            st.AngleOffsetDeg = 0f;
+        }
+
+        if (!float.IsFinite(st.AngleVelDeg))
+        {
+            st.AngleVelDeg = 0f;
+        }
+
+        if (!float.IsFinite(st.PosOffsetX))
+        {
+            st.PosOffsetX = 0f;
+        }
+
+        if (!float.IsFinite(st.PosOffsetY))
+        {
+            st.PosOffsetY = 0f;
+        }
+
+        if (!float.IsFinite(st.VelX))
+        {
+            st.VelX = 0f;
+        }
+
+        if (!float.IsFinite(st.VelY))
+        {
+            st.VelY = 0f;
+        }
 
         if (dt > 1e-6f && mix > 1e-5f)
         {
             float dx = (curX - st.PrevWorldX) + entDeltaSkel.X;
             float dy = (curY - st.PrevWorldY) + entDeltaSkel.Y;
             float dAngle = WrapAngleDeg(curAngleDeg - st.PrevWorldAngleDeg);
-            if (!float.IsFinite(dx)) dx = 0f;
-            if (!float.IsFinite(dy)) dy = 0f;
-            if (!float.IsFinite(dAngle)) dAngle = 0f;
+            if (!float.IsFinite(dx))
+            {
+                dx = 0f;
+            }
+
+            if (!float.IsFinite(dy))
+            {
+                dy = 0f;
+            }
+
+            if (!float.IsFinite(dAngle))
+            {
+                dAngle = 0f;
+            }
 
             float invDt = 1f / DetMath.Max(dt, 1f / 240f);
             float boneAngleRad = (curAngleDeg + st.AngleOffsetDeg) * DetMath.Deg2Rad;
@@ -2607,7 +3339,10 @@ public static unsafe class Rig2DSystem
             float gravityTorque = (-sp.Gravity * ny) * 0.08f;
             float windTorque = (sp.Wind * nx) * 0.08f;
             float extTorque = linearImpulse + angularImpulse + gravityTorque + windTorque;
-            if (!float.IsFinite(extTorque)) extTorque = 0f;
+            if (!float.IsFinite(extTorque))
+            {
+                extTorque = 0f;
+            }
 
             float k = DetMath.Max(0.1f, sp.Strength);
             float damp = DetMath.Max(0.1f, sp.Damping);
@@ -2632,12 +3367,18 @@ public static unsafe class Rig2DSystem
                     if (st.AngleOffsetDeg > maxAng)
                     {
                         st.AngleOffsetDeg = maxAng;
-                        if (st.AngleVelDeg > 0f) st.AngleVelDeg = 0f;
+                        if (st.AngleVelDeg > 0f)
+                        {
+                            st.AngleVelDeg = 0f;
+                        }
                     }
                     else if (st.AngleOffsetDeg < -maxAng)
                     {
                         st.AngleOffsetDeg = -maxAng;
-                        if (st.AngleVelDeg < 0f) st.AngleVelDeg = 0f;
+                        if (st.AngleVelDeg < 0f)
+                        {
+                            st.AngleVelDeg = 0f;
+                        }
                     }
                 }
 
@@ -2645,8 +3386,15 @@ public static unsafe class Rig2DSystem
                 {
                     float fx = (-dx * invDt * sp.Inertia + sp.Wind * 0.1f) * sp.PosScaleX;
                     float fy = (-dy * invDt * sp.Inertia - sp.Gravity * 0.1f) * sp.PosScaleY;
-                    if (!float.IsFinite(fx)) fx = 0f;
-                    if (!float.IsFinite(fy)) fy = 0f;
+                    if (!float.IsFinite(fx))
+                    {
+                        fx = 0f;
+                    }
+
+                    if (!float.IsFinite(fy))
+                    {
+                        fy = 0f;
+                    }
 
                     float nextVx = st.VelX + ((-k * st.PosOffsetX - damp * st.VelX + fx) * invMass) * h;
                     float nextVy = st.VelY + ((-k * st.PosOffsetY - damp * st.VelY + fy) * invMass) * h;
@@ -2657,10 +3405,38 @@ public static unsafe class Rig2DSystem
                     float nextPy = st.PosOffsetY + st.VelY * h;
                     st.PosOffsetX = float.IsFinite(nextPx) ? nextPx : 0f;
                     st.PosOffsetY = float.IsFinite(nextPy) ? nextPy : 0f;
-                    if (st.PosOffsetX > maxAng) { st.PosOffsetX = maxAng; if (st.VelX > 0f) st.VelX = 0f; }
-                    else if (st.PosOffsetX < -maxAng) { st.PosOffsetX = -maxAng; if (st.VelX < 0f) st.VelX = 0f; }
-                    if (st.PosOffsetY > maxAng) { st.PosOffsetY = maxAng; if (st.VelY > 0f) st.VelY = 0f; }
-                    else if (st.PosOffsetY < -maxAng) { st.PosOffsetY = -maxAng; if (st.VelY < 0f) st.VelY = 0f; }
+                    if (st.PosOffsetX > maxAng)
+                    {
+                        st.PosOffsetX = maxAng;
+                        if (st.VelX > 0f)
+                        {
+                            st.VelX = 0f;
+                        }
+                    }
+                    else if (st.PosOffsetX < -maxAng)
+                    {
+                        st.PosOffsetX = -maxAng;
+                        if (st.VelX < 0f)
+                        {
+                            st.VelX = 0f;
+                        }
+                    }
+                    if (st.PosOffsetY > maxAng)
+                    {
+                        st.PosOffsetY = maxAng;
+                        if (st.VelY > 0f)
+                        {
+                            st.VelY = 0f;
+                        }
+                    }
+                    else if (st.PosOffsetY < -maxAng)
+                    {
+                        st.PosOffsetY = -maxAng;
+                        if (st.VelY < 0f)
+                        {
+                            st.VelY = 0f;
+                        }
+                    }
                 }
             }
         }
@@ -2714,10 +3490,18 @@ public static unsafe class Rig2DSystem
                 2 => v.BoneWeights.Z,
                 _ => v.BoneWeights.W,
             };
-            if (w <= 1e-6f) continue;
+            if (w <= 1e-6f)
+            {
+                continue;
+            }
+
             w *= invSum;
             int bi = (int)((packed >> (k * 8)) & 0xFFu);
-            if ((uint)bi >= (uint)asset->BoneCount) bi = ownerBoneIdx;
+            if ((uint)bi >= (uint)asset->BoneCount)
+            {
+                bi = ownerBoneIdx;
+            }
+
             if ((uint)bi < (uint)asset->BoneCount)
             {
                 Vec2 invP = Rig2DAffine2D.TransformPoint(in asset->BoneInvBind[bi], setupP);
@@ -2760,8 +3544,15 @@ public static unsafe class Rig2DSystem
     private static float WrapAngleDeg(float deg)
     {
         deg %= 360f;
-        if (deg > 180f) deg -= 360f;
-        else if (deg < -180f) deg += 360f;
+        if (deg > 180f)
+        {
+            deg -= 360f;
+        }
+        else if (deg < -180f)
+        {
+            deg += 360f;
+        }
+
         return deg;
     }
 }

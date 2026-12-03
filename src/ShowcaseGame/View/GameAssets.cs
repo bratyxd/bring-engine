@@ -61,7 +61,9 @@ public static unsafe class GameAssets
     {
         string path = Path.Combine(ModelsDir, fileName);
         if (!File.Exists(path))
+        {
             File.WriteAllBytes(path, build());
+        }
     }
 
     /// <summary>
@@ -134,8 +136,12 @@ public static unsafe class GameAssets
         verts[3] = new Vertex3D { Position = new Vec3(-h, 0f, -h), Normal = Vec3.Up, Uv0 = new Vec2(0, 0), Color = Color32.White };
 
         uint* idx = arena.AllocUninitialized<uint>(6, 16);
-        idx[0] = 0; idx[1] = 1; idx[2] = 2;
-        idx[3] = 0; idx[4] = 2; idx[5] = 3;
+        idx[0] = 0;
+        idx[1] = 1;
+        idx[2] = 2;
+        idx[3] = 0;
+        idx[4] = 2;
+        idx[5] = 3;
 
         AssetSystem.RegisterMesh(ref assets, new MeshAssetData
         {

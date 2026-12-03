@@ -99,23 +99,38 @@ public static unsafe class AtlasPacker
         }
 
         if (options.MaxPageSize > 16384)
+        {
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxPageSize, "Atlas MaxPageSize must be <= 16384.");
+        }
+
         int maxPage = options.MaxPageSize > 0 ? AlignUp4(options.MaxPageSize) : 2048;
         if (options.Padding > maxPage / 2)
+        {
             throw new ArgumentOutOfRangeException(nameof(options), options.Padding, $"Atlas Padding ({options.Padding}) exceeds half of MaxPageSize ({maxPage}).");
+        }
+
         int pad = options.Padding >= 0 ? options.Padding : 2;
 
         for (int i = 0; i < sources.Length; i++)
         {
             if (sources[i].RgbaPixels == null)
+            {
                 throw new ArgumentNullException(nameof(sources), $"Atlas source {i} has null RgbaPixels.");
+            }
+
             if (sources[i].Width <= 0 || sources[i].Height <= 0)
+            {
                 throw new ArgumentOutOfRangeException(nameof(sources), $"Atlas source {i} dimensions must be > 0 (got {sources[i].Width}x{sources[i].Height}).");
+            }
         }
 
         // Deterministic sort by height desc, then width desc, then name hash asc
         int[] order = new int[sources.Length];
-        for (int i = 0; i < sources.Length; i++) order[i] = i;
+        for (int i = 0; i < sources.Length; i++)
+        {
+            order[i] = i;
+        }
+
         for (int i = 1; i < order.Length; i++)
         {
             int key = order[i];
@@ -154,7 +169,10 @@ public static unsafe class AtlasPacker
                 Width = NextPoT4Aligned(Math.Max(4, usedW), maxPage),
                 Height = NextPoT4Aligned(Math.Max(4, usedH), maxPage),
             };
-            if (pIdx + 1 > pageCount) pageCount = pIdx + 1;
+            if (pIdx + 1 > pageCount)
+            {
+                pageCount = pIdx + 1;
+            }
         }
 
         for (int oi = 0; oi < order.Length; oi++)
@@ -166,7 +184,9 @@ public static unsafe class AtlasPacker
             long phL = (((long)sh + (long)pad * 2L) + 3L) & ~3L;
 
             if (pwL > maxPage || phL > maxPage)
+            {
                 throw new InvalidOperationException($"Sprite ({sw}x{sh} + padding {pad}) exceeds MaxPageSize ({maxPage}).");
+            }
 
             int pw = (int)pwL;
             int ph = (int)phL;
@@ -198,9 +218,20 @@ public static unsafe class AtlasPacker
             };
 
             curX += pw;
-            if (ph > shelfH) shelfH = ph;
-            if (curX > pageUsedW) pageUsedW = curX;
-            if (curY + shelfH > pageUsedH) pageUsedH = curY + shelfH;
+            if (ph > shelfH)
+            {
+                shelfH = ph;
+            }
+
+            if (curX > pageUsedW)
+            {
+                pageUsedW = curX;
+            }
+
+            if (curY + shelfH > pageUsedH)
+            {
+                pageUsedH = curY + shelfH;
+            }
         }
 
         FinalizePage(curPage, pageUsedW, pageUsedH);
@@ -215,7 +246,9 @@ public static unsafe class AtlasPacker
             int h = pageSizes[p].Height;
             long rgbaBytes = (long)w * h * 4L;
             if (rgbaBytes > int.MaxValue)
+            {
                 throw new OverflowException("Atlas page pixel buffer exceeds 2GB.");
+            }
 
             // Determine page compression format from the actual source sprites on page p (NOT zero-alpha canvas slack!)
             TexturePixelFormat fmt;
@@ -224,7 +257,11 @@ public static unsafe class AtlasPacker
                 bool pageHasAlpha = false;
                 for (int oi = 0; oi < placements.Length; oi++)
                 {
-                    if (placements[oi].PageIndex != p) continue;
+                    if (placements[oi].PageIndex != p)
+                    {
+                        continue;
+                    }
+
                     ref readonly AtlasSourceImage src = ref sources[placements[oi].SourceIndex];
                     if (TextureCompressionSystem.HasTransparency(src.RgbaPixels, src.Width, src.Height))
                     {
@@ -250,7 +287,9 @@ public static unsafe class AtlasPacker
             {
                 // Fill unused canvas slack with alpha=255 before blitting so edge slack never triggers 3-color BC1 punchthrough
                 for (int i = 3; i < rgba.Length; i += 4)
+                {
                     rgba[i] = 255;
+                }
             }
 
             fixed (byte* dstPtr = rgba)
@@ -258,7 +297,11 @@ public static unsafe class AtlasPacker
                 for (int oi = 0; oi < placements.Length; oi++)
                 {
                     ref Placement pl = ref placements[oi];
-                    if (pl.PageIndex != p) continue;
+                    if (pl.PageIndex != p)
+                    {
+                        continue;
+                    }
+
                     ref readonly AtlasSourceImage src = ref sources[pl.SourceIndex];
 
                     BlitWithEdgeBleed(src.RgbaPixels, src.Width, src.Height, dstPtr, w, h, pl.X, pl.Y, pad);
@@ -282,11 +325,17 @@ public static unsafe class AtlasPacker
                 fixed (byte* outPtr = compBytes)
                 {
                     if (fmt == TexturePixelFormat.Bc1Rgba)
+                    {
                         TextureCompressionSystem.EncodeBc1(dstPtr, w, h, outPtr, jobs);
+                    }
                     else if (fmt == TexturePixelFormat.Bc3Rgba)
+                    {
                         TextureCompressionSystem.EncodeBc3(dstPtr, w, h, outPtr, jobs);
+                    }
                     else
+                    {
                         Buffer.MemoryCopy(dstPtr, outPtr, byteCount, byteCount);
+                    }
                 }
 
                 pages[p] = new PackedAtlasPage
@@ -316,7 +365,10 @@ public static unsafe class AtlasPacker
         JobScheduler* jobs = null)
     {
         BuildPages(sources, in options, out PackedAtlasPage[] pages, out PackedAtlasRegion[] regions, jobs);
-        if (pages.Length == 0) return 0;
+        if (pages.Length == 0)
+        {
+            return 0;
+        }
 
         TextureHandle[] pageHandles = new TextureHandle[pages.Length];
         for (int p = 0; p < pages.Length; p++)
@@ -366,7 +418,9 @@ public static unsafe class AtlasPacker
         int ox, int oy, int pad)
     {
         if (src == null || dst == null || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+        {
             return;
+        }
 
         int xMin = Math.Max(0, ox - pad);
         int xMax = Math.Min(dw - 1, ox + sw - 1 + pad);
@@ -391,8 +445,16 @@ public static unsafe class AtlasPacker
 
     private static int CompareDesc(in AtlasSourceImage a, in AtlasSourceImage b)
     {
-        if (a.Height != b.Height) return b.Height.CompareTo(a.Height);
-        if (a.Width != b.Width) return b.Width.CompareTo(a.Width);
+        if (a.Height != b.Height)
+        {
+            return b.Height.CompareTo(a.Height);
+        }
+
+        if (a.Width != b.Width)
+        {
+            return b.Width.CompareTo(a.Width);
+        }
+
         return a.Name.Value.CompareTo(b.Name.Value);
     }
 
@@ -401,8 +463,16 @@ public static unsafe class AtlasPacker
     private static int NextPoT4Aligned(int value, int max)
     {
         int pot = 16;
-        while (pot < value && pot < max) pot <<= 1;
-        if (pot > max) pot = AlignUp4(max);
+        while (pot < value && pot < max)
+        {
+            pot <<= 1;
+        }
+
+        if (pot > max)
+        {
+            pot = AlignUp4(max);
+        }
+
         return AlignUp4(pot);
     }
 }

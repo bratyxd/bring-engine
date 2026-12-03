@@ -39,7 +39,14 @@ public static unsafe class SaveSystemTests
 
     private static void TryDeleteDir(string dir)
     {
-        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch { }
     }
 
     private static string[] ReadAllLinesShared(string path)
@@ -48,7 +55,10 @@ public static unsafe class SaveSystemTests
         using var sr = new StreamReader(fs);
         var list = new System.Collections.Generic.List<string>();
         while (sr.ReadLine() is string line)
+        {
             list.Add(line);
+        }
+
         return list.ToArray();
     }
 
@@ -63,11 +73,17 @@ public static unsafe class SaveSystemTests
         Assert.Equal(appDir, Path.GetDirectoryName(savesDir) ?? string.Empty, "Saves shares unified app-data parent");
 
         if (OperatingSystem.IsWindows())
+        {
             Assert.True(savesDir.EndsWith(Path.Combine("BringSaveTest", "Saves"), StringComparison.OrdinalIgnoreCase), "Windows Saves path");
+        }
         else if (OperatingSystem.IsMacOS())
+        {
             Assert.True(savesDir.Contains(Path.Combine("Library", "Application Support", "BringSaveTest", "Saves"), StringComparison.Ordinal), "macOS Saves path");
+        }
         else
+        {
             Assert.True(savesDir.EndsWith(Path.Combine("BringSaveTest", "saves"), StringComparison.Ordinal), "Linux Saves path");
+        }
     }
 
     private static void TestRawAndBsavJson()
@@ -106,7 +122,11 @@ public static unsafe class SaveSystemTests
             sb.Append("{\"player\":\"Hero\",\"items\":[");
             for (int i = 0; i < 200; i++)
             {
-                if (i > 0) sb.Append(',');
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+
                 sb.Append("{\"id\":\"potion_hp\",\"qty\":5,\"tier\":2}");
             }
             sb.Append("]}");
@@ -179,15 +199,19 @@ public static unsafe class SaveSystemTests
             SaveSystem.Start(saves, ref alloc.Persistent, appName: "ChunkSaveTest", directoryOverride: tempDir);
 
             // Build 3 independently versioned chunks: meta + 65,536 tiles (128 KB) + 512 FixVec3 entities
-            const int tileCount = 65536;
-            const int entCount = 512;
-            ushort* tiles = alloc.Persistent.AllocUninitialized<ushort>(tileCount, 64);
-            for (int i = 0; i < tileCount; i++)
+            const int TileCount = 65536;
+            const int EntCount = 512;
+            ushort* tiles = alloc.Persistent.AllocUninitialized<ushort>(TileCount, 64);
+            for (int i = 0; i < TileCount; i++)
+            {
                 tiles[i] = (ushort)((i / 64) % 16); // realistic spatial repetition
+            }
 
-            FixVec3* positions = alloc.Persistent.AllocUninitialized<FixVec3>(entCount, 64);
-            for (int i = 0; i < entCount; i++)
+            FixVec3* positions = alloc.Persistent.AllocUninitialized<FixVec3>(EntCount, 64);
+            for (int i = 0; i < EntCount; i++)
+            {
                 positions[i] = new FixVec3(Fix32.FromInt(i), Fix32.FromRatio(i, 4), Fix32.FromInt(-i));
+            }
 
             byte* metaBuf = stackalloc byte[128];
             var metaWriter = NetWriter.Create(metaBuf, 128);
@@ -199,8 +223,8 @@ public static unsafe class SaveSystemTests
             try
             {
                 Assert.True(chunkWriter.WriteChunk(StringId.Hash("meta"), chunkVersion: 1, metaWriter.WrittenSpan()), "Write meta chunk");
-                Assert.True(chunkWriter.WriteChunk(StringId.Hash("tiles"), chunkVersion: 2, new ReadOnlySpan<ushort>(tiles, tileCount)), "Write tiles SoA chunk");
-                Assert.True(chunkWriter.WriteChunk(StringId.Hash("entities"), chunkVersion: 1, new ReadOnlySpan<FixVec3>(positions, entCount)), "Write entities FixVec3 chunk");
+                Assert.True(chunkWriter.WriteChunk(StringId.Hash("tiles"), chunkVersion: 2, new ReadOnlySpan<ushort>(tiles, TileCount)), "Write tiles SoA chunk");
+                Assert.True(chunkWriter.WriteChunk(StringId.Hash("entities"), chunkVersion: 1, new ReadOnlySpan<FixVec3>(positions, EntCount)), "Write entities FixVec3 chunk");
                 Assert.True(!chunkWriter.HasOverflow, "ChunkWriter did not overflow");
 
                 SaveResult saveRes = SaveSystem.SaveSync(
@@ -214,7 +238,7 @@ public static unsafe class SaveSystemTests
             }
 
             long onDiskBytes = new FileInfo(SaveSystem.GetSlotPath(saves, "world_0.bsav")).Length;
-            Assert.True(onDiskBytes < tileCount * 2 / 4, $"LZ4 heavily compressed chunked world ({onDiskBytes} bytes)");
+            Assert.True(onDiskBytes < TileCount * 2 / 4, $"LZ4 heavily compressed chunked world ({onDiskBytes} bytes)");
 
             SaveResult loadRes = SaveSystem.LoadSync(saves, "world_0.bsav");
             try
@@ -232,14 +256,16 @@ public static unsafe class SaveSystemTests
                 Assert.True(reader.TryFind(StringId.Hash("entities"), out SaveChunkView entChunk), "Found entities chunk");
                 Assert.Equal((ushort)1, entChunk.Version, "entities chunk v1");
                 ReadOnlySpan<FixVec3> loadedPos = entChunk.AsSpan<FixVec3>();
-                Assert.Equal(entCount, loadedPos.Length, "512 FixVec3 loaded");
-                for (int i = 0; i < entCount; i++)
+                Assert.Equal(EntCount, loadedPos.Length, "512 FixVec3 loaded");
+                for (int i = 0; i < EntCount; i++)
+                {
                     Assert.True(loadedPos[i].Equals(positions[i]), $"FixVec3[{i}] bit-exact");
+                }
 
                 Assert.True(reader.TryFind(StringId.Hash("tiles"), out SaveChunkView tileChunk), "Found tiles chunk");
                 Assert.Equal((ushort)2, tileChunk.Version, "tiles chunk v2");
                 ReadOnlySpan<ushort> loadedTiles = tileChunk.AsSpan<ushort>();
-                Assert.Equal(tileCount, loadedTiles.Length, "65536 tiles loaded");
+                Assert.Equal(TileCount, loadedTiles.Length, "65536 tiles loaded");
                 Assert.Equal(tiles[12345], loadedTiles[12345], "Tile sample exact");
 
                 Assert.True(reader.TryFind(StringId.Hash("meta"), out SaveChunkView metaChunk), "Found meta chunk");
@@ -412,7 +438,9 @@ public static unsafe class SaveSystemTests
             SaveOpHandle hLeakCheck = SaveSystem.LoadAsync(saves, "hot.bsav");
             long waitEnd = Stopwatch.GetTimestamp() + timeoutTicks;
             while (SaveSystem.IsPending(saves, hLeakCheck) && Stopwatch.GetTimestamp() < waitEnd)
+            {
                 Thread.Sleep(1);
+            }
         }
         finally
         {
@@ -433,7 +461,10 @@ public static unsafe class SaveSystemTests
             if (SaveSystem.PollCompleted(saves, out SaveResult r))
             {
                 if (r.Handle == expectedHandle)
+                {
                     return r;
+                }
+
                 SaveSystem.ReleaseResult(ref r);
             }
             Thread.Sleep(1);
@@ -527,7 +558,9 @@ public static unsafe class SaveSystemTests
             {
                 if (logLines[i].Contains("recovered", StringComparison.OrdinalIgnoreCase) &&
                     logLines[i].Contains(".bak", StringComparison.OrdinalIgnoreCase))
+                {
                     sawBackupLog = true;
+                }
             }
             Assert.True(sawBackupLog, "Optional LogState logged .bak recovery warning");
         }
@@ -558,7 +591,11 @@ public static unsafe class SaveSystemTests
             SavedUtcTicks = 1,
         };
         byte[] all = new byte[sizeof(BsavHeader) + payloadBytes.Length];
-        fixed (byte* p = all) *(BsavHeader*)p = hdr;
+        fixed (byte* p = all)
+        {
+            *(BsavHeader*)p = hdr;
+        }
+
         Buffer.BlockCopy(payloadBytes, 0, all, sizeof(BsavHeader), payloadBytes.Length);
         File.WriteAllBytes(path, all);
     }
@@ -619,7 +656,11 @@ public static unsafe class SaveSystemTests
 
             byte[] ffRun = new byte[64];
             ffRun[0] = 0xF0;
-            for (int i = 1; i < ffRun.Length; i++) ffRun[i] = 0xFF;
+            for (int i = 1; i < ffRun.Length; i++)
+            {
+                ffRun[i] = 0xFF;
+            }
+
             string pLz4Ff = SaveSystem.GetSlotPath(saves, "bad_lz4_ff.bsav");
             WriteCustomBsavFile(pLz4Ff, BsavHeader.CurrentFormatVersion, (byte)SavePayloadKind.Binary, (byte)PackCompressionMode.Lz4, 64, ffRun);
             SaveResult rLz4Ff = SaveSystem.LoadSync(saves, "bad_lz4_ff.bsav");
@@ -714,7 +755,10 @@ public static unsafe class SaveSystemTests
             // CORE-10: maxPendingOps > 20-bit handle limit throws ArgumentOutOfRangeException
             SaveSystemState* badSaves = alloc.Persistent.Alloc<SaveSystemState>(1, 64);
             bool threwCap = false;
-            try { SaveSystem.Start(badSaves, ref alloc.Persistent, maxPendingOps: int.MaxValue, directoryOverride: tempDir); }
+            try
+            {
+                SaveSystem.Start(badSaves, ref alloc.Persistent, maxPendingOps: int.MaxValue, directoryOverride: tempDir);
+            }
             catch (ArgumentOutOfRangeException) { threwCap = true; }
             Assert.True(threwCap, "SaveSystem.Start rejects maxPendingOps=int.MaxValue");
 
@@ -725,7 +769,10 @@ public static unsafe class SaveSystemTests
                 SaveSystemState* oomSaves = tight.Alloc<SaveSystemState>(1, 64);
                 nuint beforeOom = tight.Offset;
                 bool threwOom = false;
-                try { SaveSystem.Start(oomSaves, ref tight, maxPendingOps: 1024, directoryOverride: tempDir); }
+                try
+                {
+                    SaveSystem.Start(oomSaves, ref tight, maxPendingOps: 1024, directoryOverride: tempDir);
+                }
                 catch (OutOfMemoryException) { threwOom = true; }
                 Assert.True(threwOom && tight.Offset == beforeOom, "SaveSystem.Start mid-way OOM restores arena.Offset");
             }
@@ -789,7 +836,9 @@ public static unsafe class SaveSystemTests
                     SaveResult rawErr = SaveSystem.LoadRawSync(saves, "raw_lock_test.json");
                     SaveSystem.ReleaseResult(ref rawErr);
                     if (OperatingSystem.IsWindows())
+                    {
                         Assert.Equal((byte)SaveStatus.IoError, (byte)rawErr.Status, "Locked raw file returns IoError without native leak");
+                    }
                 }
                 // Oversized raw file returns Corrupted with 0 native leaks
                 SaveResult rawReadOk = SaveSystem.LoadRawSync(saves, "raw_lock_test.json");
@@ -800,7 +849,10 @@ public static unsafe class SaveSystemTests
                 Assert.True(!SaveSystem.Cancel(saves, SaveOpHandle.Invalid), "Cancel(Invalid) returns false");
                 byte[] heavy = new byte[1024 * 1024];
                 var rng = DetRng.Create(999UL);
-                for (int i = 0; i < heavy.Length; i++) heavy[i] = (byte)(rng.NextUInt() & 0xFF);
+                for (int i = 0; i < heavy.Length; i++)
+                {
+                    heavy[i] = (byte)(rng.NextUInt() & 0xFF);
+                }
 
                 bool sawCancelled = false;
                 for (int attempt = 0; attempt < 3 && !sawCancelled; attempt++)
@@ -884,7 +936,11 @@ public static unsafe class SaveSystemTests
                     });
                     threads[t].Start();
                 }
-                for (int t = 0; t < 4; t++) threads[t].Join();
+                for (int t = 0; t < 4; t++)
+                {
+                    threads[t].Join();
+                }
+
                 Assert.True(stopErr == null, $"Concurrent SaveSystem.Stop had 0 exceptions ({stopErr?.Message})");
             }
         }

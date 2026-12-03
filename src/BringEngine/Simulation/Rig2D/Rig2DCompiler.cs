@@ -176,7 +176,10 @@ public static unsafe class Rig2DCompiler
     public static byte[] CompileFromFile(string rigJsonPath)
     {
         if (!File.Exists(rigJsonPath))
+        {
             throw new FileNotFoundException($"Rig2D JSON file not found: '{rigJsonPath}'.", rigJsonPath);
+        }
+
         byte[] raw = File.ReadAllBytes(rigJsonPath);
         string fallbackName = StripRig2DExtension(Path.GetFileName(rigJsonPath));
         return CompileFromJsonBytes(raw, fallbackName);
@@ -185,7 +188,9 @@ public static unsafe class Rig2DCompiler
     public static byte[] CompileFromJsonBytes(ReadOnlySpan<byte> jsonBytes, string fallbackName = "rig2d")
     {
         if (jsonBytes.Length >= 3 && jsonBytes[0] == 0xEF && jsonBytes[1] == 0xBB && jsonBytes[2] == 0xBF)
+        {
             jsonBytes = jsonBytes.Slice(3);
+        }
 
         var opts = new JsonReaderOptions
         {
@@ -195,7 +200,9 @@ public static unsafe class Rig2DCompiler
         var r = new Utf8JsonReader(jsonBytes, isFinalBlock: true, state: new JsonReaderState(opts));
 
         if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+        {
             throw new InvalidDataException("Rig2D JSON root must be an object.");
+        }
 
         string rigName = fallbackName;
         float ppu = 100f;
@@ -214,9 +221,16 @@ public static unsafe class Rig2DCompiler
 
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string prop = r.GetString() ?? "";
-            if (!r.Read()) throw new InvalidDataException($"Unexpected EOF after property '{prop}'.");
+            if (!r.Read())
+            {
+                throw new InvalidDataException($"Unexpected EOF after property '{prop}'.");
+            }
 
             switch (prop)
             {
@@ -224,9 +238,16 @@ public static unsafe class Rig2DCompiler
                     if (r.TokenType == JsonTokenType.String)
                     {
                         string? s = r.GetString();
-                        if (!string.IsNullOrWhiteSpace(s)) rigName = s;
+                        if (!string.IsNullOrWhiteSpace(s))
+                        {
+                            rigName = s;
+                        }
                     }
-                    else r.Skip();
+                    else
+                    {
+                        r.Skip();
+                    }
+
                     break;
                 case "pixelsPerUnit":
                     ppu = ReadFloat(ref r, 100f);
@@ -262,9 +283,14 @@ public static unsafe class Rig2DCompiler
         }
 
         if (rawBones.Count == 0)
+        {
             throw new InvalidDataException($"Rig2D '{rigName}' must define at least 1 bone.");
+        }
+
         if (rawBones.Count > Rig2DAssetData.MaxBonesPerRig)
+        {
             throw new InvalidDataException($"Rig2D '{rigName}' has {rawBones.Count} bones (max {Rig2DAssetData.MaxBonesPerRig}).");
+        }
 
         // 1. Topologically sort bones (parent < child) and reject cycles/missing parents
         var boneIndexByName = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -272,15 +298,23 @@ public static unsafe class Rig2DCompiler
         for (int i = 0; i < rawBones.Count; i++)
         {
             if (string.IsNullOrWhiteSpace(rawBones[i].Name))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' bone #{i} has empty name.");
+            }
+
             if (!origIndexByName.TryAdd(rawBones[i].Name, i))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' duplicate bone name '{rawBones[i].Name}'.");
+            }
         }
 
         int nBones = rawBones.Count;
         int[] inDegree = new int[nBones];
         var children = new List<int>[nBones];
-        for (int i = 0; i < nBones; i++) children[i] = new List<int>();
+        for (int i = 0; i < nBones; i++)
+        {
+            children[i] = new List<int>();
+        }
 
         for (int i = 0; i < nBones; i++)
         {
@@ -288,9 +322,15 @@ public static unsafe class Rig2DCompiler
             if (!string.IsNullOrEmpty(pName))
             {
                 if (!origIndexByName.TryGetValue(pName, out int pOrig))
+                {
                     throw new InvalidDataException($"Rig2D '{rigName}' bone '{rawBones[i].Name}' references unknown parent '{pName}'.");
+                }
+
                 if (pOrig == i)
+                {
                     throw new InvalidDataException($"Rig2D '{rigName}' bone '{rawBones[i].Name}' cannot parent to itself.");
+                }
+
                 children[pOrig].Add(i);
                 inDegree[i] = 1;
             }
@@ -299,7 +339,12 @@ public static unsafe class Rig2DCompiler
         // Preserve author order deterministically among ready bones
         var ready = new List<int>();
         for (int i = 0; i < nBones; i++)
-            if (inDegree[i] == 0) ready.Add(i);
+        {
+            if (inDegree[i] == 0)
+            {
+                ready.Add(i);
+            }
+        }
 
         var sortedBoneOrder = new List<int>(nBones);
         while (ready.Count > 0)
@@ -314,17 +359,25 @@ public static unsafe class Rig2DCompiler
                 if (inDegree[ch] == 0)
                 {
                     int insertPos = 0;
-                    while (insertPos < ready.Count && ready[insertPos] < ch) insertPos++;
+                    while (insertPos < ready.Count && ready[insertPos] < ch)
+                    {
+                        insertPos++;
+                    }
+
                     ready.Insert(insertPos, ch);
                 }
             }
         }
         if (sortedBoneOrder.Count != nBones)
+        {
             throw new InvalidDataException($"Rig2D '{rigName}' bone hierarchy contains a cycle.");
+        }
 
         var bones = new Rig2DBoneSetupData[nBones];
         for (int i = 0; i < nBones; i++)
+        {
             boneIndexByName[rawBones[sortedBoneOrder[i]].Name] = i;
+        }
 
         for (int i = 0; i < nBones; i++)
         {
@@ -374,9 +427,15 @@ public static unsafe class Rig2DCompiler
         {
             ParsedSlot ps = rawSlots[i];
             if (!boneIndexByName.TryGetValue(ps.Bone, out int bi))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' slot '{ps.Name}' references unknown bone '{ps.Bone}'.");
+            }
+
             if (!slotIndexByName.TryAdd(ps.Name, i))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' duplicate slot name '{ps.Name}'.");
+            }
+
             slots[i] = new Rig2DSlotSetupData
             {
                 Name = StringId.Hash(ps.Name),
@@ -417,9 +476,15 @@ public static unsafe class Rig2DCompiler
             for (int ai = 0; ai < rawAttachments.Count; ai++)
             {
                 ParsedAttachment pa = rawAttachments[ai];
-                if (!pa.SkinName.Equals(skinName, StringComparison.Ordinal)) continue;
+                if (!pa.SkinName.Equals(skinName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 if (!slotIndexByName.TryGetValue(pa.SlotName, out int slotIdx))
+                {
                     throw new InvalidDataException($"Rig2D '{rigName}' skin '{skinName}' references unknown slot '{pa.SlotName}'.");
+                }
 
                 int attIdx = attachments.Count;
                 int vStart = meshVertices.Count;
@@ -449,18 +514,33 @@ public static unsafe class Rig2DCompiler
                                 for (int k = 0; k < wArr.Length; k++)
                                 {
                                     float wt = wArr[k].Weight;
-                                    if (!float.IsFinite(wt) || wt <= 1e-6f) continue;
+                                    if (!float.IsFinite(wt) || wt <= 1e-6f)
+                                    {
+                                        continue;
+                                    }
+
                                     if (!boneIndexByName.TryGetValue(wArr[k].BoneName, out int bIdx))
+                                    {
                                         throw new InvalidDataException($"Rig2D '{rigName}' mesh '{pa.Name}' vertex {v} references unknown bone '{wArr[k].BoneName}'.");
+                                    }
+
                                     int existing = -1;
                                     for (int m = 0; m < mergedWeights.Count; m++)
                                     {
-                                        if (mergedWeights[m].BoneIdx == bIdx) { existing = m; break; }
+                                        if (mergedWeights[m].BoneIdx == bIdx)
+                                        {
+                                            existing = m;
+                                            break;
+                                        }
                                     }
                                     if (existing >= 0)
+                                    {
                                         mergedWeights[existing] = (bIdx, mergedWeights[existing].Weight + wt);
+                                    }
                                     else
+                                    {
                                         mergedWeights.Add((bIdx, wt));
+                                    }
                                 }
                                 mergedWeights.Sort((a, b) =>
                                 {
@@ -472,10 +552,22 @@ public static unsafe class Rig2DCompiler
                                 {
                                     switch (k)
                                     {
-                                        case 0: b0 = (byte)mergedWeights[k].BoneIdx; w0 = mergedWeights[k].Weight; break;
-                                        case 1: b1 = (byte)mergedWeights[k].BoneIdx; w1 = mergedWeights[k].Weight; break;
-                                        case 2: b2 = (byte)mergedWeights[k].BoneIdx; w2 = mergedWeights[k].Weight; break;
-                                        case 3: b3 = (byte)mergedWeights[k].BoneIdx; w3 = mergedWeights[k].Weight; break;
+                                        case 0:
+                                            b0 = (byte)mergedWeights[k].BoneIdx;
+                                            w0 = mergedWeights[k].Weight;
+                                            break;
+                                        case 1:
+                                            b1 = (byte)mergedWeights[k].BoneIdx;
+                                            w1 = mergedWeights[k].Weight;
+                                            break;
+                                        case 2:
+                                            b2 = (byte)mergedWeights[k].BoneIdx;
+                                            w2 = mergedWeights[k].Weight;
+                                            break;
+                                        case 3:
+                                            b3 = (byte)mergedWeights[k].BoneIdx;
+                                            w3 = mergedWeights[k].Weight;
+                                            break;
                                     }
                                 }
                             }
@@ -483,7 +575,10 @@ public static unsafe class Rig2DCompiler
                             if (wSum > 1e-5f)
                             {
                                 float inv = 1f / wSum;
-                                w0 *= inv; w1 *= inv; w2 *= inv; w3 *= inv;
+                                w0 *= inv;
+                                w1 *= inv;
+                                w2 *= inv;
+                                w3 *= inv;
                                 wSum = 1f;
                             }
                             meshVertices.Add(new Rig2DMeshVertex
@@ -497,14 +592,19 @@ public static unsafe class Rig2DCompiler
                         }
 
                         if ((pa.Triangles.Count % 3) != 0)
+                        {
                             throw new InvalidDataException($"Rig2D '{rigName}' mesh '{pa.Name}' triangle index count ({pa.Triangles.Count}) must be a multiple of 3.");
+                        }
 
                         iCount = pa.Triangles.Count;
                         for (int t = 0; t < iCount; t++)
                         {
                             uint idx = pa.Triangles[t];
                             if (idx >= (uint)vCount)
+                            {
                                 throw new InvalidDataException($"Rig2D '{rigName}' mesh '{pa.Name}' triangle index {idx} out of range [0, {vCount}).");
+                            }
+
                             meshIndices.Add(idx);
                         }
                     }
@@ -526,8 +626,12 @@ public static unsafe class Rig2DCompiler
                         meshVertices.Add(new Rig2DMeshVertex { SetupPos = p2, Uv = new Vec2(1f, 0f), PackedBoneIndices = pb, BoneWeights = bw, WeightSum = 1f });
                         meshVertices.Add(new Rig2DMeshVertex { SetupPos = p3, Uv = new Vec2(0f, 0f), PackedBoneIndices = pb, BoneWeights = bw, WeightSum = 1f });
                         vCount = 4;
-                        meshIndices.Add(0); meshIndices.Add(1); meshIndices.Add(2);
-                        meshIndices.Add(0); meshIndices.Add(2); meshIndices.Add(3);
+                        meshIndices.Add(0);
+                        meshIndices.Add(1);
+                        meshIndices.Add(2);
+                        meshIndices.Add(0);
+                        meshIndices.Add(2);
+                        meshIndices.Add(3);
                         iCount = 6;
                     }
                 }
@@ -535,7 +639,9 @@ public static unsafe class Rig2DCompiler
                 {
                     seqCount = pa.SeqFrames.Count;
                     for (int f = 0; f < seqCount; f++)
+                    {
                         seqFrameNames.Add(StringId.Hash(NormalizeRegionKey(pa.SeqFrames[f])));
+                    }
                 }
 
                 string regionKey = !string.IsNullOrEmpty(pa.ImagePath) ? NormalizeRegionKey(pa.ImagePath) : NormalizeRegionKey(pa.Name);
@@ -595,15 +701,22 @@ public static unsafe class Rig2DCompiler
         {
             ParsedIk pk = rawIks[i];
             if (!boneIndexByName.TryGetValue(pk.BoneA, out int bA))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' IK '{pk.Name}' references unknown bone '{pk.BoneA}'.");
+            }
+
             int bB = -1;
             if (!string.IsNullOrEmpty(pk.BoneB))
             {
                 if (!boneIndexByName.TryGetValue(pk.BoneB, out bB))
+                {
                     throw new InvalidDataException($"Rig2D '{rigName}' IK '{pk.Name}' references unknown bone '{pk.BoneB}'.");
+                }
             }
             if (!boneIndexByName.TryGetValue(pk.TargetBone, out int tB))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' IK '{pk.Name}' references unknown target bone '{pk.TargetBone}'.");
+            }
 
             iks[i] = new Rig2DIkConstraintData
             {
@@ -626,9 +739,15 @@ public static unsafe class Rig2DCompiler
         {
             ParsedTransformConstraint pt = rawTransforms[i];
             if (!boneIndexByName.TryGetValue(pt.Bone, out int bi))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' transform constraint '{pt.Name}' references unknown bone '{pt.Bone}'.");
+            }
+
             if (!boneIndexByName.TryGetValue(pt.TargetBone, out int ti))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' transform constraint '{pt.Name}' references unknown target '{pt.TargetBone}'.");
+            }
+
             transConstraints[i] = new Rig2DTransformConstraintData
             {
                 Name = StringId.Hash(pt.Name),
@@ -658,7 +777,10 @@ public static unsafe class Rig2DCompiler
         {
             ParsedSpring ps = rawSprings[i];
             if (!boneIndexByName.TryGetValue(ps.Bone, out int bi))
+            {
                 throw new InvalidDataException($"Rig2D '{rigName}' spring constraint '{ps.Name}' references unknown bone '{ps.Bone}'.");
+            }
+
             springs[i] = new Rig2DSpringConstraintData
             {
                 Name = StringId.Hash(ps.Name),
@@ -691,7 +813,9 @@ public static unsafe class Rig2DCompiler
         {
             constraintOrder[i] = orderList[i].Item;
             if (!string.IsNullOrEmpty(orderList[i].Name))
+            {
                 constraintOrderIndexByName[orderList[i].Name] = i;
+            }
         }
 
         // 5. Compile animations, timelines, keyframes, deform pool, drawOrder pool, events
@@ -712,7 +836,10 @@ public static unsafe class Rig2DCompiler
             for (int ti = 0; ti < pa.Timelines.Count; ti++)
             {
                 ParsedTimeline ptl = pa.Timelines[ti];
-                if (ptl.Keys.Count == 0) continue;
+                if (ptl.Keys.Count == 0)
+                {
+                    continue;
+                }
 
                 int targetIdx = -1;
                 switch (ptl.Target)
@@ -722,24 +849,36 @@ public static unsafe class Rig2DCompiler
                     case Rig2DTimelineTarget.BoneScale:
                     case Rig2DTimelineTarget.BoneShear:
                         if (!boneIndexByName.TryGetValue(ptl.TargetName, out targetIdx))
+                        {
                             throw new InvalidDataException($"Rig2D '{rigName}' animation '{pa.Name}' references unknown bone '{ptl.TargetName}'.");
+                        }
+
                         break;
                     case Rig2DTimelineTarget.SlotAttachment:
                     case Rig2DTimelineTarget.SlotColor:
                     case Rig2DTimelineTarget.SlotDarkColor:
                     case Rig2DTimelineTarget.SlotSequenceFrame:
                         if (!slotIndexByName.TryGetValue(ptl.TargetName, out targetIdx))
+                        {
                             throw new InvalidDataException($"Rig2D '{rigName}' animation '{pa.Name}' references unknown slot '{ptl.TargetName}'.");
+                        }
+
                         break;
                     case Rig2DTimelineTarget.ConstraintMix:
                         if (!constraintOrderIndexByName.TryGetValue(ptl.TargetName, out targetIdx))
+                        {
                             throw new InvalidDataException($"Rig2D '{rigName}' animation '{pa.Name}' references unknown constraint '{ptl.TargetName}'.");
+                        }
+
                         break;
                     case Rig2DTimelineTarget.MeshDeform:
                         if (!attachmentLookup.TryGetValue($"{ptl.ExtraSkin}|{ptl.ExtraSlot}|{ptl.TargetName}", out targetIdx) &&
                             !attachmentLookup.TryGetValue($"*|{ptl.ExtraSlot}|{ptl.TargetName}", out targetIdx) &&
                             !attachmentLookup.TryGetValue($"*|*|{ptl.TargetName}", out targetIdx))
+                        {
                             throw new InvalidDataException($"Rig2D '{rigName}' animation '{pa.Name}' deform references unknown attachment '{ptl.TargetName}'.");
+                        }
+
                         break;
                     case Rig2DTimelineTarget.DrawOrder:
                         targetIdx = 0;
@@ -752,7 +891,10 @@ public static unsafe class Rig2DCompiler
                 for (int ki = 0; ki < ptl.Keys.Count; ki++)
                 {
                     ParsedKey pk = ptl.Keys[ki];
-                    if (pk.Time > maxTime) maxTime = pk.Time;
+                    if (pk.Time > maxTime)
+                    {
+                        maxTime = pk.Time;
+                    }
 
                     int intVal = pk.IntVal;
                     ulong hashVal = 0UL;
@@ -766,7 +908,9 @@ public static unsafe class Rig2DCompiler
                         int vc = attachments[targetIdx].VertexCount;
                         intVal = deformPool.Count;
                         for (int v = 0; v < vc; v++)
+                        {
                             deformPool.Add((pk.DeformVerts != null && v < pk.DeformVerts.Count) ? pk.DeformVerts[v] : Vec2.Zero);
+                        }
                     }
                     else if (ptl.Target == Rig2DTimelineTarget.DrawOrder)
                     {
@@ -784,7 +928,12 @@ public static unsafe class Rig2DCompiler
                                 }
                             }
                             for (int s = 0; s < sc; s++)
-                                if (!used[s]) drawOrderPool.Add(s);
+                            {
+                                if (!used[s])
+                                {
+                                    drawOrderPool.Add(s);
+                                }
+                            }
                         }
                         else if (pk.DrawOrderOffsets != null && pk.DrawOrderOffsets.Count > 0)
                         {
@@ -792,18 +941,32 @@ public static unsafe class Rig2DCompiler
                             {
                                 intVal = drawOrderPool.Count;
                                 var order = new List<int>(sc);
-                                for (int s = 0; s < sc; s++) order.Add(s);
+                                for (int s = 0; s < sc; s++)
+                                {
+                                    order.Add(s);
+                                }
+
                                 for (int oi = 0; oi < pk.DrawOrderOffsets.Count; oi++)
                                 {
-                                    if (!slotIndexByName.TryGetValue(pk.DrawOrderOffsets[oi].Slot, out int sIdx)) continue;
+                                    if (!slotIndexByName.TryGetValue(pk.DrawOrderOffsets[oi].Slot, out int sIdx))
+                                    {
+                                        continue;
+                                    }
+
                                     int curPos = order.IndexOf(sIdx);
-                                    if (curPos < 0) continue;
+                                    if (curPos < 0)
+                                    {
+                                        continue;
+                                    }
+
                                     int targetPos = Math.Clamp(curPos + pk.DrawOrderOffsets[oi].Offset, 0, sc - 1);
                                     order.RemoveAt(curPos);
                                     order.Insert(targetPos, sIdx);
                                 }
                                 for (int s = 0; s < sc; s++)
+                                {
                                     drawOrderPool.Add(order[s]);
+                                }
                             }
                             else
                             {
@@ -846,7 +1009,11 @@ public static unsafe class Rig2DCompiler
             for (int ei = 0; ei < pa.Events.Count; ei++)
             {
                 ParsedEventKey pe = pa.Events[ei];
-                if (pe.Time > maxTime) maxTime = pe.Time;
+                if (pe.Time > maxTime)
+                {
+                    maxTime = pe.Time;
+                }
+
                 eventDefs.TryGetValue(pe.Name, out ParsedEventDef def);
                 int iv = pe.HasInt ? pe.IntVal : def.IntVal;
                 float fv = pe.HasFloat ? pe.FloatVal : def.FloatVal;
@@ -934,24 +1101,40 @@ public static unsafe class Rig2DCompiler
     {
         string norm = relPath.Replace('\\', '/');
         if (norm.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
+        {
             return norm.Substring(0, norm.Length - ".rig2d.json".Length);
+        }
+
         if (norm.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
             return norm.Substring(0, norm.Length - ".json".Length);
+        }
+
         return norm;
     }
 
     public static string NormalizeRegionKey(string path)
     {
         string s = path.Replace('\\', '/').Trim();
-        while (s.StartsWith("./", StringComparison.Ordinal)) s = s.Substring(2);
-        while (s.StartsWith("/", StringComparison.Ordinal)) s = s.Substring(1);
+        while (s.StartsWith("./", StringComparison.Ordinal))
+        {
+            s = s.Substring(2);
+        }
+
+        while (s.StartsWith("/", StringComparison.Ordinal))
+        {
+            s = s.Substring(1);
+        }
+
         int dot = s.LastIndexOf('.');
         int slash = s.LastIndexOf('/');
         if (dot > slash)
         {
             string ext = s.Substring(dot).ToLowerInvariant();
             if (ext is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tga")
+            {
                 s = s.Substring(0, dot);
+            }
         }
         return s;
     }
@@ -963,11 +1146,17 @@ public static unsafe class Rig2DCompiler
     private static void ParseBones(ref Utf8JsonReader r, List<ParsedBone> dst)
     {
         if (r.TokenType != JsonTokenType.StartArray)
+        {
             throw new InvalidDataException("'bones' must be a JSON array.");
+        }
+
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
             if (r.TokenType != JsonTokenType.StartObject)
+            {
                 throw new InvalidDataException("Bone entry must be a JSON object.");
+            }
+
             var b = new ParsedBone
             {
                 Name = "",
@@ -978,23 +1167,55 @@ public static unsafe class Rig2DCompiler
             };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) throw new InvalidDataException("Unexpected EOF in bone object.");
+                if (!r.Read())
+                {
+                    throw new InvalidDataException("Unexpected EOF in bone object.");
+                }
+
                 switch (k)
                 {
-                    case "name": b.Name = ReadString(ref r); break;
-                    case "parent": b.Parent = ReadString(ref r); break;
-                    case "x": b.X = ReadFloat(ref r, 0f); break;
-                    case "y": b.Y = ReadFloat(ref r, 0f); break;
-                    case "rotation": b.RotDeg = ReadFloat(ref r, 0f); break;
-                    case "scaleX": b.ScaleX = ReadFloat(ref r, 1f); break;
-                    case "scaleY": b.ScaleY = ReadFloat(ref r, 1f); break;
-                    case "shearX": b.ShearX = ReadFloat(ref r, 0f); break;
-                    case "shearY": b.ShearY = ReadFloat(ref r, 0f); break;
-                    case "length": b.Length = ReadFloat(ref r, 0f); break;
-                    case "inherit": b.Inherit = ParseInheritMode(ReadString(ref r)); break;
-                    default: r.Skip(); break;
+                    case "name":
+                        b.Name = ReadString(ref r);
+                        break;
+                    case "parent":
+                        b.Parent = ReadString(ref r);
+                        break;
+                    case "x":
+                        b.X = ReadFloat(ref r, 0f);
+                        break;
+                    case "y":
+                        b.Y = ReadFloat(ref r, 0f);
+                        break;
+                    case "rotation":
+                        b.RotDeg = ReadFloat(ref r, 0f);
+                        break;
+                    case "scaleX":
+                        b.ScaleX = ReadFloat(ref r, 1f);
+                        break;
+                    case "scaleY":
+                        b.ScaleY = ReadFloat(ref r, 1f);
+                        break;
+                    case "shearX":
+                        b.ShearX = ReadFloat(ref r, 0f);
+                        break;
+                    case "shearY":
+                        b.ShearY = ReadFloat(ref r, 0f);
+                        break;
+                    case "length":
+                        b.Length = ReadFloat(ref r, 0f);
+                        break;
+                    case "inherit":
+                        b.Inherit = ParseInheritMode(ReadString(ref r));
+                        break;
+                    default:
+                        r.Skip();
+                        break;
                 }
             }
             dst.Add(b);
@@ -1004,11 +1225,17 @@ public static unsafe class Rig2DCompiler
     private static void ParseSlots(ref Utf8JsonReader r, List<ParsedSlot> dst)
     {
         if (r.TokenType != JsonTokenType.StartArray)
+        {
             throw new InvalidDataException("'slots' must be a JSON array.");
+        }
+
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
             if (r.TokenType != JsonTokenType.StartObject)
+            {
                 throw new InvalidDataException("Slot entry must be a JSON object.");
+            }
+
             var s = new ParsedSlot
             {
                 Name = "",
@@ -1020,18 +1247,40 @@ public static unsafe class Rig2DCompiler
             };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) throw new InvalidDataException("Unexpected EOF in slot object.");
+                if (!r.Read())
+                {
+                    throw new InvalidDataException("Unexpected EOF in slot object.");
+                }
+
                 switch (k)
                 {
-                    case "name": s.Name = ReadString(ref r); break;
-                    case "bone": s.Bone = ReadString(ref r); break;
-                    case "attachment": s.DefaultAttachment = ReadString(ref r); break;
-                    case "color": s.LightColor = ReadColor(ref r, ColorF.White); break;
-                    case "darkColor": s.DarkColor = ReadColor(ref r, ColorF.Transparent); break;
-                    case "blend": s.Blend = ParseBlendMode(ReadString(ref r)); break;
-                    default: r.Skip(); break;
+                    case "name":
+                        s.Name = ReadString(ref r);
+                        break;
+                    case "bone":
+                        s.Bone = ReadString(ref r);
+                        break;
+                    case "attachment":
+                        s.DefaultAttachment = ReadString(ref r);
+                        break;
+                    case "color":
+                        s.LightColor = ReadColor(ref r, ColorF.White);
+                        break;
+                    case "darkColor":
+                        s.DarkColor = ReadColor(ref r, ColorF.Transparent);
+                        break;
+                    case "blend":
+                        s.Blend = ParseBlendMode(ReadString(ref r));
+                        break;
+                    default:
+                        r.Skip();
+                        break;
                 }
             }
             dst.Add(s);
@@ -1041,28 +1290,50 @@ public static unsafe class Rig2DCompiler
     private static void ParseSkins(ref Utf8JsonReader r, List<string> skinOrder, List<ParsedAttachment> dst)
     {
         if (r.TokenType != JsonTokenType.StartObject)
+        {
             throw new InvalidDataException("'skins' must be a JSON object mapping skinName -> slots.");
+        }
+
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string skinName = r.GetString() ?? "default";
             if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
                 throw new InvalidDataException($"Skin '{skinName}' must be an object.");
+            }
+
             skinOrder.Add(skinName);
 
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string slotName = r.GetString() ?? "";
                 if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+                {
                     throw new InvalidDataException($"Skin '{skinName}' slot '{slotName}' must be an object.");
+                }
 
                 while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                 {
-                    if (r.TokenType != JsonTokenType.PropertyName) continue;
+                    if (r.TokenType != JsonTokenType.PropertyName)
+                    {
+                        continue;
+                    }
+
                     string attName = r.GetString() ?? "";
                     if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+                    {
                         throw new InvalidDataException($"Attachment '{attName}' must be an object.");
+                    }
 
                     var att = new ParsedAttachment
                     {
@@ -1087,9 +1358,17 @@ public static unsafe class Rig2DCompiler
 
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) throw new InvalidDataException("Unexpected EOF in attachment.");
+                        if (!r.Read())
+                        {
+                            throw new InvalidDataException("Unexpected EOF in attachment.");
+                        }
+
                         switch (k)
                         {
                             case "type":
@@ -1099,27 +1378,61 @@ public static unsafe class Rig2DCompiler
                             case "path":
                                 att.ImagePath = ReadString(ref r);
                                 break;
-                            case "x": att.X = ReadFloat(ref r, 0f); break;
-                            case "y": att.Y = ReadFloat(ref r, 0f); break;
-                            case "rotation": att.RotDeg = ReadFloat(ref r, 0f); break;
-                            case "scaleX": att.ScaleX = ReadFloat(ref r, 1f); break;
-                            case "scaleY": att.ScaleY = ReadFloat(ref r, 1f); break;
-                            case "width": att.Width = ReadFloat(ref r, 64f); break;
-                            case "height": att.Height = ReadFloat(ref r, 64f); break;
-                            case "vertices": ReadVec2List(ref r, att.Vertices); break;
-                            case "uvs": ReadVec2List(ref r, att.Uvs); break;
-                            case "triangles": ReadUIntList(ref r, att.Triangles); break;
-                            case "weights": ReadVertexWeights(ref r, att.Weights); break;
-                            case "frames": ReadStringList(ref r, att.SeqFrames); break;
-                            case "fps": att.SeqFps = ReadFloat(ref r, 12f); break;
-                            case "loop": att.SeqLoop = ParseSequenceLoop(ReadString(ref r)); break;
-                            case "startIndex": att.SeqStartIndex = ReadInt(ref r, 0); break;
-                            default: r.Skip(); break;
+                            case "x":
+                                att.X = ReadFloat(ref r, 0f);
+                                break;
+                            case "y":
+                                att.Y = ReadFloat(ref r, 0f);
+                                break;
+                            case "rotation":
+                                att.RotDeg = ReadFloat(ref r, 0f);
+                                break;
+                            case "scaleX":
+                                att.ScaleX = ReadFloat(ref r, 1f);
+                                break;
+                            case "scaleY":
+                                att.ScaleY = ReadFloat(ref r, 1f);
+                                break;
+                            case "width":
+                                att.Width = ReadFloat(ref r, 64f);
+                                break;
+                            case "height":
+                                att.Height = ReadFloat(ref r, 64f);
+                                break;
+                            case "vertices":
+                                ReadVec2List(ref r, att.Vertices);
+                                break;
+                            case "uvs":
+                                ReadVec2List(ref r, att.Uvs);
+                                break;
+                            case "triangles":
+                                ReadUIntList(ref r, att.Triangles);
+                                break;
+                            case "weights":
+                                ReadVertexWeights(ref r, att.Weights);
+                                break;
+                            case "frames":
+                                ReadStringList(ref r, att.SeqFrames);
+                                break;
+                            case "fps":
+                                att.SeqFps = ReadFloat(ref r, 12f);
+                                break;
+                            case "loop":
+                                att.SeqLoop = ParseSequenceLoop(ReadString(ref r));
+                                break;
+                            case "startIndex":
+                                att.SeqStartIndex = ReadInt(ref r, 0);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
 
                     if (att.Kind == Rig2DAttachmentKind.Region && att.SeqFrames.Count > 0)
+                    {
                         att.Kind = Rig2DAttachmentKind.Sequence;
+                    }
 
                     dst.Add(att);
                 }
@@ -1134,45 +1447,98 @@ public static unsafe class Rig2DCompiler
         List<ParsedSpring> springs)
     {
         if (r.TokenType != JsonTokenType.StartObject)
+        {
             throw new InvalidDataException("'constraints' must be a JSON object.");
+        }
+
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string group = r.GetString() ?? "";
-            if (!r.Read()) throw new InvalidDataException("Unexpected EOF in constraints.");
+            if (!r.Read())
+            {
+                throw new InvalidDataException("Unexpected EOF in constraints.");
+            }
+
             if (group == "ik" && r.TokenType == JsonTokenType.StartArray)
             {
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
-                    if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     var ik = new ParsedIk { Name = "", BoneA = "", BoneB = "", TargetBone = "", Mix = 1f, BendDirection = 1 };
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
                         switch (k)
                         {
-                            case "name": ik.Name = ReadString(ref r); break;
-                            case "order": ik.Order = ReadInt(ref r, 0); break;
+                            case "name":
+                                ik.Name = ReadString(ref r);
+                                break;
+                            case "order":
+                                ik.Order = ReadInt(ref r, 0);
+                                break;
                             case "bone":
-                            case "boneA": ik.BoneA = ReadString(ref r); break;
-                            case "boneB": ik.BoneB = ReadString(ref r); break;
+                            case "boneA":
+                                ik.BoneA = ReadString(ref r);
+                                break;
+                            case "boneB":
+                                ik.BoneB = ReadString(ref r);
+                                break;
                             case "bones":
                             {
                                 var list = new List<string>();
                                 ReadStringList(ref r, list);
-                                if (list.Count >= 1) ik.BoneA = list[0];
-                                if (list.Count >= 2) ik.BoneB = list[1];
+                                if (list.Count >= 1)
+                                {
+                                    ik.BoneA = list[0];
+                                }
+
+                                if (list.Count >= 2)
+                                {
+                                    ik.BoneB = list[1];
+                                }
+
                                 break;
                             }
-                            case "target": ik.TargetBone = ReadString(ref r); break;
-                            case "mix": ik.Mix = ReadFloat(ref r, 1f); break;
-                            case "softness": ik.Softness = ReadFloat(ref r, 0f); break;
-                            case "bendDirection": ik.BendDirection = ReadInt(ref r, 1) >= 0 ? (sbyte)1 : (sbyte)-1; break;
-                            case "stretch": ik.Stretch = ReadBoolByte(ref r, 0); break;
-                            case "compress": ik.Compress = ReadBoolByte(ref r, 0); break;
-                            default: r.Skip(); break;
+                            case "target":
+                                ik.TargetBone = ReadString(ref r);
+                                break;
+                            case "mix":
+                                ik.Mix = ReadFloat(ref r, 1f);
+                                break;
+                            case "softness":
+                                ik.Softness = ReadFloat(ref r, 0f);
+                                break;
+                            case "bendDirection":
+                                ik.BendDirection = ReadInt(ref r, 1) >= 0 ? (sbyte)1 : (sbyte)-1;
+                                break;
+                            case "stretch":
+                                ik.Stretch = ReadBoolByte(ref r, 0);
+                                break;
+                            case "compress":
+                                ik.Compress = ReadBoolByte(ref r, 0);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
                     iks.Add(ik);
@@ -1182,34 +1548,84 @@ public static unsafe class Rig2DCompiler
             {
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
-                    if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     var tc = new ParsedTransformConstraint { Name = "", Bone = "", TargetBone = "" };
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
                         switch (k)
                         {
-                            case "name": tc.Name = ReadString(ref r); break;
-                            case "order": tc.Order = ReadInt(ref r, 0); break;
-                            case "bone": tc.Bone = ReadString(ref r); break;
-                            case "target": tc.TargetBone = ReadString(ref r); break;
-                            case "mixRotate": tc.MixRotate = ReadFloat(ref r, 0f); break;
-                            case "mixX": tc.MixX = ReadFloat(ref r, 0f); break;
-                            case "mixY": tc.MixY = ReadFloat(ref r, 0f); break;
-                            case "mixScaleX": tc.MixScaleX = ReadFloat(ref r, 0f); break;
-                            case "mixScaleY": tc.MixScaleY = ReadFloat(ref r, 0f); break;
-                            case "mixShearY": tc.MixShearY = ReadFloat(ref r, 0f); break;
-                            case "offsetRotate": tc.OffsetRotateDeg = ReadFloat(ref r, 0f); break;
-                            case "offsetX": tc.OffsetX = ReadFloat(ref r, 0f); break;
-                            case "offsetY": tc.OffsetY = ReadFloat(ref r, 0f); break;
-                            case "offsetScaleX": tc.OffsetScaleX = ReadFloat(ref r, 0f); break;
-                            case "offsetScaleY": tc.OffsetScaleY = ReadFloat(ref r, 0f); break;
-                            case "offsetShearY": tc.OffsetShearY = ReadFloat(ref r, 0f); break;
-                            case "local": tc.Local = ReadBoolByte(ref r, 0); break;
-                            case "relative": tc.Relative = ReadBoolByte(ref r, 0); break;
-                            default: r.Skip(); break;
+                            case "name":
+                                tc.Name = ReadString(ref r);
+                                break;
+                            case "order":
+                                tc.Order = ReadInt(ref r, 0);
+                                break;
+                            case "bone":
+                                tc.Bone = ReadString(ref r);
+                                break;
+                            case "target":
+                                tc.TargetBone = ReadString(ref r);
+                                break;
+                            case "mixRotate":
+                                tc.MixRotate = ReadFloat(ref r, 0f);
+                                break;
+                            case "mixX":
+                                tc.MixX = ReadFloat(ref r, 0f);
+                                break;
+                            case "mixY":
+                                tc.MixY = ReadFloat(ref r, 0f);
+                                break;
+                            case "mixScaleX":
+                                tc.MixScaleX = ReadFloat(ref r, 0f);
+                                break;
+                            case "mixScaleY":
+                                tc.MixScaleY = ReadFloat(ref r, 0f);
+                                break;
+                            case "mixShearY":
+                                tc.MixShearY = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetRotate":
+                                tc.OffsetRotateDeg = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetX":
+                                tc.OffsetX = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetY":
+                                tc.OffsetY = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetScaleX":
+                                tc.OffsetScaleX = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetScaleY":
+                                tc.OffsetScaleY = ReadFloat(ref r, 0f);
+                                break;
+                            case "offsetShearY":
+                                tc.OffsetShearY = ReadFloat(ref r, 0f);
+                                break;
+                            case "local":
+                                tc.Local = ReadBoolByte(ref r, 0);
+                                break;
+                            case "relative":
+                                tc.Relative = ReadBoolByte(ref r, 0);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
                     transforms.Add(tc);
@@ -1219,35 +1635,86 @@ public static unsafe class Rig2DCompiler
             {
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
-                    if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     var sp = new ParsedSpring
                     {
-                        Name = "", Bone = "", Inertia = 0.5f, Strength = 60f, Damping = 8f,
-                        Mass = 1f, Gravity = 0f, Wind = 0f, MaxAngleDeg = 40f, Mix = 1f, RotateScale = 1f,
+                        Name = "",
+                        Bone = "",
+                        Inertia = 0.5f,
+                        Strength = 60f,
+                        Damping = 8f,
+                        Mass = 1f,
+                        Gravity = 0f,
+                        Wind = 0f,
+                        MaxAngleDeg = 40f,
+                        Mix = 1f,
+                        RotateScale = 1f,
                     };
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
                         switch (k)
                         {
-                            case "name": sp.Name = ReadString(ref r); break;
-                            case "order": sp.Order = ReadInt(ref r, 0); break;
-                            case "bone": sp.Bone = ReadString(ref r); break;
-                            case "inertia": sp.Inertia = ReadFloat(ref r, 0.5f); break;
-                            case "strength": sp.Strength = ReadFloat(ref r, 60f); break;
-                            case "damping": sp.Damping = ReadFloat(ref r, 8f); break;
-                            case "mass": sp.Mass = ReadFloat(ref r, 1f); break;
-                            case "gravity": sp.Gravity = ReadFloat(ref r, 0f); break;
-                            case "wind": sp.Wind = ReadFloat(ref r, 0f); break;
+                            case "name":
+                                sp.Name = ReadString(ref r);
+                                break;
+                            case "order":
+                                sp.Order = ReadInt(ref r, 0);
+                                break;
+                            case "bone":
+                                sp.Bone = ReadString(ref r);
+                                break;
+                            case "inertia":
+                                sp.Inertia = ReadFloat(ref r, 0.5f);
+                                break;
+                            case "strength":
+                                sp.Strength = ReadFloat(ref r, 60f);
+                                break;
+                            case "damping":
+                                sp.Damping = ReadFloat(ref r, 8f);
+                                break;
+                            case "mass":
+                                sp.Mass = ReadFloat(ref r, 1f);
+                                break;
+                            case "gravity":
+                                sp.Gravity = ReadFloat(ref r, 0f);
+                                break;
+                            case "wind":
+                                sp.Wind = ReadFloat(ref r, 0f);
+                                break;
                             case "maxAngle":
-                            case "maxAngleDeg": sp.MaxAngleDeg = ReadFloat(ref r, 40f); break;
-                            case "mix": sp.Mix = ReadFloat(ref r, 1f); break;
-                            case "posScaleX": sp.PosScaleX = ReadFloat(ref r, 0f); break;
-                            case "posScaleY": sp.PosScaleY = ReadFloat(ref r, 0f); break;
-                            case "rotateScale": sp.RotateScale = ReadFloat(ref r, 1f); break;
-                            default: r.Skip(); break;
+                            case "maxAngleDeg":
+                                sp.MaxAngleDeg = ReadFloat(ref r, 40f);
+                                break;
+                            case "mix":
+                                sp.Mix = ReadFloat(ref r, 1f);
+                                break;
+                            case "posScaleX":
+                                sp.PosScaleX = ReadFloat(ref r, 0f);
+                                break;
+                            case "posScaleY":
+                                sp.PosScaleY = ReadFloat(ref r, 0f);
+                                break;
+                            case "rotateScale":
+                                sp.RotateScale = ReadFloat(ref r, 1f);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
                     springs.Add(sp);
@@ -1262,24 +1729,52 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseEventDefs(ref Utf8JsonReader r, Dictionary<string, ParsedEventDef> defs)
     {
-        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartObject)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string name = r.GetString() ?? "";
-            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             var def = new ParsedEventDef { StringVal = "" };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) break;
+                if (!r.Read())
+                {
+                    break;
+                }
+
                 switch (k)
                 {
-                    case "int": def.IntVal = ReadInt(ref r, 0); break;
-                    case "float": def.FloatVal = ReadFloat(ref r, 0f); break;
-                    case "string": def.StringVal = ReadString(ref r); break;
-                    default: r.Skip(); break;
+                    case "int":
+                        def.IntVal = ReadInt(ref r, 0);
+                        break;
+                    case "float":
+                        def.FloatVal = ReadFloat(ref r, 0f);
+                        break;
+                    case "string":
+                        def.StringVal = ReadString(ref r);
+                        break;
+                    default:
+                        r.Skip();
+                        break;
                 }
             }
             defs[name] = def;
@@ -1289,13 +1784,22 @@ public static unsafe class Rig2DCompiler
     private static void ParseAnimations(ref Utf8JsonReader r, List<ParsedAnim> anims)
     {
         if (r.TokenType != JsonTokenType.StartObject)
+        {
             throw new InvalidDataException("'animations' must be a JSON object.");
+        }
+
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string animName = r.GetString() ?? "";
             if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
                 throw new InvalidDataException($"Animation '{animName}' must be an object.");
+            }
 
             var anim = new ParsedAnim
             {
@@ -1307,9 +1811,16 @@ public static unsafe class Rig2DCompiler
 
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string section = r.GetString() ?? "";
-                if (!r.Read()) break;
+                if (!r.Read())
+                {
+                    break;
+                }
 
                 switch (section)
                 {
@@ -1345,28 +1856,68 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseBoneTimelines(ref Utf8JsonReader r, List<ParsedTimeline> dst)
     {
-        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartObject)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string boneName = r.GetString() ?? "";
-            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string chan = r.GetString() ?? "";
-                if (!r.Read() || r.TokenType != JsonTokenType.StartArray) { r.Skip(); continue; }
+                if (!r.Read() || r.TokenType != JsonTokenType.StartArray)
+                {
+                    r.Skip();
+                    continue;
+                }
                 Rig2DTimelineTarget target;
-                if (chan == "rotate") target = Rig2DTimelineTarget.BoneRotate;
-                else if (chan == "translate") target = Rig2DTimelineTarget.BoneTranslate;
-                else if (chan == "scale") target = Rig2DTimelineTarget.BoneScale;
-                else if (chan == "shear") target = Rig2DTimelineTarget.BoneShear;
-                else { r.Skip(); continue; }
+                if (chan == "rotate")
+                {
+                    target = Rig2DTimelineTarget.BoneRotate;
+                }
+                else if (chan == "translate")
+                {
+                    target = Rig2DTimelineTarget.BoneTranslate;
+                }
+                else if (chan == "scale")
+                {
+                    target = Rig2DTimelineTarget.BoneScale;
+                }
+                else if (chan == "shear")
+                {
+                    target = Rig2DTimelineTarget.BoneShear;
+                }
+                else
+                {
+                    r.Skip();
+                    continue;
+                }
 
                 var keys = new List<ParsedKey>();
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
-                    if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     var pk = new ParsedKey
                     {
                         V0 = target == Rig2DTimelineTarget.BoneScale ? 1f : 0f,
@@ -1375,25 +1926,48 @@ public static unsafe class Rig2DCompiler
                     };
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
                         switch (k)
                         {
-                            case "time": pk.Time = ReadFloat(ref r, 0f); break;
+                            case "time":
+                                pk.Time = ReadFloat(ref r, 0f);
+                                break;
                             case "value":
                             case "angle":
                                 if (r.TokenType == JsonTokenType.StartArray)
                                 {
                                     Vec2 v = ReadVec2(ref r, Vec2.Zero);
-                                    pk.V0 = v.X; pk.V1 = v.Y;
+                                    pk.V0 = v.X;
+                                    pk.V1 = v.Y;
                                 }
-                                else pk.V0 = ReadFloat(ref r, 0f);
+                                else
+                                {
+                                    pk.V0 = ReadFloat(ref r, 0f);
+                                }
+
                                 break;
-                            case "x": pk.V0 = ReadFloat(ref r, pk.V0); break;
-                            case "y": pk.V1 = ReadFloat(ref r, pk.V1); break;
-                            case "curve": ReadCurve(ref r, ref pk); break;
-                            default: r.Skip(); break;
+                            case "x":
+                                pk.V0 = ReadFloat(ref r, pk.V0);
+                                break;
+                            case "y":
+                                pk.V1 = ReadFloat(ref r, pk.V1);
+                                break;
+                            case "curve":
+                                ReadCurve(ref r, ref pk);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
                     keys.Add(pk);
@@ -1405,48 +1979,115 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseSlotTimelines(ref Utf8JsonReader r, List<ParsedTimeline> dst)
     {
-        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartObject)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string slotName = r.GetString() ?? "";
-            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string chan = r.GetString() ?? "";
-                if (!r.Read() || r.TokenType != JsonTokenType.StartArray) { r.Skip(); continue; }
+                if (!r.Read() || r.TokenType != JsonTokenType.StartArray)
+                {
+                    r.Skip();
+                    continue;
+                }
 
                 Rig2DTimelineTarget target;
-                if (chan == "attachment") target = Rig2DTimelineTarget.SlotAttachment;
-                else if (chan == "color") target = Rig2DTimelineTarget.SlotColor;
-                else if (chan == "darkColor") target = Rig2DTimelineTarget.SlotDarkColor;
-                else if (chan == "sequence") target = Rig2DTimelineTarget.SlotSequenceFrame;
-                else { r.Skip(); continue; }
+                if (chan == "attachment")
+                {
+                    target = Rig2DTimelineTarget.SlotAttachment;
+                }
+                else if (chan == "color")
+                {
+                    target = Rig2DTimelineTarget.SlotColor;
+                }
+                else if (chan == "darkColor")
+                {
+                    target = Rig2DTimelineTarget.SlotDarkColor;
+                }
+                else if (chan == "sequence")
+                {
+                    target = Rig2DTimelineTarget.SlotSequenceFrame;
+                }
+                else
+                {
+                    r.Skip();
+                    continue;
+                }
 
                 var keys = new List<ParsedKey>();
                 while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                 {
-                    if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     var pk = new ParsedKey { StringVal = "", V0 = 1f, V1 = 1f, V2 = 1f, V3 = 1f };
-                    if (target == Rig2DTimelineTarget.SlotDarkColor) { pk.V0 = 0f; pk.V1 = 0f; pk.V2 = 0f; pk.V3 = 0f; }
+                    if (target == Rig2DTimelineTarget.SlotDarkColor)
+                    {
+                        pk.V0 = 0f;
+                        pk.V1 = 0f;
+                        pk.V2 = 0f;
+                        pk.V3 = 0f;
+                    }
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
                         switch (k)
                         {
-                            case "time": pk.Time = ReadFloat(ref r, 0f); break;
-                            case "name": pk.StringVal = ReadString(ref r); break;
-                            case "frame": pk.IntVal = ReadInt(ref r, 0); break;
+                            case "time":
+                                pk.Time = ReadFloat(ref r, 0f);
+                                break;
+                            case "name":
+                                pk.StringVal = ReadString(ref r);
+                                break;
+                            case "frame":
+                                pk.IntVal = ReadInt(ref r, 0);
+                                break;
                             case "value":
                             case "color":
                                 ColorF c = ReadColor(ref r, ColorF.White);
-                                pk.V0 = c.R; pk.V1 = c.G; pk.V2 = c.B; pk.V3 = c.A;
+                                pk.V0 = c.R;
+                                pk.V1 = c.G;
+                                pk.V2 = c.B;
+                                pk.V3 = c.A;
                                 break;
-                            case "curve": ReadCurve(ref r, ref pk); break;
-                            default: r.Skip(); break;
+                            case "curve":
+                                ReadCurve(ref r, ref pk);
+                                break;
+                            default:
+                                r.Skip();
+                                break;
                         }
                     }
                     keys.Add(pk);
@@ -1458,30 +2099,66 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseConstraintTimelines(ref Utf8JsonReader r, List<ParsedTimeline> dst)
     {
-        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartObject)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string cName = r.GetString() ?? "";
-            if (!r.Read() || r.TokenType != JsonTokenType.StartArray) { r.Skip(); continue; }
+            if (!r.Read() || r.TokenType != JsonTokenType.StartArray)
+            {
+                r.Skip();
+                continue;
+            }
             var keys = new List<ParsedKey>();
             while (r.Read() && r.TokenType != JsonTokenType.EndArray)
             {
-                if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                if (r.TokenType != JsonTokenType.StartObject)
+                {
+                    r.Skip();
+                    continue;
+                }
                 var pk = new ParsedKey { V0 = 1f, V1 = -1f, StringVal = "" };
                 while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                 {
-                    if (r.TokenType != JsonTokenType.PropertyName) continue;
+                    if (r.TokenType != JsonTokenType.PropertyName)
+                    {
+                        continue;
+                    }
+
                     string k = r.GetString() ?? "";
-                    if (!r.Read()) break;
+                    if (!r.Read())
+                    {
+                        break;
+                    }
+
                     switch (k)
                     {
-                        case "time": pk.Time = ReadFloat(ref r, 0f); break;
-                        case "mix": pk.V0 = ReadFloat(ref r, 1f); break;
-                        case "softness": pk.V1 = ReadFloat(ref r, -1f); break;
-                        case "bendDirection": pk.IntVal = ReadInt(ref r, 0); break;
-                        case "curve": ReadCurve(ref r, ref pk); break;
-                        default: r.Skip(); break;
+                        case "time":
+                            pk.Time = ReadFloat(ref r, 0f);
+                            break;
+                        case "mix":
+                            pk.V0 = ReadFloat(ref r, 1f);
+                            break;
+                        case "softness":
+                            pk.V1 = ReadFloat(ref r, -1f);
+                            break;
+                        case "bendDirection":
+                            pk.IntVal = ReadInt(ref r, 0);
+                            break;
+                        case "curve":
+                            ReadCurve(ref r, ref pk);
+                            break;
+                        default:
+                            r.Skip();
+                            break;
                     }
                 }
                 keys.Add(pk);
@@ -1492,12 +2169,23 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseDeformTimelines(ref Utf8JsonReader r, List<ParsedTimeline> dst)
     {
-        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartObject)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
         {
-            if (r.TokenType != JsonTokenType.PropertyName) continue;
+            if (r.TokenType != JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+
             string firstKey = r.GetString() ?? "";
-            if (!r.Read()) break;
+            if (!r.Read())
+            {
+                break;
+            }
 
             if (r.TokenType == JsonTokenType.StartArray)
             {
@@ -1511,20 +2199,39 @@ public static unsafe class Rig2DCompiler
                 string skinName = firstKey;
                 while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                 {
-                    if (r.TokenType != JsonTokenType.PropertyName) continue;
+                    if (r.TokenType != JsonTokenType.PropertyName)
+                    {
+                        continue;
+                    }
+
                     string slotName = r.GetString() ?? "";
-                    if (!r.Read() || r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                    if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+                    {
+                        r.Skip();
+                        continue;
+                    }
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string attName = r.GetString() ?? "";
-                        if (!r.Read() || r.TokenType != JsonTokenType.StartArray) { r.Skip(); continue; }
+                        if (!r.Read() || r.TokenType != JsonTokenType.StartArray)
+                        {
+                            r.Skip();
+                            continue;
+                        }
                         var keys = ReadDeformKeyArray(ref r);
                         dst.Add(new ParsedTimeline { Target = Rig2DTimelineTarget.MeshDeform, TargetName = attName, ExtraSlot = slotName, ExtraSkin = skinName, Keys = keys });
                     }
                 }
             }
-            else r.Skip();
+            else
+            {
+                r.Skip();
+            }
         }
     }
 
@@ -1533,20 +2240,40 @@ public static unsafe class Rig2DCompiler
         var keys = new List<ParsedKey>();
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
-            if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             var deformVerts = new List<Vec2>();
             var pk = new ParsedKey { StringVal = "", DeformVerts = deformVerts };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) break;
+                if (!r.Read())
+                {
+                    break;
+                }
+
                 switch (k)
                 {
-                    case "time": pk.Time = ReadFloat(ref r, 0f); break;
-                    case "vertices": ReadVec2List(ref r, deformVerts); break;
-                    case "curve": ReadCurve(ref r, ref pk); break;
-                    default: r.Skip(); break;
+                    case "time":
+                        pk.Time = ReadFloat(ref r, 0f);
+                        break;
+                    case "vertices":
+                        ReadVec2List(ref r, deformVerts);
+                        break;
+                    case "curve":
+                        ReadCurve(ref r, ref pk);
+                        break;
+                    default:
+                        r.Skip();
+                        break;
                 }
             }
             keys.Add(pk);
@@ -1556,18 +2283,37 @@ public static unsafe class Rig2DCompiler
 
     private static void ParseDrawOrderTimeline(ref Utf8JsonReader r, List<ParsedTimeline> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         var keys = new List<ParsedKey>();
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
-            if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             var pk = new ParsedKey { StringVal = "" };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) break;
-                if (k == "time") pk.Time = ReadFloat(ref r, 0f);
+                if (!r.Read())
+                {
+                    break;
+                }
+
+                if (k == "time")
+                {
+                    pk.Time = ReadFloat(ref r, 0f);
+                }
                 else if (k == "order" && r.TokenType == JsonTokenType.StartArray)
                 {
                     pk.DrawOrderExplicit = new List<string>();
@@ -1578,52 +2324,115 @@ public static unsafe class Rig2DCompiler
                     pk.DrawOrderOffsets = new List<(string, int)>();
                     while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                     {
-                        if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+                        if (r.TokenType != JsonTokenType.StartObject)
+                        {
+                            r.Skip();
+                            continue;
+                        }
                         string sl = "";
                         int off = 0;
                         while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                         {
-                            if (r.TokenType != JsonTokenType.PropertyName) continue;
+                            if (r.TokenType != JsonTokenType.PropertyName)
+                            {
+                                continue;
+                            }
+
                             string ok = r.GetString() ?? "";
-                            if (!r.Read()) break;
-                            if (ok == "slot") sl = ReadString(ref r);
-                            else if (ok == "offset") off = ReadInt(ref r, 0);
-                            else r.Skip();
+                            if (!r.Read())
+                            {
+                                break;
+                            }
+
+                            if (ok == "slot")
+                            {
+                                sl = ReadString(ref r);
+                            }
+                            else if (ok == "offset")
+                            {
+                                off = ReadInt(ref r, 0);
+                            }
+                            else
+                            {
+                                r.Skip();
+                            }
                         }
-                        if (!string.IsNullOrEmpty(sl)) pk.DrawOrderOffsets.Add((sl, off));
+                        if (!string.IsNullOrEmpty(sl))
+                        {
+                            pk.DrawOrderOffsets.Add((sl, off));
+                        }
                     }
                 }
-                else r.Skip();
+                else
+                {
+                    r.Skip();
+                }
             }
             keys.Add(pk);
         }
         if (keys.Count > 0)
+        {
             dst.Add(new ParsedTimeline { Target = Rig2DTimelineTarget.DrawOrder, TargetName = "", ExtraSlot = "", ExtraSkin = "", Keys = keys });
+        }
     }
 
     private static void ParseAnimEvents(ref Utf8JsonReader r, List<ParsedEventKey> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
-            if (r.TokenType != JsonTokenType.StartObject) { r.Skip(); continue; }
+            if (r.TokenType != JsonTokenType.StartObject)
+            {
+                r.Skip();
+                continue;
+            }
             var ev = new ParsedEventKey { Name = "", StringVal = "" };
             while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
                 string k = r.GetString() ?? "";
-                if (!r.Read()) break;
+                if (!r.Read())
+                {
+                    break;
+                }
+
                 switch (k)
                 {
-                    case "time": ev.Time = ReadFloat(ref r, 0f); break;
-                    case "name": ev.Name = ReadString(ref r); break;
-                    case "int": ev.IntVal = ReadInt(ref r, 0); ev.HasInt = true; break;
-                    case "float": ev.FloatVal = ReadFloat(ref r, 0f); ev.HasFloat = true; break;
-                    case "string": ev.StringVal = ReadString(ref r); ev.HasString = true; break;
-                    default: r.Skip(); break;
+                    case "time":
+                        ev.Time = ReadFloat(ref r, 0f);
+                        break;
+                    case "name":
+                        ev.Name = ReadString(ref r);
+                        break;
+                    case "int":
+                        ev.IntVal = ReadInt(ref r, 0);
+                        ev.HasInt = true;
+                        break;
+                    case "float":
+                        ev.FloatVal = ReadFloat(ref r, 0f);
+                        ev.HasFloat = true;
+                        break;
+                    case "string":
+                        ev.StringVal = ReadString(ref r);
+                        ev.HasString = true;
+                        break;
+                    default:
+                        r.Skip();
+                        break;
                 }
             }
-            if (!string.IsNullOrEmpty(ev.Name)) dst.Add(ev);
+            if (!string.IsNullOrEmpty(ev.Name))
+            {
+                dst.Add(ev);
+            }
         }
     }
 
@@ -1644,27 +2453,45 @@ public static unsafe class Rig2DCompiler
                     break;
                 case "easein":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0.42f; pk.Cy1 = 0f; pk.Cx2 = 1f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0.42f;
+                    pk.Cy1 = 0f;
+                    pk.Cx2 = 1f;
+                    pk.Cy2 = 1f;
                     break;
                 case "easeout":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0f; pk.Cy1 = 0f; pk.Cx2 = 0.58f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0f;
+                    pk.Cy1 = 0f;
+                    pk.Cx2 = 0.58f;
+                    pk.Cy2 = 1f;
                     break;
                 case "easeinout":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0.42f; pk.Cy1 = 0f; pk.Cx2 = 0.58f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0.42f;
+                    pk.Cy1 = 0f;
+                    pk.Cx2 = 0.58f;
+                    pk.Cy2 = 1f;
                     break;
                 case "easeoutcubic":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0.33f; pk.Cy1 = 1f; pk.Cx2 = 0.68f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0.33f;
+                    pk.Cy1 = 1f;
+                    pk.Cx2 = 0.68f;
+                    pk.Cy2 = 1f;
                     break;
                 case "easeinoutsine":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0.37f; pk.Cy1 = 0f; pk.Cx2 = 0.63f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0.37f;
+                    pk.Cy1 = 0f;
+                    pk.Cx2 = 0.63f;
+                    pk.Cy2 = 1f;
                     break;
                 case "easeoutquad":
                     pk.Curve = Rig2DCurveKind.Bezier;
-                    pk.Cx1 = 0.5f; pk.Cy1 = 1f; pk.Cx2 = 0.89f; pk.Cy2 = 1f;
+                    pk.Cx1 = 0.5f;
+                    pk.Cy1 = 1f;
+                    pk.Cx2 = 0.89f;
+                    pk.Cy2 = 1f;
                     break;
                 default:
                     pk.Curve = Rig2DCurveKind.Linear;
@@ -1678,12 +2505,17 @@ public static unsafe class Rig2DCompiler
             while (r.Read() && r.TokenType != JsonTokenType.EndArray)
             {
                 if (idx < 4 && r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v))
+                {
                     c[idx++] = v;
+                }
             }
             if (idx == 4)
             {
                 pk.Curve = Rig2DCurveKind.Bezier;
-                pk.Cx1 = c[0]; pk.Cy1 = c[1]; pk.Cx2 = c[2]; pk.Cy2 = c[3];
+                pk.Cx1 = c[0];
+                pk.Cy1 = c[1];
+                pk.Cx2 = c[2];
+                pk.Cy2 = c[3];
             }
         }
         else
@@ -1694,8 +2526,16 @@ public static unsafe class Rig2DCompiler
 
     private static string ReadString(ref Utf8JsonReader r)
     {
-        if (r.TokenType == JsonTokenType.String) return r.GetString() ?? "";
-        if (r.TokenType == JsonTokenType.Null) return "";
+        if (r.TokenType == JsonTokenType.String)
+        {
+            return r.GetString() ?? "";
+        }
+
+        if (r.TokenType == JsonTokenType.Null)
+        {
+            return "";
+        }
+
         r.Skip();
         return "";
     }
@@ -1703,9 +2543,15 @@ public static unsafe class Rig2DCompiler
     private static float ReadFloat(ref Utf8JsonReader r, float fallback)
     {
         if (r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v) && float.IsFinite(v))
+        {
             return v;
+        }
+
         if (r.TokenType == JsonTokenType.StartObject || r.TokenType == JsonTokenType.StartArray)
+        {
             r.Skip();
+        }
+
         return fallback;
     }
 
@@ -1713,34 +2559,67 @@ public static unsafe class Rig2DCompiler
     {
         if (r.TokenType == JsonTokenType.Number)
         {
-            if (r.TryGetInt32(out int vi)) return vi;
-            if (r.TryGetSingle(out float vf) && float.IsFinite(vf)) return (int)MathF.Round(vf);
+            if (r.TryGetInt32(out int vi))
+            {
+                return vi;
+            }
+
+            if (r.TryGetSingle(out float vf) && float.IsFinite(vf))
+            {
+                return (int)MathF.Round(vf);
+            }
         }
         if (r.TokenType == JsonTokenType.StartObject || r.TokenType == JsonTokenType.StartArray)
+        {
             r.Skip();
+        }
+
         return fallback;
     }
 
     private static byte ReadBoolByte(ref Utf8JsonReader r, byte fallback)
     {
-        if (r.TokenType == JsonTokenType.True) return 1;
-        if (r.TokenType == JsonTokenType.False) return 0;
-        if (r.TokenType == JsonTokenType.Number && r.TryGetInt32(out int v)) return (byte)(v != 0 ? 1 : 0);
+        if (r.TokenType == JsonTokenType.True)
+        {
+            return 1;
+        }
+
+        if (r.TokenType == JsonTokenType.False)
+        {
+            return 0;
+        }
+
+        if (r.TokenType == JsonTokenType.Number && r.TryGetInt32(out int v))
+        {
+            return (byte)(v != 0 ? 1 : 0);
+        }
+
         r.Skip();
         return fallback;
     }
 
     private static Vec2 ReadVec2(ref Utf8JsonReader r, Vec2 fallback)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return fallback; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return fallback;
+        }
         float x = fallback.X, y = fallback.Y;
         int idx = 0;
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
             if (r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v))
             {
-                if (idx == 0) x = v;
-                else if (idx == 1) y = v;
+                if (idx == 0)
+                {
+                    x = v;
+                }
+                else if (idx == 1)
+                {
+                    y = v;
+                }
+
                 idx++;
             }
         }
@@ -1757,10 +2636,23 @@ public static unsafe class Rig2DCompiler
             {
                 if (r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v))
                 {
-                    if (idx == 0) c0 = v;
-                    else if (idx == 1) c1 = v;
-                    else if (idx == 2) c2 = v;
-                    else if (idx == 3) c3 = v;
+                    if (idx == 0)
+                    {
+                        c0 = v;
+                    }
+                    else if (idx == 1)
+                    {
+                        c1 = v;
+                    }
+                    else if (idx == 2)
+                    {
+                        c2 = v;
+                    }
+                    else if (idx == 3)
+                    {
+                        c3 = v;
+                    }
+
                     idx++;
                 }
             }
@@ -1776,7 +2668,10 @@ public static unsafe class Rig2DCompiler
             {
                 byte aa = 255;
                 if (hex.Length == 8)
+                {
                     byte.TryParse(hex.AsSpan(6, 2), System.Globalization.NumberStyles.HexNumber, null, out aa);
+                }
+
                 return new ColorF(rr / 255f, gg / 255f, bb / 255f, aa / 255f);
             }
             return fallback;
@@ -1787,7 +2682,11 @@ public static unsafe class Rig2DCompiler
 
     private static void ReadVec2List(ref Utf8JsonReader r, List<Vec2> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         bool hasPending = false;
         float pendingX = 0f;
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
@@ -1798,40 +2697,70 @@ public static unsafe class Rig2DCompiler
             }
             else if (r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v))
             {
-                if (!hasPending) { pendingX = v; hasPending = true; }
-                else { dst.Add(new Vec2(pendingX, v)); hasPending = false; }
+                if (!hasPending)
+                {
+                    pendingX = v;
+                    hasPending = true;
+                }
+                else
+                {
+                    dst.Add(new Vec2(pendingX, v));
+                    hasPending = false;
+                }
             }
         }
     }
 
     private static void ReadUIntList(ref Utf8JsonReader r, List<uint> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
             if (r.TokenType == JsonTokenType.Number && r.TryGetUInt32(out uint v))
+            {
                 dst.Add(v);
+            }
         }
     }
 
     private static void ReadStringList(ref Utf8JsonReader r, List<string> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
             if (r.TokenType == JsonTokenType.String)
+            {
                 dst.Add(r.GetString() ?? "");
+            }
             else if (r.TokenType == JsonTokenType.StartObject || r.TokenType == JsonTokenType.StartArray)
+            {
                 r.Skip();
+            }
         }
     }
 
     private static void ReadVertexWeights(ref Utf8JsonReader r, List<(string BoneName, float Weight)[]> dst)
     {
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return; }
+        if (r.TokenType != JsonTokenType.StartArray)
+        {
+            r.Skip();
+            return;
+        }
         while (r.Read() && r.TokenType != JsonTokenType.EndArray)
         {
-            if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); continue; }
+            if (r.TokenType != JsonTokenType.StartArray)
+            {
+                r.Skip();
+                continue;
+            }
             var pairs = new List<(string, float)>();
             while (r.Read() && r.TokenType != JsonTokenType.EndArray)
             {
@@ -1842,11 +2771,21 @@ public static unsafe class Rig2DCompiler
                     int idx = 0;
                     while (r.Read() && r.TokenType != JsonTokenType.EndArray)
                     {
-                        if (idx == 0 && r.TokenType == JsonTokenType.String) bn = r.GetString() ?? "";
-                        else if (idx == 1 && r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float w)) wt = w;
+                        if (idx == 0 && r.TokenType == JsonTokenType.String)
+                        {
+                            bn = r.GetString() ?? "";
+                        }
+                        else if (idx == 1 && r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float w))
+                        {
+                            wt = w;
+                        }
+
                         idx++;
                     }
-                    if (!string.IsNullOrEmpty(bn) && wt > 0f) pairs.Add((bn, wt));
+                    if (!string.IsNullOrEmpty(bn) && wt > 0f)
+                    {
+                        pairs.Add((bn, wt));
+                    }
                 }
                 else if (r.TokenType == JsonTokenType.StartObject)
                 {
@@ -1854,14 +2793,34 @@ public static unsafe class Rig2DCompiler
                     float wt = 0f;
                     while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.TokenType != JsonTokenType.PropertyName)
+                        {
+                            continue;
+                        }
+
                         string k = r.GetString() ?? "";
-                        if (!r.Read()) break;
-                        if (k == "bone") bn = ReadString(ref r);
-                        else if (k == "weight") wt = ReadFloat(ref r, 0f);
-                        else r.Skip();
+                        if (!r.Read())
+                        {
+                            break;
+                        }
+
+                        if (k == "bone")
+                        {
+                            bn = ReadString(ref r);
+                        }
+                        else if (k == "weight")
+                        {
+                            wt = ReadFloat(ref r, 0f);
+                        }
+                        else
+                        {
+                            r.Skip();
+                        }
                     }
-                    if (!string.IsNullOrEmpty(bn) && wt > 0f) pairs.Add((bn, wt));
+                    if (!string.IsNullOrEmpty(bn) && wt > 0f)
+                    {
+                        pairs.Add((bn, wt));
+                    }
                 }
             }
             dst.Add(pairs.ToArray());
@@ -1901,12 +2860,18 @@ public static unsafe class Rig2DCompiler
     private static void WriteStruct<T>(Stream s, in T value) where T : unmanaged
     {
         fixed (T* ptr = &value)
+        {
             s.Write(new ReadOnlySpan<byte>(ptr, sizeof(T)));
+        }
     }
 
     private static void WriteSpan<T>(Stream s, ReadOnlySpan<T> span) where T : unmanaged
     {
-        if (span.IsEmpty) return;
+        if (span.IsEmpty)
+        {
+            return;
+        }
+
         s.Write(MemoryMarshal.AsBytes(span));
     }
 }

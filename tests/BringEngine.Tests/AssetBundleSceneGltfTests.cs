@@ -122,7 +122,13 @@ public static unsafe class AssetBundleSceneGltfTests
         // Verify atlas contains non-zero SDF pixels
         int nonZero = 0;
         for (int i = 0; i < atlas->Width * atlas->Height; i++)
-            if (atlas->Pixels[i] > 0) nonZero++;
+        {
+            if (atlas->Pixels[i] > 0)
+            {
+                nonZero++;
+            }
+        }
+
         Assert.True(nonZero > 5000, "SDF atlas populated with distance field data");
 
         bundleArena.Dispose();
@@ -274,18 +280,34 @@ public static unsafe class AssetBundleSceneGltfTests
             // 3 vertices (POS, UV), 3 indices (USHORT), 4 joints, 4 weights, 2 IBMs, 2 times, 6 CubicSpline vec3, 2 rot vec4
             int offPos = (int)binMs.Position;
             float[] pos = { 0, 0, 0, 1, 0, 0, 0, 1, 0 };
-            foreach (float f in pos) bw.Write(f);
+            foreach (float f in pos)
+            {
+                bw.Write(f);
+            }
+
             int lenPos = pos.Length * 4;
 
             int offUv = (int)binMs.Position;
             float[] uv = { 0, 0, 1, 0, 0, 1 };
-            foreach (float f in uv) bw.Write(f);
+            foreach (float f in uv)
+            {
+                bw.Write(f);
+            }
+
             int lenUv = uv.Length * 4;
 
             int offIdx = (int)binMs.Position;
             ushort[] idx = { 0, 1, 2 };
-            foreach (ushort u in idx) bw.Write(u);
-            while ((binMs.Position & 3) != 0) bw.Write((byte)0);
+            foreach (ushort u in idx)
+            {
+                bw.Write(u);
+            }
+
+            while ((binMs.Position & 3) != 0)
+            {
+                bw.Write((byte)0);
+            }
+
             int lenIdx = idx.Length * 2;
 
             int offJ = (int)binMs.Position;
@@ -296,29 +318,49 @@ public static unsafe class AssetBundleSceneGltfTests
 
             int offW = (int)binMs.Position;
             float[] wts = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-            foreach (float f in wts) bw.Write(f);
+            foreach (float f in wts)
+            {
+                bw.Write(f);
+            }
+
             int lenW = wts.Length * 4;
 
             int offIbm = (int)binMs.Position;
             for (int m = 0; m < 2; m++)
+            {
                 for (int r = 0; r < 4; r++)
+                {
                     for (int c = 0; c < 4; c++)
+                    {
                         bw.Write(r == c ? 1f : 0f);
+                    }
+                }
+            }
+
             int lenIbm = 32 * 4;
 
             int offTime = (int)binMs.Position;
-            bw.Write(0f); bw.Write(1f);
+            bw.Write(0f);
+            bw.Write(1f);
             int lenTime = 8;
 
             // CubicSpline output: Key0(in=(0,0,0), val=(0,0,0), out=(0,3,0)), Key1(in=(0,-3,0), val=(0,2,0), out=(0,0,0))
             int offCubic = (int)binMs.Position;
             float[] cubic = { 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, -3, 0, 0, 2, 0, 0, 0, 0 };
-            foreach (float f in cubic) bw.Write(f);
+            foreach (float f in cubic)
+            {
+                bw.Write(f);
+            }
+
             int lenCubic = cubic.Length * 4;
 
             int offRot = (int)binMs.Position;
             float[] rot = { 0, 0, 0, 1, 0, 0, 0, 1 };
-            foreach (float f in rot) bw.Write(f);
+            foreach (float f in rot)
+            {
+                bw.Write(f);
+            }
+
             int lenRot = rot.Length * 4;
 
             byte[] binBytes = binMs.ToArray();
@@ -453,13 +495,19 @@ public static unsafe class AssetBundleSceneGltfTests
             // 3. Path traversal rejection (buffer & image)
             string evilBufGltf = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"../../outside.bin\",\"byteLength\":4}]}";
             bool threwTraversal1 = false;
-            try { GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(evilBufGltf), tmpDir, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("evil1")); }
+            try
+            {
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(evilBufGltf), tmpDir, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("evil1"));
+            }
             catch (InvalidDataException) { threwTraversal1 = true; }
             Assert.True(threwTraversal1, "Buffer path traversal '..' rejected");
 
             string evilImgGltf = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"/etc/passwd\"}],\"textures\":[{\"source\":0}]}";
             bool threwTraversal2 = false;
-            try { GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(evilImgGltf), tmpDir, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("evil2")); }
+            try
+            {
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(evilImgGltf), tmpDir, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("evil2"));
+            }
             catch (InvalidDataException) { threwTraversal2 = true; }
             Assert.True(threwTraversal2, "Rooted image path '/etc/passwd' rejected");
         }
@@ -469,7 +517,10 @@ public static unsafe class AssetBundleSceneGltfTests
             AnimationSystem.UnregisterByBundle(ref world.Animations, bundleId);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+            if (Directory.Exists(tmpDir))
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after advanced glTF tests");
     }
@@ -645,7 +696,10 @@ public static unsafe class AssetBundleSceneGltfTests
             // 1. Missing .bpack file throws FileNotFoundException & rolls back cleanly
             var bMissing = BundleSystem.RegisterPack(ref bundles, "missing_pack", 64 * 1024, Path.Combine(tmpDir, "does_not_exist.bpack"));
             bool threwFnf = false;
-            try { BundleSystem.Acquire(ref bundles, bMissing, ref world, ref alloc.Scratch); }
+            try
+            {
+                BundleSystem.Acquire(ref bundles, bMissing, ref world, ref alloc.Scratch);
+            }
             catch (FileNotFoundException) { threwFnf = true; }
             Assert.True(threwFnf, "Missing .bpack throws FileNotFoundException");
             Assert.True(!BundleSystem.IsLoaded(in bundles, bMissing), "Missing .bpack remains unloaded");
@@ -654,7 +708,10 @@ public static unsafe class AssetBundleSceneGltfTests
             // 2. Throwing LoaderFunc rolls back BundleArena + partial texture
             var bFail = BundleSystem.Register(ref bundles, "failing", 64 * 1024, &LoadThrowingBundle);
             bool threwLoader = false;
-            try { BundleSystem.Acquire(ref bundles, bFail, ref world, ref alloc.Scratch); }
+            try
+            {
+                BundleSystem.Acquire(ref bundles, bFail, ref world, ref alloc.Scratch);
+            }
             catch (InvalidOperationException) { threwLoader = true; }
             Assert.True(threwLoader && s_partialTextureCreated == 1, "Throwing LoaderFunc propagated");
             Assert.True(!BundleSystem.IsLoaded(in bundles, bFail), "Failed bundle IsLoaded == false");
@@ -708,7 +765,10 @@ public static unsafe class AssetBundleSceneGltfTests
 
             // MaxActiveScenes == 2 is full: Additive load of Hero3 must fail WITHOUT loading extra_bundle
             bool threwMaxScenes = false;
-            try { SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("Hero3"), SceneLoadMode.Additive); }
+            try
+            {
+                SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("Hero3"), SceneLoadMode.Additive);
+            }
             catch (OutOfMemoryException) { threwMaxScenes = true; }
             Assert.True(threwMaxScenes, "MaxActiveScenes throws OutOfMemoryException");
             Assert.True(!BundleSystem.IsLoaded(in bundles, bExtra), "extra_bundle stayed unloaded on MaxActiveScenes failure");
@@ -739,7 +799,10 @@ public static unsafe class AssetBundleSceneGltfTests
             BundleSystem.UnloadAll(ref bundles, ref world);
             LogSystem.Stop(log);
             alloc.Dispose();
-            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+            if (Directory.Exists(tmpDir))
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after bundle/scene robustness tests");
     }
@@ -788,7 +851,10 @@ public static unsafe class AssetBundleSceneGltfTests
     private static void AssertThrows<TException>(Action act, string msg) where TException : Exception
     {
         bool threw = false;
-        try { act(); }
+        try
+        {
+            act();
+        }
         catch (TException) { threw = true; }
         Assert.True(threw, msg);
     }
@@ -873,7 +939,15 @@ public static unsafe class AssetBundleSceneGltfTests
 
             // >256-joint skin
             var sbJoints = new StringBuilder();
-            for (int j = 0; j < 257; j++) { if (j > 0) sbJoints.Append(','); sbJoints.Append('0'); }
+            for (int j = 0; j < 257; j++)
+            {
+                if (j > 0)
+                {
+                    sbJoints.Append(',');
+                }
+
+                sbJoints.Append('0');
+            }
             string tooManyJointsGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"N0\"}],\"skins\":[{\"joints\":[" + sbJoints + "]}]}";
             AssertThrows<InvalidDataException>(() =>
                 GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(tooManyJointsGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("skin_257")),
@@ -989,7 +1063,11 @@ public static unsafe class AssetBundleSceneGltfTests
 
             int offPos = (int)binMs.Position;
             float[] pos = { 0, 0, 0, 1, 0, 0, 0, 1, 0 };
-            foreach (float f in pos) bw.Write(f);
+            foreach (float f in pos)
+            {
+                bw.Write(f);
+            }
+
             int lenPos = pos.Length * 4;
 
             int offJ = (int)binMs.Position;
@@ -999,28 +1077,49 @@ public static unsafe class AssetBundleSceneGltfTests
 
             int offW = (int)binMs.Position;
             float[] wts = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-            foreach (float f in wts) bw.Write(f);
+            foreach (float f in wts)
+            {
+                bw.Write(f);
+            }
+
             int lenW = wts.Length * 4;
 
             int offIbm = (int)binMs.Position;
             for (int m = 0; m < 2; m++)
+            {
                 for (int r = 0; r < 4; r++)
+                {
                     for (int c = 0; c < 4; c++)
+                    {
                         bw.Write(r == c ? 1f : 0f);
+                    }
+                }
+            }
+
             int lenIbm = 32 * 4;
 
             int offTime = (int)binMs.Position;
-            bw.Write(0f); bw.Write(0.5f); bw.Write(1f);
+            bw.Write(0f);
+            bw.Write(0.5f);
+            bw.Write(1f);
             int lenTime = 12;
 
             int offT0 = (int)binMs.Position; // Skin 0 root -> +2 X at t=0.5s
             float[] t0 = { 0, 0, 0, 2, 0, 0, 0, 0, 0 };
-            foreach (float f in t0) bw.Write(f);
+            foreach (float f in t0)
+            {
+                bw.Write(f);
+            }
+
             int lenT0 = t0.Length * 4;
 
             int offT1 = (int)binMs.Position; // Skin 1 root -> -4 Y at t=0.5s
             float[] t1 = { 0, 0, 0, 0, -4, 0, 0, 0, 0 };
-            foreach (float f in t1) bw.Write(f);
+            foreach (float f in t1)
+            {
+                bw.Write(f);
+            }
+
             int lenT1 = t1.Length * 4;
 
             byte[] binBytes = binMs.ToArray();
@@ -1168,7 +1267,10 @@ public static unsafe class AssetBundleSceneGltfTests
             AnimationSystem.UnregisterByBundle(ref world.Animations, bundleId);
             bundleArena.Dispose();
             alloc.Dispose();
-            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+            if (Directory.Exists(tmpDir))
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GlbBuilder & BOM tests");
     }
@@ -1316,8 +1418,18 @@ public static unsafe class AssetBundleSceneGltfTests
     {
         // Minimal valid TrueType font containing 7 required tables: cmap, glyf, head, hhea, hmtx, loca, maxp
         // Glyph 0 = .notdef (empty), Glyph 1 = 'A' (simple 500x700 box contour)
-        static void WriteBE16(byte[] b, int o, ushort v) { b[o] = (byte)(v >> 8); b[o + 1] = (byte)v; }
-        static void WriteBE32(byte[] b, int o, uint v) { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
+        static void WriteBE16(byte[] b, int o, ushort v)
+        {
+            b[o] = (byte)(v >> 8);
+            b[o + 1] = (byte)v;
+        }
+        static void WriteBE32(byte[] b, int o, uint v)
+        {
+            b[o] = (byte)(v >> 24);
+            b[o + 1] = (byte)(v >> 16);
+            b[o + 2] = (byte)(v >> 8);
+            b[o + 3] = (byte)v;
+        }
 
         byte[] head = new byte[54];
         WriteBE32(head, 0, 0x00010000u);
@@ -1336,23 +1448,33 @@ public static unsafe class AssetBundleSceneGltfTests
         WriteBE16(maxp, 4, 2); // numGlyphs = 2
 
         byte[] hmtx = new byte[8];
-        WriteBE16(hmtx, 0, 500); WriteBE16(hmtx, 2, 0);
-        WriteBE16(hmtx, 4, 600); WriteBE16(hmtx, 6, 50);
+        WriteBE16(hmtx, 0, 500);
+        WriteBE16(hmtx, 2, 0);
+        WriteBE16(hmtx, 4, 600);
+        WriteBE16(hmtx, 6, 50);
 
         // cmap: header(4) + encodingRecord(8) + Format 4 subtable(32) = 44 bytes
         byte[] cmap = new byte[44];
-        WriteBE16(cmap, 0, 0); WriteBE16(cmap, 2, 1);        // version=0, numTables=1
-        WriteBE16(cmap, 4, 3); WriteBE16(cmap, 6, 1);        // platformID=3 (Win), encodingID=1 (Unicode BMP)
+        WriteBE16(cmap, 0, 0);
+        WriteBE16(cmap, 2, 1);        // version=0, numTables=1
+        WriteBE16(cmap, 4, 3);
+        WriteBE16(cmap, 6, 1);        // platformID=3 (Win), encodingID=1 (Unicode BMP)
         WriteBE32(cmap, 8, 12);                              // subtable offset
-        WriteBE16(cmap, 12, 4); WriteBE16(cmap, 14, 32);     // format=4, length=32
-        WriteBE16(cmap, 18, 4); WriteBE16(cmap, 20, 4);      // segCountX2=4, searchRange=4
-        WriteBE16(cmap, 22, 1); WriteBE16(cmap, 24, 0);      // entrySelector=1, rangeShift=0
-        WriteBE16(cmap, 26, 65); WriteBE16(cmap, 28, 0xFFFF);// endCount: 'A', sentinel
+        WriteBE16(cmap, 12, 4);
+        WriteBE16(cmap, 14, 32);     // format=4, length=32
+        WriteBE16(cmap, 18, 4);
+        WriteBE16(cmap, 20, 4);      // segCountX2=4, searchRange=4
+        WriteBE16(cmap, 22, 1);
+        WriteBE16(cmap, 24, 0);      // entrySelector=1, rangeShift=0
+        WriteBE16(cmap, 26, 65);
+        WriteBE16(cmap, 28, 0xFFFF);// endCount: 'A', sentinel
         WriteBE16(cmap, 30, 0);                              // reservedPad
-        WriteBE16(cmap, 32, 65); WriteBE16(cmap, 34, 0xFFFF);// startCount: 'A', sentinel
+        WriteBE16(cmap, 32, 65);
+        WriteBE16(cmap, 34, 0xFFFF);// startCount: 'A', sentinel
         WriteBE16(cmap, 36, unchecked((ushort)-64));         // idDelta[0]: 65 - 64 = 1 (glyph 1)
         WriteBE16(cmap, 38, 1);                              // idDelta[1]: 0xFFFF + 1 = 0
-        WriteBE16(cmap, 40, 0); WriteBE16(cmap, 42, 0);      // idRangeOffset
+        WriteBE16(cmap, 40, 0);
+        WriteBE16(cmap, 42, 0);      // idRangeOffset
 
         // glyf: glyph 1 clockwise outer square contour (50,0)->(50,700)->(550,700)->(550,0)
         byte[] glyf = new byte[36];
@@ -1363,7 +1485,10 @@ public static unsafe class AssetBundleSceneGltfTests
         WriteBE16(glyf, 8, 700); // yMax
         WriteBE16(glyf, 10, 3);  // endPtsOfContours[0] = 3 (4 points)
         WriteBE16(glyf, 12, 0);  // instructionLength = 0
-        glyf[14] = 1; glyf[15] = 1; glyf[16] = 1; glyf[17] = 1; // flags: ON_CURVE, 16-bit deltas
+        glyf[14] = 1;
+        glyf[15] = 1;
+        glyf[16] = 1;
+        glyf[17] = 1; // flags: ON_CURVE, 16-bit deltas
         WriteBE16(glyf, 18, 50);
         WriteBE16(glyf, 20, 0);
         WriteBE16(glyf, 22, 500);
@@ -1387,7 +1512,9 @@ public static unsafe class AssetBundleSceneGltfTests
         int dirLen = 12 + tables.Length * 16;
         int totalLen = dirLen;
         for (int i = 0; i < tables.Length; i++)
+        {
             totalLen += (tables[i].data.Length + 3) & ~3;
+        }
 
         byte[] ttf = new byte[totalLen];
         WriteBE32(ttf, 0, 0x00010000u);
@@ -1414,20 +1541,26 @@ public static unsafe class AssetBundleSceneGltfTests
     {
         // Prepend 16-byte TTC v1.0 header ("ttcf", version 1.0, numFonts=1, offsetTable[0]=16)
         // and shift every SFNT table record's absolute file offset by +16.
-        const int hdr = 16;
-        byte[] ttc = new byte[hdr + ttf.Length];
-        ttc[0] = (byte)'t'; ttc[1] = (byte)'t'; ttc[2] = (byte)'c'; ttc[3] = (byte)'f';
-        ttc[4] = 0; ttc[5] = 1; ttc[6] = 0; ttc[7] = 0; // v1.0
+        const int Hdr = 16;
+        byte[] ttc = new byte[Hdr + ttf.Length];
+        ttc[0] = (byte)'t';
+        ttc[1] = (byte)'t';
+        ttc[2] = (byte)'c';
+        ttc[3] = (byte)'f';
+        ttc[4] = 0;
+        ttc[5] = 1;
+        ttc[6] = 0;
+        ttc[7] = 0; // v1.0
         ttc[11] = 1;                                     // numFonts = 1
-        ttc[15] = hdr;                                   // offsetTable[0] = 16
-        Buffer.BlockCopy(ttf, 0, ttc, hdr, ttf.Length);
+        ttc[15] = Hdr;                                   // offsetTable[0] = 16
+        Buffer.BlockCopy(ttf, 0, ttc, Hdr, ttf.Length);
 
         int numTables = (ttf[4] << 8) | ttf[5];
         for (int i = 0; i < numTables; i++)
         {
-            int offPos = hdr + 12 + i * 16 + 8;
+            int offPos = Hdr + 12 + i * 16 + 8;
             uint oldOff = ((uint)ttc[offPos] << 24) | ((uint)ttc[offPos + 1] << 16) | ((uint)ttc[offPos + 2] << 8) | ttc[offPos + 3];
-            uint newOff = oldOff + hdr;
+            uint newOff = oldOff + Hdr;
             ttc[offPos + 0] = (byte)(newOff >> 24);
             ttc[offPos + 1] = (byte)(newOff >> 16);
             ttc[offPos + 2] = (byte)(newOff >> 8);

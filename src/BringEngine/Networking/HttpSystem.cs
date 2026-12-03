@@ -159,14 +159,32 @@ public static unsafe class HttpSystem
         int defaultTimeoutMs = HttpClientState.DefaultTimeoutMs,
         LogState* log = null)
     {
-        if (state == null) throw new ArgumentNullException(nameof(state));
-        if (maxConcurrent < 4) maxConcurrent = 4;
+        if (state == null)
+        {
+            throw new ArgumentNullException(nameof(state));
+        }
+
+        if (maxConcurrent < 4)
+        {
+            maxConcurrent = 4;
+        }
+
         int maxHandleSlots = (int)HandlePacking.IndexMask + 1;
-        if (maxConcurrent > maxHandleSlots) maxConcurrent = maxHandleSlots;
-        if (defaultTimeoutMs <= 0) defaultTimeoutMs = HttpClientState.DefaultTimeoutMs;
+        if (maxConcurrent > maxHandleSlots)
+        {
+            maxConcurrent = maxHandleSlots;
+        }
+
+        if (defaultTimeoutMs <= 0)
+        {
+            defaultTimeoutMs = HttpClientState.DefaultTimeoutMs;
+        }
 
         int qCap = 8;
-        while (qCap < maxConcurrent * 2) qCap <<= 1;
+        while (qCap < maxConcurrent * 2)
+        {
+            qCap <<= 1;
+        }
 
         var handler = new SocketsHttpHandler
         {
@@ -242,7 +260,10 @@ public static unsafe class HttpSystem
     /// </summary>
     public static void Stop(HttpClientState* state)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0)
+        {
+            return;
+        }
 
         int poolSlot;
         ManagedHttpGuard? guard;
@@ -263,24 +284,38 @@ public static unsafe class HttpSystem
             guard.Requests = null;
         }
         for (int i = 0; i < state->MaxConcurrent; i++)
+        {
             Volatile.Write(ref state->Slots[i].State, 0);
+        }
+
         ReleaseSpinLock(ref state->SlotLock.Value);
 
         if (reqs != null)
         {
             for (int i = 0; i < reqs.Length; i++)
             {
-                try { reqs[i].Cts?.Cancel(); } catch { /* ignore shutdown races */ }
+                try
+                {
+                    reqs[i].Cts?.Cancel();
+                }
+                catch { /* ignore shutdown races */ }
             }
             for (int i = 0; i < reqs.Length; i++)
             {
                 Task? t = reqs[i].InFlightTask;
                 if (t != null)
                 {
-                    try { t.Wait(TimeSpan.FromSeconds(5)); } catch { /* ignore task cancellation */ }
+                    try
+                    {
+                        t.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    catch { /* ignore task cancellation */ }
                 }
                 if (t == null || t.IsCompleted)
+                {
                     reqs[i].Cts?.Dispose();
+                }
+
                 reqs[i] = default;
             }
         }
@@ -289,11 +324,17 @@ public static unsafe class HttpSystem
 
         // Free any response buffers still sitting unpolled in the native completion ring buffer
         while (TryDequeueCompletedRaw(state, out HttpResponse leftover))
+        {
             ReleaseResponse(ref leftover);
+        }
 
         if (guard != null && Volatile.Read(ref guard.ActiveWorkers) == 0)
         {
-            try { guard.Client?.Dispose(); } catch { }
+            try
+            {
+                guard.Client?.Dispose();
+            }
+            catch { }
         }
 
         if ((uint)poolSlot < MaxInstances)
@@ -343,10 +384,15 @@ public static unsafe class HttpSystem
         ulong userTag = 0)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || url.IsEmpty)
+        {
             return HttpRequestHandle.Invalid;
+        }
 
         int effTimeout = timeoutMs > 0 ? timeoutMs : state->DefaultTimeoutMsValue;
-        if (maxResponseBytes <= 0) maxResponseBytes = HttpClientState.DefaultMaxResponseBytes;
+        if (maxResponseBytes <= 0)
+        {
+            maxResponseBytes = HttpClientState.DefaultMaxResponseBytes;
+        }
 
         // Parse Uri, copy body, attach headers, and construct CTS before acquiring SlotLock
         HttpRequestMessage? msg = null;
@@ -364,17 +410,26 @@ public static unsafe class HttpSystem
                 bodyByteLen = copy.Length;
                 var content = new ByteArrayContent(copy);
                 if (!contentType.IsEmpty)
+                {
                     content.Headers.ContentType = MediaTypeHeaderValue.Parse(new string(contentType));
+                }
+
                 msg.Content = content;
             }
 
             for (int i = 0; i < headers.Length; i++)
             {
-                if (headers[i].Name.Length <= 0) continue;
+                if (headers[i].Name.Length <= 0)
+                {
+                    continue;
+                }
+
                 string k = headers[i].Name.ToString();
                 string v = headers[i].Value.ToString();
                 if (!msg.Headers.TryAddWithoutValidation(k, v) && msg.Content != null)
+                {
                     msg.Content.Headers.TryAddWithoutValidation(k, v);
+                }
             }
 
             cts = new CancellationTokenSource();
@@ -438,7 +493,9 @@ public static unsafe class HttpSystem
                     else
                     {
                         if (bodyByteLen > 0)
+                        {
                             Interlocked.Add(ref state->TotalBytesSent.Value, bodyByteLen);
+                        }
 
                         ManagedRequestSlot[] reqs = guard.Requests;
                         reqs[slotIdx].Cts = cts;
@@ -492,27 +549,48 @@ public static unsafe class HttpSystem
     /// </summary>
     public static void Cancel(HttpClientState* state, HttpRequestHandle handle)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid) return;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid)
+        {
+            return;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxConcurrent) return;
+        if (idx >= (uint)state->MaxConcurrent)
+        {
+            return;
+        }
 
         CancellationTokenSource? ctsToCancel = null;
         AcquireSpinLock(ref state->SlotLock.Value);
         try
         {
-            if (Volatile.Read(ref state->Active) == 0) return;
-            if (state->Slots[idx].Generation != handle.Generation || state->Slots[idx].State != 1) return;
+            if (Volatile.Read(ref state->Active) == 0)
+            {
+                return;
+            }
+
+            if (state->Slots[idx].Generation != handle.Generation || state->Slots[idx].State != 1)
+            {
+                return;
+            }
+
             ManagedHttpGuard? guard = (uint)state->PoolSlot < MaxInstances ? s_pools[state->PoolSlot].Guard : null;
             ManagedRequestSlot[]? reqs = guard?.Requests;
             if (reqs != null && idx < (uint)reqs.Length)
+            {
                 ctsToCancel = reqs[idx].Cts;
+            }
         }
         finally
         {
             ReleaseSpinLock(ref state->SlotLock.Value);
         }
 
-        try { ctsToCancel?.Cancel(); } catch (ObjectDisposedException) { }
+        try
+        {
+            ctsToCancel?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>
@@ -521,10 +599,22 @@ public static unsafe class HttpSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsPending(HttpClientState* state, HttpRequestHandle handle)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid) return false;
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid)
+        {
+            return false;
+        }
+
         uint idx = handle.Index;
-        if (idx >= (uint)state->MaxConcurrent) return false;
-        if (Volatile.Read(ref state->Slots[idx].Generation) != handle.Generation) return false;
+        if (idx >= (uint)state->MaxConcurrent)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref state->Slots[idx].Generation) != handle.Generation)
+        {
+            return false;
+        }
+
         return Volatile.Read(ref state->Slots[idx].State) == 1;
     }
 
@@ -540,7 +630,9 @@ public static unsafe class HttpSystem
             return false;
         }
         if (!TryDequeueCompletedRaw(state, out response))
+        {
             return false;
+        }
 
         // Release request slot & dispose completed CTS cleanly now that caller owns the response (0 GC)
         uint idx = response.Handle.Index;
@@ -557,7 +649,11 @@ public static unsafe class HttpSystem
                     ctsToDispose = reqs[idx].Cts;
                     reqs[idx] = default;
                     uint nextGen = (state->Slots[idx].Generation + 1) & HandlePacking.GenerationMask;
-                    if (nextGen == 0) nextGen = 1;
+                    if (nextGen == 0)
+                    {
+                        nextGen = 1;
+                    }
+
                     Volatile.Write(ref state->Slots[idx].Generation, nextGen);
                     Volatile.Write(ref state->Slots[idx].State, 0);
                 }
@@ -577,7 +673,10 @@ public static unsafe class HttpSystem
     public static void ReleaseResponse(ref HttpResponse response)
     {
         if (response.BodyPtr != null && response.BodyAllocSize > 0)
+        {
             NativeMemoryTracker.AlignedFree(response.BodyPtr, response.BodyAllocSize);
+        }
+
         response.BodyPtr = null;
         response.BodyLength = 0;
         response.BodyAllocSize = 0;
@@ -601,7 +700,10 @@ public static unsafe class HttpSystem
     {
         HttpClientState* state = (HttpClientState*)statePtr;
         if (bodyLen > 0)
+        {
             Interlocked.Add(ref state->TotalBytesReceived.Value, bodyLen);
+        }
+
         Interlocked.Decrement(ref state->PendingCount.Value);
         Interlocked.Increment(ref state->TotalResponsesCompleted.Value);
 
@@ -617,7 +719,10 @@ public static unsafe class HttpSystem
             Error = error,
         };
         if (status == HttpRequestStatus.Failed || status == HttpRequestStatus.TimedOut)
+        {
             LogSystem.Warn(state->Log, $"HTTP {handle} {status} (code={statusCode}): {error}");
+        }
+
         EnqueueCompleted(state, slotIdx, in resp);
     }
 
@@ -662,12 +767,22 @@ public static unsafe class HttpSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AcquireSpinLock(ref int lockWord)
     {
-        if (Interlocked.Exchange(ref lockWord, 1) == 0) return;
+        if (Interlocked.Exchange(ref lockWord, 1) == 0)
+        {
+            return;
+        }
+
         int spins = 0;
         while (Interlocked.Exchange(ref lockWord, 1) != 0)
         {
-            if (++spins < 32) Thread.SpinWait(16);
-            else Thread.Yield();
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 
@@ -728,7 +843,10 @@ file static class HttpAsyncWorker
                         while (true)
                         {
                             int n = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), linkedCts.Token).ConfigureAwait(false);
-                            if (n <= 0) break;
+                            if (n <= 0)
+                            {
+                                break;
+                            }
 
                             long needed = (long)bodyLen + n;
                             if (needed > maxResponseBytes)
@@ -744,8 +862,16 @@ file static class HttpAsyncWorker
                             if ((nuint)needed > bodyCap)
                             {
                                 nuint newCap = bodyCap == 0 ? 4096u : bodyCap * 2u;
-                                while (newCap < (nuint)needed) newCap *= 2u;
-                                if (newCap > (nuint)maxResponseBytes) newCap = (nuint)maxResponseBytes;
+                                while (newCap < (nuint)needed)
+                                {
+                                    newCap *= 2u;
+                                }
+
+                                if (newCap > (nuint)maxResponseBytes)
+                                {
+                                    newCap = (nuint)maxResponseBytes;
+                                }
+
                                 bodyPtr = GrowNative(bodyPtr, bodyLen, bodyCap, newCap);
                                 bodyCap = newCap;
                             }
@@ -755,7 +881,9 @@ file static class HttpAsyncWorker
                         }
 
                         if (!exceeded)
+                        {
                             status = HttpRequestStatus.Completed;
+                        }
                     }
                     catch
                     {
@@ -818,10 +946,18 @@ file static class HttpAsyncWorker
             int rem = Interlocked.Decrement(ref guard.ActiveWorkers);
             if (guard.Stopped)
             {
-                try { userCts.Dispose(); } catch { }
+                try
+                {
+                    userCts.Dispose();
+                }
+                catch { }
                 if (rem == 0)
                 {
-                    try { guard.Client?.Dispose(); } catch { }
+                    try
+                    {
+                        guard.Client?.Dispose();
+                    }
+                    catch { }
                 }
             }
         }
@@ -833,7 +969,10 @@ file static class HttpAsyncWorker
     private static unsafe void FreeNative(ref nint ptr, ref nuint cap)
     {
         if (ptr != nint.Zero && cap > 0)
+        {
             NativeMemoryTracker.AlignedFree((void*)ptr, cap);
+        }
+
         ptr = nint.Zero;
         cap = 0;
     }
@@ -844,7 +983,10 @@ file static class HttpAsyncWorker
         if (oldPtr != nint.Zero)
         {
             if (oldLen > 0)
+            {
                 Buffer.MemoryCopy((void*)oldPtr, next, (long)newCap, oldLen);
+            }
+
             NativeMemoryTracker.AlignedFree((void*)oldPtr, oldCap);
         }
         return (nint)next;
@@ -853,6 +995,8 @@ file static class HttpAsyncWorker
     private static unsafe void CopyToNative(byte[] src, int count, nint dstPtr, int dstOffset, nuint dstCap)
     {
         fixed (byte* s = src)
+        {
             Buffer.MemoryCopy(s, (byte*)dstPtr + dstOffset, (long)(dstCap - (nuint)dstOffset), count);
+        }
     }
 }

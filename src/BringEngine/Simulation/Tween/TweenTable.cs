@@ -107,9 +107,11 @@ public unsafe struct TweenTable
 
     public static TweenTable Create(ref LinearArena arena, int maxTweens = 4096)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxTweens < 1 || maxTweens > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxTweens), maxTweens, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxTweens < 1 || maxTweens > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxTweens), maxTweens, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         TweenData* dense = arena.Alloc<TweenData>(maxTweens, 64);
         int* slotToDense = arena.AllocUninitialized<int>(maxTweens, 64);
@@ -147,7 +149,10 @@ public static unsafe class TweenSystem
         else
         {
             if (table.NextSlot >= table.Capacity)
+            {
                 throw new OutOfMemoryException($"TweenTable capacity ({table.Capacity}) exceeded.");
+            }
+
             slot = (uint)table.NextSlot++;
         }
 
@@ -158,11 +163,31 @@ public static unsafe class TweenSystem
         TweenData data = template;
         data.Handle = handle;
         data.Flags |= 1; // Active
-        if (table.Stepping != 0) data.Flags |= 32; // Defer stepping newly-spawned callback tweens to next tick
-        if (!float.IsFinite(data.TimeScale) || data.TimeScale <= 0f) data.TimeScale = 1f;
-        if (!float.IsFinite(data.Duration) || data.Duration <= 0f) data.Duration = 0.0001f;
-        if (!float.IsFinite(data.Delay) || data.Delay < 0f) data.Delay = 0f;
-        if (!float.IsFinite(data.Elapsed) || data.Elapsed < 0f) data.Elapsed = 0f;
+        if (table.Stepping != 0)
+        {
+            data.Flags |= 32; // Defer stepping newly-spawned callback tweens to next tick
+        }
+
+        if (!float.IsFinite(data.TimeScale) || data.TimeScale <= 0f)
+        {
+            data.TimeScale = 1f;
+        }
+
+        if (!float.IsFinite(data.Duration) || data.Duration <= 0f)
+        {
+            data.Duration = 0.0001f;
+        }
+
+        if (!float.IsFinite(data.Delay) || data.Delay < 0f)
+        {
+            data.Delay = 0f;
+        }
+
+        if (!float.IsFinite(data.Elapsed) || data.Elapsed < 0f)
+        {
+            data.Elapsed = 0f;
+        }
+
         table.Dense[denseIdx] = data;
         return handle;
     }
@@ -170,10 +195,22 @@ public static unsafe class TweenSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TweenData* TryGetPtr(in TweenTable table, TweenHandle handle)
     {
-        if (!handle.IsValid) return null;
+        if (!handle.IsValid)
+        {
+            return null;
+        }
+
         uint slot = handle.Index;
-        if (slot >= (uint)table.Capacity) return null;
-        if (table.Generations[slot] != handle.Generation) return null;
+        if (slot >= (uint)table.Capacity)
+        {
+            return null;
+        }
+
+        if (table.Generations[slot] != handle.Generation)
+        {
+            return null;
+        }
+
         int d = table.SlotToDense[slot];
         return (d >= 0 && d < table.ActiveCount) ? table.Dense + d : null;
     }
@@ -635,7 +672,11 @@ public static unsafe class TweenSystem
     public static bool Pause(ref TweenTable table, TweenHandle handle)
     {
         TweenData* ptr = TryGetPtr(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         ptr->Flags |= 2;
         return true;
     }
@@ -643,7 +684,11 @@ public static unsafe class TweenSystem
     public static bool Resume(ref TweenTable table, TweenHandle handle)
     {
         TweenData* ptr = TryGetPtr(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         ptr->Flags = (byte)(ptr->Flags & ~2);
         return true;
     }
@@ -654,20 +699,39 @@ public static unsafe class TweenSystem
     /// </summary>
     public static void Chain(ref TweenTable table, TweenHandle first, TweenHandle next)
     {
-        if (first == next) return;
+        if (first == next)
+        {
+            return;
+        }
+
         TweenData* f = TryGetPtr(in table, first);
         TweenData* n = TryGetPtr(in table, next);
-        if (f == null || n == null) return;
-        if (n->IsWaitingInSequence) return;
+        if (f == null || n == null)
+        {
+            return;
+        }
+
+        if (n->IsWaitingInSequence)
+        {
+            return;
+        }
 
         // Walk next's existing chain (bounded by ActiveCount) and reject cycles back to first
         TweenHandle cur = n->NextInSequence;
         int guard = 0;
         while (cur.IsValid && guard < table.ActiveCount)
         {
-            if (cur == first) return;
+            if (cur == first)
+            {
+                return;
+            }
+
             TweenData* cp = TryGetPtr(in table, cur);
-            if (cp == null) break;
+            if (cp == null)
+            {
+                break;
+            }
+
             cur = cp->NextInSequence;
             guard++;
         }
@@ -677,7 +741,9 @@ public static unsafe class TweenSystem
         {
             TweenData* oldNext = TryGetPtr(in table, f->NextInSequence);
             if (oldNext != null)
+            {
                 oldNext->Flags = (byte)(oldNext->Flags & ~16);
+            }
         }
 
         f->NextInSequence = next;
@@ -687,7 +753,11 @@ public static unsafe class TweenSystem
     public static bool Kill(ref TweenTable table, TweenHandle handle)
     {
         TweenData* ptr = TryGetPtr(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         KillChainFromDense(ref table, (int)(ptr - table.Dense));
         return true;
     }
@@ -697,7 +767,9 @@ public static unsafe class TweenSystem
         for (int i = table.ActiveCount - 1; i >= 0; i--)
         {
             if (i < table.ActiveCount && table.Dense[i].OwnerScene == scene)
+            {
                 KillChainFromDense(ref table, i);
+            }
         }
     }
 
@@ -706,16 +778,26 @@ public static unsafe class TweenSystem
         for (int i = table.ActiveCount - 1; i >= 0; i--)
         {
             if (i < table.ActiveCount && table.Dense[i].GroupId == groupId)
+            {
                 KillChainFromDense(ref table, i);
+            }
         }
     }
 
     public static void KillByEntity(ref TweenTable table, EntityId entity)
     {
-        if (!entity.IsValid) return;
+        if (!entity.IsValid)
+        {
+            return;
+        }
+
         for (int i = table.ActiveCount - 1; i >= 0; i--)
         {
-            if (i >= table.ActiveCount) continue;
+            if (i >= table.ActiveCount)
+            {
+                continue;
+            }
+
             ref readonly TweenData tw = ref table.Dense[i];
             bool matchesOwner = tw.OwnerEntity == entity;
             bool matchesTransformTarget = (tw.TargetKind == TweenTargetKind.TransformPosition
@@ -723,7 +805,9 @@ public static unsafe class TweenSystem
                 || tw.TargetKind == TweenTargetKind.TransformRotation)
                 && tw.TargetHandleRaw == entity.Raw;
             if (matchesOwner || matchesTransformTarget)
+            {
                 KillChainFromDense(ref table, i);
+            }
         }
     }
 
@@ -733,15 +817,25 @@ public static unsafe class TweenSystem
         {
             if (table.Dense[i].GroupId == groupId)
             {
-                if (paused) table.Dense[i].Flags |= 2;
-                else table.Dense[i].Flags = (byte)(table.Dense[i].Flags & ~2);
+                if (paused)
+                {
+                    table.Dense[i].Flags |= 2;
+                }
+                else
+                {
+                    table.Dense[i].Flags = (byte)(table.Dense[i].Flags & ~2);
+                }
             }
         }
     }
 
     private static void KillChainFromDense(ref TweenTable table, int denseIdx)
     {
-        if (table.Stepping != 0) table.StepMutated = 1;
+        if (table.Stepping != 0)
+        {
+            table.StepMutated = 1;
+        }
+
         TweenHandle next = table.Dense[denseIdx].NextInSequence;
         table.Dense[denseIdx].NextInSequence = TweenHandle.Invalid;
         RemoveDenseAt(ref table, denseIdx);
@@ -750,7 +844,11 @@ public static unsafe class TweenSystem
         while (next.IsValid && guard < table.Capacity)
         {
             TweenData* np = TryGetPtr(in table, next);
-            if (np == null) break;
+            if (np == null)
+            {
+                break;
+            }
+
             TweenHandle nextNext = np->NextInSequence;
             np->NextInSequence = TweenHandle.Invalid;
             RemoveDenseAt(ref table, (int)(np - table.Dense));
@@ -801,7 +899,9 @@ public static unsafe class TweenSystem
         float dt)
     {
         fixed (RenderComponentTables* rcPtr = &renderComponents)
+        {
             StepAllInternal(ref table, ref transforms, ref cameras, rcPtr, dt);
+        }
     }
 
     private static void StepAllInternal(
@@ -811,10 +911,15 @@ public static unsafe class TweenSystem
         RenderComponentTables* renderComponents,
         float dt)
     {
-        if (table.ActiveCount == 0 || table.Stepping != 0 || !float.IsFinite(dt) || dt < 0f) return;
+        if (table.ActiveCount == 0 || table.Stepping != 0 || !float.IsFinite(dt) || dt < 0f)
+        {
+            return;
+        }
 
         for (int k = 0; k < table.ActiveCount; k++)
+        {
             table.Dense[k].Flags = (byte)(table.Dense[k].Flags & ~32);
+        }
 
         table.Stepping = 1;
         table.StepMutated = 0;
@@ -834,7 +939,11 @@ public static unsafe class TweenSystem
                 TweenHandle handle = tw.Handle;
 
                 float step = dt * tw.TimeScale;
-                if (!float.IsFinite(step) || step < 0f) step = 0f;
+                if (!float.IsFinite(step) || step < 0f)
+                {
+                    step = 0f;
+                }
+
                 if (tw.Delay > 0f)
                 {
                     tw.Delay -= step;
@@ -857,7 +966,10 @@ public static unsafe class TweenSystem
                         if (tw.RemainingLoops > 0 && (!double.IsFinite(ratio) || ratio >= (double)tw.RemainingLoops + 1.0))
                         {
                             if (tw.LoopMode == TweenLoopMode.PingPong && (tw.RemainingLoops & 1) != 0)
+                            {
                                 tw.Flags ^= 4;
+                            }
+
                             tw.RemainingLoops = 0;
                             finished = true;
                         }
@@ -867,9 +979,15 @@ public static unsafe class TweenSystem
                                 ? (long)Math.Floor(ratio)
                                 : 1L;
                             if (tw.RemainingLoops > 0)
+                            {
                                 tw.RemainingLoops -= (int)passes;
+                            }
+
                             if (tw.LoopMode == TweenLoopMode.PingPong && (passes & 1L) != 0)
+                            {
                                 tw.Flags ^= 4;
+                            }
+
                             double rem = (double)tw.Elapsed % (double)tw.Duration;
                             tw.Elapsed = (double.IsFinite(rem) && rem >= 0.0) ? (float)rem : 0f;
                         }
@@ -927,7 +1045,9 @@ public static unsafe class TweenSystem
                     }
 
                     if (onComplete != null)
+                    {
                         onComplete(userData);
+                    }
 
                     if (table.StepMutated != 0)
                     {
@@ -974,19 +1094,39 @@ public static unsafe class TweenSystem
         switch (tw.TargetKind)
         {
             case TweenTargetKind.PtrFloat:
-                if (tw.TargetPtr != null) *(float*)tw.TargetPtr = v.X;
+                if (tw.TargetPtr != null)
+                {
+                    *(float*)tw.TargetPtr = v.X;
+                }
+
                 break;
             case TweenTargetKind.PtrVec2:
-                if (tw.TargetPtr != null) *(Vec2*)tw.TargetPtr = new Vec2(v.X, v.Y);
+                if (tw.TargetPtr != null)
+                {
+                    *(Vec2*)tw.TargetPtr = new Vec2(v.X, v.Y);
+                }
+
                 break;
             case TweenTargetKind.PtrVec3:
-                if (tw.TargetPtr != null) *(Vec3*)tw.TargetPtr = new Vec3(v.X, v.Y, v.Z);
+                if (tw.TargetPtr != null)
+                {
+                    *(Vec3*)tw.TargetPtr = new Vec3(v.X, v.Y, v.Z);
+                }
+
                 break;
             case TweenTargetKind.PtrVec4:
-                if (tw.TargetPtr != null) *(Vec4*)tw.TargetPtr = v;
+                if (tw.TargetPtr != null)
+                {
+                    *(Vec4*)tw.TargetPtr = v;
+                }
+
                 break;
             case TweenTargetKind.PtrColorF:
-                if (tw.TargetPtr != null) *(ColorF*)tw.TargetPtr = new ColorF(v.X, v.Y, v.Z, v.W);
+                if (tw.TargetPtr != null)
+                {
+                    *(ColorF*)tw.TargetPtr = new ColorF(v.X, v.Y, v.Z, v.W);
+                }
+
                 break;
             case TweenTargetKind.PtrQuat:
                 if (tw.TargetPtr != null)
@@ -997,10 +1137,18 @@ public static unsafe class TweenSystem
                 }
                 break;
             case TweenTargetKind.PtrFix32:
-                if (tw.TargetPtr != null) *(Fix32*)tw.TargetPtr = Fix32.FromFloat(v.X);
+                if (tw.TargetPtr != null)
+                {
+                    *(Fix32*)tw.TargetPtr = Fix32.FromFloat(v.X);
+                }
+
                 break;
             case TweenTargetKind.PtrFixVec3:
-                if (tw.TargetPtr != null) *(FixVec3*)tw.TargetPtr = FixVec3.FromFloat(v.X, v.Y, v.Z);
+                if (tw.TargetPtr != null)
+                {
+                    *(FixVec3*)tw.TargetPtr = FixVec3.FromFloat(v.X, v.Y, v.Z);
+                }
+
                 break;
 
             case TweenTargetKind.TransformPosition:
@@ -1010,49 +1158,68 @@ public static unsafe class TweenSystem
                 TransformSystem.SetLocalScale(ref transforms, new EntityId(tw.TargetHandleRaw), new Vec3(v.X, v.Y, v.Z));
                 break;
             case TweenTargetKind.TransformRotation:
-                {
-                    Quat qa = new Quat(tw.StartValue.X, tw.StartValue.Y, tw.StartValue.Z, tw.StartValue.W);
-                    Quat qb = new Quat(tw.EndValue.X, tw.EndValue.Y, tw.EndValue.Z, tw.EndValue.W);
-                    TransformSystem.SetLocalRotation(ref transforms, new EntityId(tw.TargetHandleRaw), Quat.Slerp(qa, qb, t));
-                }
-                break;
+            {
+                Quat qa = new Quat(tw.StartValue.X, tw.StartValue.Y, tw.StartValue.Z, tw.StartValue.W);
+                Quat qb = new Quat(tw.EndValue.X, tw.EndValue.Y, tw.EndValue.Z, tw.EndValue.W);
+                TransformSystem.SetLocalRotation(ref transforms, new EntityId(tw.TargetHandleRaw), Quat.Slerp(qa, qb, t));
+            }
+            break;
 
             case TweenTargetKind.CameraPosition:
+            {
+                CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
+                if (cam != null)
                 {
-                    CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                    if (cam != null) cam->Position = new Vec3(v.X, v.Y, v.Z);
+                    cam->Position = new Vec3(v.X, v.Y, v.Z);
                 }
-                break;
+            }
+            break;
             case TweenTargetKind.CameraFov:
+            {
+                CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
+                if (cam != null)
                 {
-                    CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                    if (cam != null) cam->FovYDeg = v.X;
+                    cam->FovYDeg = v.X;
                 }
-                break;
+            }
+            break;
             case TweenTargetKind.CameraOrthoHeight:
+            {
+                CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
+                if (cam != null)
                 {
-                    CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                    if (cam != null) cam->OrthoHeight = v.X;
+                    cam->OrthoHeight = v.X;
                 }
-                break;
+            }
+            break;
             case TweenTargetKind.CameraOrbitYaw:
+            {
+                CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
+                if (cam != null)
                 {
-                    CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                    if (cam != null) cam->OrbitYaw = v.X;
+                    cam->OrbitYaw = v.X;
                 }
-                break;
+            }
+            break;
             case TweenTargetKind.CameraOrbitDistance:
+            {
+                CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
+                if (cam != null)
                 {
-                    CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                    if (cam != null) cam->OrbitDistance = v.X;
+                    cam->OrbitDistance = v.X;
                 }
-                break;
+            }
+            break;
 
             case TweenTargetKind.TextTypewriter:
                 if (renderComponents != null)
                 {
                     TextData* txt = RenderComponentSystem.TryGetText(in *renderComponents, new TextHandle(tw.TargetHandleRaw));
-                    if (txt == null) return false;
+                    if (txt == null)
+                    {
+                        return false;
+                    }
+
                     txt->TypewriterProgress = v.X;
                 }
                 break;
@@ -1060,7 +1227,11 @@ public static unsafe class TweenSystem
                 if (renderComponents != null)
                 {
                     TextData* txt = RenderComponentSystem.TryGetText(in *renderComponents, new TextHandle(tw.TargetHandleRaw));
-                    if (txt == null) return false;
+                    if (txt == null)
+                    {
+                        return false;
+                    }
+
                     txt->GlowIntensity = v.X;
                 }
                 break;
@@ -1068,7 +1239,11 @@ public static unsafe class TweenSystem
                 if (renderComponents != null)
                 {
                     TextData* txt = RenderComponentSystem.TryGetText(in *renderComponents, new TextHandle(tw.TargetHandleRaw));
-                    if (txt == null) return false;
+                    if (txt == null)
+                    {
+                        return false;
+                    }
+
                     txt->Color = new ColorF(v.X, v.Y, v.Z, v.W);
                 }
                 break;
@@ -1076,13 +1251,21 @@ public static unsafe class TweenSystem
                 if (renderComponents != null)
                 {
                     SpriteData* sp = RenderComponentSystem.TryGetSprite(in *renderComponents, new SpriteHandle(tw.TargetHandleRaw));
-                    if (sp == null) return false;
+                    if (sp == null)
+                    {
+                        return false;
+                    }
+
                     sp->Color = new ColorF(v.X, v.Y, v.Z, v.W);
                 }
                 break;
 
             case TweenTargetKind.CustomCallback:
-                if (tw.OnStep != null) tw.OnStep(tw.UserData, v);
+                if (tw.OnStep != null)
+                {
+                    tw.OnStep(tw.UserData, v);
+                }
+
                 break;
         }
         return true;

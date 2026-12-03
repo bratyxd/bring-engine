@@ -23,7 +23,9 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
     public static PoolAllocator<T> Create(ref LinearArena arena, int capacity)
     {
         if (capacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(capacity), "PoolAllocator capacity must be positive.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -32,7 +34,9 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
             int* freeStack = arena.AllocUninitialized<int>(capacity, 16);
             byte* inUse = arena.Alloc<byte>(capacity, 16);
             for (int i = 0; i < capacity; i++)
+            {
                 freeStack[i] = capacity - 1 - i;
+            }
 
             return new PoolAllocator<T>
             {
@@ -55,26 +59,34 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
     public static PoolAllocator<T> CreateStandalone(int capacity)
     {
         if (capacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(capacity), "PoolAllocator capacity must be positive.");
+        }
 
         ulong slotsRaw = (ulong)sizeof(T) * (ulong)capacity;
         ulong stackRaw = (ulong)sizeof(int) * (ulong)capacity;
         ulong inUseRaw = (ulong)capacity;
         if (slotsRaw > nuint.MaxValue - 63 || stackRaw > nuint.MaxValue - 63 || inUseRaw > nuint.MaxValue - 63)
+        {
             throw new OutOfMemoryException("PoolAllocator size overflow.");
+        }
 
         nuint slotsBytes = LinearArena.AlignUp((nuint)slotsRaw, 64);
         nuint stackBytes = LinearArena.AlignUp((nuint)stackRaw, 64);
         nuint inUseBytes = LinearArena.AlignUp((nuint)inUseRaw, 64);
         if (slotsBytes > nuint.MaxValue - stackBytes || slotsBytes + stackBytes > nuint.MaxValue - inUseBytes)
+        {
             throw new OutOfMemoryException("PoolAllocator total size overflow.");
+        }
 
         byte* block = (byte*)NativeMemoryTracker.AlignedAllocZeroed(slotsBytes + stackBytes + inUseBytes, 64);
         T* slots = (T*)block;
         int* freeStack = (int*)(block + slotsBytes);
         byte* inUse = block + slotsBytes + stackBytes;
         for (int i = 0; i < capacity; i++)
+        {
             freeStack[i] = capacity - 1 - i;
+        }
 
         return new PoolAllocator<T>
         {
@@ -92,7 +104,10 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
     public int RentIndex()
     {
         if (FreeCount <= 0)
+        {
             throw new OutOfMemoryException($"PoolAllocator<{typeof(T).Name}> exhausted ({Capacity} slots).");
+        }
+
         int idx = FreeStack[--FreeCount];
         InUse[idx] = 1;
         ActiveCount++;
@@ -119,9 +134,15 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
     public void ReturnIndex(int index)
     {
         if ((uint)index >= (uint)Capacity)
+        {
             throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
         if (InUse == null || InUse[index] == 0 || FreeCount >= Capacity)
+        {
             throw new InvalidOperationException($"PoolAllocator<{typeof(T).Name}> double-free or unrented slot {index}.");
+        }
+
         InUse[index] = 0;
         FreeStack[FreeCount++] = index;
         ActiveCount--;
@@ -138,7 +159,10 @@ public unsafe struct PoolAllocator<T> where T : unmanaged
         for (int i = 0; i < Capacity; i++)
         {
             FreeStack[i] = Capacity - 1 - i;
-            if (InUse != null) InUse[i] = 0;
+            if (InUse != null)
+            {
+                InUse[i] = 0;
+            }
         }
         FreeCount = Capacity;
         ActiveCount = 0;
@@ -193,7 +217,10 @@ public unsafe struct FreeListAllocator
     public static FreeListAllocator Create(nuint capacityBytes)
     {
         if (capacityBytes > nuint.MaxValue - 63)
+        {
             throw new OutOfMemoryException("FreeListAllocator capacity overflow.");
+        }
+
         nuint cap = LinearArena.AlignUp(capacityBytes < 4096 ? 4096u : capacityBytes, 64);
         byte* ptr = (byte*)NativeMemoryTracker.AlignedAllocZeroed(cap, 64);
         BlockHeader* head = (BlockHeader*)ptr;
@@ -214,15 +241,23 @@ public unsafe struct FreeListAllocator
     public void* Alloc(nuint byteCount, bool zeroed = true)
     {
         if (BasePtr == null)
+        {
             throw new InvalidOperationException("FreeListAllocator is not initialized.");
+        }
 
         nuint headerSize = LinearArena.AlignUp((nuint)sizeof(BlockHeader), 16);
         nuint reqPayload = byteCount == 0 ? 16u : byteCount;
         if (reqPayload > nuint.MaxValue - 15)
+        {
             throw new OutOfMemoryException($"FreeListAllocator out of memory: requested {byteCount} bytes, used {UsedBytes}/{Capacity}.");
+        }
+
         nuint alignedPayload = LinearArena.AlignUp(reqPayload, 16);
         if (alignedPayload > Capacity || headerSize > Capacity - alignedPayload)
+        {
             throw new OutOfMemoryException($"FreeListAllocator out of memory: requested {byteCount} bytes, used {UsedBytes}/{Capacity}.");
+        }
+
         nuint totalNeeded = headerSize + alignedPayload;
         nuint minSplitSize = headerSize + 32;
 
@@ -242,24 +277,42 @@ public unsafe struct FreeListAllocator
                     split->Magic = MagicFree;
 
                     curr->Size = totalNeeded;
-                    if (prev == null) _freeHead = split;
-                    else prev->Next = split;
+                    if (prev == null)
+                    {
+                        _freeHead = split;
+                    }
+                    else
+                    {
+                        prev->Next = split;
+                    }
                 }
                 else
                 {
-                    if (prev == null) _freeHead = curr->Next;
-                    else prev->Next = curr->Next;
+                    if (prev == null)
+                    {
+                        _freeHead = curr->Next;
+                    }
+                    else
+                    {
+                        prev->Next = curr->Next;
+                    }
                 }
 
                 curr->Next = null;
                 curr->Magic = MagicUsed;
 
                 UsedBytes += curr->Size;
-                if (UsedBytes > PeakUsedBytes) PeakUsedBytes = UsedBytes;
+                if (UsedBytes > PeakUsedBytes)
+                {
+                    PeakUsedBytes = UsedBytes;
+                }
 
                 byte* payload = (byte*)curr + headerSize;
                 if (zeroed)
+                {
                     NativeMemory.Clear(payload, curr->Size - headerSize);
+                }
+
                 return payload;
             }
 
@@ -272,24 +325,38 @@ public unsafe struct FreeListAllocator
 
     public T* Alloc<T>(int count = 1) where T : unmanaged
     {
-        if (count <= 0) return null;
+        if (count <= 0)
+        {
+            return null;
+        }
+
         return (T*)Alloc((nuint)sizeof(T) * (nuint)count, zeroed: true);
     }
 
     public void Free(void* ptr)
     {
-        if (ptr == null || BasePtr == null) return;
+        if (ptr == null || BasePtr == null)
+        {
+            return;
+        }
 
         nuint headerSize = LinearArena.AlignUp((nuint)sizeof(BlockHeader), 16);
         byte* bytePtr = (byte*)ptr;
         if (bytePtr < BasePtr + headerSize || bytePtr >= BasePtr + Capacity)
+        {
             throw new ArgumentException("Pointer does not belong to this FreeListAllocator.", nameof(ptr));
+        }
+
         if (((nuint)(bytePtr - BasePtr) & 15u) != 0)
+        {
             throw new ArgumentException("Misaligned pointer passed to FreeListAllocator.Free.", nameof(ptr));
+        }
 
         BlockHeader* block = (BlockHeader*)(bytePtr - headerSize);
         if (block->Magic != MagicUsed || block->Size < headerSize + 16 || (byte*)block + block->Size > BasePtr + Capacity)
+        {
             throw new InvalidOperationException("Double-free or corrupted FreeListAllocator block.");
+        }
 
         block->Magic = MagicFree;
         UsedBytes -= block->Size;
@@ -304,8 +371,14 @@ public unsafe struct FreeListAllocator
         }
 
         block->Next = curr;
-        if (prev == null) _freeHead = block;
-        else prev->Next = block;
+        if (prev == null)
+        {
+            _freeHead = block;
+        }
+        else
+        {
+            prev->Next = block;
+        }
 
         // Coalesce with next
         if (curr != null && (byte*)block + block->Size == (byte*)curr)
@@ -328,7 +401,11 @@ public unsafe struct FreeListAllocator
 
     public void Reset()
     {
-        if (BasePtr == null) return;
+        if (BasePtr == null)
+        {
+            return;
+        }
+
         BlockHeader* head = (BlockHeader*)BasePtr;
         head->Size = Capacity;
         head->Next = null;

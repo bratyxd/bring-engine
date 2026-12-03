@@ -36,7 +36,10 @@ public static unsafe class CoreTests
 
         int* a = arena.Alloc<int>(16, 64);
         Assert.True(((nuint)a & 63) == 0, "Aligned alloc must be 64-byte aligned");
-        for (int i = 0; i < 16; i++) a[i] = i * 3;
+        for (int i = 0; i < 16; i++)
+        {
+            a[i] = i * 3;
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         byte* temp = arena.Alloc<byte>(1024);
@@ -112,7 +115,11 @@ public static unsafe class CoreTests
 
         // Dense iteration sum
         int sum = 0;
-        for (int i = 0; i < set.Count; i++) sum += set.DenseValues[i];
+        for (int i = 0; i < set.Count; i++)
+        {
+            sum += set.DenseValues[i];
+        }
+
         Assert.Equal(1090, sum, "Dense values tightly packed");
 
         arena.Dispose();
@@ -189,7 +196,9 @@ public static unsafe class CoreTests
         var rngA = DetRng.Create(123456789UL);
         var rngB = DetRng.Create(123456789UL);
         for (int i = 0; i < 100; i++)
+        {
             Assert.Equal(rngA.NextUInt(), rngB.NextUInt(), "DetRng bit-exact");
+        }
     }
 
     private static void TestZeroGcHotLoop()
@@ -234,7 +243,10 @@ public static unsafe class CoreTests
         Assert.Equal(2u, HandlePacking.NextGeneration(1), "NextGeneration(1) == 2");
 
         bool threwIdx = false;
-        try { _ = HandlePacking.Pack(HandlePacking.IndexMask + 1u, 1); }
+        try
+        {
+            _ = HandlePacking.Pack(HandlePacking.IndexMask + 1u, 1);
+        }
         catch (ArgumentOutOfRangeException) { threwIdx = true; }
         Assert.True(threwIdx, "Pack rejects index > IndexMask");
 
@@ -279,7 +291,10 @@ public static unsafe class CoreTests
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "AlignedAlloc(0)+Free(0) leaves LiveBlocks == 0");
 
         bool threwAlign = false;
-        try { NativeMemoryTracker.AlignedAlloc(16, 3); }
+        try
+        {
+            NativeMemoryTracker.AlignedAlloc(16, 3);
+        }
         catch (ArgumentOutOfRangeException) { threwAlign = true; }
         Assert.True(threwAlign, "AlignedAlloc rejects non-power-of-2 alignment");
 
@@ -292,12 +307,18 @@ public static unsafe class CoreTests
         _ = arena.Alloc<int>(8, 16);
         nuint savedOffset = arena.Offset;
         bool threwWrap = false;
-        try { arena.AllocBytes(nuint.MaxValue - 8, 16); }
+        try
+        {
+            arena.AllocBytes(nuint.MaxValue - 8, 16);
+        }
         catch (OutOfMemoryException) { threwWrap = true; }
         Assert.True(threwWrap && arena.Offset == savedOffset, "LinearArena overflow wraparound throws OOM without corrupting Offset");
 
         bool threwBadAlign = false;
-        try { arena.AllocBytes(16, 3); }
+        try
+        {
+            arena.AllocBytes(16, 3);
+        }
         catch (ArgumentException) { threwBadAlign = true; }
         Assert.True(threwBadAlign, "LinearArena rejects non-power-of-2 alignment");
 
@@ -306,14 +327,20 @@ public static unsafe class CoreTests
         ArenaMarker forwardMark = arena.SaveMarker();
         arena.Rollback(mark);
         bool threwForward = false;
-        try { arena.Rollback(forwardMark); }
+        try
+        {
+            arena.Rollback(forwardMark);
+        }
         catch (InvalidOperationException) { threwForward = true; }
         Assert.True(threwForward, "LinearArena rejects forward Rollback");
         arena.Dispose();
 
         // PoolAllocator standalone, exhaustion, double-free, CreateStandalone(0)
         bool threwPoolZero = false;
-        try { _ = PoolAllocator<int>.CreateStandalone(0); }
+        try
+        {
+            _ = PoolAllocator<int>.CreateStandalone(0);
+        }
         catch (ArgumentOutOfRangeException) { threwPoolZero = true; }
         Assert.True(threwPoolZero, "PoolAllocator.CreateStandalone(0) throws");
 
@@ -326,7 +353,10 @@ public static unsafe class CoreTests
 
         pool.ReturnIndex(p0);
         bool threwDoubleFree = false;
-        try { pool.ReturnIndex(p0); }
+        try
+        {
+            pool.ReturnIndex(p0);
+        }
         catch (InvalidOperationException) { threwDoubleFree = true; }
         Assert.True(threwDoubleFree, "PoolAllocator rejects double-free");
 
@@ -342,17 +372,26 @@ public static unsafe class CoreTests
         fl.Free(blk);
 
         bool threwFlDouble = false;
-        try { fl.Free(blk); }
+        try
+        {
+            fl.Free(blk);
+        }
         catch (InvalidOperationException) { threwFlDouble = true; }
         Assert.True(threwFlDouble, "FreeList rejects double-free");
 
         bool threwFlForeign = false;
-        try { fl.Free(fl.BasePtr); }
+        try
+        {
+            fl.Free(fl.BasePtr);
+        }
         catch (ArgumentException) { threwFlForeign = true; }
         Assert.True(threwFlForeign, "FreeList rejects BasePtr/invalid pointer");
 
         bool threwFlWrap = false;
-        try { fl.Alloc(nuint.MaxValue - 8); }
+        try
+        {
+            fl.Alloc(nuint.MaxValue - 8);
+        }
         catch (OutOfMemoryException) { threwFlWrap = true; }
         Assert.True(threwFlWrap, "FreeList rejects nuint wraparound");
 
@@ -378,58 +417,91 @@ public static unsafe class CoreTests
 
         // NativeList: growth, RemoveAtSwapBack bounds, EnsureCapacity overflow
         var list = NativeList<int>.CreateGrowable(4);
-        for (int i = 0; i < 20; i++) list.Add(i * 10);
+        for (int i = 0; i < 20; i++)
+        {
+            list.Add(i * 10);
+        }
+
         Assert.Equal(20, list.Count, "NativeList grew to 20");
         list.RemoveAtSwapBack(3);
         Assert.Equal(190, list[3], "RemoveAtSwapBack swapped last element");
 
         bool threwListOob = false;
-        try { list.RemoveAtSwapBack(99); }
+        try
+        {
+            list.RemoveAtSwapBack(99);
+        }
         catch (ArgumentOutOfRangeException) { threwListOob = true; }
         Assert.True(threwListOob, "NativeList RemoveAtSwapBack OOB throws");
 
         list.Clear();
         bool threwListEmpty = false;
-        try { list.RemoveAtSwapBack(0); }
+        try
+        {
+            list.RemoveAtSwapBack(0);
+        }
         catch (ArgumentOutOfRangeException) { threwListEmpty = true; }
         Assert.True(threwListEmpty, "NativeList RemoveAtSwapBack on empty throws");
 
         bool threwEnsureOom = false;
-        try { list.EnsureCapacity(int.MaxValue); }
+        try
+        {
+            list.EnsureCapacity(int.MaxValue);
+        }
         catch (OutOfMemoryException) { threwEnsureOom = true; }
         Assert.True(threwEnsureOom, "NativeList EnsureCapacity(int.MaxValue) throws OOM instead of hanging");
         list.Dispose();
 
         // NativeSparseSet bounds
         bool threwSparseZero = false;
-        try { _ = NativeSparseSet<int>.Create(ref arena, 0, 8); }
+        try
+        {
+            _ = NativeSparseSet<int>.Create(ref arena, 0, 8);
+        }
         catch (ArgumentOutOfRangeException) { threwSparseZero = true; }
         Assert.True(threwSparseZero, "NativeSparseSet.Create(0, 8) throws");
 
         var sset = NativeSparseSet<int>.Create(ref arena, 16, 8);
         bool threwAddOob = false;
-        try { sset.AddOrReplace(16, 123); }
+        try
+        {
+            sset.AddOrReplace(16, 123);
+        }
         catch (ArgumentOutOfRangeException) { threwAddOob = true; }
         Assert.True(threwAddOob, "NativeSparseSet.AddOrReplace OOB throws");
 
         bool threwGetMissing = false;
-        try { _ = sset.GetRef(5); }
+        try
+        {
+            _ = sset.GetRef(5);
+        }
         catch (InvalidOperationException) { threwGetMissing = true; }
         Assert.True(threwGetMissing, "NativeSparseSet.GetRef missing component throws");
 
         // NativeHashMap tombstone saturation + key 0 + update + TryGetPtr + Clear
         var map = NativeHashMap<int>.Create(ref arena, 8); // Capacity = 16
         for (int i = 1; i <= map.Capacity; i++)
+        {
             map.Set((ulong)i, i * 100);
+        }
+
         for (int i = 1; i <= map.Capacity; i++)
+        {
             Assert.True(map.Remove((ulong)i), $"Removed key {i}");
+        }
+
         Assert.Equal(0, map.Count, "HashMap empty after removing all");
 
         for (int i = 100; i < 100 + map.Capacity; i++)
+        {
             map.Set((ulong)i, i);
+        }
+
         Assert.Equal(map.Capacity, map.Count, "HashMap re-filled to capacity after tombstone saturation");
         for (int i = 100; i < 100 + map.Capacity; i++)
+        {
             Assert.True(map.TryGet((ulong)i, out int val) && val == i, $"Recovered key {i} after saturation");
+        }
 
         map.Clear();
         map.Set(0UL, 77);
@@ -454,7 +526,10 @@ public static unsafe class CoreTests
         long gcBefore = GC.GetAllocatedBytesForCurrentThread();
         ulong hashAcc = 0;
         for (int i = 0; i < 100; i++)
+        {
             hashAcc ^= StringId.Hash(uni.AsSpan()).Value;
+        }
+
         long gcAfter = GC.GetAllocatedBytesForCurrentThread();
         Assert.True(hashAcc != 0 || hashAcc == 0, "Keep hashAcc live");
         Assert.Equal(0L, gcAfter - gcBefore, "StringId.Hash Unicode allocates 0 GC bytes");
@@ -580,7 +655,10 @@ public static unsafe class CoreTests
         long liveBefore = NativeMemoryTracker.LiveBytes;
         long blocksBefore = NativeMemoryTracker.LiveBlocks;
         bool threwEngOom = false;
-        try { _ = EngineAllocators.Create(4096, 4096, 4096, nuint.MaxValue); }
+        try
+        {
+            _ = EngineAllocators.Create(4096, 4096, 4096, nuint.MaxValue);
+        }
         catch (OutOfMemoryException) { threwEngOom = true; }
         Assert.True(threwEngOom, "EngineAllocators.Create throws OOM on overflowing dynamicBytes");
         Assert.Equal(liveBefore, NativeMemoryTracker.LiveBytes, "EngineAllocators.Create OOM restores exact LiveBytes");
@@ -603,7 +681,9 @@ public static unsafe class CoreTests
         finally
         {
             for (int i = 0; i < arenas.Length; i++)
+            {
                 arenas[i].Dispose();
+            }
         }
 
         // CORE-18: Multi-allocation Create helpers roll back LinearArena.Offset on mid-way OOM
@@ -614,17 +694,26 @@ public static unsafe class CoreTests
             nuint markOffset = tight.Offset;
 
             bool threwPool = false;
-            try { _ = PoolAllocator<int>.Create(ref tight, 128); } // slots(512) ok, freeStack(512) OOM
+            try
+            {
+                _ = PoolAllocator<int>.Create(ref tight, 128);
+            } // slots(512) ok, freeStack(512) OOM
             catch (OutOfMemoryException) { threwPool = true; }
             Assert.True(threwPool && tight.Offset == markOffset, "PoolAllocator.Create mid-way OOM restores arena.Offset");
 
             bool threwSparse = false;
-            try { _ = NativeSparseSet<int>.Create(ref tight, maxEntityId: 128, denseCapacity: 128); } // sparse(512) ok, denseIds(512) OOM
+            try
+            {
+                _ = NativeSparseSet<int>.Create(ref tight, maxEntityId: 128, denseCapacity: 128);
+            } // sparse(512) ok, denseIds(512) OOM
             catch (OutOfMemoryException) { threwSparse = true; }
             Assert.True(threwSparse && tight.Offset == markOffset, "NativeSparseSet.Create mid-way OOM restores arena.Offset");
 
             bool threwMap = false;
-            try { _ = NativeHashMap<Vec4>.Create(ref tight, minCapacity: 32); } // cap=64: keys(512) ok, values(1024) OOM
+            try
+            {
+                _ = NativeHashMap<Vec4>.Create(ref tight, minCapacity: 32);
+            } // cap=64: keys(512) ok, values(1024) OOM
             catch (OutOfMemoryException) { threwMap = true; }
             Assert.True(threwMap && tight.Offset == markOffset, "NativeHashMap.Create mid-way OOM restores arena.Offset");
         }

@@ -65,7 +65,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteByte(byte v)
     {
-        if (!EnsureSpace(1)) return;
+        if (!EnsureSpace(1))
+        {
+            return;
+        }
+
         Data[Position++] = v;
     }
 
@@ -75,7 +79,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt16(short v)
     {
-        if (!EnsureSpace(2)) return;
+        if (!EnsureSpace(2))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteInt16LittleEndian(new Span<byte>(Data + Position, 2), v);
         Position += 2;
     }
@@ -83,7 +91,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt16(ushort v)
     {
-        if (!EnsureSpace(2)) return;
+        if (!EnsureSpace(2))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteUInt16LittleEndian(new Span<byte>(Data + Position, 2), v);
         Position += 2;
     }
@@ -91,7 +103,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt32(int v)
     {
-        if (!EnsureSpace(4)) return;
+        if (!EnsureSpace(4))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteInt32LittleEndian(new Span<byte>(Data + Position, 4), v);
         Position += 4;
     }
@@ -99,7 +115,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt32(uint v)
     {
-        if (!EnsureSpace(4)) return;
+        if (!EnsureSpace(4))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(Data + Position, 4), v);
         Position += 4;
     }
@@ -107,7 +127,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt64(long v)
     {
-        if (!EnsureSpace(8)) return;
+        if (!EnsureSpace(8))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteInt64LittleEndian(new Span<byte>(Data + Position, 8), v);
         Position += 8;
     }
@@ -115,7 +139,11 @@ public unsafe struct NetWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt64(ulong v)
     {
-        if (!EnsureSpace(8)) return;
+        if (!EnsureSpace(8))
+        {
+            return;
+        }
+
         BinaryPrimitives.WriteUInt64LittleEndian(new Span<byte>(Data + Position, 8), v);
         Position += 8;
     }
@@ -134,7 +162,11 @@ public unsafe struct NetWriter
         while (value >= 0x80u)
         {
             WriteByte((byte)((value & 0x7Fu) | 0x80u));
-            if (Overflow != 0) return;
+            if (Overflow != 0)
+            {
+                return;
+            }
+
             value >>= 7;
         }
         WriteByte((byte)value);
@@ -202,8 +234,16 @@ public unsafe struct NetWriter
 
     public void WriteBytesRaw(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.IsEmpty) return;
-        if (!EnsureSpace(bytes.Length)) return;
+        if (bytes.IsEmpty)
+        {
+            return;
+        }
+
+        if (!EnsureSpace(bytes.Length))
+        {
+            return;
+        }
+
         bytes.CopyTo(new Span<byte>(Data + Position, bytes.Length));
         Position += bytes.Length;
     }
@@ -211,7 +251,11 @@ public unsafe struct NetWriter
     public void WriteBytes(ReadOnlySpan<byte> bytes)
     {
         WriteVarUInt32((uint)bytes.Length);
-        if (Overflow != 0) return;
+        if (Overflow != 0)
+        {
+            return;
+        }
+
         WriteBytesRaw(bytes);
     }
 
@@ -219,18 +263,30 @@ public unsafe struct NetWriter
     {
         int len = s.Length < 0 ? 0 : (s.Length > FixedString64.MaxBytes ? FixedString64.MaxBytes : s.Length);
         WriteByte((byte)len);
-        if (Overflow != 0 || len == 0) return;
+        if (Overflow != 0 || len == 0)
+        {
+            return;
+        }
+
         fixed (byte* src = s.Data)
+        {
             WriteBytesRaw(new ReadOnlySpan<byte>(src, len));
+        }
     }
 
     public void WriteFixedString256(in FixedString256 s)
     {
         int len = s.Length < 0 ? 0 : (s.Length > FixedString256.MaxBytes ? FixedString256.MaxBytes : s.Length);
         WriteByte((byte)len);
-        if (Overflow != 0 || len == 0) return;
+        if (Overflow != 0 || len == 0)
+        {
+            return;
+        }
+
         fixed (byte* src = s.Data)
+        {
             WriteBytesRaw(new ReadOnlySpan<byte>(src, len));
+        }
     }
 }
 
@@ -272,7 +328,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte ReadByte()
     {
-        if (!EnsureAvailable(1)) return 0;
+        if (!EnsureAvailable(1))
+        {
+            return 0;
+        }
+
         return Data[Position++];
     }
 
@@ -282,7 +342,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public short ReadInt16()
     {
-        if (!EnsureAvailable(2)) return 0;
+        if (!EnsureAvailable(2))
+        {
+            return 0;
+        }
+
         short v = BinaryPrimitives.ReadInt16LittleEndian(new ReadOnlySpan<byte>(Data + Position, 2));
         Position += 2;
         return v;
@@ -291,7 +355,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ushort ReadUInt16()
     {
-        if (!EnsureAvailable(2)) return 0;
+        if (!EnsureAvailable(2))
+        {
+            return 0;
+        }
+
         ushort v = BinaryPrimitives.ReadUInt16LittleEndian(new ReadOnlySpan<byte>(Data + Position, 2));
         Position += 2;
         return v;
@@ -300,7 +368,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int ReadInt32()
     {
-        if (!EnsureAvailable(4)) return 0;
+        if (!EnsureAvailable(4))
+        {
+            return 0;
+        }
+
         int v = BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(Data + Position, 4));
         Position += 4;
         return v;
@@ -309,7 +381,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint ReadUInt32()
     {
-        if (!EnsureAvailable(4)) return 0;
+        if (!EnsureAvailable(4))
+        {
+            return 0;
+        }
+
         uint v = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(Data + Position, 4));
         Position += 4;
         return v;
@@ -318,7 +394,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long ReadInt64()
     {
-        if (!EnsureAvailable(8)) return 0;
+        if (!EnsureAvailable(8))
+        {
+            return 0;
+        }
+
         long v = BinaryPrimitives.ReadInt64LittleEndian(new ReadOnlySpan<byte>(Data + Position, 8));
         Position += 8;
         return v;
@@ -327,7 +407,11 @@ public unsafe struct NetReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ulong ReadUInt64()
     {
-        if (!EnsureAvailable(8)) return 0;
+        if (!EnsureAvailable(8))
+        {
+            return 0;
+        }
+
         ulong v = BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(Data + Position, 8));
         Position += 8;
         return v;
@@ -346,7 +430,11 @@ public unsafe struct NetReader
         for (int i = 0; i < 5; i++)
         {
             byte b = ReadByte();
-            if (Overflow != 0) return 0;
+            if (Overflow != 0)
+            {
+                return 0;
+            }
+
             if (i == 4 && b > 0x0Fu)
             {
                 Overflow = 1;
@@ -354,7 +442,10 @@ public unsafe struct NetReader
             }
             result |= (uint)(b & 0x7Fu) << shift;
             if ((b & 0x80u) == 0)
+            {
                 return result;
+            }
+
             shift += 7;
         }
         Overflow = 1;
@@ -407,8 +498,16 @@ public unsafe struct NetReader
 
     public ReadOnlySpan<byte> ReadBytesRaw(int count)
     {
-        if (count == 0) return ReadOnlySpan<byte>.Empty;
-        if (!EnsureAvailable(count)) return ReadOnlySpan<byte>.Empty;
+        if (count == 0)
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
+        if (!EnsureAvailable(count))
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
         var span = new ReadOnlySpan<byte>(Data + Position, count);
         Position += count;
         return span;
@@ -469,7 +568,10 @@ public static class NetHash
         {
             uint c = i;
             for (int bit = 0; bit < 8; bit++)
+            {
                 c = (c & 1u) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+
             table[i] = c;
         }
         return table;
@@ -480,7 +582,10 @@ public static class NetHash
         uint crc = ~seed;
         uint[] table = s_crc32Table;
         for (int i = 0; i < data.Length; i++)
+        {
             crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        }
+
         return ~crc;
     }
 }

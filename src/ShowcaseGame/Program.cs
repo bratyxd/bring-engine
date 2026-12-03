@@ -96,17 +96,40 @@ public static unsafe class Program
 
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--headless") headless = true;
-            else if (args[i] == "--verify-render") verifyRender = true;
-            else if (args[i] == "--no-vsync") vsync = false;
-            else if (args[i] == "--windowed") windowMode = WindowMode.Windowed;
-            else if (args[i] == "--fps" && i + 1 < args.Length) int.TryParse(args[++i], out targetFps);
-            else if (args[i] == "--ticks" && i + 1 < args.Length) int.TryParse(args[++i], out ticks);
-            else if (args[i] == "--out" && i + 1 < args.Length) outDir = args[++i];
+            if (args[i] == "--headless")
+            {
+                headless = true;
+            }
+            else if (args[i] == "--verify-render")
+            {
+                verifyRender = true;
+            }
+            else if (args[i] == "--no-vsync")
+            {
+                vsync = false;
+            }
+            else if (args[i] == "--windowed")
+            {
+                windowMode = WindowMode.Windowed;
+            }
+            else if (args[i] == "--fps" && i + 1 < args.Length)
+            {
+                int.TryParse(args[++i], out targetFps);
+            }
+            else if (args[i] == "--ticks" && i + 1 < args.Length)
+            {
+                int.TryParse(args[++i], out ticks);
+            }
+            else if (args[i] == "--out" && i + 1 < args.Length)
+            {
+                outDir = args[++i];
+            }
         }
 
         if (headless)
+        {
             return RunHeadlessVerification(ticks);
+        }
 
         return RunPipelinedGame(verifyRender, outDir, targetFps, vsync, windowMode);
     }
@@ -123,10 +146,26 @@ public static unsafe class Program
         Console.WriteLine($"  Run 2: ticks={ticks}, score={score2}, wave={wave2}, hash=0x{hash2:X16}");
         Console.WriteLine($"  Native leaks after teardown: {NativeMemoryTracker.LiveBytes} bytes ({NativeMemoryTracker.LiveBlocks} blocks)");
 
-        if (hash1 != hash2) { Console.WriteLine("  [FAIL] Determinism mismatch!"); return 1; }
-        if (gcBytes != 0) { Console.WriteLine($"  [FAIL] Hot loop allocated {gcBytes} GC bytes!"); return 1; }
-        if (NativeMemoryTracker.LiveBytes != 0) { Console.WriteLine("  [FAIL] Native memory leak!"); return 1; }
-        if (score1 <= 0) { Console.WriteLine("  [FAIL] Expected positive gameplay score during scripted play!"); return 1; }
+        if (hash1 != hash2)
+        {
+            Console.WriteLine("  [FAIL] Determinism mismatch!");
+            return 1;
+        }
+        if (gcBytes != 0)
+        {
+            Console.WriteLine($"  [FAIL] Hot loop allocated {gcBytes} GC bytes!");
+            return 1;
+        }
+        if (NativeMemoryTracker.LiveBytes != 0)
+        {
+            Console.WriteLine("  [FAIL] Native memory leak!");
+            return 1;
+        }
+        if (score1 <= 0)
+        {
+            Console.WriteLine("  [FAIL] Expected positive gameplay score during scripted play!");
+            return 1;
+        }
 
         Console.WriteLine("  [PASS] Bit-exact headless determinism, zero GC hot loop, and zero native leaks verified!");
         return 0;
@@ -188,7 +227,7 @@ public static unsafe class Program
         world.Input = frameIn.Input;
         LatchInputEdges(ctx, in frameIn.Input);
 
-        const float fixedStep = 1f / 60f;
+        const float FixedStep = 1f / 60f;
         Fix32 fixedDt = Fix32.FromRatio(1, 60);
 
         int simScope = prof != null ? ProfilerSystem.BeginScope(ref *prof, "Sim") : -1;
@@ -196,30 +235,44 @@ public static unsafe class Program
         {
             InputState tickInput = ConsumeLatchedTickInput(ctx, in frameIn.Input);
             if (ctx->View->Mode == 1)
+            {
                 GameSimSystems.StepFixed(ref *ctx->Sim, in tickInput, fixedDt);
+            }
         }
         else
         {
             ctx->FixedAccumulator += frameIn.DeltaTime;
-            while (ctx->FixedAccumulator >= fixedStep)
+            while (ctx->FixedAccumulator >= FixedStep)
             {
                 InputState tickInput = ConsumeLatchedTickInput(ctx, in frameIn.Input);
                 if (ctx->View->Mode == 1)
+                {
                     GameSimSystems.StepFixed(ref *ctx->Sim, in tickInput, fixedDt);
-                ctx->FixedAccumulator -= fixedStep;
+                }
+
+                ctx->FixedAccumulator -= FixedStep;
             }
         }
-        if (simScope >= 0) ProfilerSystem.EndScope(ref *prof, simScope);
+        if (simScope >= 0)
+        {
+            ProfilerSystem.EndScope(ref *prof, simScope);
+        }
 
         int viewScope = prof != null ? ProfilerSystem.BeginScope(ref *prof, "View") : -1;
         ctx->View->CachedRenderStats = frameIn.PrevRenderStats;
         SceneSystem.ViewSyncActiveScenes(ref scenes, ref world, ref engAlloc, ref bundles, frameIn.DeltaTime);
         ProfilerOverlaySystem.Update(ref *ctx->ProfOverlay, ref world, in *ctx->Profiler, in frameIn.PrevRenderStats, in *ctx->Pacer, frameIn.ViewportWidth, frameIn.ViewportHeight);
-        if (viewScope >= 0) ProfilerSystem.EndScope(ref *prof, viewScope);
+        if (viewScope >= 0)
+        {
+            ProfilerSystem.EndScope(ref *prof, viewScope);
+        }
 
         int coreScope = prof != null ? ProfilerSystem.BeginScope(ref *prof, "Core") : -1;
         EngineWorldSystem.StepCoreSystems(ref world, ref engAlloc, frameIn.DeltaTime, frameIn.ViewportWidth, frameIn.ViewportHeight);
-        if (coreScope >= 0) ProfilerSystem.EndScope(ref *prof, coreScope);
+        if (coreScope >= 0)
+        {
+            ProfilerSystem.EndScope(ref *prof, coreScope);
+        }
 
         // Extract immutable Frame N RenderPacket into engAlloc.Frame (pure CPU, zero GPU calls!)
         BatchRenderer.ExtractRenderPacket(
@@ -258,39 +311,89 @@ public static unsafe class Program
                 bool truncated = srcLen > avail;
                 int copy = truncated ? avail : srcLen;
                 for (int i = 0; i < copy; i++)
+                {
                     ctx->LatchedTextInputUtf8[startLen + i] = src.TextInputUtf8[i];
+                }
+
                 int newLen = startLen + copy;
                 if (truncated)
+                {
                     newLen = TrimToUtf8RuneBoundary(ctx->LatchedTextInputUtf8, startLen, newLen);
+                }
+
                 ctx->LatchedTextInputLength = (byte)newLen;
             }
         }
 
-        if (src.WasWindowFocusLost) ctx->LatchedFocusLost = 1;
-        if (src.WasWindowFocusGained) ctx->LatchedFocusGained = 1;
+        if (src.WasWindowFocusLost)
+        {
+            ctx->LatchedFocusLost = 1;
+        }
+
+        if (src.WasWindowFocusGained)
+        {
+            ctx->LatchedFocusGained = 1;
+        }
     }
 
     private static int TrimToUtf8RuneBoundary(byte* buf, int start, int end)
     {
-        if (end <= start) return start;
+        if (end <= start)
+        {
+            return start;
+        }
+
         int minSearch = end - 4;
-        if (minSearch < start) minSearch = start;
+        if (minSearch < start)
+        {
+            minSearch = start;
+        }
+
         int idx = end - 1;
         while (idx >= minSearch && (buf[idx] & 0xC0) == 0x80)
+        {
             idx--;
-        if (idx < minSearch) return minSearch;
+        }
+
+        if (idx < minSearch)
+        {
+            return minSearch;
+        }
 
         byte lead = buf[idx];
         int expected;
-        if ((lead & 0x80) == 0) expected = 1;
-        else if ((lead & 0xE0) == 0xC0) expected = 2;
-        else if ((lead & 0xF0) == 0xE0) expected = 3;
-        else if ((lead & 0xF8) == 0xF0) expected = 4;
-        else return idx;
+        if ((lead & 0x80) == 0)
+        {
+            expected = 1;
+        }
+        else if ((lead & 0xE0) == 0xC0)
+        {
+            expected = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expected = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expected = 4;
+        }
+        else
+        {
+            return idx;
+        }
 
         int actual = end - idx;
-        if (actual < expected) return idx;
-        if (actual > expected) return idx + expected;
+        if (actual < expected)
+        {
+            return idx;
+        }
+
+        if (actual > expected)
+        {
+            return idx + expected;
+        }
+
         return end;
     }
 
@@ -335,7 +438,10 @@ public static unsafe class Program
         byte textLen = ctx->LatchedTextInputLength;
         tick.TextInputLength = textLen;
         for (int i = 0; i < textLen; i++)
+        {
             tick.TextInputUtf8[i] = ctx->LatchedTextInputUtf8[i];
+        }
+
         ctx->LatchedTextInputLength = 0;
 
         if (ctx->PrevTickWindowUnfocused == 0 && ctx->LatchedFocusLost != 0)
@@ -497,7 +603,11 @@ public static unsafe class Program
                 for (int f = 0; f < 48; f++)
                 {
                     bool paced = f >= 36;
-                    if (f == 36) ProfilerSystem.ResetHistory(ref *profiler);
+                    if (f == 36)
+                    {
+                        ProfilerSystem.ResetHistory(ref *profiler);
+                    }
+
                     logicCtx->ProfileScopesActive = (byte)(paced ? 1 : 0);
 
                     if (paced)
@@ -547,7 +657,11 @@ public static unsafe class Program
                 for (int f = 0; f < 92; f++)
                 {
                     bool paced = f >= 80;
-                    if (f == 80) ProfilerSystem.ResetHistory(ref *profiler);
+                    if (f == 80)
+                    {
+                        ProfilerSystem.ResetHistory(ref *profiler);
+                    }
+
                     logicCtx->ProfileScopesActive = (byte)(paced ? 1 : 0);
 
                     if (paced)
@@ -594,17 +708,31 @@ public static unsafe class Program
 
                     float frameDt = PlatformSystem.PollDeltaSeconds(ref window);
                     PlatformSystem.PollEvents(ref window, ref mainInput);
-                    if (mainInput.IsKeyPressed(KeyCode.Escape)) break;
+                    if (mainInput.IsKeyPressed(KeyCode.Escape))
+                    {
+                        break;
+                    }
 
                     // Standard Engine Hotkeys (safe here at the quiescent frame barrier!)
                     if (mainInput.IsKeyPressed(KeyCode.F1))
+                    {
                         ProfilerOverlaySystem.Toggle(ref *profOverlay, ref *world);
+                    }
+
                     if (mainInput.IsKeyPressed(KeyCode.F2))
+                    {
                         FramePacerSystem.ToggleVSync(ref *pacer, ref *gpu);
+                    }
+
                     if (mainInput.IsKeyPressed(KeyCode.F3))
+                    {
                         FramePacerSystem.CycleFpsCapPreset(ref *pacer);
+                    }
+
                     if (mainInput.IsKeyPressed(KeyCode.F11))
+                    {
                         PlatformSystem.ToggleBorderlessFullscreen(ref window);
+                    }
 
                     // Scene transitions executed cleanly at the frame barrier (zero race conditions!)
                     if (view->RequestStartArena != 0)

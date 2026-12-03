@@ -175,12 +175,19 @@ public static unsafe class ProfilerOverlaySystem
 
     public static void SetVisible(ref ProfilerOverlay ov, ref EngineWorld world, bool visible)
     {
-        if (ov.Initialized == 0) return;
+        if (ov.Initialized == 0)
+        {
+            return;
+        }
+
         byte vis = (byte)(visible ? 1 : 0);
         ov.Visible = vis;
 
         CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, ov.Camera);
-        if (cam != null) cam->Enabled = vis;
+        if (cam != null)
+        {
+            cam->Enabled = vis;
+        }
 
         SetSpriteVis(in world.RenderComponents, ov.BgSprite, vis);
         SetSpriteVis(in world.RenderComponents, ov.AccentSprite, vis);
@@ -219,10 +226,15 @@ public static unsafe class ProfilerOverlaySystem
         float screenWidth,
         float screenHeight)
     {
-        if (ov.Initialized == 0 || ov.Visible == 0) return;
+        if (ov.Initialized == 0 || ov.Visible == 0)
+        {
+            return;
+        }
 
         if (DetMath.Abs(screenWidth - ov.LastScreenW) > 1f || DetMath.Abs(screenHeight - ov.LastScreenH) > 1f)
+        {
             LayoutPanel(ref ov, ref world, screenWidth, screenHeight);
+        }
 
         char* buf = stackalloc char[160];
         Span<char> span = new Span<char>(buf, 160);
@@ -235,8 +247,15 @@ public static unsafe class ProfilerOverlaySystem
         AppendStr(span, ref n0, "PROFILER [F1]  VSYNC:");
         AppendStr(span, ref n0, vsyncOn ? "ON" : "OFF");
         AppendStr(span, ref n0, "  CAP:");
-        if (pacer.TargetFps > 0) AppendInt(span, ref n0, pacer.TargetFps);
-        else AppendStr(span, ref n0, "MAX");
+        if (pacer.TargetFps > 0)
+        {
+            AppendInt(span, ref n0, pacer.TargetFps);
+        }
+        else
+        {
+            AppendStr(span, ref n0, "MAX");
+        }
+
         AppendStr(span, ref n0, "  [");
         AppendStr(span, ref n0, modeTag);
         AppendStr(span, ref n0, "]");
@@ -322,8 +341,16 @@ public static unsafe class ProfilerOverlaySystem
             for (int i = 0; i < profiler.LastFrameScopeCount && shown < 4 && pos < 118; i++)
             {
                 ProfileScopeSample* sc = profiler.LastFrameScopes + i;
-                if (sc->Completed == 0) continue;
-                if (shown > 0 && pos + 2 < 130) { span[pos++] = ' '; span[pos++] = ' '; }
+                if (sc->Completed == 0)
+                {
+                    continue;
+                }
+
+                if (shown > 0 && pos + 2 < 130)
+                {
+                    span[pos++] = ' ';
+                    span[pos++] = ' ';
+                }
                 int nameChars = CopyUtf8ToChars(sc->Name.Data, sc->Name.Length, span.Slice(pos, Math.Min(8, 130 - pos)));
                 pos += nameChars;
                 AppendStr(span, ref pos, ":");
@@ -332,15 +359,23 @@ public static unsafe class ProfilerOverlaySystem
             }
         }
         if (pos > 0)
+        {
             WriteText(in world.RenderComponents, ov.ScopesText, span.Slice(0, pos));
+        }
         else
+        {
             WriteText(in world.RenderComponents, ov.ScopesText, "SCOPES: --");
+        }
     }
 
     private static void UpdateStageBar(in RenderComponentTables rc, SpriteHandle barHandle, double stageMs, float budgetMs, float trackW, ColorF normalColor)
     {
         SpriteData* sp = RenderComponentSystem.TryGetSprite(in rc, barHandle);
-        if (sp == null) return;
+        if (sp == null)
+        {
+            return;
+        }
+
         float fillW = DetMath.Clamp((float)(stageMs / budgetMs) * trackW, 3f, trackW);
         sp->Size = new Vec2(fillW, ProfilerOverlay.BarHeight);
         sp->Color = stageMs > budgetMs * 0.85 ? new ColorF(1.0f, 0.24f, 0.24f, 1.0f) : normalColor;
@@ -348,7 +383,11 @@ public static unsafe class ProfilerOverlaySystem
 
     public static void Destroy(ref ProfilerOverlay ov, ref EngineWorld world)
     {
-        if (ov.Initialized == 0) return;
+        if (ov.Initialized == 0)
+        {
+            return;
+        }
+
         CameraSystem.Destroy(ref world.Cameras, ov.Camera);
         EngineWorldSystem.DestroyEntity(ref world, ov.BgEntity);
         EngineWorldSystem.DestroyEntity(ref world, ov.AccentEntity);
@@ -424,7 +463,7 @@ public static unsafe class ProfilerOverlaySystem
         TransformSystem.SetLocalPosition(ref world.Transforms, ov.ScopesEntity, new Vec3(xText, topY - 204f, 1f));
     }
 
-    private static bool screenHeightValid(float h) => h > 1f;
+    private static bool ScreenHeightValid(float h) => h > 1f;
 
     private static void GetPanelOrigin(ProfilerAnchor anchor, float uiW, float uiH, out float x, out float y)
     {
@@ -493,25 +532,38 @@ public static unsafe class ProfilerOverlaySystem
     private static void SetSpriteVis(in RenderComponentTables rc, SpriteHandle h, byte vis)
     {
         SpriteData* p = RenderComponentSystem.TryGetSprite(in rc, h);
-        if (p != null) p->Visible = vis;
+        if (p != null)
+        {
+            p->Visible = vis;
+        }
     }
 
     private static void SetTextVis(in RenderComponentTables rc, TextHandle h, byte vis)
     {
         TextData* p = RenderComponentSystem.TryGetText(in rc, h);
-        if (p != null) p->Visible = vis;
+        if (p != null)
+        {
+            p->Visible = vis;
+        }
     }
 
     private static void WriteText(in RenderComponentTables rc, TextHandle h, ReadOnlySpan<char> text)
     {
         TextData* p = RenderComponentSystem.TryGetText(in rc, h);
-        if (p != null) p->Content = FixedString256.From(text);
+        if (p != null)
+        {
+            p->Content = FixedString256.From(text);
+        }
     }
 
     private static int CopyUtf8ToChars(byte* utf8, int byteLen, Span<char> dst)
     {
         int n = byteLen < dst.Length ? byteLen : dst.Length;
-        for (int i = 0; i < n; i++) dst[i] = (char)utf8[i];
+        for (int i = 0; i < n; i++)
+        {
+            dst[i] = (char)utf8[i];
+        }
+
         return n;
     }
 
@@ -519,18 +571,30 @@ public static unsafe class ProfilerOverlaySystem
     {
         int avail = dst.Length - pos;
         int n = s.Length < avail ? s.Length : avail;
-        if (n <= 0) return;
+        if (n <= 0)
+        {
+            return;
+        }
+
         s.Slice(0, n).CopyTo(dst.Slice(pos));
         pos += n;
     }
 
     private static void AppendInt(Span<char> dst, ref int pos, int value)
     {
-        if (pos >= dst.Length) return;
+        if (pos >= dst.Length)
+        {
+            return;
+        }
+
         if (value < 0)
         {
             dst[pos++] = '-';
-            if (value == int.MinValue) { AppendStr(dst, ref pos, "2147483648"); return; }
+            if (value == int.MinValue)
+            {
+                AppendStr(dst, ref pos, "2147483648");
+                return;
+            }
             value = -value;
         }
         char* tmp = stackalloc char[12];
@@ -541,25 +605,47 @@ public static unsafe class ProfilerOverlaySystem
             value /= 10;
         } while (value > 0);
         for (int i = len - 1; i >= 0 && pos < dst.Length; i--)
+        {
             dst[pos++] = tmp[i];
+        }
     }
 
     private static void AppendFixed(Span<char> dst, ref int pos, double value, int decimals)
     {
-        if (double.IsNaN(value) || double.IsInfinity(value)) value = 0.0;
+        if (double.IsNaN(value) || double.IsInfinity(value))
+        {
+            value = 0.0;
+        }
+
         if (value < 0.0)
         {
-            if (pos < dst.Length) dst[pos++] = '-';
+            if (pos < dst.Length)
+            {
+                dst[pos++] = '-';
+            }
+
             value = -value;
         }
-        if (value > 1e9) value = 1e9;
+        if (value > 1e9)
+        {
+            value = 1e9;
+        }
+
         long scale = decimals == 1 ? 10L : 100L;
         long scaled = (long)(value * scale + 0.5);
         long whole = scaled / scale;
         long frac = scaled % scale;
         AppendInt(dst, ref pos, (int)Math.Min(whole, int.MaxValue));
-        if (pos < dst.Length) dst[pos++] = '.';
-        if (decimals == 2 && frac < 10 && pos < dst.Length) dst[pos++] = '0';
+        if (pos < dst.Length)
+        {
+            dst[pos++] = '.';
+        }
+
+        if (decimals == 2 && frac < 10 && pos < dst.Length)
+        {
+            dst[pos++] = '0';
+        }
+
         AppendInt(dst, ref pos, (int)frac);
     }
 
@@ -570,7 +656,10 @@ public static unsafe class ProfilerOverlaySystem
         int len = 0;
         AppendFixed(numSpan, ref len, value, decimals);
         for (int p = len; p < minWidth && pos < dst.Length; p++)
+        {
             dst[pos++] = ' ';
+        }
+
         AppendStr(dst, ref pos, numSpan.Slice(0, len));
     }
 }

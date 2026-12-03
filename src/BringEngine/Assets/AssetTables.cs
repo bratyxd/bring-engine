@@ -2,6 +2,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using BringEngine.Assets.Compression;
+using BringEngine.Assets.Fonts;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -65,6 +66,7 @@ public unsafe struct TextureAssetData
     public byte Srgb;
     public byte ClampEdge;
     public byte NearestFilter;
+    public byte NeedsGpuReupload;
     public int GpuSlot;              // -1 if not uploaded to GPU
     public uint GpuSlotGen;
 }
@@ -93,6 +95,12 @@ public struct MaterialAssetData
     public StringId Name;
     public ColorF BaseColorFactor;
     public TextureHandle BaseColorTexture;
+    public TextureHandle NormalTexture;
+    public TextureHandle MetallicRoughnessTexture;
+    public TextureHandle OcclusionTexture;
+    public TextureHandle EmissiveTexture;
+    public float NormalScale;        // <= 0 defaults to 1.0
+    public float OcclusionStrength;  // <= 0 defaults to 1.0 when OcclusionTexture is set
     public float MetallicFactor;
     public float RoughnessFactor;
     public float AlphaCutoff;
@@ -133,6 +141,25 @@ public unsafe struct FontAssetData
     public float SdfPixelDistScale;
     public GlyphMetrics* AsciiGlyphs; // 96 entries for ASCII [32..127]
     public float* AsciiKerning;       // 96*96 kerning advance table
+
+    // Dynamic Unicode SDF atlas state (backed by owning BundleArena + quarantined stbtt font slot)
+    public int AtlasWidth;
+    public int AtlasHeight;
+    public float FontScale;
+    public int FontInfoSlot;          // -1 if procedural fallback / static-only
+    public uint FontInfoGen;
+    public GlyphMetrics* UnicodeGlyphs;
+    public int UnicodeGlyphCount;
+    public int UnicodeGlyphCapacity;
+    public NativeHashMap<int> CodepointToGlyph;
+    public int AtlasPenX;
+    public int AtlasPenY;
+    public int AtlasShelfHeight;
+    public int DirtyMinY;
+    public int DirtyMaxY;
+    public uint AtlasVersion;
+    public byte AtlasDirty;
+    public byte AtlasOverflowWarned;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -240,11 +267,30 @@ public unsafe struct AssetRegistry
         uint* matGens = arena.AllocUninitialized<uint>(maxMaterials, 16);
         uint* fGens = arena.AllocUninitialized<uint>(maxFonts, 16);
         uint* gGens = arena.AllocUninitialized<uint>(maxGltfs, 16);
-        for (int i = 0; i < maxMeshes; i++) mGens[i] = 1;
-        for (int i = 0; i < maxTextures; i++) tGens[i] = 1;
-        for (int i = 0; i < maxMaterials; i++) matGens[i] = 1;
-        for (int i = 0; i < maxFonts; i++) fGens[i] = 1;
-        for (int i = 0; i < maxGltfs; i++) gGens[i] = 1;
+        for (int i = 0; i < maxMeshes; i++)
+        {
+            mGens[i] = 1;
+        }
+
+        for (int i = 0; i < maxTextures; i++)
+        {
+            tGens[i] = 1;
+        }
+
+        for (int i = 0; i < maxMaterials; i++)
+        {
+            matGens[i] = 1;
+        }
+
+        for (int i = 0; i < maxFonts; i++)
+        {
+            fGens[i] = 1;
+        }
+
+        for (int i = 0; i < maxGltfs; i++)
+        {
+            gGens[i] = 1;
+        }
 
         return new AssetRegistry
         {
@@ -301,7 +347,11 @@ public static unsafe class AssetSystem
                 reg.Meshes[i].Handle = h;
                 reg.Meshes[i].GpuSlot = -1;
                 reg.Meshes[i].GpuSlotGen = 0;
-                if (data.Name.IsValid) reg.MeshByName.Set(data.Name.Value, h.Raw);
+                if (data.Name.IsValid)
+                {
+                    reg.MeshByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -311,7 +361,9 @@ public static unsafe class AssetSystem
     public static TextureHandle RegisterTexture(ref AssetRegistry reg, in TextureAssetData data)
     {
         if (data.Width <= 0 || data.Height <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(data), "Texture width and height must be > 0.");
+        }
 
         TexturePixelFormat fmt = (data.Format == TexturePixelFormat.Rgba8 && data.Channels == 1)
             ? TexturePixelFormat.R8
@@ -333,7 +385,11 @@ public static unsafe class AssetSystem
                 reg.Textures[i].GpuSlotGen = 0;
                 reg.Textures[i].Format = fmt;
                 reg.Textures[i].DataBytes = dataBytes;
-                if (data.Name.IsValid) reg.TextureByName.Set(data.Name.Value, h.Raw);
+                if (data.Name.IsValid)
+                {
+                    reg.TextureByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -351,7 +407,11 @@ public static unsafe class AssetSystem
                 reg.LiveMaterialCount++;
                 reg.Materials[i] = data;
                 reg.Materials[i].Handle = h;
-                if (data.Name.IsValid) reg.MaterialByName.Set(data.Name.Value, h.Raw);
+                if (data.Name.IsValid)
+                {
+                    reg.MaterialByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -369,7 +429,11 @@ public static unsafe class AssetSystem
                 reg.LiveFontCount++;
                 reg.Fonts[i] = data;
                 reg.Fonts[i].Handle = h;
-                if (data.Name.IsValid) reg.FontByName.Set(data.Name.Value, h.Raw);
+                if (data.Name.IsValid)
+                {
+                    reg.FontByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -387,7 +451,11 @@ public static unsafe class AssetSystem
                 reg.LiveGltfCount++;
                 reg.GltfModels[i] = data;
                 reg.GltfModels[i].Handle = h;
-                if (data.Name.IsValid) reg.GltfByName.Set(data.Name.Value, h.Raw);
+                if (data.Name.IsValid)
+                {
+                    reg.GltfByName.Set(data.Name.Value, h.Raw);
+                }
+
                 return h;
             }
         }
@@ -439,7 +507,11 @@ public static unsafe class AssetSystem
                 reg.SpriteRegions[i] = data;
                 reg.SpriteRegions[i].Valid = 1;
                 reg.LiveSpriteRegionCount++;
-                if (data.Name.IsValid) reg.SpriteRegionByName.Set(data.Name.Value, i);
+                if (data.Name.IsValid)
+                {
+                    reg.SpriteRegionByName.Set(data.Name.Value, i);
+                }
+
                 return i;
             }
         }
@@ -449,7 +521,11 @@ public static unsafe class AssetSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SpriteRegionData* TryGetSpriteRegion(in AssetRegistry reg, StringId name)
     {
-        if (!name.IsValid || !reg.SpriteRegionByName.TryGet(name.Value, out int slot)) return null;
+        if (!name.IsValid || !reg.SpriteRegionByName.TryGet(name.Value, out int slot))
+        {
+            return null;
+        }
+
         return ((uint)slot < (uint)reg.MaxSpriteRegions && reg.SpriteRegions[slot].Valid != 0)
             ? reg.SpriteRegions + slot : null;
     }
@@ -457,7 +533,11 @@ public static unsafe class AssetSystem
     public static bool TryFindSpriteRegion(in AssetRegistry reg, StringId name, out SpriteRegionData region)
     {
         SpriteRegionData* ptr = TryGetSpriteRegion(in reg, name);
-        if (ptr == null) { region = default; return false; }
+        if (ptr == null)
+        {
+            region = default;
+            return false;
+        }
         region = *ptr;
         return true;
     }
@@ -465,7 +545,11 @@ public static unsafe class AssetSystem
     public static SpriteRegionData FindSpriteRegion(in AssetRegistry reg, StringId name)
     {
         SpriteRegionData* ptr = TryGetSpriteRegion(in reg, name);
-        if (ptr == null) throw new InvalidOperationException($"SpriteRegion not found in AssetRegistry (hash=0x{name.Value:X16}).");
+        if (ptr == null)
+        {
+            throw new InvalidOperationException($"SpriteRegion not found in AssetRegistry (hash=0x{name.Value:X16}).");
+        }
+
         return *ptr;
     }
 
@@ -494,15 +578,29 @@ public static unsafe class AssetSystem
 
     internal static void UnregisterMesh(ref AssetRegistry reg, MeshHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)reg.MaxMeshes) return;
+        if (!h.IsValid || h.Index >= (uint)reg.MaxMeshes)
+        {
+            return;
+        }
+
         uint i = h.Index;
-        if (reg.MeshAlive[i] == 0 || reg.MeshGens[i] != h.Generation) return;
+        if (reg.MeshAlive[i] == 0 || reg.MeshGens[i] != h.Generation)
+        {
+            return;
+        }
+
         if (reg.Meshes[i].GpuSlot >= 0 && reg.ReleaseGpuMesh != null)
+        {
             reg.ReleaseGpuMesh(reg.GpuContextPtr, reg.Meshes[i].GpuSlot);
+        }
+
         reg.Meshes[i].GpuSlot = -1;
         reg.Meshes[i].GpuSlotGen = 0;
         if (reg.Meshes[i].Name.IsValid && reg.MeshByName.TryGet(reg.Meshes[i].Name.Value, out uint cur) && cur == h.Raw)
+        {
             reg.MeshByName.Remove(reg.Meshes[i].Name.Value);
+        }
+
         reg.MeshAlive[i] = 0;
         reg.LiveMeshCount--;
         reg.MeshGens[i] = HandlePacking.NextGeneration(reg.MeshGens[i]);
@@ -510,15 +608,29 @@ public static unsafe class AssetSystem
 
     internal static void UnregisterTexture(ref AssetRegistry reg, TextureHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)reg.MaxTextures) return;
+        if (!h.IsValid || h.Index >= (uint)reg.MaxTextures)
+        {
+            return;
+        }
+
         uint i = h.Index;
-        if (reg.TextureAlive[i] == 0 || reg.TextureGens[i] != h.Generation) return;
+        if (reg.TextureAlive[i] == 0 || reg.TextureGens[i] != h.Generation)
+        {
+            return;
+        }
+
         if (reg.Textures[i].GpuSlot >= 0 && reg.ReleaseGpuTexture != null)
+        {
             reg.ReleaseGpuTexture(reg.GpuContextPtr, reg.Textures[i].GpuSlot);
+        }
+
         reg.Textures[i].GpuSlot = -1;
         reg.Textures[i].GpuSlotGen = 0;
         if (reg.Textures[i].Name.IsValid && reg.TextureByName.TryGet(reg.Textures[i].Name.Value, out uint cur) && cur == h.Raw)
+        {
             reg.TextureByName.Remove(reg.Textures[i].Name.Value);
+        }
+
         reg.TextureAlive[i] = 0;
         reg.LiveTextureCount--;
         reg.TextureGens[i] = HandlePacking.NextGeneration(reg.TextureGens[i]);
@@ -526,11 +638,22 @@ public static unsafe class AssetSystem
 
     internal static void UnregisterMaterial(ref AssetRegistry reg, MaterialHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)reg.MaxMaterials) return;
+        if (!h.IsValid || h.Index >= (uint)reg.MaxMaterials)
+        {
+            return;
+        }
+
         uint i = h.Index;
-        if (reg.MaterialAlive[i] == 0 || reg.MaterialGens[i] != h.Generation) return;
+        if (reg.MaterialAlive[i] == 0 || reg.MaterialGens[i] != h.Generation)
+        {
+            return;
+        }
+
         if (reg.Materials[i].Name.IsValid && reg.MaterialByName.TryGet(reg.Materials[i].Name.Value, out uint cur) && cur == h.Raw)
+        {
             reg.MaterialByName.Remove(reg.Materials[i].Name.Value);
+        }
+
         reg.MaterialAlive[i] = 0;
         reg.LiveMaterialCount--;
         reg.MaterialGens[i] = HandlePacking.NextGeneration(reg.MaterialGens[i]);
@@ -538,11 +661,23 @@ public static unsafe class AssetSystem
 
     internal static void UnregisterFont(ref AssetRegistry reg, FontHandle h)
     {
-        if (!h.IsValid || h.Index >= (uint)reg.MaxFonts) return;
+        if (!h.IsValid || h.Index >= (uint)reg.MaxFonts)
+        {
+            return;
+        }
+
         uint i = h.Index;
-        if (reg.FontAlive[i] == 0 || reg.FontGens[i] != h.Generation) return;
+        if (reg.FontAlive[i] == 0 || reg.FontGens[i] != h.Generation)
+        {
+            return;
+        }
+
+        SdfFontLoader.ReleaseFontRuntime(ref reg.Fonts[i]);
         if (reg.Fonts[i].Name.IsValid && reg.FontByName.TryGet(reg.Fonts[i].Name.Value, out uint cur) && cur == h.Raw)
+        {
             reg.FontByName.Remove(reg.Fonts[i].Name.Value);
+        }
+
         reg.FontAlive[i] = 0;
         reg.LiveFontCount--;
         reg.FontGens[i] = HandlePacking.NextGeneration(reg.FontGens[i]);
@@ -559,11 +694,17 @@ public static unsafe class AssetSystem
             if (reg.MeshAlive[i] != 0 && reg.Meshes[i].OwnerBundle == bundle)
             {
                 if (reg.Meshes[i].GpuSlot >= 0 && reg.ReleaseGpuMesh != null)
+                {
                     reg.ReleaseGpuMesh(reg.GpuContextPtr, reg.Meshes[i].GpuSlot);
+                }
+
                 reg.Meshes[i].GpuSlot = -1;
                 reg.Meshes[i].GpuSlotGen = 0;
                 if (reg.Meshes[i].Name.IsValid && reg.MeshByName.TryGet(reg.Meshes[i].Name.Value, out uint cur) && cur == reg.Meshes[i].Handle.Raw)
+                {
                     reg.MeshByName.Remove(reg.Meshes[i].Name.Value);
+                }
+
                 reg.MeshAlive[i] = 0;
                 reg.LiveMeshCount--;
                 reg.MeshGens[i] = HandlePacking.NextGeneration(reg.MeshGens[i]);
@@ -574,11 +715,17 @@ public static unsafe class AssetSystem
             if (reg.TextureAlive[i] != 0 && reg.Textures[i].OwnerBundle == bundle)
             {
                 if (reg.Textures[i].GpuSlot >= 0 && reg.ReleaseGpuTexture != null)
+                {
                     reg.ReleaseGpuTexture(reg.GpuContextPtr, reg.Textures[i].GpuSlot);
+                }
+
                 reg.Textures[i].GpuSlot = -1;
                 reg.Textures[i].GpuSlotGen = 0;
                 if (reg.Textures[i].Name.IsValid && reg.TextureByName.TryGet(reg.Textures[i].Name.Value, out uint cur) && cur == reg.Textures[i].Handle.Raw)
+                {
                     reg.TextureByName.Remove(reg.Textures[i].Name.Value);
+                }
+
                 reg.TextureAlive[i] = 0;
                 reg.LiveTextureCount--;
                 reg.TextureGens[i] = HandlePacking.NextGeneration(reg.TextureGens[i]);
@@ -589,7 +736,10 @@ public static unsafe class AssetSystem
             if (reg.MaterialAlive[i] != 0 && reg.Materials[i].OwnerBundle == bundle)
             {
                 if (reg.Materials[i].Name.IsValid && reg.MaterialByName.TryGet(reg.Materials[i].Name.Value, out uint cur) && cur == reg.Materials[i].Handle.Raw)
+                {
                     reg.MaterialByName.Remove(reg.Materials[i].Name.Value);
+                }
+
                 reg.MaterialAlive[i] = 0;
                 reg.LiveMaterialCount--;
                 reg.MaterialGens[i] = HandlePacking.NextGeneration(reg.MaterialGens[i]);
@@ -599,8 +749,12 @@ public static unsafe class AssetSystem
         {
             if (reg.FontAlive[i] != 0 && reg.Fonts[i].OwnerBundle == bundle)
             {
+                SdfFontLoader.ReleaseFontRuntime(ref reg.Fonts[i]);
                 if (reg.Fonts[i].Name.IsValid && reg.FontByName.TryGet(reg.Fonts[i].Name.Value, out uint cur) && cur == reg.Fonts[i].Handle.Raw)
+                {
                     reg.FontByName.Remove(reg.Fonts[i].Name.Value);
+                }
+
                 reg.FontAlive[i] = 0;
                 reg.LiveFontCount--;
                 reg.FontGens[i] = HandlePacking.NextGeneration(reg.FontGens[i]);
@@ -611,7 +765,10 @@ public static unsafe class AssetSystem
             if (reg.GltfAlive[i] != 0 && reg.GltfModels[i].OwnerBundle == bundle)
             {
                 if (reg.GltfModels[i].Name.IsValid && reg.GltfByName.TryGet(reg.GltfModels[i].Name.Value, out uint cur) && cur == reg.GltfModels[i].Handle.Raw)
+                {
                     reg.GltfByName.Remove(reg.GltfModels[i].Name.Value);
+                }
+
                 reg.GltfAlive[i] = 0;
                 reg.LiveGltfCount--;
                 reg.GltfGens[i] = HandlePacking.NextGeneration(reg.GltfGens[i]);
@@ -622,7 +779,10 @@ public static unsafe class AssetSystem
             if (reg.SpriteRegions[i].Valid != 0 && reg.SpriteRegions[i].OwnerBundle == bundle)
             {
                 if (reg.SpriteRegions[i].Name.IsValid && reg.SpriteRegionByName.TryGet(reg.SpriteRegions[i].Name.Value, out int curSlot) && curSlot == i)
+                {
                     reg.SpriteRegionByName.Remove(reg.SpriteRegions[i].Name.Value);
+                }
+
                 reg.SpriteRegions[i] = default;
                 reg.LiveSpriteRegionCount--;
             }

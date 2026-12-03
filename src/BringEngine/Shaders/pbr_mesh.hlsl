@@ -3,7 +3,13 @@
 // Bring Engine — Built-in 3D PBR Instanced & Skinned Shader (SDL3_gpu / SDL_shadercross)
 // Vertex space0: StorageBuffers (Instances t0, JointPalette t1)
 // Vertex space1: UniformBuffer (FrameUniforms b0, BatchUniforms b1)
-// Fragment space2: Sampler s0 + Texture t0 (Albedo), Sampler s1 + Texture t1 (ShadowMap)
+// Fragment space2:
+//   s0/t0 = Albedo (sRGB/linear BaseColor)
+//   s1/t1 = ShadowMap (Directional Sun Depth)
+//   s2/t2 = NormalMap (linear tangent-space RGB, default flat 128,128,255)
+//   s3/t3 = MetallicRoughnessMap (linear G = roughness, B = metallic, default white)
+//   s4/t4 = OcclusionMap (linear R = AO, default white)
+//   s5/t5 = EmissiveMap (RGB multiplied by EmissiveFactor, default white)
 // Fragment space3: UniformBuffer (FrameUniforms b0)
 
 struct Instance3D
@@ -11,7 +17,7 @@ struct Instance3D
     float4x4 Model;
     float4 BaseColor;       // rgba (material * entity tint)
     float4 EmissiveMeta;    // xyz = emissive, w = roughness
-    float4 Extra;           // x = metallic, y = alphaCutoff, z = jointOffset (<0 = static), w = pad
+    float4 Extra;           // x = metallic, y = alphaCutoff, z = jointOffset (<0 = static), w = packed (normalScale, occlusionStrength)
     float4 CustomParams;    // tweenable custom params
 };
 
@@ -21,16 +27,17 @@ StructuredBuffer<float4x4> JointPalette : register(t1, space0);
 cbuffer FrameUniformsVS : register(b0, space1)
 {
     float4x4 ViewProj;
-    float4 CameraPosTime;   // xyz = camPos, w = time
-    float4 SunDirIntensity; // xyz = normalized dir TOWARDS sun, w = intensity
+    float4 CameraPosTime;      // xyz = camPos, w = time
+    float4 SunDirIntensity;    // xyz = normalized dir TOWARDS sun, w = intensity
     float4 SunColor;
     float4 AmbientSky;
     float4 AmbientGround;
-    float4 FogColorDensity; // xyz = color, w = density
+    float4 FogColorDensity;    // xyz = color, w = density
     float4 PointLightPos[4];   // xyz = pos, w = radius
     float4 PointLightColor[4]; // xyz = color, w = intensity
     float4x4 LightViewProj;
     float4 ShadowParams;       // x = bias, y = strength (0 = disabled), z = invMapSize, w = normalBias
+    float4 PostFxFlags;        // x = hdrOutputEnabled (>0.5 skips in-shader ACES tone-mapping), yzw = pad
 };
 
 cbuffer BatchUniformsVS : register(b1, space1)
@@ -60,7 +67,7 @@ struct PSInput
     float4 VertexColor  : TEXCOORD3;
     float4 BaseColor    : TEXCOORD4;
     float4 EmissiveMeta : TEXCOORD5;
-    float4 Extra        : TEXCOORD6;
+    float4 Extra        : TEXCOORD6; // x = metallic, y = alphaCutoff, z = normalScale, w = occlusionStrength
     float4 CustomParams : TEXCOORD7;
 };
 
@@ -110,6 +117,15 @@ PSInput VSMain(VSInput input)
     float3 rawWorldNorm = mul(adjugate, localNorm) * (det < 0.0 ? -1.0 : 1.0);
     float3 worldNorm = SafeNormalize(rawWorldNorm, float3(0.0, 1.0, 0.0));
 
+    uint pbrPacked = asuint(inst.Extra.w);
+    float normalScale = 1.0;
+    float occStrength = 1.0;
+    if ((pbrPacked >> 29) == 1u)
+    {
+        normalScale = ((float)(pbrPacked & 0x3FFFu)) * (4.0 / 16383.0);
+        occStrength = ((float)((pbrPacked >> 14) & 0x3FFFu)) * (1.0 / 16383.0);
+    }
+
     PSInput o;
     o.ClipPos = mul(ViewProj, worldPos);
     o.WorldPos = worldPos.xyz;
@@ -118,7 +134,7 @@ PSInput VSMain(VSInput input)
     o.VertexColor = input.Color;
     o.BaseColor = inst.BaseColor;
     o.EmissiveMeta = inst.EmissiveMeta;
-    o.Extra = inst.Extra;
+    o.Extra = float4(inst.Extra.x, inst.Extra.y, normalScale, occStrength);
     o.CustomParams = inst.CustomParams;
     return o;
 }
@@ -127,6 +143,14 @@ SamplerState AlbedoSamp : register(s0, space2);
 Texture2D AlbedoTex : register(t0, space2);
 SamplerState ShadowSamp : register(s1, space2);
 Texture2D ShadowMap : register(t1, space2);
+SamplerState NormalSamp : register(s2, space2);
+Texture2D NormalTex : register(t2, space2);
+SamplerState MrSamp : register(s3, space2);
+Texture2D MrTex : register(t3, space2);
+SamplerState OcclusionSamp : register(s4, space2);
+Texture2D OcclusionTex : register(t4, space2);
+SamplerState EmissiveSamp : register(s5, space2);
+Texture2D EmissiveTex : register(t5, space2);
 
 cbuffer FrameUniformsPS : register(b0, space3)
 {
@@ -141,6 +165,7 @@ cbuffer FrameUniformsPS : register(b0, space3)
     float4 PS_PointLightColor[4];
     float4x4 PS_LightViewProj;
     float4 PS_ShadowParams;    // x = bias, y = strength (0 = disabled), z = invMapSize, w = normalBias
+    float4 PS_PostFxFlags;     // x = hdrOutputEnabled (>0.5 outputs linear HDR), yzw = pad
 };
 
 float SampleDirectionalShadow(float3 worldPos, float3 N, float NdotL)
@@ -179,7 +204,78 @@ float SampleDirectionalShadow(float3 worldPos, float3 N, float NdotL)
     return lerp(1.0, lerp(1.0 - strength, 1.0, lit), edgeFade);
 }
 
-float4 PSMain(PSInput input) : SV_Target0
+float3 PerturbNormalCotangent(float3 N, float3 worldPos, float2 uv, float3 mapSample, float normalScale)
+{
+    float3 mapN = mapSample * 2.0 - 1.0;
+    if (dot(mapN.xy, mapN.xy) <= 1e-4 || normalScale <= 1e-4)
+        return N;
+
+    float3 dp1 = ddx(worldPos);
+    float3 dp2 = ddy(worldPos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+
+    float3 dp2perp = cross(N, dp2);
+    float3 dp1perp = cross(dp1, N);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+
+    float maxLenSq = max(dot(T, T), dot(B, B));
+    if (maxLenSq <= 1e-10)
+        return N;
+
+    float invMax = rsqrt(maxLenSq);
+    float3 tN = SafeNormalize(float3(mapN.x * normalScale, mapN.y * normalScale, max(mapN.z, 1e-3)), float3(0.0, 0.0, 1.0));
+    return SafeNormalize(T * (invMax * tN.x) - B * (invMax * tN.y) + N * tN.z, N);
+}
+
+float DistributionGGX(float NdotH, float roughness)
+{
+    // PI-normalized GGX matching our PI-normalized diffuse term (kD * albedo) so specular & diffuse stay energy-balanced
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    return a2 / max(denom * denom, 1e-4);
+}
+
+float GeometrySmithGGX(float NdotV, float NdotL, float roughness)
+{
+    float r = roughness + 1.0;
+    float k = (r * r) * 0.125;
+    float gv = NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
+    float gl = NdotL / max(NdotL * (1.0 - k) + k, 1e-5);
+    return gv * gl;
+}
+
+float3 FresnelSchlick(float cosTheta, float3 F0)
+{
+    float x = saturate(1.0 - cosTheta);
+    float x2 = x * x;
+    return F0 + (1.0 - F0) * (x2 * x2 * x);
+}
+
+float3 EvaluateDirectLight(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float roughness, float metallic, float3 F0)
+{
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 H = SafeNormalize(L + V, N);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+
+    float D = DistributionGGX(NdotH, roughness);
+    float G = GeometrySmithGGX(NdotV, NdotL, roughness);
+    float3 F = FresnelSchlick(HdotV, F0);
+
+    float3 specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    float3 kD = (1.0 - F) * (1.0 - metallic);
+    float3 diffuse = kD * albedo;
+    return (diffuse + specular) * radiance * NdotL;
+}
+
+float4 PSMain(PSInput input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 {
     float4 texSample = AlbedoTex.Sample(AlbedoSamp, input.Uv0);
     float4 albedo = texSample * input.BaseColor * input.VertexColor;
@@ -187,27 +283,35 @@ float4 PSMain(PSInput input) : SV_Target0
     if (input.Extra.y > 0.001 && albedo.a < input.Extra.y)
         discard;
 
-    float3 N = SafeNormalize(input.WorldNormal, float3(0.0, 1.0, 0.0));
+    float3 geoN = SafeNormalize(input.WorldNormal, float3(0.0, 1.0, 0.0));
+    if (!isFrontFace)
+        geoN = -geoN;
+    float3 normalSample = NormalTex.Sample(NormalSamp, input.Uv0).xyz;
+    float3 N = PerturbNormalCotangent(geoN, input.WorldPos, input.Uv0, normalSample, input.Extra.z);
     float3 V = SafeNormalize(PS_CameraPosTime.xyz - input.WorldPos, float3(0.0, 0.0, 1.0));
-    float roughness = clamp(input.EmissiveMeta.w, 0.08, 1.0);
-    float metallic = clamp(input.Extra.x, 0.0, 1.0);
-    float specPower = lerp(96.0, 8.0, roughness * roughness);
+
+    float4 mrSample = MrTex.Sample(MrSamp, input.Uv0);
+    float roughness = clamp(input.EmissiveMeta.w * mrSample.g, 0.04, 1.0);
+    float metallic = clamp(input.Extra.x * mrSample.b, 0.0, 1.0);
+    float occSample = OcclusionTex.Sample(OcclusionSamp, input.Uv0).r;
+    float ao = lerp(1.0, occSample, saturate(input.Extra.w));
+    float3 emissiveSample = EmissiveTex.Sample(EmissiveSamp, input.Uv0).rgb;
+    float3 emissive = input.EmissiveMeta.rgb * emissiveSample;
+
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo.rgb, metallic);
 
-    // Hemisphere ambient
+    // Hemisphere ambient modulated by AO
     float hemi = N.y * 0.5 + 0.5;
-    float3 ambient = lerp(PS_AmbientGround.rgb, PS_AmbientSky.rgb, hemi) * albedo.rgb * (1.0 - metallic * 0.45);
+    float3 ambient = lerp(PS_AmbientGround.rgb, PS_AmbientSky.rgb, hemi) * albedo.rgb * (1.0 - metallic * 0.45) * ao;
 
-    // Directional Sun (Blinn-PBR + 3x3 PCF Directional Shadow Map)
+    // Directional Sun (Cook-Torrance GGX + 3x3 PCF Directional Shadow Map)
     float3 L = SafeNormalize(PS_SunDirIntensity.xyz, float3(0.0, 1.0, 0.0));
-    float NdotL = max(dot(N, L), 0.0);
-    float shadowFactor = SampleDirectionalShadow(input.WorldPos, N, NdotL);
-    float3 H = SafeNormalize(L + V, N);
-    float NdotH = max(dot(N, H), 0.0);
-    float spec = pow(NdotH, specPower) * (0.25 + (1.0 - roughness) * 0.85);
-    float3 sunLight = (albedo.rgb * (1.0 - metallic * 0.7) + F0 * spec * 2.2) * PS_SunColor.rgb * (NdotL * PS_SunDirIntensity.w * shadowFactor);
+    float geoNdotL = max(dot(geoN, L), 0.0);
+    float shadowFactor = SampleDirectionalShadow(input.WorldPos, geoN, geoNdotL);
+    float3 sunRadiance = PS_SunColor.rgb * (PS_SunDirIntensity.w * shadowFactor);
+    float3 sunLight = EvaluateDirectLight(N, V, L, sunRadiance, albedo.rgb, roughness, metallic, F0);
 
-    // Dynamic Point Lights
+    // Dynamic Point Lights (Cook-Torrance GGX)
     float3 pointAccum = float3(0.0, 0.0, 0.0);
     [unroll]
     for (int i = 0; i < 4; i++)
@@ -222,17 +326,15 @@ float4 PSMain(PSInput input) : SV_Target0
             if (atten > 0.001)
             {
                 float3 pL = toLight / max(dist, 0.001);
-                float pNdotL = max(dot(N, pL), 0.0);
-                float3 pH = SafeNormalize(pL + V, N);
-                float pSpec = pow(max(dot(N, pH), 0.0), specPower) * (1.0 - roughness * 0.5);
-                pointAccum += (albedo.rgb + F0 * pSpec * 2.0) * PS_PointLightColor[i].rgb * (pNdotL * atten * PS_PointLightColor[i].w);
+                float3 pRad = PS_PointLightColor[i].rgb * (atten * PS_PointLightColor[i].w);
+                pointAccum += EvaluateDirectLight(N, V, pL, pRad, albedo.rgb, roughness, metallic, F0);
             }
         }
     }
 
     // Subtle rim highlight for crisp silhouette readability
-    float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * 0.22;
-    float3 color = ambient + sunLight + pointAccum + input.EmissiveMeta.rgb + PS_AmbientSky.rgb * rim;
+    float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * 0.20 * ao;
+    float3 color = ambient + sunLight + pointAccum + emissive + PS_AmbientSky.rgb * rim;
 
     // Distance fog
     float fogDensity = PS_FogColorDensity.w;
@@ -243,7 +345,11 @@ float4 PSMain(PSInput input) : SV_Target0
         color = lerp(color, PS_FogColorDensity.rgb, saturate(fogFactor));
     }
 
-    // Filmic ACES-lite tone mapping
+    // When Post-FX HDR pipeline is active, keep linear HDR values unclamped for Bloom & Composite tone-mapping
+    if (PS_PostFxFlags.x > 0.5)
+        return float4(max(color, float3(0.0, 0.0, 0.0)), albedo.a);
+
+    // Legacy SDR path: filmic ACES-lite tone mapping
     color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
     return float4(saturate(color), albedo.a);
 }

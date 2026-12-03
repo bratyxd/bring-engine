@@ -97,7 +97,9 @@ public static unsafe class FramePacerSystem
         // When VSync is active in windowed/fullscreen presentation, leave a small 0.4ms margin so CPU delay never
         // overshoots the monitor's VBlank deadline (prevents 60<->30 FPS beat judder & presentation flicker).
         if (useSdlPreciseDelay && pacer.EffectiveVSync != 0 && targetNs > 2_000_000.0)
+        {
             targetNs -= 400_000.0;
+        }
 
         long now = Stopwatch.GetTimestamp();
         double elapsedNs = (now - pacer.FrameStartTick) * s_ticksToNs;
@@ -119,11 +121,15 @@ public static unsafe class FramePacerSystem
             // Headless-safe high-precision wait: coarse sleep for >2ms, short spin for final sub-ms
             double remainingMs = remainingNs * 1e-6;
             if (remainingMs > 2.0)
+            {
                 Thread.Sleep((int)(remainingMs - 1.5));
+            }
 
             long targetTick = pacer.FrameStartTick + (long)(Stopwatch.Frequency / (double)pacer.TargetFps);
             while (Stopwatch.GetTimestamp() < targetTick)
+            {
                 Thread.SpinWait(32);
+            }
         }
 
         pacer.LastSleepMs = (Stopwatch.GetTimestamp() - sleepStart) * s_ticksToMs;

@@ -413,7 +413,9 @@ public static unsafe class SimulationTests
         int euroChars = input.CopyTextInputChars(decoded);
         Assert.Equal(21, euroChars, "Decoded 21 complete Euro runes");
         for (int i = 0; i < euroChars; i++)
+        {
             Assert.Equal('\u20AC', decoded[i], "No replacement corruption in UTF-8 rune");
+        }
 
         // 3. Mouse button out-of-range bounds check (-1 and >= 32 must not alias button 0)
         input.BeginFrame();
@@ -522,7 +524,11 @@ public static unsafe class SimulationTests
         Assert.True(chars.Slice(0, charCount).SequenceEqual("Bring-123"), "Decoded text input matches");
 
         // Overflow clamp safety (> MaxTextInputBytes must not throw or corrupt)
-        for (int i = 0; i < 20; i++) input.AppendTextInput("ABCDEFGH");
+        for (int i = 0; i < 20; i++)
+        {
+            input.AppendTextInput("ABCDEFGH");
+        }
+
         Assert.Equal((byte)InputState.MaxTextInputBytes, input.TextInputLength, "Text input clamped cleanly to MaxTextInputBytes");
 
         // Zero-GC hot loop across 500 frames
@@ -638,7 +644,10 @@ public static unsafe class SimulationTests
         var s1 = RenderComponentSystem.AddSprite(ref rc, new SpriteData { Entity = e1, OwnerScene = scA, Visible = 1 });
         var s2 = RenderComponentSystem.AddSprite(ref rc, new SpriteData { Entity = e2, OwnerScene = scA, Visible = 1 });
         bool spThrew = false;
-        try { RenderComponentSystem.AddSprite(ref rc, new SpriteData { Entity = e1 }); }
+        try
+        {
+            RenderComponentSystem.AddSprite(ref rc, new SpriteData { Entity = e1 });
+        }
         catch (OutOfMemoryException) { spThrew = true; }
         Assert.True(spThrew, "AddSprite throws on full capacity");
         Assert.True(RenderComponentSystem.RemoveSprite(ref rc, s1), "Remove s1");
@@ -649,7 +658,10 @@ public static unsafe class SimulationTests
         var t1 = RenderComponentSystem.AddText(ref rc, RenderComponentSystem.DefaultHudText(e1, FontHandle.Create(1, 1), "A", scA));
         var t2 = RenderComponentSystem.AddText(ref rc, RenderComponentSystem.DefaultWorldText(e2, FontHandle.Create(1, 1), "B", scA));
         bool txtThrew = false;
-        try { RenderComponentSystem.AddText(ref rc, new TextData { Entity = e1 }); }
+        try
+        {
+            RenderComponentSystem.AddText(ref rc, new TextData { Entity = e1 });
+        }
         catch (OutOfMemoryException) { txtThrew = true; }
         Assert.True(txtThrew, "AddText throws on full capacity");
         Assert.True(RenderComponentSystem.RemoveText(ref rc, t1), "Remove t1");
@@ -733,7 +745,10 @@ public static unsafe class SimulationTests
 
             // 1. Duplicate scene name rejected
             bool dupThrew = false;
-            try { SceneSystem.RegisterScene(ref scenes, ref alloc.Persistent, "S1", deps1, 32 * 1024, &OnLoadOk); }
+            try
+            {
+                SceneSystem.RegisterScene(ref scenes, ref alloc.Persistent, "S1", deps1, 32 * 1024, &OnLoadOk);
+            }
             catch (InvalidOperationException) { dupThrew = true; }
             Assert.True(dupThrew, "Duplicate RegisterScene name rejected");
 
@@ -743,7 +758,10 @@ public static unsafe class SimulationTests
 
             // 3. Additive LoadScene when MaxActiveScenes full must throw BEFORE acquiring b2!
             bool maxThrew = false;
-            try { SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S2"), SceneLoadMode.Additive); }
+            try
+            {
+                SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S2"), SceneLoadMode.Additive);
+            }
             catch (OutOfMemoryException) { maxThrew = true; }
             Assert.True(maxThrew, "Additive LoadScene throws when MaxActiveScenes exceeded");
             Assert.True(!BundleSystem.IsLoaded(in bundles, b2), "b2 was NOT loaded when MaxActiveScenes full");
@@ -757,7 +775,10 @@ public static unsafe class SimulationTests
 
             // 5. OnLoad exception rollback cleans up scene slot, arena, entities, and bundle RefCount
             bool loadFailed = false;
-            try { SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("SFail"), SceneLoadMode.Single); }
+            try
+            {
+                SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("SFail"), SceneLoadMode.Single);
+            }
             catch (InvalidOperationException) { loadFailed = true; }
             Assert.True(loadFailed, "SFail rethrew OnLoad exception");
             Assert.Equal(0, scenes.ActiveCount, "SFail rolled back ActiveCount");
@@ -775,7 +796,10 @@ public static unsafe class SimulationTests
         {
             LogSystem.Stop(log);
             alloc.Dispose();
-            if (Directory.Exists(tempLogDir)) Directory.Delete(tempLogDir, recursive: true);
+            if (Directory.Exists(tempLogDir))
+            {
+                Directory.Delete(tempLogDir, recursive: true);
+            }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero leak");
     }
@@ -798,7 +822,10 @@ public static unsafe class SimulationTests
         Vec3 posA0 = TransformSystem.GetWorldPosition(in transforms, a);
         Vec3 posB0 = TransformSystem.GetWorldPosition(in transforms, b);
         for (int iter = 0; iter < 10; iter++)
+        {
             TransformSystem.PropagateHierarchy(ref transforms);
+        }
+
         Assert.Near(posA0.X, TransformSystem.GetWorldPosition(in transforms, a).X, 1e-5f, "SIM-04: 2-node A world X stable over 10 propagations");
         Assert.Near(posB0.X, TransformSystem.GetWorldPosition(in transforms, b).X, 1e-5f, "SIM-04: 2-node B world X stable over 10 propagations");
         Assert.Near(3f, posA0.X, 1e-4f, "SIM-04: A world X == 1 + 2");
@@ -815,7 +842,10 @@ public static unsafe class SimulationTests
         TransformSystem.PropagateHierarchy(ref transforms);
         Assert.Equal((byte)2, transforms.MaxDepth, "SIM-04: 3-node MaxDepth == 2");
         for (int iter = 0; iter < 10; iter++)
+        {
             TransformSystem.PropagateHierarchy(ref transforms);
+        }
+
         Assert.Near(7f, TransformSystem.GetWorldPosition(in transforms, x).X, 1e-4f, "SIM-04: 3-node X world X == 1+2+4 stable");
 
         // SIM-14: Missing-parent entity clears NeedsDepthRecompute after first PropagateHierarchy (no permanent O(N^2))
@@ -1013,7 +1043,11 @@ public static unsafe class SimulationTests
         // 60 ASCII 'A' + valid 2-byte 'é' (0xC3 0xA9) + 4 orphan continuation bytes (0x80) = 66 bytes -> truncated at 64 -> trims to 62 bytes!
         input.BeginFrame();
         Span<byte> mixed = stackalloc byte[66];
-        for (int i = 0; i < 60; i++) mixed[i] = (byte)'A';
+        for (int i = 0; i < 60; i++)
+        {
+            mixed[i] = (byte)'A';
+        }
+
         mixed[60] = 0xC3;
         mixed[61] = 0xA9;
         mixed[62] = 0x80;
@@ -1054,14 +1088,19 @@ public static unsafe class SimulationTests
     {
         s_reentrantUnloadCalls++;
         if (s_reentrantSceneMgr != null)
+        {
             SceneSystem.UnloadScene(ref *s_reentrantSceneMgr, ref *ctx.World, ref *ctx.Allocators, ref *ctx.Bundles, ctx.Scene);
+        }
     }
 
     private static void OnLoadSingleAndThrow(ref SceneContext ctx)
     {
         EntitySystem.Spawn(ref ctx.World->Entities, ctx.Scene);
         if (s_reentrantSceneMgr != null)
+        {
             SceneSystem.LoadScene(ref *s_reentrantSceneMgr, ref *ctx.World, ref *ctx.Allocators, ref *ctx.Bundles, StringId.Hash("S2_Survivor"), SceneLoadMode.Single);
+        }
+
         throw new InvalidOperationException("Simulated throw after re-entrant Single LoadScene");
     }
 
@@ -1099,7 +1138,10 @@ public static unsafe class SimulationTests
         // SIM-01: LinearArena.Create OOM releases acquired bundles cleanly
         SceneSystem.RegisterScene(ref scenes, ref alloc.Persistent, "S_OomArena", deps1, nuint.MaxValue, &OnLoadOk);
         bool arenaOomThrew = false;
-        try { SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S_OomArena"), SceneLoadMode.Single); }
+        try
+        {
+            SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S_OomArena"), SceneLoadMode.Single);
+        }
         catch (OutOfMemoryException) { arenaOomThrew = true; }
         Assert.True(arenaOomThrew, "SIM-01: Huge sceneArenaBytes threw OutOfMemoryException");
         Assert.Equal(0, BundleSystem.GetRefCount(in bundles, b1), "SIM-01: Acquired bundle b1 RefCount == 0 after arena OOM");
@@ -1128,7 +1170,10 @@ public static unsafe class SimulationTests
 
         // SIM-02 (part B): Re-entrant LoadScene(Single) + throw inside OnLoad leaves S2_Survivor intact
         bool reThrow = false;
-        try { SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S1_ReLoadThrow"), SceneLoadMode.Single); }
+        try
+        {
+            SceneSystem.LoadScene(ref scenes, ref world, ref alloc, ref bundles, StringId.Hash("S1_ReLoadThrow"), SceneLoadMode.Single);
+        }
         catch (InvalidOperationException) { reThrow = true; }
         Assert.True(reThrow, "SIM-02: Re-entrant OnLoad exception propagated");
         Assert.Equal(1, scenes.ActiveCount, "SIM-02: S2_Survivor remains active after S1 OnLoad threw");
@@ -1142,9 +1187,16 @@ public static unsafe class SimulationTests
         var tinyArena = LinearArena.Create(64);
         int defCountBefore = scenes.DefinitionCount;
         Span<BundleId> bigDeps = stackalloc BundleId[17];
-        for (int i = 0; i < 17; i++) bigDeps[i] = b1;
+        for (int i = 0; i < 17; i++)
+        {
+            bigDeps[i] = b1;
+        }
+
         bool regOomThrew = false;
-        try { SceneSystem.RegisterScene(ref scenes, ref tinyArena, "S_TinyFail", bigDeps, 1024, &OnLoadOk); }
+        try
+        {
+            SceneSystem.RegisterScene(ref scenes, ref tinyArena, "S_TinyFail", bigDeps, 1024, &OnLoadOk);
+        }
         catch (OutOfMemoryException) { regOomThrew = true; }
         Assert.True(regOomThrew, "SIM-18: RegisterScene threw OOM on undersized arena");
         Assert.Equal(defCountBefore, scenes.DefinitionCount, "SIM-18: DefinitionCount preserved on OOM (no zombie slot)");
@@ -1194,35 +1246,67 @@ public static unsafe class SimulationTests
         int overMax = (int)HandlePacking.IndexMask + 2;
 
         bool threw = false;
-        try { EntityTable.Create(ref alloc.Persistent, overMax); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            EntityTable.Create(ref alloc.Persistent, overMax);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: EntityTable rejects capacity > IndexMask+1");
 
         threw = false;
-        try { EntityTable.Create(ref alloc.Persistent, 0); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            EntityTable.Create(ref alloc.Persistent, 0);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: EntityTable rejects capacity <= 0");
 
         threw = false;
-        try { TransformTable.Create(ref alloc.Persistent, overMax, 16); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            TransformTable.Create(ref alloc.Persistent, overMax, 16);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: TransformTable rejects maxEntities > IndexMask+1");
 
         threw = false;
-        try { CameraTable.Create(ref alloc.Persistent, overMax); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            CameraTable.Create(ref alloc.Persistent, overMax);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: CameraTable rejects capacity > IndexMask+1");
 
         threw = false;
-        try { TweenTable.Create(ref alloc.Persistent, overMax); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            TweenTable.Create(ref alloc.Persistent, overMax);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: TweenTable rejects capacity > IndexMask+1");
 
         threw = false;
-        try { RenderComponentTables.Create(ref alloc.Persistent, 16, overMax, 16); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            RenderComponentTables.Create(ref alloc.Persistent, 16, overMax, 16);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: RenderComponentTables rejects maxSprites > IndexMask+1");
 
         threw = false;
-        try { RenderComponentTables.Create(ref alloc.Persistent, 16, 16, 0); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            RenderComponentTables.Create(ref alloc.Persistent, 16, 16, 0);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: RenderComponentTables rejects maxTexts <= 0");
 
         threw = false;
-        try { SceneManager.Create(ref alloc.Persistent, 16, overMax); } catch (ArgumentOutOfRangeException) { threw = true; }
+        try
+        {
+            SceneManager.Create(ref alloc.Persistent, 16, overMax);
+        }
+        catch (ArgumentOutOfRangeException) { threw = true; }
         Assert.True(threw, "SIM-20: SceneManager rejects maxActiveScenes > IndexMask+1");
 
         alloc.Dispose();

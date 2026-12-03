@@ -28,9 +28,14 @@ public static unsafe class NativeMemoryTracker
     public static void* AlignedAlloc(nuint byteCount, nuint alignment = 64)
     {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(alignment), "Alignment must be a non-zero power of 2.");
+        }
+
         if ((ulong)byteCount > (ulong)long.MaxValue)
+        {
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Allocation size exceeds Int64.MaxValue.");
+        }
 
         nuint nativeSize = byteCount == 0 ? alignment : byteCount;
         void* ptr = NativeMemory.AlignedAlloc(nativeSize, alignment);
@@ -44,7 +49,11 @@ public static unsafe class NativeMemoryTracker
         while (live > peak)
         {
             long prev = Interlocked.CompareExchange(ref s_peakLiveBytes, live, peak);
-            if (prev == peak) break;
+            if (prev == peak)
+            {
+                break;
+            }
+
             peak = prev;
         }
 
@@ -62,7 +71,11 @@ public static unsafe class NativeMemoryTracker
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void AlignedFree(void* ptr, nuint byteCount)
     {
-        if (ptr == null) return;
+        if (ptr == null)
+        {
+            return;
+        }
+
         NativeMemory.AlignedFree(ptr);
         long size = (long)byteCount;
         Interlocked.Add(ref s_totalFreedBytes, size);

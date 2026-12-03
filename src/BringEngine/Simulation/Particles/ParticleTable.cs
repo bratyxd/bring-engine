@@ -133,11 +133,20 @@ public unsafe struct ParticleTable
     public static ParticleTable Create(ref LinearArena arena, int maxParticles = 16384, int maxEmitters = 256)
     {
         if (maxParticles <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxParticles), maxParticles, "maxParticles must be >= 1.");
+        }
+
         if (maxEmitters <= 0 || maxEmitters > 65535)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEmitters), maxEmitters, "maxEmitters must be in [1, 65535].");
+        }
+
         uint* gens = arena.AllocUninitialized<uint>(maxEmitters, 16);
-        for (int i = 0; i < maxEmitters; i++) gens[i] = 1;
+        for (int i = 0; i < maxEmitters; i++)
+        {
+            gens[i] = 1;
+        }
 
         return new ParticleTable
         {
@@ -247,10 +256,21 @@ public static unsafe class ParticleSystem
                 table.Emitters[i].Handle = h;
                 table.Emitters[i].OwnerScene = scene;
                 table.Emitters[i].PrevPosition = config.Position;
-                if (table.Emitters[i].AtlasColumns == 0) table.Emitters[i].AtlasColumns = 1;
-                if (table.Emitters[i].AtlasRows == 0) table.Emitters[i].AtlasRows = 1;
+                if (table.Emitters[i].AtlasColumns == 0)
+                {
+                    table.Emitters[i].AtlasColumns = 1;
+                }
+
+                if (table.Emitters[i].AtlasRows == 0)
+                {
+                    table.Emitters[i].AtlasRows = 1;
+                }
+
                 if ((table.Emitters[i].Rng.S0 | table.Emitters[i].Rng.S1 | table.Emitters[i].Rng.S2 | table.Emitters[i].Rng.S3) == 0)
+                {
                     table.Emitters[i].Rng = DetRng.Create((ulong)(i + 1) * 7919UL);
+                }
+
                 return h;
             }
         }
@@ -260,8 +280,16 @@ public static unsafe class ParticleSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ParticleEmitterData* TryGetEmitter(in ParticleTable table, EmitterHandle handle)
     {
-        if (!handle.IsValid || handle.Index >= (uint)table.EmitterCapacity) return null;
-        if (table.EmitterAlive[handle.Index] == 0 || table.EmitterGens[handle.Index] != handle.Generation) return null;
+        if (!handle.IsValid || handle.Index >= (uint)table.EmitterCapacity)
+        {
+            return null;
+        }
+
+        if (table.EmitterAlive[handle.Index] == 0 || table.EmitterGens[handle.Index] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.Emitters + handle.Index;
     }
 
@@ -269,13 +297,19 @@ public static unsafe class ParticleSystem
     {
         ParticleEmitterData* em = TryGetEmitter(in table, handle);
         if (em != null && count > 0)
+        {
             em->PendingBurst += count;
+        }
     }
 
     public static bool DestroyEmitter(ref ParticleTable table, EmitterHandle handle)
     {
         ParticleEmitterData* em = TryGetEmitter(in table, handle);
-        if (em == null) return false;
+        if (em == null)
+        {
+            return false;
+        }
+
         uint slot = handle.Index;
         table.EmitterAlive[slot] = 0;
         uint nextGen = (table.EmitterGens[slot] + 1) & HandlePacking.GenerationMask;
@@ -286,7 +320,9 @@ public static unsafe class ParticleSystem
         for (int i = table.ParticleCount - 1; i >= 0; i--)
         {
             if (table.EmitterSlot[i] == (ushort)slot)
+            {
                 SwapRemoveParticle(ref table, i);
+            }
         }
         return true;
     }
@@ -296,7 +332,9 @@ public static unsafe class ParticleSystem
         for (int i = 0; i < table.EmitterCapacity; i++)
         {
             if (table.EmitterAlive[i] != 0 && table.Emitters[i].OwnerScene == scene)
+            {
                 DestroyEmitter(ref table, table.Emitters[i].Handle);
+            }
         }
     }
 
@@ -304,7 +342,11 @@ public static unsafe class ParticleSystem
     private static void SwapRemoveParticle(ref ParticleTable t, int idx)
     {
         int last = --t.ParticleCount;
-        if (idx == last) return;
+        if (idx == last)
+        {
+            return;
+        }
+
         t.PosX[idx] = t.PosX[last];
         t.PosY[idx] = t.PosY[last];
         t.PosZ[idx] = t.PosZ[last];
@@ -341,7 +383,11 @@ public static unsafe class ParticleSystem
 
     private static void SpawnParticle(ref ParticleTable t, ushort emitterSlot, ref ParticleEmitterData em)
     {
-        if (t.ParticleCount >= t.ParticleCapacity) return;
+        if (t.ParticleCount >= t.ParticleCapacity)
+        {
+            return;
+        }
+
         int idx = t.ParticleCount++;
 
         Vec3 offset = Vec3.Zero;
@@ -367,7 +413,11 @@ public static unsafe class ParticleSystem
         }
 
         Vec3 dir = em.BaseDirection.Normalized();
-        if (dir.LengthSq() < 1e-6f) dir = Vec3.Up;
+        if (dir.LengthSq() < 1e-6f)
+        {
+            dir = Vec3.Up;
+        }
+
         if (em.SpreadAngleRad > 1e-4f)
         {
             Vec3 randVec = em.Rng.NextUnitSphere();
@@ -403,7 +453,10 @@ public static unsafe class ParticleSystem
         int usableFrames = activeFrames > 256 ? 256 : activeFrames;
         ushort startOff = 0;
         if (usableFrames > 1 && (em.FlipbookMode == ParticleFlipbookMode.RandomStatic || em.FlipbookRandomStart != 0))
+        {
             startOff = (ushort)em.Rng.NextInt(0, usableFrames);
+        }
+
         byte startByte = (byte)startOff;
         t.FrameIndex[idx] = startByte;
         t.NextFrameIndex[idx] = startByte;
@@ -520,13 +573,28 @@ public static unsafe class ParticleSystem
                             ? em.FlipbookFps
                             : (usable / safeLife);
                         double rawD = (double)startOff + (double)age * (double)fps;
-                        if (!double.IsFinite(rawD)) rawD = 0.0;
+                        if (!double.IsFinite(rawD))
+                        {
+                            rawD = 0.0;
+                        }
+
                         double fl = Math.Floor(rawD);
                         double mod = fl % usable;
-                        if (mod < 0.0) mod += usable;
+                        if (mod < 0.0)
+                        {
+                            mod += usable;
+                        }
+
                         f0 = (int)mod;
-                        if (f0 < 0) f0 = 0;
-                        else if (f0 >= usable) f0 = usable - 1;
+                        if (f0 < 0)
+                        {
+                            f0 = 0;
+                        }
+                        else if (f0 >= usable)
+                        {
+                            f0 = usable - 1;
+                        }
+
                         f1 = (f0 + 1) % usable;
                         blend = doBlend ? (float)(rawD - fl) : 0f;
                         break;
@@ -539,13 +607,28 @@ public static unsafe class ParticleSystem
                             ? em.FlipbookFps
                             : (usable / safeLife);
                         double rawD = (double)startOff + (double)age * (double)fps;
-                        if (!double.IsFinite(rawD)) rawD = 0.0;
+                        if (!double.IsFinite(rawD))
+                        {
+                            rawD = 0.0;
+                        }
+
                         double fl = Math.Floor(rawD);
                         double mod = fl % period;
-                        if (mod < 0.0) mod += period;
+                        if (mod < 0.0)
+                        {
+                            mod += period;
+                        }
+
                         int idx0 = (int)mod;
-                        if (idx0 < 0) idx0 = 0;
-                        else if (idx0 >= period) idx0 = period - 1;
+                        if (idx0 < 0)
+                        {
+                            idx0 = 0;
+                        }
+                        else if (idx0 >= period)
+                        {
+                            idx0 = period - 1;
+                        }
+
                         int idx1 = (idx0 + 1) % period;
                         f0 = idx0 < usable ? idx0 : (period - idx0);
                         f1 = idx1 < usable ? idx1 : (period - idx1);
@@ -557,10 +640,21 @@ public static unsafe class ParticleSystem
                         if (!doBlend && em.FlipbookRandomStart == 0)
                         {
                             int maxFrame = activeFrames - 1;
-                            if (maxFrame > 255) maxFrame = 255;
+                            if (maxFrame > 255)
+                            {
+                                maxFrame = 255;
+                            }
+
                             int frame = (int)(norm * activeFrames);
-                            if (frame < 0) frame = 0;
-                            else if (frame > maxFrame) frame = maxFrame;
+                            if (frame < 0)
+                            {
+                                frame = 0;
+                            }
+                            else if (frame > maxFrame)
+                            {
+                                frame = maxFrame;
+                            }
+
                             f0 = frame;
                             f1 = frame;
                             blend = 0f;
@@ -582,8 +676,15 @@ public static unsafe class ParticleSystem
                             {
                                 float scaled = norm * maxF;
                                 f0 = (int)scaled;
-                                if (f0 < 0) f0 = 0;
-                                else if (f0 > maxF) f0 = maxF;
+                                if (f0 < 0)
+                                {
+                                    f0 = 0;
+                                }
+                                else if (f0 > maxF)
+                                {
+                                    f0 = maxF;
+                                }
+
                                 f1 = f0 < maxF ? f0 + 1 : maxF;
                                 blend = f0 < maxF ? (scaled - f0) : 0f;
                             }
@@ -612,19 +713,28 @@ public static unsafe class ParticleSystem
     /// </summary>
     public static void Step(ref ParticleTable t, in TransformTable transforms, float dt, JobScheduler* jobs = null)
     {
-        if (!float.IsFinite(dt) || dt < 0f) return;
+        if (!float.IsFinite(dt) || dt < 0f)
+        {
+            return;
+        }
 
         // 1. Emit from active emitters (sequential: preserves exact DetRng order)
         for (int s = 0; s < t.EmitterCapacity; s++)
         {
-            if (t.EmitterAlive[s] == 0) continue;
+            if (t.EmitterAlive[s] == 0)
+            {
+                continue;
+            }
+
             ref ParticleEmitterData em = ref t.Emitters[s];
 
             if (em.FollowEntity.IsValid)
             {
                 int td = TransformSystem.GetDenseIndex(in transforms, em.FollowEntity);
                 if (td >= 0)
+                {
                     em.Position = transforms.WorldPosition[td];
+                }
             }
 
             // Local-space emitters (WorldSpace == 0) carry their active particles along with emitter movement
@@ -652,22 +762,33 @@ public static unsafe class ParticleSystem
                 int burst = em.PendingBurst;
                 em.PendingBurst = 0;
                 int avail = t.ParticleCapacity - t.ParticleCount;
-                if (burst > avail) burst = avail;
+                if (burst > avail)
+                {
+                    burst = avail;
+                }
+
                 for (int b = 0; b < burst; b++)
+                {
                     SpawnParticle(ref t, (ushort)s, ref em);
+                }
             }
 
             if (em.Enabled != 0 && float.IsFinite(em.EmitRate) && em.EmitRate > 0f)
             {
                 if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
+                {
                     em.EmitAccumulator = 0f;
+                }
+
                 em.EmitAccumulator += em.EmitRate * dt;
                 if (!float.IsFinite(em.EmitAccumulator))
                 {
                     int avail = t.ParticleCapacity - t.ParticleCount;
                     em.EmitAccumulator = 0f;
                     for (int k = 0; k < avail; k++)
+                    {
                         SpawnParticle(ref t, (ushort)s, ref em);
+                    }
                 }
                 else if (em.EmitAccumulator >= 1f)
                 {
@@ -676,9 +797,14 @@ public static unsafe class ParticleSystem
                     int spawnCount = whole > avail ? avail : (int)whole;
                     em.EmitAccumulator = whole > avail ? (em.EmitAccumulator - whole) : (em.EmitAccumulator - spawnCount);
                     if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
+                    {
                         em.EmitAccumulator = 0f;
+                    }
+
                     for (int k = 0; k < spawnCount; k++)
+                    {
                         SpawnParticle(ref t, (ushort)s, ref em);
+                    }
                 }
             }
         }
@@ -697,7 +823,10 @@ public static unsafe class ParticleSystem
             i++;
         }
 
-        if (t.ParticleCount == 0) return;
+        if (t.ParticleCount == 0)
+        {
+            return;
+        }
 
         // 3. Integrate surviving particles (inline when < ParallelThreshold or jobs == null, parallel above)
         fixed (ParticleTable* tPtr = &t)

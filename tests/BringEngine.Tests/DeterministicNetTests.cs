@@ -210,7 +210,10 @@ public static unsafe class DeterministicNetTests
             LogSystem.Info(log, $"Warmup {logChunk} {farObj}");
             long gcBefore = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 16; i++)
+            {
                 LogSystem.Info(log, $"Chunk={logChunk} Pos={farObj}");
+            }
+
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfter - gcBefore, "LogSystem WorldChunkCoord/WorldPosition formatting allocates 0 GC bytes");
             LogSystem.Stop(log);
@@ -222,9 +225,20 @@ public static unsafe class DeterministicNetTests
         }
         finally
         {
-            if (logStarted) LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             alloc.Dispose();
-            try { if (Directory.Exists(logDir)) Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                if (Directory.Exists(logDir))
+                {
+                    Directory.Delete(logDir, true);
+                }
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after Fix64/BigWorldCoords test");
@@ -307,8 +321,14 @@ public static unsafe class DeterministicNetTests
                 }
                 float finalErr = DetMath.Abs(SimClockSystem.TickDiff(clientClk.CurrentTick, serverTick) - targetLead);
                 Assert.True(finalErr <= 4.0f, $"Clock converged under {driftFactor} drift (finalErr={finalErr:F2})");
-                if (dir == 0) Assert.True(clientClk.ClockScale < 1.0, "+2% fast client slowed down (< 1.0)");
-                else Assert.True(clientClk.ClockScale > 1.0, "-2% slow client sped up (> 1.0)");
+                if (dir == 0)
+                {
+                    Assert.True(clientClk.ClockScale < 1.0, "+2% fast client slowed down (< 1.0)");
+                }
+                else
+                {
+                    Assert.True(clientClk.ClockScale > 1.0, "-2% slow client sped up (> 1.0)");
+                }
             }
 
             // Deadband returns ClockScale to 1.0
@@ -363,9 +383,20 @@ public static unsafe class DeterministicNetTests
         }
         finally
         {
-            if (logStarted) LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             alloc.Dispose();
-            try { if (Directory.Exists(logDir)) Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                if (Directory.Exists(logDir))
+                {
+                    Directory.Delete(logDir, true);
+                }
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after SimClock test");
@@ -451,7 +482,10 @@ public static unsafe class DeterministicNetTests
             raw.MouseDeltaX = 1.25f;
             TickInputLatchSystem.LatchFrame(ref latch, in raw);
             InputState ti = TickInputLatchSystem.ConsumeTick(ref latch, in raw);
-            if (ti.IsKeyPressed(KeyCode.W)) acc++;
+            if (ti.IsKeyPressed(KeyCode.W))
+            {
+                acc++;
+            }
         }
         long gcAfter = GC.GetAllocatedBytesForCurrentThread();
         Assert.True(acc > 0, "Keys latched in loop");
@@ -494,7 +528,9 @@ public static unsafe class DeterministicNetTests
         w->AccumPos = w->AccumPos + step;
         int r = w->Rng.NextInt(0, 100);
         for (int i = 0; i < w->Count; i++)
+        {
             w->Values[i] = unchecked(w->Values[i] + input + r + i);
+        }
 
         // Inject deliberate non-determinism when ExternalChaos != null and tick == NonDetTriggerTick
         if (sc->ExternalChaos != null && (int)tick == w->NonDetTriggerTick)
@@ -523,7 +559,10 @@ public static unsafe class DeterministicNetTests
                 _ = tight.AllocBytes(64, 64);
                 nuint mark = tight.Offset;
                 bool threw = false;
-                try { _ = SimSnapshotRingSystem.Create(ref tight, minCapacity: 16, slotBytes: 256); }
+                try
+                {
+                    _ = SimSnapshotRingSystem.Create(ref tight, minCapacity: 16, slotBytes: 256);
+                }
                 catch (OutOfMemoryException) { threw = true; }
                 Assert.True(threw && tight.Offset == mark, "SimSnapshotRingSystem.Create OOM rolls back LinearArena");
             }
@@ -534,7 +573,10 @@ public static unsafe class DeterministicNetTests
             world->Count = 256;
             world->Values = slab.Arena.Alloc<int>(256, 64);
             world->Rng = DetRng.Create(0xCAFE_1234UL);
-            for (int i = 0; i < 256; i++) world->Values[i] = (i & 7) * 3;
+            for (int i = 0; i < 256; i++)
+            {
+                world->Values[i] = (i & 7) * 3;
+            }
 
             uint crcInitial = SimStateSlabSystem.ComputeCrc32(in slab);
             Assert.True(crcInitial != 0u, "Initial slab CRC32 non-zero");
@@ -651,11 +693,22 @@ public static unsafe class DeterministicNetTests
         }
         finally
         {
-            if (logStarted) LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             SimSnapshotRingSystem.Dispose(ref standaloneRing);
             SimStateSlabSystem.Dispose(ref slab);
             auxArena.Dispose();
-            try { if (Directory.Exists(logDir)) Directory.Delete(logDir, true); } catch { }
+            try
+            {
+                if (Directory.Exists(logDir))
+                {
+                    Directory.Delete(logDir, true);
+                }
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after SimSnapshot/SyncTest");
@@ -693,9 +746,13 @@ public static unsafe class DeterministicNetTests
         st.X = st.X + Fix32.FromInt(inp.MoveX) * speed * dt;
         st.Z = st.Z + Fix32.FromInt(inp.MoveZ) * speed * dt;
         if (inp.Jump != 0)
+        {
             st.VelY = Fix32.FromInt(6);
+        }
         else if (st.VelY.Raw > 0)
+        {
             st.VelY = st.VelY - Fix32.FromInt(16) * dt;
+        }
     }
 
     private static void TestSimPredictionBuffer()
@@ -711,7 +768,10 @@ public static unsafe class DeterministicNetTests
             {
                 nuint mark = tight.Offset;
                 bool threw = false;
-                try { _ = SimPredictionSystem.Create<PredInput, PredState>(ref tight, 64); }
+                try
+                {
+                    _ = SimPredictionSystem.Create<PredInput, PredState>(ref tight, 64);
+                }
                 catch (OutOfMemoryException) { threw = true; }
                 Assert.True(threw && tight.Offset == mark, "SimPredictionSystem.Create OOM rollback");
             }
@@ -863,8 +923,15 @@ public static unsafe class DeterministicNetTests
     private static void WriteDemoUpdate(void* ctx, ref NetWriter w, EntityId eid, uint mask)
     {
         _ = ctx;
-        if ((mask & 1u) != 0) w.WriteInt32((int)eid.Index * 100 + 1);
-        if ((mask & 2u) != 0) w.WriteInt32(999);
+        if ((mask & 1u) != 0)
+        {
+            w.WriteInt32((int)eid.Index * 100 + 1);
+        }
+
+        if ((mask & 2u) != 0)
+        {
+            w.WriteInt32(999);
+        }
     }
 
     private static void ReadDemoSpawn(void* ctx, ref NetReader r, EntityId eid, ushort typeId)
@@ -872,11 +939,18 @@ public static unsafe class DeterministicNetTests
         _ = typeId;
         var c = (ReplDemoContext*)ctx;
         c->EventSeq++;
-        if (c->FirstSpawnSeq == 0) c->FirstSpawnSeq = c->EventSeq;
+        if (c->FirstSpawnSeq == 0)
+        {
+            c->FirstSpawnSeq = c->EventSeq;
+        }
+
         c->LastValue = r.ReadInt32();
         _ = r.ReadInt32();
         if (c->ClientSlots != null && eid.Index < (uint)c->ClientSlotCount)
+        {
             c->ClientSlots[eid.Index] = eid;
+        }
+
         c->SpawnReads++;
     }
 
@@ -885,10 +959,22 @@ public static unsafe class DeterministicNetTests
         _ = eid;
         var c = (ReplDemoContext*)ctx;
         c->EventSeq++;
-        if (c->FirstUpdateSeq == 0) c->FirstUpdateSeq = c->EventSeq;
+        if (c->FirstUpdateSeq == 0)
+        {
+            c->FirstUpdateSeq = c->EventSeq;
+        }
+
         c->LastDirtyMask = mask;
-        if ((mask & 1u) != 0) c->LastValue = r.ReadInt32();
-        if ((mask & 2u) != 0) c->LastValue = r.ReadInt32();
+        if ((mask & 1u) != 0)
+        {
+            c->LastValue = r.ReadInt32();
+        }
+
+        if ((mask & 2u) != 0)
+        {
+            c->LastValue = r.ReadInt32();
+        }
+
         c->UpdateReads++;
     }
 
@@ -896,10 +982,16 @@ public static unsafe class DeterministicNetTests
     {
         var c = (ReplDemoContext*)ctx;
         c->EventSeq++;
-        if (c->FirstDespawnSeq == 0) c->FirstDespawnSeq = c->EventSeq;
+        if (c->FirstDespawnSeq == 0)
+        {
+            c->FirstDespawnSeq = c->EventSeq;
+        }
         // Naive index-addressed clear intentionally proves Despawns MUST run before Spawns on same-tick slot reuse!
         if (c->ClientSlots != null && eid.Index < (uint)c->ClientSlotCount)
+        {
             c->ClientSlots[eid.Index] = default;
+        }
+
         c->DespawnReads++;
     }
 
@@ -916,7 +1008,10 @@ public static unsafe class DeterministicNetTests
             {
                 nuint mark = tight.Offset;
                 bool threw = false;
-                try { _ = SpatialChunkGridSystem.Create(ref tight, 64, 64, 32); }
+                try
+                {
+                    _ = SpatialChunkGridSystem.Create(ref tight, 64, 64, 32);
+                }
                 catch (OutOfMemoryException) { threw = true; }
                 Assert.True(threw && tight.Offset == mark, "SpatialChunkGridSystem.Create OOM rollback");
             }
@@ -999,7 +1094,9 @@ public static unsafe class DeterministicNetTests
             byte* pktBuf = stackalloc byte[256];
             Span<SimpleInput> holdInputs = stackalloc SimpleInput[8];
             for (int i = 0; i < 8; i++)
+            {
                 holdInputs[i] = new SimpleInput { MoveX = 1, MoveZ = 0, Buttons = 0x05 };
+            }
 
             var wHold = NetWriter.Create(pktBuf, 256);
             Assert.True(NetInputWireSystem.WriteRedundantInputs<SimpleInput>(ref wHold, 100u, holdInputs, &SimpleInputEquals, &WriteSimpleInput),
@@ -1008,7 +1105,10 @@ public static unsafe class DeterministicNetTests
 
             Span<SimpleInput> variedInputs = stackalloc SimpleInput[8];
             for (int i = 0; i < 8; i++)
+            {
                 variedInputs[i] = new SimpleInput { MoveX = (sbyte)i, MoveZ = (sbyte)-i, Buttons = (byte)i };
+            }
+
             var wVar = NetWriter.Create(pktBuf + 128, 128);
             Assert.True(NetInputWireSystem.WriteRedundantInputs<SimpleInput>(ref wVar, 100u, variedInputs, &SimpleInputEquals, &WriteSimpleInput),
                 "WriteRedundantInputs varied sequence");
@@ -1021,7 +1121,9 @@ public static unsafe class DeterministicNetTests
             Assert.Equal(100u, dFirst, "Decoded firstTick == 100");
             Assert.Equal(8, dCnt, "Decoded count == 8");
             for (int i = 0; i < 8; i++)
+            {
                 Assert.True(SimpleInputEquals(in holdInputs[i], in decoded[i]), $"Decoded hold input [{i}]");
+            }
 
             // Reject malformed repeatMask (bit 0 set)
             byte* badInputPkt = stackalloc byte[16];
@@ -1086,7 +1188,11 @@ public static unsafe class DeterministicNetTests
             //    clears stale pre-snap future slots, while normal 2-tick UDP jitter reordering does NOT regress HighestReceivedTick
             var qSnap = NetInputWireSystem.CreateQueue<SimpleInput>(ref arena, 64);
             Span<SimpleInput> preSnapInputs = stackalloc SimpleInput[8];
-            for (int i = 0; i < 8; i++) preSnapInputs[i] = new SimpleInput { MoveX = 1, MoveZ = 0, Buttons = 0x11 };
+            for (int i = 0; i < 8; i++)
+            {
+                preSnapInputs[i] = new SimpleInput { MoveX = 1, MoveZ = 0, Buttons = 0x11 };
+            }
+
             _ = NetInputWireSystem.Ingest<SimpleInput>(ref qSnap, 123u, preSnapInputs, currentServerTick: 100u, targetLeadTicks: 4.0f, out float aheadErr);
             Assert.Near(26.0f, aheadErr, 1e-4f, "Ahead client at 130 reports +26 lead error (> HardSnapThreshold)");
             Assert.Equal(130u, qSnap.HighestReceivedTick, "HighestReceivedTick == 130 before client hard-snap");
@@ -1255,7 +1361,11 @@ public static unsafe class DeterministicNetTests
             Assert.Equal(1, spN, "Tick 1 spawns Entity(5:g1)");
 
             EntityId* clientSlots = stackalloc EntityId[16];
-            for (int i = 0; i < 16; i++) clientSlots[i] = default;
+            for (int i = 0; i < 16; i++)
+            {
+                clientSlots[i] = default;
+            }
+
             clientSlots[5] = slotOld;
 
             // Replace slot 5 with generation 2 on tick 2
@@ -1392,7 +1502,9 @@ public static unsafe class DeterministicNetTests
         var srv = (BwServerWorld*)ctx;
         ref BwEntity e = ref srv->Entities[eid.Index];
         if ((mask & 1u) != 0)
+        {
             w.WriteWorldPosition(in e.Pos);
+        }
     }
 
     private static void OnClientSpawn(void* ctx, ref NetReader r, EntityId eid, ushort typeId)
@@ -1400,7 +1512,11 @@ public static unsafe class DeterministicNetTests
         _ = typeId;
         var cli = (BwClientWorld*)ctx;
         WorldPosition pos = r.ReadWorldPosition();
-        if (r.HasOverflow || eid.Index >= (uint)cli->MaxEntities) return;
+        if (r.HasOverflow || eid.Index >= (uint)cli->MaxEntities)
+        {
+            return;
+        }
+
         if (cli->EntityPresent[eid.Index] == 0)
         {
             cli->EntityPresent[eid.Index] = 1;
@@ -1428,13 +1544,27 @@ public static unsafe class DeterministicNetTests
     private static void OnClientUpdate(void* ctx, ref NetReader r, EntityId eid, uint mask)
     {
         var cli = (BwClientWorld*)ctx;
-        if ((mask & 1u) == 0) return;
-        WorldPosition pos = r.ReadWorldPosition();
-        if (r.HasOverflow || eid.Index >= (uint)cli->MaxEntities) return;
-        if (cli->EntityPresent[eid.Index] != 0 && cli->EntityIds[eid.Index] != eid)
+        if ((mask & 1u) == 0)
+        {
             return;
+        }
+
+        WorldPosition pos = r.ReadWorldPosition();
+        if (r.HasOverflow || eid.Index >= (uint)cli->MaxEntities)
+        {
+            return;
+        }
+
+        if (cli->EntityPresent[eid.Index] != 0 && cli->EntityIds[eid.Index] != eid)
+        {
+            return;
+        }
+
         if (cli->LastServerTick == 0u || SimClockSystem.IsTickAfterOrEqual(cli->IncomingPacketTick, cli->LastServerTick))
+        {
             cli->EntityPos[eid.Index] = pos;
+        }
+
         if (eid == cli->LocalPlayerId && SimClockSystem.IsTickAfter(cli->IncomingPacketTick, cli->LastAuthTick))
         {
             cli->LastAuthPos = pos;
@@ -1465,16 +1595,16 @@ public static unsafe class DeterministicNetTests
         {
             Fix32 chunkSize = Fix32.FromInt(64);
             var originChunk = new WorldChunkCoord(1000, -500); // ~64 km from world origin!
-            const int maxEnts = 64;
+            const int MaxEnts = 64;
 
             // Server simulation state inside SimStateSlab
             BwServerWorld* srv = srvSlab.Arena.Alloc<BwServerWorld>(1, 64);
             srv->ChunkSize = chunkSize;
-            srv->MaxEntities = maxEnts;
-            srv->Entities = srvSlab.Arena.Alloc<BwEntity>(maxEnts, 64);
+            srv->MaxEntities = MaxEnts;
+            srv->Entities = srvSlab.Arena.Alloc<BwEntity>(MaxEnts, 64);
 
-            var grid = SpatialChunkGridSystem.Create(ref alloc.Persistent, maxEnts, maxEnts, maxChunks: 256);
-            var replTable = NetReplicationSystem.CreateTable(ref alloc.Persistent, maxEnts, maxEnts);
+            var grid = SpatialChunkGridSystem.Create(ref alloc.Persistent, MaxEnts, MaxEnts, maxChunks: 256);
+            var replTable = NetReplicationSystem.CreateTable(ref alloc.Persistent, MaxEnts, MaxEnts);
 
             // Spawn Player A (index 1) + 12 world NPCs scattered across nearby & distant chunks
             EntityId playerA = EntityId.Create(1, 1);
@@ -1521,35 +1651,43 @@ public static unsafe class DeterministicNetTests
             NetTransportVTable cliBToSrv = LoopbackTransportSystem.GetVTable(&linkB->PeerB);
 
             // Drain initial connect events
-            while (srvToA.TryPoll(out _)) { }
-            while (cliAToSrv.TryPoll(out _)) { }
-            while (srvToB.TryPoll(out _)) { }
-            while (cliBToSrv.TryPoll(out _)) { }
+            while (srvToA.TryPoll(out _))
+            {
+            }
+            while (cliAToSrv.TryPoll(out _))
+            {
+            }
+            while (srvToB.TryPoll(out _))
+            {
+            }
+            while (cliBToSrv.TryPoll(out _))
+            {
+            }
 
             // Per-client server-side state
             var srvQ_A = NetInputWireSystem.CreateQueue<BwInput>(ref alloc.Persistent, 64);
             var srvQ_B = NetInputWireSystem.CreateQueue<BwInput>(ref alloc.Persistent, 64);
             var srvChunksA = NetChunkStreamSystem.Create(ref alloc.Persistent, loadRadiusChunks: 1, unloadRadiusChunks: 2);
             var srvChunksB = NetChunkStreamSystem.Create(ref alloc.Persistent, loadRadiusChunks: 1, unloadRadiusChunks: 2);
-            var srvBaseA = NetReplicationSystem.CreateBaseline(ref alloc.Persistent, maxEnts, maxEnts);
-            var srvBaseB = NetReplicationSystem.CreateBaseline(ref alloc.Persistent, maxEnts, maxEnts);
+            var srvBaseA = NetReplicationSystem.CreateBaseline(ref alloc.Persistent, MaxEnts, MaxEnts);
+            var srvBaseB = NetReplicationSystem.CreateBaseline(ref alloc.Persistent, MaxEnts, MaxEnts);
 
             // Client A & B states
             BwClientWorld* cliA = alloc.Persistent.Alloc<BwClientWorld>(1, 64);
             cliA->ChunkSize = chunkSize;
             cliA->LocalPlayerId = playerA;
-            cliA->MaxEntities = maxEnts;
-            cliA->EntityPresent = alloc.Persistent.Alloc<byte>(maxEnts, 64);
-            cliA->EntityIds = alloc.Persistent.Alloc<EntityId>(maxEnts, 64);
-            cliA->EntityPos = alloc.Persistent.Alloc<WorldPosition>(maxEnts, 64);
+            cliA->MaxEntities = MaxEnts;
+            cliA->EntityPresent = alloc.Persistent.Alloc<byte>(MaxEnts, 64);
+            cliA->EntityIds = alloc.Persistent.Alloc<EntityId>(MaxEnts, 64);
+            cliA->EntityPos = alloc.Persistent.Alloc<WorldPosition>(MaxEnts, 64);
 
             BwClientWorld* cliB = alloc.Persistent.Alloc<BwClientWorld>(1, 64);
             cliB->ChunkSize = chunkSize;
             cliB->LocalPlayerId = playerB;
-            cliB->MaxEntities = maxEnts;
-            cliB->EntityPresent = alloc.Persistent.Alloc<byte>(maxEnts, 64);
-            cliB->EntityIds = alloc.Persistent.Alloc<EntityId>(maxEnts, 64);
-            cliB->EntityPos = alloc.Persistent.Alloc<WorldPosition>(maxEnts, 64);
+            cliB->MaxEntities = MaxEnts;
+            cliB->EntityPresent = alloc.Persistent.Alloc<byte>(MaxEnts, 64);
+            cliB->EntityIds = alloc.Persistent.Alloc<EntityId>(MaxEnts, 64);
+            cliB->EntityPos = alloc.Persistent.Alloc<WorldPosition>(MaxEnts, 64);
 
             var predA = SimPredictionSystem.Create<BwInput, WorldPosition>(ref alloc.Persistent, 64);
             var predB = SimPredictionSystem.Create<BwInput, WorldPosition>(ref alloc.Persistent, 64);
@@ -1578,20 +1716,22 @@ public static unsafe class DeterministicNetTests
 
             // Warmup JIT before GC measurement (first 20 ticks)
             long gcBefore = 0;
-            const int totalServerTicks = 360;
-            const int warmupTicks = 20;
-            const int midJoinTick = 120;
+            const int TotalServerTicks = 360;
+            const int WarmupTicks = 20;
+            const int MidJoinTick = 120;
 
-            for (int step = 0; step < totalServerTicks; step++)
+            for (int step = 0; step < TotalServerTicks; step++)
             {
-                if (step == warmupTicks)
+                if (step == WarmupTicks)
+                {
                     gcBefore = GC.GetAllocatedBytesForCurrentThread();
+                }
 
                 srv->Tick++;
                 uint sTick = srv->Tick;
 
                 // Mid-game join of Client B at tick 120!
-                if (step == midJoinTick)
+                if (step == MidJoinTick)
                 {
                     clientBJoined = true;
                     var spawnB = new WorldPosition(new WorldChunkCoord(originChunk.X + 2, originChunk.Z), FixVec3.FromFloat(10f, 0f, 10f));
@@ -1604,7 +1744,11 @@ public static unsafe class DeterministicNetTests
                 // 1. Server polls incoming client input packets (unreliable with 10% loss + redundant history!)
                 while (srvToA.TryPoll(out NetTransportEvent ev))
                 {
-                    if (ev.Kind != NetTransportEventKind.PacketReceived) continue;
+                    if (ev.Kind != NetTransportEventKind.PacketReceived)
+                    {
+                        continue;
+                    }
+
                     var r = NetReader.Create(ev.PayloadPtr, ev.PayloadLength);
                     if (r.ReadByte() == MsgClientInput)
                     {
@@ -1615,14 +1759,20 @@ public static unsafe class DeterministicNetTests
                             lastAckFromA = ackTick;
                         }
                         if (NetInputWireSystem.ReadRedundantInputs<BwInput>(ref r, new Span<BwInput>(decInBuf, 32), &ReadBwInput, out uint ft, out int cnt))
+                        {
                             NetInputWireSystem.Ingest<BwInput>(ref srvQ_A, ft, new ReadOnlySpan<BwInput>(decInBuf, cnt), sTick, targetLead, out _);
+                        }
                     }
                 }
                 if (clientBJoined)
                 {
                     while (srvToB.TryPoll(out NetTransportEvent ev))
                     {
-                        if (ev.Kind != NetTransportEventKind.PacketReceived) continue;
+                        if (ev.Kind != NetTransportEventKind.PacketReceived)
+                        {
+                            continue;
+                        }
+
                         var r = NetReader.Create(ev.PayloadPtr, ev.PayloadLength);
                         if (r.ReadByte() == MsgClientInput)
                         {
@@ -1633,7 +1783,9 @@ public static unsafe class DeterministicNetTests
                                 lastAckFromB = ackTick;
                             }
                             if (NetInputWireSystem.ReadRedundantInputs<BwInput>(ref r, new Span<BwInput>(decInBuf, 32), &ReadBwInput, out uint ft, out int cnt))
+                            {
                                 NetInputWireSystem.Ingest<BwInput>(ref srvQ_B, ft, new ReadOnlySpan<BwInput>(decInBuf, cnt), sTick, targetLead, out _);
+                            }
                         }
                     }
                 }
@@ -1694,7 +1846,10 @@ public static unsafe class DeterministicNetTests
 
                 // 4. Advance simulated network links by 1 server tick
                 LoopbackTransportSystem.AdvanceTick(linkA);
-                if (clientBJoined) LoopbackTransportSystem.AdvanceTick(linkB);
+                if (clientBJoined)
+                {
+                    LoopbackTransportSystem.AdvanceTick(linkB);
+                }
 
                 // 5. Step Client A (+2% CPU drift) & Client B (-2% CPU drift)
                 StepClientFrame(
@@ -1781,9 +1936,17 @@ public static unsafe class DeterministicNetTests
             var cw = NetWriter.Create(txBuf, 1024);
             cw.WriteByte(MsgChunkStream);
             cw.WriteVarUInt32((uint)ec);
-            for (int i = 0; i < ec; i++) cw.WriteWorldChunkCoord(entChunkBuf[i]);
+            for (int i = 0; i < ec; i++)
+            {
+                cw.WriteWorldChunkCoord(entChunkBuf[i]);
+            }
+
             cw.WriteVarUInt32((uint)lc);
-            for (int i = 0; i < lc; i++) cw.WriteWorldChunkCoord(lvChunkBuf[i]);
+            for (int i = 0; i < lc; i++)
+            {
+                cw.WriteWorldChunkCoord(lvChunkBuf[i]);
+            }
+
             transport.TrySend(1u, cw.WrittenSpan(), NetDeliveryMode.ReliableOrdered);
         }
 
@@ -1828,17 +1991,31 @@ public static unsafe class DeterministicNetTests
         // 1. Poll server packets (chunk stream + delta replication + clock feedback)
         while (transport.TryPoll(out NetTransportEvent ev))
         {
-            if (ev.Kind != NetTransportEventKind.PacketReceived) continue;
+            if (ev.Kind != NetTransportEventKind.PacketReceived)
+            {
+                continue;
+            }
+
             var r = NetReader.Create(ev.PayloadPtr, ev.PayloadLength);
             byte tag = r.ReadByte();
             if (tag == MsgChunkStream)
             {
                 uint ec = r.ReadVarUInt32();
-                for (uint i = 0; i < ec; i++) _ = r.ReadWorldChunkCoord();
+                for (uint i = 0; i < ec; i++)
+                {
+                    _ = r.ReadWorldChunkCoord();
+                }
+
                 uint lc = r.ReadVarUInt32();
-                for (uint i = 0; i < lc; i++) _ = r.ReadWorldChunkCoord();
+                for (uint i = 0; i < lc; i++)
+                {
+                    _ = r.ReadWorldChunkCoord();
+                }
+
                 if (!r.HasOverflow)
+                {
                     cli->SubscribedChunks += (int)ec - (int)lc;
+                }
             }
             else if (tag == MsgServerDelta)
             {
@@ -1867,8 +2044,15 @@ public static unsafe class DeterministicNetTests
                             out WorldPosition reconciled, out int resims, out bool hadMismatch))
                         {
                             cli->PredictedPos = reconciled;
-                            if (hadMismatch) cli->ReconcileCount++;
-                            else cli->FastPathCount++;
+                            if (hadMismatch)
+                            {
+                                cli->ReconcileCount++;
+                            }
+                            else
+                            {
+                                cli->FastPathCount++;
+                            }
+
                             _ = resims;
                         }
                         else
@@ -1899,7 +2083,9 @@ public static unsafe class DeterministicNetTests
             int window = tick >= 7u ? 8 : (int)tick + 1;
             uint firstTick = unchecked(tick - (uint)(window - 1));
             for (int k = 0; k < window; k++)
+            {
                 sendSlice[k] = redunBuf[unchecked(firstTick + (uint)k) & 63u];
+            }
 
             var iw = NetWriter.Create(txBuf, 1024);
             iw.WriteByte(MsgClientInput);
@@ -1935,11 +2121,19 @@ public static unsafe class DeterministicNetTests
 
             // --- Part A: FloatingOriginTracker validation, auto-anchor, CreateAt, SnapOrigin, ToRender/ToWorld ---
             bool threwZero = false;
-            try { _ = FloatingOriginSystem.Create(Fix32.Zero); } catch (ArgumentOutOfRangeException) { threwZero = true; }
+            try
+            {
+                _ = FloatingOriginSystem.Create(Fix32.Zero);
+            }
+            catch (ArgumentOutOfRangeException) { threwZero = true; }
             Assert.True(threwZero, "Create rejects chunkSize == 0");
 
             bool threwNeg = false;
-            try { _ = FloatingOriginSystem.CreateAt(Fix32.FromInt(-4), WorldChunkCoord.Zero); } catch (ArgumentOutOfRangeException) { threwNeg = true; }
+            try
+            {
+                _ = FloatingOriginSystem.CreateAt(Fix32.FromInt(-4), WorldChunkCoord.Zero);
+            }
+            catch (ArgumentOutOfRangeException) { threwNeg = true; }
             Assert.True(threwNeg, "CreateAt rejects negative chunkSize");
 
             // Uninitialized default tracker safely no-ops in TryUpdateOrigin
@@ -2043,7 +2237,10 @@ public static unsafe class DeterministicNetTests
             string logText;
             using (var fs = new FileStream(LogSystem.GetFilePath(log), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var sr = new StreamReader(fs, Encoding.UTF8))
+            {
                 logText = sr.ReadToEnd();
+            }
+
             Assert.True(logText.Contains("[FloatingOrigin] Shift #1"), "LogSystem recorded [FloatingOrigin] Shift #1");
 
             // --- Part B: EngineWorldSystem.ShiftRenderOrigin across ALL 7 subsystems + SceneLighting ---
@@ -2168,7 +2365,7 @@ public static unsafe class DeterministicNetTests
             ParticleSystem.Burst(ref world.Particles, uiEmH, 2);
 
             // 6. Rig2D: world rig (LayerMask=1u) + UI rig (LayerMask=1u<<31), both with spring (zero wind/grav) & world IK target
-            const string rigJson = """
+            const string RigJson = """
             {
               "name": "fo_rig",
               "pixelsPerUnit": 100,
@@ -2186,7 +2383,7 @@ public static unsafe class DeterministicNetTests
               }
             }
             """;
-            byte[] rigBytes = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(rigJson));
+            byte[] rigBytes = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(RigJson));
             Rig2DAssetHandle rigAssetH = Rig2DLoader.LoadFromMemory(rigBytes, ref bundleArena, ref world.Rigs, BundleId.Create(1, 1));
 
             EntityId worldRigEntity = EntitySystem.Spawn(ref world.Entities);
@@ -2548,7 +2745,10 @@ public static unsafe class DeterministicNetTests
             {
                 WorldChunkCoord fc = new WorldChunkCoord(1004 + (w + 1) * 4, -496);
                 if (FloatingOriginSystem.TryUpdateOrigin(ref tracker, fc, out Vec3 sh, log))
+                {
                     EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, sh, ref alloc.Scratch);
+                }
+
                 Vec3 rp = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
                 _ = FloatingOriginSystem.ToWorldPosition(in tracker, rp);
             }
@@ -2558,7 +2758,10 @@ public static unsafe class DeterministicNetTests
             {
                 WorldChunkCoord fc = new WorldChunkCoord(1020 + (iter + 1) * 4, -496 - (iter & 1) * 4);
                 if (FloatingOriginSystem.TryUpdateOrigin(ref tracker, fc, out Vec3 sh, log))
+                {
                     EngineWorldSystem.ShiftRenderOrigin(ref world, ref lighting, sh, ref alloc.Scratch);
+                }
+
                 Vec3 rp = FloatingOriginSystem.ToRenderPosition(in tracker, in probeWorld);
                 WorldPosition wp = FloatingOriginSystem.ToWorldPosition(in tracker, rp);
                 Assert.Equal(probeWorld.Chunk, wp.Chunk, "Hot-loop roundtrip chunk");
@@ -2568,10 +2771,21 @@ public static unsafe class DeterministicNetTests
         }
         finally
         {
-            if (logStarted) LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             bundleArena.Dispose();
             alloc.Dispose();
-            try { if (Directory.Exists(logDir)) Directory.Delete(logDir, recursive: true); } catch { }
+            try
+            {
+                if (Directory.Exists(logDir))
+                {
+                    Directory.Delete(logDir, recursive: true);
+                }
+            }
+            catch { }
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after FloatingOrigin tests");

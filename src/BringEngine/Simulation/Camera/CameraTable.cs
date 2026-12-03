@@ -96,14 +96,19 @@ public unsafe struct CameraTable
 
     public static CameraTable Create(ref LinearArena arena, int maxCameras = 32)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxCameras < 1 || maxCameras > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxCameras), maxCameras, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxCameras < 1 || maxCameras > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxCameras), maxCameras, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         CameraData* slots = arena.Alloc<CameraData>(maxCameras, 64);
         uint* gens = arena.AllocUninitialized<uint>(maxCameras, 16);
         byte* alive = arena.Alloc<byte>(maxCameras, 16);
-        for (int i = 0; i < maxCameras; i++) gens[i] = 1;
+        for (int i = 0; i < maxCameras; i++)
+        {
+            gens[i] = 1;
+        }
 
         return new CameraTable
         {
@@ -130,7 +135,10 @@ public static unsafe class CameraSystem
         uint layerMask = 0x3FFF_FFFFu) // World layers 0..29 (excludes bit 30 ProfilerOverlay & bit 31 UI HUD)
     {
         int slot = FindFreeSlot(in table);
-        if (slot < 0) throw new OutOfMemoryException("CameraTable exhausted.");
+        if (slot < 0)
+        {
+            throw new OutOfMemoryException("CameraTable exhausted.");
+        }
 
         CameraHandle handle = CameraHandle.Create((uint)slot, table.Generations[slot]);
         table.Alive[slot] = 1;
@@ -176,7 +184,10 @@ public static unsafe class CameraSystem
         uint layerMask = 1u << 31)
     {
         int slot = FindFreeSlot(in table);
-        if (slot < 0) throw new OutOfMemoryException("CameraTable exhausted.");
+        if (slot < 0)
+        {
+            throw new OutOfMemoryException("CameraTable exhausted.");
+        }
 
         CameraHandle handle = CameraHandle.Create((uint)slot, table.Generations[slot]);
         table.Alive[slot] = 1;
@@ -212,24 +223,46 @@ public static unsafe class CameraSystem
     private static int FindFreeSlot(in CameraTable table)
     {
         for (int i = 0; i < table.Capacity; i++)
-            if (table.Alive[i] == 0) return i;
+        {
+            if (table.Alive[i] == 0)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static CameraData* TryGetPtr(in CameraTable table, CameraHandle handle)
     {
-        if (!handle.IsValid) return null;
+        if (!handle.IsValid)
+        {
+            return null;
+        }
+
         uint slot = handle.Index;
-        if (slot >= (uint)table.Capacity) return null;
-        if (table.Alive[slot] == 0 || table.Generations[slot] != handle.Generation) return null;
+        if (slot >= (uint)table.Capacity)
+        {
+            return null;
+        }
+
+        if (table.Alive[slot] == 0 || table.Generations[slot] != handle.Generation)
+        {
+            return null;
+        }
+
         return table.Slots + slot;
     }
 
     public static bool Destroy(ref CameraTable table, CameraHandle handle)
     {
         CameraData* ptr = TryGetPtr(in table, handle);
-        if (ptr == null) return false;
+        if (ptr == null)
+        {
+            return false;
+        }
+
         uint slot = handle.Index;
         table.Alive[slot] = 0;
         uint nextGen = (table.Generations[slot] + 1) & HandlePacking.GenerationMask;
@@ -243,14 +276,20 @@ public static unsafe class CameraSystem
         for (int i = 0; i < table.Capacity; i++)
         {
             if (table.Alive[i] != 0 && table.Slots[i].OwnerScene == scene)
+            {
                 Destroy(ref table, table.Slots[i].Handle);
+            }
         }
     }
 
     public static void AddTrauma(ref CameraTable table, CameraHandle handle, float amount)
     {
         CameraData* cam = TryGetPtr(in table, handle);
-        if (cam == null) return;
+        if (cam == null)
+        {
+            return;
+        }
+
         cam->Trauma = DetMath.Clamp01(cam->Trauma + amount);
     }
 
@@ -259,15 +298,33 @@ public static unsafe class CameraSystem
     /// </summary>
     public static void UpdateAll(ref CameraTable table, in TransformTable transforms, float dt, float viewportWidth, float viewportHeight)
     {
-        if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
-        if (!float.IsFinite(viewportWidth) || viewportWidth < 1f) viewportWidth = 1f;
-        if (!float.IsFinite(viewportHeight) || viewportHeight < 1f) viewportHeight = 1f;
+        if (!float.IsFinite(dt) || dt < 0f)
+        {
+            dt = 0f;
+        }
+
+        if (!float.IsFinite(viewportWidth) || viewportWidth < 1f)
+        {
+            viewportWidth = 1f;
+        }
+
+        if (!float.IsFinite(viewportHeight) || viewportHeight < 1f)
+        {
+            viewportHeight = 1f;
+        }
 
         for (int i = 0; i < table.Capacity; i++)
         {
-            if (table.Alive[i] == 0) continue;
+            if (table.Alive[i] == 0)
+            {
+                continue;
+            }
+
             ref CameraData cam = ref table.Slots[i];
-            if (cam.Enabled == 0) continue;
+            if (cam.Enabled == 0)
+            {
+                continue;
+            }
 
             // Update controller mode (hold last valid position/target if target entity was destroyed)
             if (cam.Mode == CameraMode.FollowTarget && cam.TargetEntity.IsValid)
@@ -306,7 +363,9 @@ public static unsafe class CameraSystem
             {
                 int td = TransformSystem.GetDenseIndex(in transforms, cam.TargetEntity);
                 if (td >= 0)
+                {
                     cam.LookTarget = transforms.WorldPosition[td] + cam.LookOffset;
+                }
             }
             else if (cam.Entity.IsValid)
             {
@@ -331,7 +390,10 @@ public static unsafe class CameraSystem
                 float sz = DetMath.Sin(cam.ShakeClock * 1.43f + 2.7f);
                 shakeOffset = new Vec3(sx, sy, sz * 0.4f) * (cam.MaxShakePos * shake);
                 if (cam.MaxShakeAngle > 0f)
+                {
                     shakeRoll = DetMath.Sin(cam.ShakeClock * 1.93f + 0.7f) * cam.MaxShakeAngle * shake;
+                }
+
                 cam.Trauma = DetMath.Max(0f, cam.Trauma - cam.TraumaDecay * dt);
             }
 
@@ -349,7 +411,9 @@ public static unsafe class CameraSystem
             {
                 Vec3 fwdAxis = (shakenTarget - cam.ShakenPosition).Normalized();
                 if (fwdAxis.LengthSq() > 1e-6f)
+                {
                     effectiveUp = Quat.FromAxisAngle(fwdAxis, shakeRoll).Rotate(effectiveUp);
+                }
             }
 
             if (cam.Projection == CameraProjection.Perspective)
@@ -358,7 +422,10 @@ public static unsafe class CameraSystem
                 float near = (float.IsFinite(cam.NearPlane) && cam.NearPlane > 1e-4f) ? cam.NearPlane : 0.1f;
                 float far = float.IsFinite(cam.FarPlane) ? cam.FarPlane : near + 100f;
                 if (DetMath.Abs(far - near) <= 1e-4f || far <= near)
+                {
                     far = near + 1f;
+                }
+
                 cam.ViewMatrix = Mat4.CreateLookAt(cam.ShakenPosition, shakenTarget, effectiveUp);
                 cam.ProjMatrix = Mat4.CreatePerspective(fovDeg * DetMath.Deg2Rad, aspect, near, far);
             }
@@ -369,7 +436,10 @@ public static unsafe class CameraSystem
                 float near = float.IsFinite(cam.NearPlane) ? cam.NearPlane : -100f;
                 float far = float.IsFinite(cam.FarPlane) ? cam.FarPlane : 100f;
                 if (DetMath.Abs(far - near) <= 1e-4f)
+                {
                     far = near + 1f;
+                }
+
                 float halfH = orthoH * 0.5f;
                 float halfW = halfH * aspect;
                 cam.ViewMatrix = Mat4.CreateLookAt(cam.ShakenPosition, shakenTarget, effectiveUp);
@@ -392,14 +462,29 @@ public static unsafe class CameraSystem
         in CameraData cam, float screenW, float screenH,
         out float vpX, out float vpY, out float vpW, out float vpH)
     {
-        if (!float.IsFinite(screenW) || screenW < 1f) screenW = 1f;
-        if (!float.IsFinite(screenH) || screenH < 1f) screenH = 1f;
+        if (!float.IsFinite(screenW) || screenW < 1f)
+        {
+            screenW = 1f;
+        }
+
+        if (!float.IsFinite(screenH) || screenH < 1f)
+        {
+            screenH = 1f;
+        }
+
         vpX = float.IsFinite(cam.ViewportRect.X) ? cam.ViewportRect.X * screenW : 0f;
         vpY = float.IsFinite(cam.ViewportRect.Y) ? cam.ViewportRect.Y * screenH : 0f;
         vpW = (float.IsFinite(cam.ViewportRect.Z) && cam.ViewportRect.Z > 0f) ? cam.ViewportRect.Z * screenW : screenW;
         vpH = (float.IsFinite(cam.ViewportRect.W) && cam.ViewportRect.W > 0f) ? cam.ViewportRect.W * screenH : screenH;
-        if (vpW < 1f) vpW = 1f;
-        if (vpH < 1f) vpH = 1f;
+        if (vpW < 1f)
+        {
+            vpW = 1f;
+        }
+
+        if (vpH < 1f)
+        {
+            vpH = 1f;
+        }
     }
 
     /// <summary>
@@ -447,13 +532,27 @@ public static unsafe class CameraSystem
     {
         int count = 0;
         for (int i = 0; i < table.Capacity; i++)
-            if (table.Alive[i] != 0 && table.Slots[i].Enabled != 0) count++;
+        {
+            if (table.Alive[i] != 0 && table.Slots[i].Enabled != 0)
+            {
+                count++;
+            }
+        }
 
-        if (count == 0) return default;
+        if (count == 0)
+        {
+            return default;
+        }
+
         var list = frameArena.AllocSlice<CameraHandle>(count, 16, zeroed: false);
         int idx = 0;
         for (int i = 0; i < table.Capacity; i++)
-            if (table.Alive[i] != 0 && table.Slots[i].Enabled != 0) list[idx++] = table.Slots[i].Handle;
+        {
+            if (table.Alive[i] != 0 && table.Slots[i].Enabled != 0)
+            {
+                list[idx++] = table.Slots[i].Handle;
+            }
+        }
 
         // Insertion sort (tiny N <= 32)
         for (int i = 1; i < count; i++)

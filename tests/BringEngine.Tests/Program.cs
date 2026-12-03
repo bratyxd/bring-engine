@@ -10,7 +10,10 @@ public static class Program
         bool headlessOnly = false;
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--headless-only") headlessOnly = true;
+            if (args[i] == "--headless-only")
+            {
+                headlessOnly = true;
+            }
         }
 
         Console.WriteLine($"{EngineInfo.Name} v{EngineInfo.Version} - CoreCLR Test Suite{(headlessOnly ? " (Headless Only)" : "")}");
@@ -22,10 +25,14 @@ public static class Program
         NetworkingTests.RunAll();
         DeterministicNetTests.RunAll();
         SimulationTests.RunAll();
+        CollisionTests.RunAll();
         TweenAnimParticleTests.RunAll();
         AssetBundleSceneGltfTests.RunAll();
         AssetPackingAndNineSliceTests.RunAll(headlessOnly);
         Rig2DTests.RunAll(headlessOnly);
+        UnicodeRichTextTests.RunAll(headlessOnly);
+        UiSystemTests.RunAll(headlessOnly);
+        AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         RenderTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
 

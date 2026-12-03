@@ -20,6 +20,7 @@ public enum ShaderVertexLayout : byte
     Mesh3D = 0,
     InstancedQuad = 1,
     Rig2DMesh = 2,
+    FullscreenPostFx = 3,
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -37,6 +38,7 @@ public struct GpuTextureSlot
     public nint Texture;
     public int Width;
     public int Height;
+    public uint UploadedAtlasVersion;
     public byte Channels;
     public byte ClampEdge;
     public byte NearestFilter;
@@ -59,6 +61,15 @@ public struct GpuShaderSlot
     public nint PipelineMultiplyNoDepth;
     public nint PipelineOpaqueCullNone;
     public nint PipelineAlphaBlendCullNone;
+    public nint PipelineOpaqueHdr;
+    public nint PipelineAlphaBlendHdr;
+    public nint PipelineAdditiveHdr;
+    public nint PipelineOverlayNoDepthHdr;
+    public nint PipelineAdditiveNoDepthHdr;
+    public nint PipelineMultiplyHdr;
+    public nint PipelineMultiplyNoDepthHdr;
+    public nint PipelineOpaqueCullNoneHdr;
+    public nint PipelineAlphaBlendCullNoneHdr;
     public ShaderVertexLayout Layout;
     public byte FragmentSamplerCount;
     public byte WarnedLayoutMismatch;
@@ -98,7 +109,9 @@ public unsafe struct GpuContext
     public nint Device;
     public nint Window;
     public SDL.GPUTextureFormat SwapchainFormat;
+    public SDL.GPUTextureFormat HdrFormat;
     public SDL.GPUTextureFormat DepthFormat;
+    public byte HdrSupported;
 
     public nint DepthTexture;
     public uint DepthWidth;
@@ -122,17 +135,28 @@ public unsafe struct GpuContext
     public uint SceneColorWidth;
     public uint SceneColorHeight;
 
+    // Optional HDR scene & half-res Bloom ping-pong targets (allocated on demand when PostFxSettings.Enabled != 0)
+    public nint SceneHdrTexture;
+    public uint SceneHdrWidth;
+    public uint SceneHdrHeight;
+    public nint BloomTexA;
+    public nint BloomTexB;
+    public uint BloomWidth;
+    public uint BloomHeight;
+
     // Optional offscreen target for deterministic screenshot capture
     public nint CaptureColorTexture;
     public nint CaptureTransferBuffer;
     public uint CaptureWidth;
     public uint CaptureHeight;
 
-    // Samplers & fallback texture
+    // Samplers & fallback textures
     public nint SamplerLinearWrap;
     public nint SamplerLinearClamp;
     public nint SamplerNearestClamp;
     public nint DefaultWhiteTexture;
+    public nint DefaultFlatNormalTexture;
+    public nint DefaultBlackTexture;
 
     // Static unit quad index buffer (6 indices: 0,1,2, 0,2,3)
     public nint QuadIndexBuffer;
@@ -188,6 +212,9 @@ public unsafe struct GpuContext
     public ShaderHandle BuiltinRig2DShader;
     public ShaderHandle BuiltinSdfTextShader;
     public ShaderHandle BuiltinParticleShader;
+    public ShaderHandle BuiltinPostFxBloomExtractShader;
+    public ShaderHandle BuiltinPostFxBlurShader;
+    public ShaderHandle BuiltinPostFxCompositeShader;
 
     public LogState* Log;
     public RenderStats LastFrameStats;
@@ -214,7 +241,11 @@ public static unsafe class GpuSystem
         int maxShaders = 64,
         LogState* log = null)
     {
-        if (ctx == null) throw new ArgumentNullException(nameof(ctx));
+        if (ctx == null)
+        {
+            throw new ArgumentNullException(nameof(ctx));
+        }
+
         *ctx = CreateCore(window, ref persistentArena, debugMode, maxMeshes, maxTextures, maxShaders, log);
         BindAssetCleanupHooks(ctx, ref assets);
     }
@@ -251,14 +282,29 @@ public static unsafe class GpuSystem
         int maxShaders,
         LogState* log)
     {
-        if (maxMeshes < 1) throw new ArgumentOutOfRangeException(nameof(maxMeshes));
-        if (maxTextures < 1) throw new ArgumentOutOfRangeException(nameof(maxTextures));
-        if (maxShaders < 1) throw new ArgumentOutOfRangeException(nameof(maxShaders));
+        if (maxMeshes < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxMeshes));
+        }
+
+        if (maxTextures < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxTextures));
+        }
+
+        if (maxShaders < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxShaders));
+        }
 
         if (!ShaderCross.Init())
         {
             string err = SDL.GetError();
-            if (log != null) LogSystem.Error(log, $"SDL_ShaderCross_Init failed: {err}");
+            if (log != null)
+            {
+                LogSystem.Error(log, $"SDL_ShaderCross_Init failed: {err}");
+            }
+
             throw new InvalidOperationException($"SDL_ShaderCross_Init failed: {err}");
         }
 
@@ -270,20 +316,30 @@ public static unsafe class GpuSystem
         {
             SDL.GPUShaderFormat formats = ShaderCross.GetSPIRVShaderFormats();
             if (formats == 0)
+            {
                 formats = SDL.GPUShaderFormat.SPIRV | SDL.GPUShaderFormat.DXIL | SDL.GPUShaderFormat.MSL;
+            }
 
             device = SDL.CreateGPUDevice(formats, debugMode, null);
             if (device == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (log != null) LogSystem.Error(log, $"SDL_CreateGPUDevice failed: {err}");
+                if (log != null)
+                {
+                    LogSystem.Error(log, $"SDL_CreateGPUDevice failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_CreateGPUDevice failed: {err}");
             }
 
             if (!SDL.ClaimWindowForGPUDevice(device, window))
             {
                 string err = SDL.GetError();
-                if (log != null) LogSystem.Error(log, $"SDL_ClaimWindowForGPUDevice failed: {err}");
+                if (log != null)
+                {
+                    LogSystem.Error(log, $"SDL_ClaimWindowForGPUDevice failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_ClaimWindowForGPUDevice failed: {err}");
             }
             windowClaimed = true;
@@ -291,17 +347,28 @@ public static unsafe class GpuSystem
             SDL.GPUTextureFormat swapFmt = SDL.GetGPUSwapchainTextureFormat(device, window);
 
             uint* meshSlotGens = persistentArena.AllocUninitialized<uint>(maxMeshes, 16);
-            for (int i = 0; i < maxMeshes; i++) meshSlotGens[i] = 1;
+            for (int i = 0; i < maxMeshes; i++)
+            {
+                meshSlotGens[i] = 1;
+            }
+
             byte* meshPending = persistentArena.Alloc<byte>(maxMeshes, 16);
             int* deferredMeshes = persistentArena.AllocUninitialized<int>(maxMeshes, 16);
 
             uint* texSlotGens = persistentArena.AllocUninitialized<uint>(maxTextures, 16);
-            for (int i = 0; i < maxTextures; i++) texSlotGens[i] = 1;
+            for (int i = 0; i < maxTextures; i++)
+            {
+                texSlotGens[i] = 1;
+            }
+
             byte* texPending = persistentArena.Alloc<byte>(maxTextures, 16);
             int* deferredTextures = persistentArena.AllocUninitialized<int>(maxTextures, 16);
 
             uint* shaderGens = persistentArena.AllocUninitialized<uint>(maxShaders, 16);
-            for (int i = 0; i < maxShaders; i++) shaderGens[i] = 1;
+            for (int i = 0; i < maxShaders; i++)
+            {
+                shaderGens[i] = 1;
+            }
 
             bool shadowSupported = SDL.GPUTextureSupportsFormat(
                 device,
@@ -309,12 +376,20 @@ public static unsafe class GpuSystem
                 SDL.GPUTextureType.TextureType2D,
                 SDL.GPUTextureUsageFlags.DepthStencilTarget | SDL.GPUTextureUsageFlags.Sampler);
 
+            bool hdrSupported = SDL.GPUTextureSupportsFormat(
+                device,
+                SDL.GPUTextureFormat.R16G16B16A16Float,
+                SDL.GPUTextureType.TextureType2D,
+                SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler);
+
             ctx = new GpuContext
             {
                 Device = device,
                 Window = window,
                 SwapchainFormat = swapFmt,
+                HdrFormat = hdrSupported ? SDL.GPUTextureFormat.R16G16B16A16Float : swapFmt,
                 DepthFormat = SDL.GPUTextureFormat.D32Float,
+                HdrSupported = (byte)(hdrSupported ? 1 : 0),
                 ShadowMapSupported = (byte)(shadowSupported ? 1 : 0),
                 Meshes = persistentArena.Alloc<GpuMeshSlot>(maxMeshes, 64),
                 MeshSlotGens = meshSlotGens,
@@ -354,20 +429,86 @@ public static unsafe class GpuSystem
         {
             if (device != nint.Zero)
             {
-                if (ctx.DefaultWhiteTexture != nint.Zero) SDL.ReleaseGPUTexture(device, ctx.DefaultWhiteTexture);
-                if (ctx.SamplerLinearWrap != nint.Zero) SDL.ReleaseGPUSampler(device, ctx.SamplerLinearWrap);
-                if (ctx.SamplerLinearClamp != nint.Zero) SDL.ReleaseGPUSampler(device, ctx.SamplerLinearClamp);
-                if (ctx.SamplerNearestClamp != nint.Zero) SDL.ReleaseGPUSampler(device, ctx.SamplerNearestClamp);
-                if (ctx.QuadIndexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.QuadIndexBuffer);
-                if (ctx.Instance3DBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.Instance3DBuffer);
-                if (ctx.JointPaletteBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.JointPaletteBuffer);
-                if (ctx.SpriteInstanceBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.SpriteInstanceBuffer);
-                if (ctx.TextGlyphBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.TextGlyphBuffer);
-                if (ctx.ParticleInstanceBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.ParticleInstanceBuffer);
-                if (ctx.Rig2DVertexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.Rig2DVertexBuffer);
-                if (ctx.Rig2DIndexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(device, ctx.Rig2DIndexBuffer);
-                if (ctx.UploadTransferBuffer != nint.Zero) SDL.ReleaseGPUTransferBuffer(device, ctx.UploadTransferBuffer);
-                if (windowClaimed && window != nint.Zero) SDL.ReleaseWindowFromGPUDevice(device, window);
+                if (ctx.DefaultWhiteTexture != nint.Zero)
+                {
+                    SDL.ReleaseGPUTexture(device, ctx.DefaultWhiteTexture);
+                }
+
+                if (ctx.DefaultFlatNormalTexture != nint.Zero)
+                {
+                    SDL.ReleaseGPUTexture(device, ctx.DefaultFlatNormalTexture);
+                }
+
+                if (ctx.DefaultBlackTexture != nint.Zero)
+                {
+                    SDL.ReleaseGPUTexture(device, ctx.DefaultBlackTexture);
+                }
+
+                if (ctx.SamplerLinearWrap != nint.Zero)
+                {
+                    SDL.ReleaseGPUSampler(device, ctx.SamplerLinearWrap);
+                }
+
+                if (ctx.SamplerLinearClamp != nint.Zero)
+                {
+                    SDL.ReleaseGPUSampler(device, ctx.SamplerLinearClamp);
+                }
+
+                if (ctx.SamplerNearestClamp != nint.Zero)
+                {
+                    SDL.ReleaseGPUSampler(device, ctx.SamplerNearestClamp);
+                }
+
+                if (ctx.QuadIndexBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.QuadIndexBuffer);
+                }
+
+                if (ctx.Instance3DBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.Instance3DBuffer);
+                }
+
+                if (ctx.JointPaletteBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.JointPaletteBuffer);
+                }
+
+                if (ctx.SpriteInstanceBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.SpriteInstanceBuffer);
+                }
+
+                if (ctx.TextGlyphBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.TextGlyphBuffer);
+                }
+
+                if (ctx.ParticleInstanceBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.ParticleInstanceBuffer);
+                }
+
+                if (ctx.Rig2DVertexBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.Rig2DVertexBuffer);
+                }
+
+                if (ctx.Rig2DIndexBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUBuffer(device, ctx.Rig2DIndexBuffer);
+                }
+
+                if (ctx.UploadTransferBuffer != nint.Zero)
+                {
+                    SDL.ReleaseGPUTransferBuffer(device, ctx.UploadTransferBuffer);
+                }
+
+                if (windowClaimed && window != nint.Zero)
+                {
+                    SDL.ReleaseWindowFromGPUDevice(device, window);
+                }
+
                 SDL.DestroyGPUDevice(device);
             }
             ShaderCross.Quit();
@@ -391,24 +532,33 @@ public static unsafe class GpuSystem
     /// </summary>
     public static bool SetVSync(ref GpuContext ctx, bool enabled)
     {
-        if (ctx.Device == nint.Zero || ctx.Window == nint.Zero) return false;
+        if (ctx.Device == nint.Zero || ctx.Window == nint.Zero)
+        {
+            return false;
+        }
 
         SDL.GPUPresentMode desired = SDL.GPUPresentMode.VSync;
         if (!enabled)
         {
             if (SDL.WindowSupportsGPUPresentMode(ctx.Device, ctx.Window, SDL.GPUPresentMode.Immediate))
+            {
                 desired = SDL.GPUPresentMode.Immediate;
+            }
             else if (SDL.WindowSupportsGPUPresentMode(ctx.Device, ctx.Window, SDL.GPUPresentMode.Mailbox))
             {
                 desired = SDL.GPUPresentMode.Mailbox;
                 if (ctx.Log != null)
+                {
                     LogSystem.Warn(ctx.Log, "Immediate present mode unsupported; falling back to Mailbox");
+                }
             }
             else
             {
                 desired = SDL.GPUPresentMode.VSync;
                 if (ctx.Log != null)
+                {
                     LogSystem.Warn(ctx.Log, "Immediate/Mailbox present modes unsupported; staying on VSync");
+                }
             }
         }
 
@@ -458,7 +608,9 @@ public static unsafe class GpuSystem
     {
         SpinWait sw = default;
         while (Interlocked.CompareExchange(ref ctx.DeferredReleaseLock.Value, 1, 0) != 0)
+        {
             sw.SpinOnce();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -469,10 +621,21 @@ public static unsafe class GpuSystem
 
     private static void ReleaseGpuMeshHook(void* ctxPtr, int slot)
     {
-        if (ctxPtr == null) return;
+        if (ctxPtr == null)
+        {
+            return;
+        }
+
         ref GpuContext ctx = ref *(GpuContext*)ctxPtr;
-        if (ctx.Initialized == 0 || (uint)slot >= (uint)ctx.MaxMeshes) return;
-        if (ctx.DeferredMeshSlots == null || ctx.MeshSlotPendingRelease == null) return;
+        if (ctx.Initialized == 0 || (uint)slot >= (uint)ctx.MaxMeshes)
+        {
+            return;
+        }
+
+        if (ctx.DeferredMeshSlots == null || ctx.MeshSlotPendingRelease == null)
+        {
+            return;
+        }
 
         AcquireDeferredLock(ref ctx);
         try
@@ -481,7 +644,9 @@ public static unsafe class GpuSystem
             {
                 ctx.MeshSlotPendingRelease[slot] = 1;
                 if (ctx.DeferredMeshCount < ctx.DeferredMeshCap)
+                {
                     ctx.DeferredMeshSlots[ctx.DeferredMeshCount++] = slot;
+                }
             }
         }
         finally
@@ -492,10 +657,21 @@ public static unsafe class GpuSystem
 
     private static void ReleaseGpuTextureHook(void* ctxPtr, int slot)
     {
-        if (ctxPtr == null) return;
+        if (ctxPtr == null)
+        {
+            return;
+        }
+
         ref GpuContext ctx = ref *(GpuContext*)ctxPtr;
-        if (ctx.Initialized == 0 || (uint)slot >= (uint)ctx.MaxTextures) return;
-        if (ctx.DeferredTextureSlots == null || ctx.TextureSlotPendingRelease == null) return;
+        if (ctx.Initialized == 0 || (uint)slot >= (uint)ctx.MaxTextures)
+        {
+            return;
+        }
+
+        if (ctx.DeferredTextureSlots == null || ctx.TextureSlotPendingRelease == null)
+        {
+            return;
+        }
 
         AcquireDeferredLock(ref ctx);
         try
@@ -504,7 +680,9 @@ public static unsafe class GpuSystem
             {
                 ctx.TextureSlotPendingRelease[slot] = 1;
                 if (ctx.DeferredTextureCount < ctx.DeferredTextureCap)
+                {
                     ctx.DeferredTextureSlots[ctx.DeferredTextureCount++] = slot;
+                }
             }
         }
         finally
@@ -520,7 +698,10 @@ public static unsafe class GpuSystem
     /// </summary>
     public static void FlushDeferredReleases(ref GpuContext ctx)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero) return;
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero)
+        {
+            return;
+        }
 
         int* batch = stackalloc int[64];
 
@@ -533,16 +714,24 @@ public static unsafe class GpuSystem
                 try
                 {
                     while (ctx.DeferredMeshCount > 0 && count < 64)
+                    {
                         batch[count++] = ctx.DeferredMeshSlots[--ctx.DeferredMeshCount];
+                    }
                 }
                 finally
                 {
                     ReleaseDeferredLock(ref ctx);
                 }
 
-                if (count == 0) break;
+                if (count == 0)
+                {
+                    break;
+                }
+
                 for (int i = 0; i < count; i++)
+                {
                     ReleaseMeshSlot(ref ctx, batch[i]);
+                }
             }
         }
 
@@ -555,16 +744,24 @@ public static unsafe class GpuSystem
                 try
                 {
                     while (ctx.DeferredTextureCount > 0 && count < 64)
+                    {
                         batch[count++] = ctx.DeferredTextureSlots[--ctx.DeferredTextureCount];
+                    }
                 }
                 finally
                 {
                     ReleaseDeferredLock(ref ctx);
                 }
 
-                if (count == 0) break;
+                if (count == 0)
+                {
+                    break;
+                }
+
                 for (int i = 0; i < count; i++)
+                {
                     ReleaseTextureSlot(ref ctx, batch[i]);
+                }
             }
         }
     }
@@ -582,7 +779,9 @@ public static unsafe class GpuSystem
         };
         ctx.SamplerLinearWrap = SDL.CreateGPUSampler(ctx.Device, in linWrap);
         if (ctx.SamplerLinearWrap == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUSampler(LinearWrap) failed: {SDL.GetError()}");
+        }
 
         var linClamp = linWrap;
         linClamp.AddressModeU = SDL.GPUSamplerAddressMode.ClampToEdge;
@@ -590,7 +789,9 @@ public static unsafe class GpuSystem
         linClamp.AddressModeW = SDL.GPUSamplerAddressMode.ClampToEdge;
         ctx.SamplerLinearClamp = SDL.CreateGPUSampler(ctx.Device, in linClamp);
         if (ctx.SamplerLinearClamp == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUSampler(LinearClamp) failed: {SDL.GetError()}");
+        }
 
         var nearClamp = linClamp;
         nearClamp.MinFilter = SDL.GPUFilter.Nearest;
@@ -598,7 +799,9 @@ public static unsafe class GpuSystem
         nearClamp.MipmapMode = SDL.GPUSamplerMipmapMode.Nearest;
         ctx.SamplerNearestClamp = SDL.CreateGPUSampler(ctx.Device, in nearClamp);
         if (ctx.SamplerNearestClamp == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUSampler(NearestClamp) failed: {SDL.GetError()}");
+        }
 
         // Allocate reusable 16MB dynamic upload transfer buffer
         ctx.UploadTransferBufferBytes = 16 * 1024 * 1024;
@@ -609,7 +812,9 @@ public static unsafe class GpuSystem
         };
         ctx.UploadTransferBuffer = SDL.CreateGPUTransferBuffer(ctx.Device, in tbInfo);
         if (ctx.UploadTransferBuffer == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUTransferBuffer({ctx.UploadTransferBufferBytes}) failed: {SDL.GetError()}");
+        }
 
         // Allocate per-frame storage buffers (grown dynamically on demand in BatchRenderer)
         ctx.Instance3DBufferBytes = 4 * 1024 * 1024;       // 32,768 3D instances
@@ -631,8 +836,8 @@ public static unsafe class GpuSystem
         // Static unit quad index buffer (6 uint32: 0,1,2, 0,2,3)
         ctx.QuadIndexBuffer = CreateBuffer(ctx.Device, SDL.GPUBufferUsageFlags.Index, 6 * sizeof(uint));
 
-        // 1x1 white fallback texture
-        var whiteTexInfo = new SDL.GPUTextureCreateInfo
+        // 1x1 fallback textures (white, flat tangent-space normal (128,128,255,255), black (0,0,0,255))
+        var fallbackTexInfo = new SDL.GPUTextureCreateInfo
         {
             Type = SDL.GPUTextureType.TextureType2D,
             Format = SDL.GPUTextureFormat.R8G8B8A8Unorm,
@@ -643,24 +848,48 @@ public static unsafe class GpuSystem
             NumLevels = 1,
             SampleCount = SDL.GPUSampleCount.SampleCount1,
         };
-        ctx.DefaultWhiteTexture = SDL.CreateGPUTexture(ctx.Device, in whiteTexInfo);
+        ctx.DefaultWhiteTexture = SDL.CreateGPUTexture(ctx.Device, in fallbackTexInfo);
         if (ctx.DefaultWhiteTexture == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUTexture(DefaultWhite) failed: {SDL.GetError()}");
+        }
 
-        // Upload QuadIndexBuffer + DefaultWhiteTexture in one startup copy pass
+        ctx.DefaultFlatNormalTexture = SDL.CreateGPUTexture(ctx.Device, in fallbackTexInfo);
+        if (ctx.DefaultFlatNormalTexture == nint.Zero)
+        {
+            throw new InvalidOperationException($"SDL_CreateGPUTexture(DefaultFlatNormal) failed: {SDL.GetError()}");
+        }
+
+        ctx.DefaultBlackTexture = SDL.CreateGPUTexture(ctx.Device, in fallbackTexInfo);
+        if (ctx.DefaultBlackTexture == nint.Zero)
+        {
+            throw new InvalidOperationException($"SDL_CreateGPUTexture(DefaultBlack) failed: {SDL.GetError()}");
+        }
+
+        // Upload QuadIndexBuffer + fallback textures in one startup copy pass
         uint* quadIndices = stackalloc uint[6] { 0, 1, 2, 0, 2, 3 };
         uint whitePixel = 0xFFFF_FFFFu;
+        uint flatNormalPixel = 0xFFFF_8080u; // RGBA bytes [128, 128, 255, 255]
+        uint blackPixel = 0xFF00_0000u;      // RGBA bytes [0, 0, 0, 255]
 
         nint mapPtr = SDL.MapGPUTransferBuffer(ctx.Device, ctx.UploadTransferBuffer, false);
         if (mapPtr == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_MapGPUTransferBuffer(Startup) failed: {SDL.GetError()}");
+        }
+
         Buffer.MemoryCopy(quadIndices, (void*)mapPtr, 24, 24);
         *(uint*)((byte*)mapPtr + 64) = whitePixel;
+        *(uint*)((byte*)mapPtr + 128) = flatNormalPixel;
+        *(uint*)((byte*)mapPtr + 192) = blackPixel;
         SDL.UnmapGPUTransferBuffer(ctx.Device, ctx.UploadTransferBuffer);
 
         nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
         if (cmd == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_AcquireGPUCommandBuffer(Startup) failed: {SDL.GetError()}");
+        }
+
         nint copy = SDL.BeginGPUCopyPass(cmd);
         if (copy == nint.Zero)
         {
@@ -676,6 +905,14 @@ public static unsafe class GpuSystem
         var texDst = new SDL.GPUTextureRegion { Texture = ctx.DefaultWhiteTexture, W = 1, H = 1, D = 1 };
         SDL.UploadToGPUTexture(copy, in texSrc, in texDst, false);
 
+        var normSrc = new SDL.GPUTextureTransferInfo { TransferBuffer = ctx.UploadTransferBuffer, Offset = 128, PixelsPerRow = 1, RowsPerLayer = 1 };
+        var normDst = new SDL.GPUTextureRegion { Texture = ctx.DefaultFlatNormalTexture, W = 1, H = 1, D = 1 };
+        SDL.UploadToGPUTexture(copy, in normSrc, in normDst, false);
+
+        var blkSrc = new SDL.GPUTextureTransferInfo { TransferBuffer = ctx.UploadTransferBuffer, Offset = 192, PixelsPerRow = 1, RowsPerLayer = 1 };
+        var blkDst = new SDL.GPUTextureRegion { Texture = ctx.DefaultBlackTexture, W = 1, H = 1, D = 1 };
+        SDL.UploadToGPUTexture(copy, in blkSrc, in blkDst, false);
+
         SDL.EndGPUCopyPass(copy);
         SDL.SubmitGPUCommandBuffer(cmd);
     }
@@ -685,15 +922,24 @@ public static unsafe class GpuSystem
         var info = new SDL.GPUBufferCreateInfo { Usage = usage, Size = size };
         nint buf = SDL.CreateGPUBuffer(device, in info);
         if (buf == nint.Zero)
+        {
             throw new InvalidOperationException($"SDL_CreateGPUBuffer({size}) failed: {SDL.GetError()}");
+        }
+
         return buf;
     }
 
     public static void EnsureDepthTexture(ref GpuContext ctx, uint width, uint height)
     {
-        if (width == 0 || height == 0 || ctx.Device == nint.Zero) return;
-        if (ctx.DepthTexture != nint.Zero && ctx.DepthWidth == width && ctx.DepthHeight == height)
+        if (width == 0 || height == 0 || ctx.Device == nint.Zero)
+        {
             return;
+        }
+
+        if (ctx.DepthTexture != nint.Zero && ctx.DepthWidth == width && ctx.DepthHeight == height)
+        {
+            return;
+        }
 
         if (ctx.DepthTexture != nint.Zero)
         {
@@ -718,7 +964,11 @@ public static unsafe class GpuSystem
         if (tex == nint.Zero)
         {
             string err = SDL.GetError();
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"EnsureDepthTexture({width}x{height}) failed: {err}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureDepthTexture({width}x{height}) failed: {err}");
+            }
+
             return;
         }
         ctx.DepthTexture = tex;
@@ -728,11 +978,25 @@ public static unsafe class GpuSystem
 
     public static bool EnsureShadowMapTexture(ref GpuContext ctx, uint size)
     {
-        if (ctx.ShadowMapSupported == 0 || ctx.Device == nint.Zero) return false;
-        if (size < 256u) size = 256u;
-        if (size > 4096u) size = 4096u;
+        if (ctx.ShadowMapSupported == 0 || ctx.Device == nint.Zero)
+        {
+            return false;
+        }
+
+        if (size < 256u)
+        {
+            size = 256u;
+        }
+
+        if (size > 4096u)
+        {
+            size = 4096u;
+        }
+
         if (ctx.ShadowDepthTexture != nint.Zero && ctx.ShadowMapSize == size)
+        {
             return true;
+        }
 
         if (ctx.ShadowDepthTexture != nint.Zero)
         {
@@ -755,7 +1019,11 @@ public static unsafe class GpuSystem
         nint tex = SDL.CreateGPUTexture(ctx.Device, in info);
         if (tex == nint.Zero)
         {
-            if (ctx.Log != null) LogSystem.Warn(ctx.Log, $"EnsureShadowMapTexture({size}) failed: {SDL.GetError()}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Warn(ctx.Log, $"EnsureShadowMapTexture({size}) failed: {SDL.GetError()}");
+            }
+
             return false;
         }
         ctx.ShadowDepthTexture = tex;
@@ -765,9 +1033,15 @@ public static unsafe class GpuSystem
 
     public static void EnsureSceneColorTarget(ref GpuContext ctx, uint width, uint height)
     {
-        if (width == 0 || height == 0 || ctx.Device == nint.Zero) return;
-        if (ctx.SceneColorTexture != nint.Zero && ctx.SceneColorWidth == width && ctx.SceneColorHeight == height)
+        if (width == 0 || height == 0 || ctx.Device == nint.Zero)
+        {
             return;
+        }
+
+        if (ctx.SceneColorTexture != nint.Zero && ctx.SceneColorWidth == width && ctx.SceneColorHeight == height)
+        {
+            return;
+        }
 
         if (ctx.SceneColorTexture != nint.Zero)
         {
@@ -792,7 +1066,11 @@ public static unsafe class GpuSystem
         if (tex == nint.Zero)
         {
             string err = SDL.GetError();
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"EnsureSceneColorTarget({width}x{height}) failed: {err}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureSceneColorTarget({width}x{height}) failed: {err}");
+            }
+
             return;
         }
         ctx.SceneColorTexture = tex;
@@ -800,11 +1078,125 @@ public static unsafe class GpuSystem
         ctx.SceneColorHeight = height;
     }
 
+    public static bool EnsurePostFxTargets(ref GpuContext ctx, uint width, uint height, bool needBloom)
+    {
+        if (width == 0 || height == 0 || ctx.Device == nint.Zero)
+        {
+            return false;
+        }
+
+        if (ctx.SceneHdrTexture == nint.Zero || ctx.SceneHdrWidth != width || ctx.SceneHdrHeight != height)
+        {
+            if (ctx.SceneHdrTexture != nint.Zero)
+            {
+                SDL.ReleaseGPUTexture(ctx.Device, ctx.SceneHdrTexture);
+                ctx.SceneHdrTexture = nint.Zero;
+                ctx.SceneHdrWidth = 0;
+                ctx.SceneHdrHeight = 0;
+            }
+
+            var hdrInfo = new SDL.GPUTextureCreateInfo
+            {
+                Type = SDL.GPUTextureType.TextureType2D,
+                Format = ctx.HdrFormat,
+                Usage = SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler,
+                Width = width,
+                Height = height,
+                LayerCountOrDepth = 1,
+                NumLevels = 1,
+                SampleCount = SDL.GPUSampleCount.SampleCount1,
+            };
+            nint hdrTex = SDL.CreateGPUTexture(ctx.Device, in hdrInfo);
+            if (hdrTex == nint.Zero)
+            {
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"EnsurePostFxTargets SceneHdr({width}x{height}, {ctx.HdrFormat}) failed: {SDL.GetError()}");
+                }
+
+                return false;
+            }
+
+            ctx.SceneHdrTexture = hdrTex;
+            ctx.SceneHdrWidth = width;
+            ctx.SceneHdrHeight = height;
+        }
+
+        if (needBloom)
+        {
+            uint bw = Math.Max(1u, width >> 1);
+            uint bh = Math.Max(1u, height >> 1);
+            if (ctx.BloomTexA == nint.Zero || ctx.BloomTexB == nint.Zero || ctx.BloomWidth != bw || ctx.BloomHeight != bh)
+            {
+                if (ctx.BloomTexA != nint.Zero)
+                {
+                    SDL.ReleaseGPUTexture(ctx.Device, ctx.BloomTexA);
+                    ctx.BloomTexA = nint.Zero;
+                }
+
+                if (ctx.BloomTexB != nint.Zero)
+                {
+                    SDL.ReleaseGPUTexture(ctx.Device, ctx.BloomTexB);
+                    ctx.BloomTexB = nint.Zero;
+                }
+
+                ctx.BloomWidth = 0;
+                ctx.BloomHeight = 0;
+
+                var bloomInfo = new SDL.GPUTextureCreateInfo
+                {
+                    Type = SDL.GPUTextureType.TextureType2D,
+                    Format = ctx.HdrFormat,
+                    Usage = SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler,
+                    Width = bw,
+                    Height = bh,
+                    LayerCountOrDepth = 1,
+                    NumLevels = 1,
+                    SampleCount = SDL.GPUSampleCount.SampleCount1,
+                };
+                nint texA = SDL.CreateGPUTexture(ctx.Device, in bloomInfo);
+                nint texB = texA != nint.Zero ? SDL.CreateGPUTexture(ctx.Device, in bloomInfo) : nint.Zero;
+                if (texA == nint.Zero || texB == nint.Zero)
+                {
+                    if (texA != nint.Zero)
+                    {
+                        SDL.ReleaseGPUTexture(ctx.Device, texA);
+                    }
+
+                    if (texB != nint.Zero)
+                    {
+                        SDL.ReleaseGPUTexture(ctx.Device, texB);
+                    }
+
+                    if (ctx.Log != null)
+                    {
+                        LogSystem.Warn(ctx.Log, $"EnsurePostFxTargets Bloom({bw}x{bh}) failed: {SDL.GetError()}");
+                    }
+                }
+                else
+                {
+                    ctx.BloomTexA = texA;
+                    ctx.BloomTexB = texB;
+                    ctx.BloomWidth = bw;
+                    ctx.BloomHeight = bh;
+                }
+            }
+        }
+
+        return ctx.SceneHdrTexture != nint.Zero;
+    }
+
     public static void EnsureCaptureTarget(ref GpuContext ctx, uint width, uint height)
     {
-        if (width == 0 || height == 0 || ctx.Device == nint.Zero) return;
-        if (ctx.CaptureColorTexture != nint.Zero && ctx.CaptureWidth == width && ctx.CaptureHeight == height)
+        if (width == 0 || height == 0 || ctx.Device == nint.Zero)
+        {
             return;
+        }
+
+        if (ctx.CaptureColorTexture != nint.Zero && ctx.CaptureWidth == width && ctx.CaptureHeight == height)
+        {
+            return;
+        }
 
         if (ctx.CaptureColorTexture != nint.Zero)
         {
@@ -834,7 +1226,11 @@ public static unsafe class GpuSystem
         if (tex == nint.Zero)
         {
             string err = SDL.GetError();
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"EnsureCaptureTarget texture({width}x{height}) failed: {err}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureCaptureTarget texture({width}x{height}) failed: {err}");
+            }
+
             return;
         }
 
@@ -842,7 +1238,11 @@ public static unsafe class GpuSystem
         if (tbBytes > uint.MaxValue)
         {
             SDL.ReleaseGPUTexture(ctx.Device, tex);
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"EnsureCaptureTarget({width}x{height}) exceeds 4GB transfer limit");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureCaptureTarget({width}x{height}) exceeds 4GB transfer limit");
+            }
+
             return;
         }
 
@@ -856,7 +1256,11 @@ public static unsafe class GpuSystem
         {
             string err = SDL.GetError();
             SDL.ReleaseGPUTexture(ctx.Device, tex);
-            if (ctx.Log != null) LogSystem.Error(ctx.Log, $"EnsureCaptureTarget transferBuffer({width}x{height}) failed: {err}");
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureCaptureTarget transferBuffer({width}x{height}) failed: {err}");
+            }
+
             return;
         }
 
@@ -875,14 +1279,24 @@ public static unsafe class GpuSystem
         if (ctx.Initialized == 0 || ctx.Device == nint.Zero ||
             ctx.CaptureColorTexture == nint.Zero || ctx.CaptureTransferBuffer == nint.Zero ||
             ctx.CaptureWidth == 0 || ctx.CaptureHeight == 0)
+        {
             return false;
+        }
+
         int w = (int)ctx.CaptureWidth;
         int h = (int)ctx.CaptureHeight;
         long neededBytes = (long)w * h * 4L;
-        if (dstRgba == null || dstRgba.LongLength < neededBytes) return false;
+        if (dstRgba == null || dstRgba.LongLength < neededBytes)
+        {
+            return false;
+        }
 
         nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
-        if (cmd == nint.Zero) return false;
+        if (cmd == nint.Zero)
+        {
+            return false;
+        }
+
         nint copy = SDL.BeginGPUCopyPass(cmd);
         if (copy == nint.Zero)
         {
@@ -907,13 +1321,20 @@ public static unsafe class GpuSystem
         SDL.EndGPUCopyPass(copy);
 
         nint fence = SDL.SubmitGPUCommandBufferAndAcquireFence(cmd);
-        if (fence == nint.Zero) return false;
+        if (fence == nint.Zero)
+        {
+            return false;
+        }
+
         nint* fenceArr = stackalloc nint[1] { fence };
         SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
         SDL.ReleaseGPUFence(ctx.Device, fence);
 
         nint mapped = SDL.MapGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer, false);
-        if (mapped == nint.Zero) return false;
+        if (mapped == nint.Zero)
+        {
+            return false;
+        }
 
         bool isBgra = ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8Unorm ||
                       ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8UnormSRGB;
@@ -946,11 +1367,18 @@ public static unsafe class GpuSystem
     /// </summary>
     public static void SaveCaptureTextureToPng(ref GpuContext ctx, string outputPath)
     {
-        if (ctx.CaptureColorTexture == nint.Zero) return;
+        if (ctx.CaptureColorTexture == nint.Zero)
+        {
+            return;
+        }
+
         int w = (int)ctx.CaptureWidth;
         int h = (int)ctx.CaptureHeight;
         byte[] rgba = new byte[w * h * 4];
-        if (!ReadCaptureTextureRgba(ref ctx, rgba)) return;
+        if (!ReadCaptureTextureRgba(ref ctx, rgba))
+        {
+            return;
+        }
 
         using var fs = File.Create(outputPath);
         var writer = new ImageWriter();
@@ -959,14 +1387,27 @@ public static unsafe class GpuSystem
 
     public static int EnsureMeshUploaded(ref GpuContext ctx, ref MeshAssetData mesh)
     {
-        if (mesh.GpuSlot >= 0) return mesh.GpuSlot;
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Meshes == null) return -1;
-        if (mesh.VertexCount <= 0 || mesh.IndexCount <= 0 || mesh.Vertices == null || mesh.Indices == null) return -1;
+        if (mesh.GpuSlot >= 0)
+        {
+            return mesh.GpuSlot;
+        }
+
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Meshes == null)
+        {
+            return -1;
+        }
+
+        if (mesh.VertexCount <= 0 || mesh.IndexCount <= 0 || mesh.Vertices == null || mesh.Indices == null)
+        {
+            return -1;
+        }
 
         ulong vBytes64 = (ulong)mesh.VertexCount * (ulong)sizeof(Vertex3D);
         ulong iBytes64 = (ulong)mesh.IndexCount * (ulong)sizeof(uint);
         if (vBytes64 == 0 || iBytes64 == 0 || vBytes64 > uint.MaxValue || iBytes64 > uint.MaxValue || vBytes64 + iBytes64 > uint.MaxValue)
+        {
             return -1;
+        }
 
         int slot = -1;
         for (int i = 0; i < ctx.MaxMeshes; i++)
@@ -977,7 +1418,10 @@ public static unsafe class GpuSystem
                 break;
             }
         }
-        if (slot < 0) throw new OutOfMemoryException("GpuContext mesh slots exhausted.");
+        if (slot < 0)
+        {
+            throw new OutOfMemoryException("GpuContext mesh slots exhausted.");
+        }
 
         uint vBytes = (uint)vBytes64;
         uint iBytes = (uint)iBytes64;
@@ -995,11 +1439,16 @@ public static unsafe class GpuSystem
             var tbInfo = new SDL.GPUTransferBufferCreateInfo { Usage = SDL.GPUTransferBufferUsage.Upload, Size = vBytes + iBytes };
             tb = SDL.CreateGPUTransferBuffer(ctx.Device, in tbInfo);
             if (tb == nint.Zero)
+            {
                 throw new InvalidOperationException($"SDL_CreateGPUTransferBuffer({vBytes + iBytes}) failed for mesh {mesh.Name}: {SDL.GetError()}");
+            }
 
             nint mapRaw = SDL.MapGPUTransferBuffer(ctx.Device, tb, false);
             if (mapRaw == nint.Zero)
+            {
                 throw new InvalidOperationException($"SDL_MapGPUTransferBuffer failed for mesh {mesh.Name}: {SDL.GetError()}");
+            }
+
             isMapped = true;
 
             byte* mapped = (byte*)mapRaw;
@@ -1010,7 +1459,10 @@ public static unsafe class GpuSystem
 
             nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
             if (cmd == nint.Zero)
+            {
                 throw new InvalidOperationException($"SDL_AcquireGPUCommandBuffer failed for mesh {mesh.Name}: {SDL.GetError()}");
+            }
+
             nint copy = SDL.BeginGPUCopyPass(cmd);
             if (copy == nint.Zero)
             {
@@ -1042,23 +1494,57 @@ public static unsafe class GpuSystem
         }
         catch
         {
-            if (isMapped && tb != nint.Zero) SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
-            if (tb != nint.Zero) SDL.ReleaseGPUTransferBuffer(ctx.Device, tb);
-            if (vb != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, vb);
-            if (ib != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ib);
+            if (isMapped && tb != nint.Zero)
+            {
+                SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
+            }
+
+            if (tb != nint.Zero)
+            {
+                SDL.ReleaseGPUTransferBuffer(ctx.Device, tb);
+            }
+
+            if (vb != nint.Zero)
+            {
+                SDL.ReleaseGPUBuffer(ctx.Device, vb);
+            }
+
+            if (ib != nint.Zero)
+            {
+                SDL.ReleaseGPUBuffer(ctx.Device, ib);
+            }
+
             throw;
         }
     }
 
     public static int EnsureTextureUploaded(ref GpuContext ctx, ref TextureAssetData tex)
     {
-        if (tex.GpuSlot >= 0) return tex.GpuSlot;
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Textures == null) return -1;
-        if (tex.Width <= 0 || tex.Height <= 0 || tex.Pixels == null) return -1;
+        if (tex.GpuSlot >= 0)
+        {
+            if (tex.NeedsGpuReupload != 0)
+            {
+                ReuploadExistingTexture(ref ctx, ref tex);
+            }
+
+            return tex.GpuSlot;
+        }
+
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Textures == null)
+        {
+            return -1;
+        }
+
+        if (tex.Width <= 0 || tex.Height <= 0 || tex.Pixels == null)
+        {
+            return -1;
+        }
 
         TexturePixelFormat srcFmt = tex.Format;
         if (srcFmt == TexturePixelFormat.Rgba8 && tex.Channels == 1)
+        {
             srcFmt = TexturePixelFormat.R8;
+        }
 
         ulong expectedSrcBytes64 = srcFmt switch
         {
@@ -1067,11 +1553,18 @@ public static unsafe class GpuSystem
             TexturePixelFormat.Bc3Rgba => (((ulong)tex.Width + 3UL) >> 2) * (((ulong)tex.Height + 3UL) >> 2) * 16UL,
             _ => (ulong)tex.Width * (ulong)tex.Height * 4UL,
         };
-        if (expectedSrcBytes64 == 0 || expectedSrcBytes64 > uint.MaxValue) return -1;
+        if (expectedSrcBytes64 == 0 || expectedSrcBytes64 > uint.MaxValue)
+        {
+            return -1;
+        }
+
         if (tex.DataBytes < 0 || (tex.DataBytes > 0 && (ulong)tex.DataBytes < expectedSrcBytes64))
         {
             if (ctx.Log != null)
+            {
                 LogSystem.Error(ctx.Log, $"EnsureTextureUploaded rejected undersized texture {tex.Name} ({tex.Width}x{tex.Height}, {srcFmt}): DataBytes={tex.DataBytes} < expected={expectedSrcBytes64}");
+            }
+
             return -1;
         }
 
@@ -1084,7 +1577,10 @@ public static unsafe class GpuSystem
                 break;
             }
         }
-        if (slot < 0) throw new OutOfMemoryException("GpuContext texture slots exhausted.");
+        if (slot < 0)
+        {
+            throw new OutOfMemoryException("GpuContext texture slots exhausted.");
+        }
 
         SDL.GPUTextureFormat fmt;
         bool decodeFallbackToRgba = false;
@@ -1116,7 +1612,11 @@ public static unsafe class GpuSystem
         ulong uploadBytes64 = decodeFallbackToRgba
             ? (ulong)tex.Width * (ulong)tex.Height * 4UL
             : expectedSrcBytes64;
-        if (uploadBytes64 == 0 || uploadBytes64 > uint.MaxValue) return -1;
+        if (uploadBytes64 == 0 || uploadBytes64 > uint.MaxValue)
+        {
+            return -1;
+        }
+
         uint byteSize = (uint)uploadBytes64;
 
         nint gpuTex = nint.Zero;
@@ -1140,7 +1640,11 @@ public static unsafe class GpuSystem
             if (gpuTex == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (ctx.Log != null) LogSystem.Error(ctx.Log, $"SDL_CreateGPUTexture({tex.Width}x{tex.Height}, {fmt}) failed: {err}");
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SDL_CreateGPUTexture({tex.Width}x{tex.Height}, {fmt}) failed: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_CreateGPUTexture failed: {err}");
             }
 
@@ -1149,7 +1653,11 @@ public static unsafe class GpuSystem
             if (tb == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (ctx.Log != null) LogSystem.Error(ctx.Log, $"SDL_CreateGPUTransferBuffer({byteSize}) failed for texture {tex.Name}: {err}");
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SDL_CreateGPUTransferBuffer({byteSize}) failed for texture {tex.Name}: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_CreateGPUTransferBuffer failed: {err}");
             }
 
@@ -1157,7 +1665,11 @@ public static unsafe class GpuSystem
             if (mapRaw == nint.Zero)
             {
                 string err = SDL.GetError();
-                if (ctx.Log != null) LogSystem.Error(ctx.Log, $"SDL_MapGPUTransferBuffer({byteSize}) failed for texture {tex.Name}: {err}");
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SDL_MapGPUTransferBuffer({byteSize}) failed for texture {tex.Name}: {err}");
+                }
+
                 throw new InvalidOperationException($"SDL_MapGPUTransferBuffer failed: {err}");
             }
             isMapped = true;
@@ -1166,9 +1678,13 @@ public static unsafe class GpuSystem
             if (decodeFallbackToRgba)
             {
                 if (srcFmt == TexturePixelFormat.Bc1Rgba)
+                {
                     TextureCompressionSystem.DecodeBc1ToRgba(tex.Pixels, tex.Width, tex.Height, (byte*)mapped);
+                }
                 else
+                {
                     TextureCompressionSystem.DecodeBc3ToRgba(tex.Pixels, tex.Width, tex.Height, (byte*)mapped);
+                }
             }
             else
             {
@@ -1179,7 +1695,10 @@ public static unsafe class GpuSystem
 
             nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
             if (cmd == nint.Zero)
+            {
                 throw new InvalidOperationException($"SDL_AcquireGPUCommandBuffer failed for texture {tex.Name}: {SDL.GetError()}");
+            }
+
             nint copy = SDL.BeginGPUCopyPass(cmd);
             if (copy == nint.Zero)
             {
@@ -1218,46 +1737,214 @@ public static unsafe class GpuSystem
             };
             tex.GpuSlot = slot;
             tex.GpuSlotGen = ctx.TextureSlotGens != null ? ctx.TextureSlotGens[slot] : 1u;
+            tex.NeedsGpuReupload = 0;
             return slot;
         }
         catch
         {
-            if (isMapped && tb != nint.Zero) SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
-            if (tb != nint.Zero) SDL.ReleaseGPUTransferBuffer(ctx.Device, tb);
-            if (gpuTex != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, gpuTex);
+            if (isMapped && tb != nint.Zero)
+            {
+                SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
+            }
+
+            if (tb != nint.Zero)
+            {
+                SDL.ReleaseGPUTransferBuffer(ctx.Device, tb);
+            }
+
+            if (gpuTex != nint.Zero)
+            {
+                SDL.ReleaseGPUTexture(ctx.Device, gpuTex);
+            }
+
             throw;
+        }
+    }
+
+    private static void ReuploadExistingTexture(ref GpuContext ctx, ref TextureAssetData tex)
+    {
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Textures == null || tex.Pixels == null)
+        {
+            return;
+        }
+
+        int slot = tex.GpuSlot;
+        if ((uint)slot >= (uint)ctx.MaxTextures || ctx.Textures[slot].Alive == 0)
+        {
+            return;
+        }
+
+        if (ctx.TextureSlotGens != null && ctx.TextureSlotGens[slot] != tex.GpuSlotGen)
+        {
+            return;
+        }
+
+        nint gpuTex = ctx.Textures[slot].Texture;
+        if (gpuTex == nint.Zero)
+        {
+            return;
+        }
+
+        TexturePixelFormat srcFmt = tex.Format;
+        if (srcFmt == TexturePixelFormat.Rgba8 && tex.Channels == 1)
+        {
+            srcFmt = TexturePixelFormat.R8;
+        }
+
+        if (srcFmt != TexturePixelFormat.R8 && srcFmt != TexturePixelFormat.Rgba8)
+        {
+            tex.NeedsGpuReupload = 0;
+            return;
+        }
+
+        ulong byteSize64 = srcFmt == TexturePixelFormat.R8
+            ? (ulong)tex.Width * (ulong)tex.Height
+            : (ulong)tex.Width * (ulong)tex.Height * 4UL;
+        if (byteSize64 == 0UL || byteSize64 > uint.MaxValue)
+        {
+            return;
+        }
+
+        uint byteSize = (uint)byteSize64;
+        nint tb = nint.Zero;
+        bool isMapped = false;
+        try
+        {
+            var tbInfo = new SDL.GPUTransferBufferCreateInfo
+            {
+                Usage = SDL.GPUTransferBufferUsage.Upload,
+                Size = byteSize,
+            };
+            tb = SDL.CreateGPUTransferBuffer(ctx.Device, in tbInfo);
+            if (tb == nint.Zero)
+            {
+                return;
+            }
+
+            nint mapRaw = SDL.MapGPUTransferBuffer(ctx.Device, tb, false);
+            if (mapRaw == nint.Zero)
+            {
+                return;
+            }
+
+            isMapped = true;
+            Buffer.MemoryCopy(tex.Pixels, (void*)mapRaw, byteSize, byteSize);
+            SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
+            isMapped = false;
+
+            nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
+            if (cmd == nint.Zero)
+            {
+                return;
+            }
+
+            nint copy = SDL.BeginGPUCopyPass(cmd);
+            if (copy == nint.Zero)
+            {
+                SDL.SubmitGPUCommandBuffer(cmd);
+                return;
+            }
+
+            var src = new SDL.GPUTextureTransferInfo
+            {
+                TransferBuffer = tb,
+                Offset = 0,
+                PixelsPerRow = (uint)tex.Width,
+                RowsPerLayer = (uint)tex.Height,
+            };
+            var dst = new SDL.GPUTextureRegion
+            {
+                Texture = gpuTex,
+                X = 0,
+                Y = 0,
+                W = (uint)tex.Width,
+                H = (uint)tex.Height,
+                D = 1,
+            };
+            SDL.UploadToGPUTexture(copy, in src, in dst, false);
+            SDL.EndGPUCopyPass(copy);
+            SDL.SubmitGPUCommandBuffer(cmd);
+            tex.NeedsGpuReupload = 0;
+        }
+        finally
+        {
+            if (isMapped && tb != nint.Zero)
+            {
+                SDL.UnmapGPUTransferBuffer(ctx.Device, tb);
+            }
+
+            if (tb != nint.Zero)
+            {
+                SDL.ReleaseGPUTransferBuffer(ctx.Device, tb);
+            }
         }
     }
 
     public static void ReleaseMeshSlot(ref GpuContext ctx, int slot)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Meshes == null) return;
-        if ((uint)slot >= (uint)ctx.MaxMeshes) return;
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Meshes == null)
+        {
+            return;
+        }
+
+        if ((uint)slot >= (uint)ctx.MaxMeshes)
+        {
+            return;
+        }
+
         if (ctx.Meshes[slot].Alive != 0)
         {
-            if (ctx.Meshes[slot].VertexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.Meshes[slot].VertexBuffer);
-            if (ctx.Meshes[slot].IndexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.Meshes[slot].IndexBuffer);
+            if (ctx.Meshes[slot].VertexBuffer != nint.Zero)
+            {
+                SDL.ReleaseGPUBuffer(ctx.Device, ctx.Meshes[slot].VertexBuffer);
+            }
+
+            if (ctx.Meshes[slot].IndexBuffer != nint.Zero)
+            {
+                SDL.ReleaseGPUBuffer(ctx.Device, ctx.Meshes[slot].IndexBuffer);
+            }
+
             ctx.Meshes[slot] = default;
             if (ctx.MeshSlotGens != null)
+            {
                 ctx.MeshSlotGens[slot] = HandlePacking.NextGeneration(ctx.MeshSlotGens[slot]);
+            }
         }
         if (ctx.MeshSlotPendingRelease != null)
+        {
             Volatile.Write(ref ctx.MeshSlotPendingRelease[slot], 0);
+        }
     }
 
     public static void ReleaseTextureSlot(ref GpuContext ctx, int slot)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Textures == null) return;
-        if ((uint)slot >= (uint)ctx.MaxTextures) return;
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || ctx.Textures == null)
+        {
+            return;
+        }
+
+        if ((uint)slot >= (uint)ctx.MaxTextures)
+        {
+            return;
+        }
+
         if (ctx.Textures[slot].Alive != 0)
         {
-            if (ctx.Textures[slot].Texture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.Textures[slot].Texture);
+            if (ctx.Textures[slot].Texture != nint.Zero)
+            {
+                SDL.ReleaseGPUTexture(ctx.Device, ctx.Textures[slot].Texture);
+            }
+
             ctx.Textures[slot] = default;
             if (ctx.TextureSlotGens != null)
+            {
                 ctx.TextureSlotGens[slot] = HandlePacking.NextGeneration(ctx.TextureSlotGens[slot]);
+            }
         }
         if (ctx.TextureSlotPendingRelease != null)
+        {
             Volatile.Write(ref ctx.TextureSlotPendingRelease[slot], 0);
+        }
     }
 
     /// <summary>
@@ -1281,58 +1968,295 @@ public static unsafe class GpuSystem
 
     private static void DisposeCore(ref GpuContext ctx)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero) return;
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero)
+        {
+            return;
+        }
+
         SDL.WaitForGPUIdle(ctx.Device);
         FlushDeferredReleases(ref ctx);
 
-        for (int i = 0; i < ctx.MaxMeshes; i++) ReleaseMeshSlot(ref ctx, i);
-        for (int i = 0; i < ctx.MaxTextures; i++) ReleaseTextureSlot(ref ctx, i);
+        for (int i = 0; i < ctx.MaxMeshes; i++)
+        {
+            ReleaseMeshSlot(ref ctx, i);
+        }
+
+        for (int i = 0; i < ctx.MaxTextures; i++)
+        {
+            ReleaseTextureSlot(ref ctx, i);
+        }
+
         for (int i = 0; i < ctx.MaxShaders; i++)
         {
-            if (ctx.Shaders[i].Alive == 0) continue;
+            if (ctx.Shaders[i].Alive == 0)
+            {
+                continue;
+            }
+
             ref GpuShaderSlot s = ref ctx.Shaders[i];
-            if (s.PipelineOpaque != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaque);
-            if (s.PipelineAlphaBlend != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlend);
-            if (s.PipelineAdditive != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditive);
-            if (s.PipelineOverlayNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOverlayNoDepth);
-            if (s.PipelineAdditiveNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditiveNoDepth);
-            if (s.PipelineMultiply != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiply);
-            if (s.PipelineMultiplyNoDepth != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiplyNoDepth);
-            if (s.PipelineOpaqueCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaqueCullNone);
-            if (s.PipelineAlphaBlendCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlendCullNone);
-            if (s.VertexShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, s.VertexShader);
-            if (s.FragmentShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, s.FragmentShader);
+            if (s.PipelineOpaque != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaque);
+            }
+
+            if (s.PipelineAlphaBlend != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlend);
+            }
+
+            if (s.PipelineAdditive != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditive);
+            }
+
+            if (s.PipelineOverlayNoDepth != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOverlayNoDepth);
+            }
+
+            if (s.PipelineAdditiveNoDepth != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditiveNoDepth);
+            }
+
+            if (s.PipelineMultiply != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiply);
+            }
+
+            if (s.PipelineMultiplyNoDepth != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiplyNoDepth);
+            }
+
+            if (s.PipelineOpaqueCullNone != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaqueCullNone);
+            }
+
+            if (s.PipelineAlphaBlendCullNone != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlendCullNone);
+            }
+
+            if (s.PipelineOpaqueHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaqueHdr);
+            }
+
+            if (s.PipelineAlphaBlendHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlendHdr);
+            }
+
+            if (s.PipelineAdditiveHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditiveHdr);
+            }
+
+            if (s.PipelineOverlayNoDepthHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOverlayNoDepthHdr);
+            }
+
+            if (s.PipelineAdditiveNoDepthHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAdditiveNoDepthHdr);
+            }
+
+            if (s.PipelineMultiplyHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiplyHdr);
+            }
+
+            if (s.PipelineMultiplyNoDepthHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineMultiplyNoDepthHdr);
+            }
+
+            if (s.PipelineOpaqueCullNoneHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineOpaqueCullNoneHdr);
+            }
+
+            if (s.PipelineAlphaBlendCullNoneHdr != nint.Zero)
+            {
+                SDL.ReleaseGPUGraphicsPipeline(ctx.Device, s.PipelineAlphaBlendCullNoneHdr);
+            }
+
+            if (s.VertexShader != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, s.VertexShader);
+            }
+
+            if (s.FragmentShader != nint.Zero)
+            {
+                SDL.ReleaseGPUShader(ctx.Device, s.FragmentShader);
+            }
+
             s = default;
         }
 
-        if (ctx.ShadowPipeline != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowPipeline);
-        if (ctx.ShadowPipelineCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowPipelineCullNone);
-        if (ctx.ShadowVertexShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowVertexShader);
-        if (ctx.ShadowFragmentShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowFragmentShader);
-        if (ctx.ShadowMaskPipeline != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowMaskPipeline);
-        if (ctx.ShadowMaskPipelineCullNone != nint.Zero) SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowMaskPipelineCullNone);
-        if (ctx.ShadowMaskVertexShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowMaskVertexShader);
-        if (ctx.ShadowMaskFragmentShader != nint.Zero) SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowMaskFragmentShader);
-        if (ctx.ShadowDepthTexture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.ShadowDepthTexture);
-        if (ctx.DepthTexture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.DepthTexture);
-        if (ctx.SceneColorTexture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.SceneColorTexture);
-        if (ctx.CaptureColorTexture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureColorTexture);
-        if (ctx.CaptureTransferBuffer != nint.Zero) SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer);
-        if (ctx.DefaultWhiteTexture != nint.Zero) SDL.ReleaseGPUTexture(ctx.Device, ctx.DefaultWhiteTexture);
-        if (ctx.SamplerLinearWrap != nint.Zero) SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerLinearWrap);
-        if (ctx.SamplerLinearClamp != nint.Zero) SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerLinearClamp);
-        if (ctx.SamplerNearestClamp != nint.Zero) SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerNearestClamp);
-        if (ctx.QuadIndexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.QuadIndexBuffer);
-        if (ctx.Instance3DBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.Instance3DBuffer);
-        if (ctx.JointPaletteBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.JointPaletteBuffer);
-        if (ctx.SpriteInstanceBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.SpriteInstanceBuffer);
-        if (ctx.TextGlyphBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.TextGlyphBuffer);
-        if (ctx.ParticleInstanceBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.ParticleInstanceBuffer);
-        if (ctx.Rig2DVertexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.Rig2DVertexBuffer);
-        if (ctx.Rig2DIndexBuffer != nint.Zero) SDL.ReleaseGPUBuffer(ctx.Device, ctx.Rig2DIndexBuffer);
-        if (ctx.UploadTransferBuffer != nint.Zero) SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.UploadTransferBuffer);
+        if (ctx.ShadowPipeline != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowPipeline);
+        }
 
-        if (ctx.Window != nint.Zero) SDL.ReleaseWindowFromGPUDevice(ctx.Device, ctx.Window);
+        if (ctx.ShadowPipelineCullNone != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowPipelineCullNone);
+        }
+
+        if (ctx.ShadowVertexShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowVertexShader);
+        }
+
+        if (ctx.ShadowFragmentShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowFragmentShader);
+        }
+
+        if (ctx.ShadowMaskPipeline != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowMaskPipeline);
+        }
+
+        if (ctx.ShadowMaskPipelineCullNone != nint.Zero)
+        {
+            SDL.ReleaseGPUGraphicsPipeline(ctx.Device, ctx.ShadowMaskPipelineCullNone);
+        }
+
+        if (ctx.ShadowMaskVertexShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowMaskVertexShader);
+        }
+
+        if (ctx.ShadowMaskFragmentShader != nint.Zero)
+        {
+            SDL.ReleaseGPUShader(ctx.Device, ctx.ShadowMaskFragmentShader);
+        }
+
+        if (ctx.ShadowDepthTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.ShadowDepthTexture);
+        }
+
+        if (ctx.DepthTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.DepthTexture);
+        }
+
+        if (ctx.SceneColorTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.SceneColorTexture);
+        }
+
+        if (ctx.SceneHdrTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.SceneHdrTexture);
+        }
+
+        if (ctx.BloomTexA != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.BloomTexA);
+        }
+
+        if (ctx.BloomTexB != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.BloomTexB);
+        }
+
+        if (ctx.CaptureColorTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureColorTexture);
+        }
+
+        if (ctx.CaptureTransferBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer);
+        }
+
+        if (ctx.DefaultWhiteTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.DefaultWhiteTexture);
+        }
+
+        if (ctx.DefaultFlatNormalTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.DefaultFlatNormalTexture);
+        }
+
+        if (ctx.DefaultBlackTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.DefaultBlackTexture);
+        }
+
+        if (ctx.SamplerLinearWrap != nint.Zero)
+        {
+            SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerLinearWrap);
+        }
+
+        if (ctx.SamplerLinearClamp != nint.Zero)
+        {
+            SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerLinearClamp);
+        }
+
+        if (ctx.SamplerNearestClamp != nint.Zero)
+        {
+            SDL.ReleaseGPUSampler(ctx.Device, ctx.SamplerNearestClamp);
+        }
+
+        if (ctx.QuadIndexBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.QuadIndexBuffer);
+        }
+
+        if (ctx.Instance3DBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.Instance3DBuffer);
+        }
+
+        if (ctx.JointPaletteBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.JointPaletteBuffer);
+        }
+
+        if (ctx.SpriteInstanceBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.SpriteInstanceBuffer);
+        }
+
+        if (ctx.TextGlyphBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.TextGlyphBuffer);
+        }
+
+        if (ctx.ParticleInstanceBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.ParticleInstanceBuffer);
+        }
+
+        if (ctx.Rig2DVertexBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.Rig2DVertexBuffer);
+        }
+
+        if (ctx.Rig2DIndexBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUBuffer(ctx.Device, ctx.Rig2DIndexBuffer);
+        }
+
+        if (ctx.UploadTransferBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.UploadTransferBuffer);
+        }
+
+        if (ctx.Window != nint.Zero)
+        {
+            SDL.ReleaseWindowFromGPUDevice(ctx.Device, ctx.Window);
+        }
+
         SDL.DestroyGPUDevice(ctx.Device);
         ShaderCross.Quit();
         ctx.Device = nint.Zero;

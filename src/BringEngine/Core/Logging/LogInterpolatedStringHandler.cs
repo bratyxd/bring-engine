@@ -39,14 +39,22 @@ public unsafe ref struct LogUtf8Builder
     public void AppendByte(byte b)
     {
         if (Length < _cap)
+        {
             _dst[Length++] = b;
+        }
         else
+        {
             Truncated = 1;
+        }
     }
 
     public void AppendUtf8(ReadOnlySpan<byte> utf8)
     {
-        if (utf8.IsEmpty) return;
+        if (utf8.IsEmpty)
+        {
+            return;
+        }
+
         int rem = _cap - Length;
         if (rem <= 0)
         {
@@ -58,7 +66,10 @@ public unsafe ref struct LogUtf8Builder
         {
             int minCopy = copy > 3 ? copy - 3 : 0;
             while (copy > minCopy && (utf8[copy] & 0xC0) == 0x80)
+            {
                 copy--;
+            }
+
             Truncated = 1;
         }
         if (copy > 0)
@@ -70,7 +81,11 @@ public unsafe ref struct LogUtf8Builder
 
     public void AppendChars(ReadOnlySpan<char> chars)
     {
-        if (chars.IsEmpty) return;
+        if (chars.IsEmpty)
+        {
+            return;
+        }
+
         int rem = _cap - Length;
         if (rem <= 0)
         {
@@ -85,12 +100,20 @@ public unsafe ref struct LogUtf8Builder
         while (i < maxAscii)
         {
             char c = chars[i];
-            if (c > 0x7F) break;
+            if (c > 0x7F)
+            {
+                break;
+            }
+
             dst[i] = (byte)c;
             i++;
         }
         Length += i;
-        if (i == chars.Length) return;
+        if (i == chars.Length)
+        {
+            return;
+        }
+
         if (Length >= _cap)
         {
             Truncated = 1;
@@ -130,9 +153,13 @@ public unsafe ref struct LogUtf8Builder
             return;
         }
         if (value.TryFormat(new Span<byte>(_dst + Length, rem), out int written, format, CultureInfo.InvariantCulture))
+        {
             Length += written;
+        }
         else
+        {
             Truncated = 1;
+        }
     }
 
     private void AppendFloat(float value, ReadOnlySpan<char> format = default)
@@ -186,32 +213,104 @@ public unsafe ref struct LogUtf8Builder
     /// </summary>
     public void AppendFormatted<T>(T value, ReadOnlySpan<char> format = default)
     {
-        if (typeof(T) == typeof(int)) { AppendIUtf8(Unsafe.As<T, int>(ref value), format); return; }
-        if (typeof(T) == typeof(uint)) { AppendIUtf8(Unsafe.As<T, uint>(ref value), format); return; }
-        if (typeof(T) == typeof(long)) { AppendIUtf8(Unsafe.As<T, long>(ref value), format); return; }
-        if (typeof(T) == typeof(ulong)) { AppendIUtf8(Unsafe.As<T, ulong>(ref value), format); return; }
-        if (typeof(T) == typeof(float)) { AppendIUtf8(Unsafe.As<T, float>(ref value), format); return; }
-        if (typeof(T) == typeof(double)) { AppendIUtf8(Unsafe.As<T, double>(ref value), format); return; }
-        if (typeof(T) == typeof(short)) { AppendIUtf8(Unsafe.As<T, short>(ref value), format); return; }
-        if (typeof(T) == typeof(ushort)) { AppendIUtf8(Unsafe.As<T, ushort>(ref value), format); return; }
-        if (typeof(T) == typeof(byte)) { AppendIUtf8(Unsafe.As<T, byte>(ref value), format); return; }
-        if (typeof(T) == typeof(sbyte)) { AppendIUtf8(Unsafe.As<T, sbyte>(ref value), format); return; }
-        if (typeof(T) == typeof(nint)) { AppendIUtf8(Unsafe.As<T, nint>(ref value), format); return; }
-        if (typeof(T) == typeof(nuint)) { AppendIUtf8(Unsafe.As<T, nuint>(ref value), format); return; }
-        if (typeof(T) == typeof(bool)) { AppendBool(Unsafe.As<T, bool>(ref value)); return; }
+        if (typeof(T) == typeof(int))
+        {
+            AppendIUtf8(Unsafe.As<T, int>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(uint))
+        {
+            AppendIUtf8(Unsafe.As<T, uint>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(long))
+        {
+            AppendIUtf8(Unsafe.As<T, long>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(ulong))
+        {
+            AppendIUtf8(Unsafe.As<T, ulong>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(float))
+        {
+            AppendIUtf8(Unsafe.As<T, float>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(double))
+        {
+            AppendIUtf8(Unsafe.As<T, double>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(short))
+        {
+            AppendIUtf8(Unsafe.As<T, short>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(ushort))
+        {
+            AppendIUtf8(Unsafe.As<T, ushort>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(byte))
+        {
+            AppendIUtf8(Unsafe.As<T, byte>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(sbyte))
+        {
+            AppendIUtf8(Unsafe.As<T, sbyte>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(nint))
+        {
+            AppendIUtf8(Unsafe.As<T, nint>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(nuint))
+        {
+            AppendIUtf8(Unsafe.As<T, nuint>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(bool))
+        {
+            AppendBool(Unsafe.As<T, bool>(ref value));
+            return;
+        }
         if (typeof(T) == typeof(char))
         {
             char c = Unsafe.As<T, char>(ref value);
             AppendChars(new ReadOnlySpan<char>(&c, 1));
             return;
         }
-        if (typeof(T) == typeof(Guid)) { AppendIUtf8(Unsafe.As<T, Guid>(ref value), format); return; }
-        if (typeof(T) == typeof(DateTime)) { AppendIUtf8(Unsafe.As<T, DateTime>(ref value), format); return; }
-        if (typeof(T) == typeof(TimeSpan)) { AppendIUtf8(Unsafe.As<T, TimeSpan>(ref value), format); return; }
+        if (typeof(T) == typeof(Guid))
+        {
+            AppendIUtf8(Unsafe.As<T, Guid>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(DateTime))
+        {
+            AppendIUtf8(Unsafe.As<T, DateTime>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(TimeSpan))
+        {
+            AppendIUtf8(Unsafe.As<T, TimeSpan>(ref value), format);
+            return;
+        }
 
         // Bring Engine unmanaged types (zero GC)
-        if (typeof(T) == typeof(Fix32)) { AppendFix32(Unsafe.As<T, Fix32>(ref value), format); return; }
-        if (typeof(T) == typeof(Fix64)) { AppendFix64(Unsafe.As<T, Fix64>(ref value), format); return; }
+        if (typeof(T) == typeof(Fix32))
+        {
+            AppendFix32(Unsafe.As<T, Fix32>(ref value), format);
+            return;
+        }
+        if (typeof(T) == typeof(Fix64))
+        {
+            AppendFix64(Unsafe.As<T, Fix64>(ref value), format);
+            return;
+        }
         if (typeof(T) == typeof(FixVec2))
         {
             FixVec2 v = Unsafe.As<T, FixVec2>(ref value);
@@ -260,13 +359,21 @@ public unsafe ref struct LogUtf8Builder
         if (typeof(T) == typeof(FixedString64))
         {
             FixedString64 s = Unsafe.As<T, FixedString64>(ref value);
-            if (s.Length > 0) AppendUtf8(new ReadOnlySpan<byte>(s.Data, s.Length));
+            if (s.Length > 0)
+            {
+                AppendUtf8(new ReadOnlySpan<byte>(s.Data, s.Length));
+            }
+
             return;
         }
         if (typeof(T) == typeof(FixedString256))
         {
             FixedString256 s = Unsafe.As<T, FixedString256>(ref value);
-            if (s.Length > 0) AppendUtf8(new ReadOnlySpan<byte>(s.Data, s.Length));
+            if (s.Length > 0)
+            {
+                AppendUtf8(new ReadOnlySpan<byte>(s.Data, s.Length));
+            }
+
             return;
         }
         if (typeof(T) == typeof(StringId))
@@ -275,32 +382,136 @@ public unsafe ref struct LogUtf8Builder
             AppendIUtf8(Unsafe.As<T, StringId>(ref value).Value, "X16");
             return;
         }
-        if (typeof(T) == typeof(EntityId)) { AppendHandle("Entity"u8, Unsafe.As<T, EntityId>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SceneId)) { AppendHandle("Scene"u8, Unsafe.As<T, SceneId>(ref value).Raw); return; }
-        if (typeof(T) == typeof(BundleId)) { AppendHandle("Bundle"u8, Unsafe.As<T, BundleId>(ref value).Raw); return; }
-        if (typeof(T) == typeof(MeshHandle)) { AppendHandle("Mesh"u8, Unsafe.As<T, MeshHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(TextureHandle)) { AppendHandle("Texture"u8, Unsafe.As<T, TextureHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(MaterialHandle)) { AppendHandle("Material"u8, Unsafe.As<T, MaterialHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(ShaderHandle)) { AppendHandle("Shader"u8, Unsafe.As<T, ShaderHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(FontHandle)) { AppendHandle("Font"u8, Unsafe.As<T, FontHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(GltfHandle)) { AppendHandle("Gltf"u8, Unsafe.As<T, GltfHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(AnimClipHandle)) { AppendHandle("AnimClip"u8, Unsafe.As<T, AnimClipHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SkeletonHandle)) { AppendHandle("Skeleton"u8, Unsafe.As<T, SkeletonHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(AnimPlayerHandle)) { AppendHandle("AnimPlayer"u8, Unsafe.As<T, AnimPlayerHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SpriteAnimPlayerHandle)) { AppendHandle("SpriteAnimPlayer"u8, Unsafe.As<T, SpriteAnimPlayerHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SpriteAnimClipHandle)) { AppendHandle("SpriteAnimClip"u8, Unsafe.As<T, SpriteAnimClipHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(TweenHandle)) { AppendHandle("Tween"u8, Unsafe.As<T, TweenHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(EmitterHandle)) { AppendHandle("Emitter"u8, Unsafe.As<T, EmitterHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(CameraHandle)) { AppendHandle("Camera"u8, Unsafe.As<T, CameraHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SpriteHandle)) { AppendHandle("Sprite"u8, Unsafe.As<T, SpriteHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(TextHandle)) { AppendHandle("Text"u8, Unsafe.As<T, TextHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(JobHandle)) { AppendHandle("Job"u8, Unsafe.As<T, JobHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(HttpRequestHandle)) { AppendHandle("HttpReq"u8, Unsafe.As<T, HttpRequestHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(WebSocketHandle)) { AppendHandle("WebSocket"u8, Unsafe.As<T, WebSocketHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(LogFileHandle)) { AppendHandle("LogFile"u8, Unsafe.As<T, LogFileHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(SaveOpHandle)) { AppendHandle("SaveOp"u8, Unsafe.As<T, SaveOpHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(AudioClipHandle)) { AppendHandle("AudioClip"u8, Unsafe.As<T, AudioClipHandle>(ref value).Raw); return; }
-        if (typeof(T) == typeof(AudioVoiceHandle)) { AppendHandle("AudioVoice"u8, Unsafe.As<T, AudioVoiceHandle>(ref value).Raw); return; }
+        if (typeof(T) == typeof(EntityId))
+        {
+            AppendHandle("Entity"u8, Unsafe.As<T, EntityId>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SceneId))
+        {
+            AppendHandle("Scene"u8, Unsafe.As<T, SceneId>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(BundleId))
+        {
+            AppendHandle("Bundle"u8, Unsafe.As<T, BundleId>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(MeshHandle))
+        {
+            AppendHandle("Mesh"u8, Unsafe.As<T, MeshHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(TextureHandle))
+        {
+            AppendHandle("Texture"u8, Unsafe.As<T, TextureHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(MaterialHandle))
+        {
+            AppendHandle("Material"u8, Unsafe.As<T, MaterialHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(ShaderHandle))
+        {
+            AppendHandle("Shader"u8, Unsafe.As<T, ShaderHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(FontHandle))
+        {
+            AppendHandle("Font"u8, Unsafe.As<T, FontHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(GltfHandle))
+        {
+            AppendHandle("Gltf"u8, Unsafe.As<T, GltfHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(AnimClipHandle))
+        {
+            AppendHandle("AnimClip"u8, Unsafe.As<T, AnimClipHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SkeletonHandle))
+        {
+            AppendHandle("Skeleton"u8, Unsafe.As<T, SkeletonHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(AnimPlayerHandle))
+        {
+            AppendHandle("AnimPlayer"u8, Unsafe.As<T, AnimPlayerHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SpriteAnimPlayerHandle))
+        {
+            AppendHandle("SpriteAnimPlayer"u8, Unsafe.As<T, SpriteAnimPlayerHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SpriteAnimClipHandle))
+        {
+            AppendHandle("SpriteAnimClip"u8, Unsafe.As<T, SpriteAnimClipHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(TweenHandle))
+        {
+            AppendHandle("Tween"u8, Unsafe.As<T, TweenHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(EmitterHandle))
+        {
+            AppendHandle("Emitter"u8, Unsafe.As<T, EmitterHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(CameraHandle))
+        {
+            AppendHandle("Camera"u8, Unsafe.As<T, CameraHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SpriteHandle))
+        {
+            AppendHandle("Sprite"u8, Unsafe.As<T, SpriteHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(TextHandle))
+        {
+            AppendHandle("Text"u8, Unsafe.As<T, TextHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(JobHandle))
+        {
+            AppendHandle("Job"u8, Unsafe.As<T, JobHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(HttpRequestHandle))
+        {
+            AppendHandle("HttpReq"u8, Unsafe.As<T, HttpRequestHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(WebSocketHandle))
+        {
+            AppendHandle("WebSocket"u8, Unsafe.As<T, WebSocketHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(LogFileHandle))
+        {
+            AppendHandle("LogFile"u8, Unsafe.As<T, LogFileHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(SaveOpHandle))
+        {
+            AppendHandle("SaveOp"u8, Unsafe.As<T, SaveOpHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(AudioClipHandle))
+        {
+            AppendHandle("AudioClip"u8, Unsafe.As<T, AudioClipHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(AudioVoiceHandle))
+        {
+            AppendHandle("AudioVoice"u8, Unsafe.As<T, AudioVoiceHandle>(ref value).Raw);
+            return;
+        }
         if (typeof(T) == typeof(LogLevel))
         {
             AppendUtf8(LogSystem.GetLevelTagUtf8(Unsafe.As<T, LogLevel>(ref value)));
@@ -309,13 +520,20 @@ public unsafe ref struct LogUtf8Builder
         if (typeof(T) == typeof(string))
         {
             string? s = Unsafe.As<T, string?>(ref value);
-            if (s != null) AppendChars(s.AsSpan());
+            if (s != null)
+            {
+                AppendChars(s.AsSpan());
+            }
+
             return;
         }
 
         // Cold-path fallback for arbitrary user types/enums
         string? fallback = value?.ToString();
-        if (fallback != null) AppendChars(fallback.AsSpan());
+        if (fallback != null)
+        {
+            AppendChars(fallback.AsSpan());
+        }
     }
 }
 
@@ -378,12 +596,47 @@ public unsafe ref struct LogInterpolatedStringHandler
         Truncated = b.Truncated;
     }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Trace (skips all argument evaluation if Trace is disabled).</summary>
@@ -397,8 +650,13 @@ public unsafe ref struct LogTraceInterpolatedStringHandler
 
     public LogTraceInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Trace); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Trace);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -407,14 +665,53 @@ public unsafe ref struct LogTraceInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Debug (skips all argument evaluation if Debug is disabled).</summary>
@@ -428,8 +725,13 @@ public unsafe ref struct LogDebugInterpolatedStringHandler
 
     public LogDebugInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Debug); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Debug);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -438,14 +740,53 @@ public unsafe ref struct LogDebugInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Info.</summary>
@@ -459,8 +800,13 @@ public unsafe ref struct LogInfoInterpolatedStringHandler
 
     public LogInfoInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Info); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Info);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -469,14 +815,53 @@ public unsafe ref struct LogInfoInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Warn.</summary>
@@ -490,8 +875,13 @@ public unsafe ref struct LogWarnInterpolatedStringHandler
 
     public LogWarnInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Warn); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Warn);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -500,14 +890,53 @@ public unsafe ref struct LogWarnInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Error.</summary>
@@ -521,8 +950,13 @@ public unsafe ref struct LogErrorInterpolatedStringHandler
 
     public LogErrorInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Error); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Error);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -531,14 +965,53 @@ public unsafe ref struct LogErrorInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }
 
 /// <summary>Zero-GC level-filtered handler for LogSystem.Fatal.</summary>
@@ -552,8 +1025,13 @@ public unsafe ref struct LogFatalInterpolatedStringHandler
 
     public LogFatalInterpolatedStringHandler(int literalLength, int formattedCount, LogState* state, out bool shouldAppend)
     {
-        _ = literalLength; _ = formattedCount; _buf = default; Length = 0; Truncated = 0;
-        Enabled = LogSystem.IsEnabled(state, LogLevel.Fatal); shouldAppend = Enabled;
+        _ = literalLength;
+        _ = formattedCount;
+        _buf = default;
+        Length = 0;
+        Truncated = 0;
+        Enabled = LogSystem.IsEnabled(state, LogLevel.Fatal);
+        shouldAppend = Enabled;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -562,12 +1040,51 @@ public unsafe ref struct LogFatalInterpolatedStringHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogUtf8Builder CreateBuilder() => new LogUtf8Builder((byte*)Unsafe.AsPointer(ref Unsafe.As<LogStackBuffer, byte>(ref _buf)), LogEntry.MaxMessageBytes) { Length = Length, Truncated = Truncated };
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Commit(in LogUtf8Builder b) { Length = b.Length; Truncated = b.Truncated; }
+    private void Commit(in LogUtf8Builder b)
+    {
+        Length = b.Length;
+        Truncated = b.Truncated;
+    }
 
-    public void AppendLiteral(string s) { var b = CreateBuilder(); b.AppendChars(s.AsSpan()); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<char> v) { var b = CreateBuilder(); b.AppendChars(v); Commit(in b); }
-    public void AppendFormatted(ReadOnlySpan<byte> v) { var b = CreateBuilder(); b.AppendUtf8(v); Commit(in b); }
-    public void AppendFormatted(string? v) { if (v == null) return; var b = CreateBuilder(); b.AppendChars(v.AsSpan()); Commit(in b); }
-    public void AppendFormatted<T>(T v) { var b = CreateBuilder(); b.AppendFormatted(v); Commit(in b); }
-    public void AppendFormatted<T>(T v, string? format) { var b = CreateBuilder(); b.AppendFormatted(v, format.AsSpan()); Commit(in b); }
+    public void AppendLiteral(string s)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(s.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<char> v)
+    {
+        var b = CreateBuilder();
+        b.AppendChars(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(ReadOnlySpan<byte> v)
+    {
+        var b = CreateBuilder();
+        b.AppendUtf8(v);
+        Commit(in b);
+    }
+    public void AppendFormatted(string? v)
+    {
+        if (v == null)
+        {
+            return;
+        }
+
+        var b = CreateBuilder();
+        b.AppendChars(v.AsSpan());
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v);
+        Commit(in b);
+    }
+    public void AppendFormatted<T>(T v, string? format)
+    {
+        var b = CreateBuilder();
+        b.AppendFormatted(v, format.AsSpan());
+        Commit(in b);
+    }
 }

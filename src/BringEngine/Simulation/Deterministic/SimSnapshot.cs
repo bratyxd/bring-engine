@@ -69,15 +69,17 @@ public static unsafe class SimStateSlabSystem
     public static uint ComputeCrc32(in SimStateSlab slab)
     {
         if (!slab.IsValid || slab.UsedBytes == 0)
+        {
             return 0u;
+        }
 
         nuint remaining = slab.UsedBytes;
         byte* ptr = slab.BasePtr;
         uint crc = 0u;
-        const int maxChunk = 1 << 30;
+        const int MaxChunk = 1 << 30;
         while (remaining > 0)
         {
-            int chunk = remaining > (nuint)maxChunk ? maxChunk : (int)remaining;
+            int chunk = remaining > (nuint)MaxChunk ? MaxChunk : (int)remaining;
             crc = NetHash.Crc32(new ReadOnlySpan<byte>(ptr, chunk), crc);
             ptr += chunk;
             remaining -= (nuint)chunk;
@@ -91,11 +93,17 @@ public static unsafe class SimStateSlabSystem
     public static int GetMaxCompressedSize(nuint uncompressedBytes)
     {
         if (uncompressedBytes > int.MaxValue)
+        {
             throw new ArgumentOutOfRangeException(nameof(uncompressedBytes), "Slab exceeds maximum compressible size.");
+        }
+
         ulong raw = uncompressedBytes;
         ulong total = (ulong)CompressedHeaderBytes + raw + (raw / 255UL) + 32UL;
         if (total > int.MaxValue)
+        {
             throw new ArgumentOutOfRangeException(nameof(uncompressedBytes), "Compressed buffer bound exceeds int.MaxValue.");
+        }
+
         return (int)total;
     }
 
@@ -108,7 +116,9 @@ public static unsafe class SimStateSlabSystem
     {
         compressedBytes = 0;
         if (!slab.IsValid || slab.UsedBytes > int.MaxValue || dst.Length < CompressedHeaderBytes)
+        {
             return false;
+        }
 
         int rawLen = (int)slab.UsedBytes;
         uint crc = ComputeCrc32(in slab);
@@ -164,13 +174,18 @@ public static unsafe class SimStateSlabSystem
         uint expectedUncompressedBytes = 0)
     {
         if (!TryParseHeader(in slab, src, expectedUncompressedBytes, out byte flags, out uint uncompressedBytes, out uint expectedCrc))
+        {
             return false;
+        }
 
         ReadOnlySpan<byte> payload = src.Slice(CompressedHeaderBytes);
         if (uncompressedBytes == 0)
         {
             if (flags != FlagRaw || !payload.IsEmpty || expectedCrc != 0u)
+            {
                 return false;
+            }
+
             slab.Arena.Offset = 0;
             return true;
         }
@@ -181,30 +196,48 @@ public static unsafe class SimStateSlabSystem
         if (flags == FlagRaw)
         {
             if (payload.Length != rawLen)
+            {
                 return false;
+            }
+
             if (NetHash.Crc32(payload) != expectedCrc)
+            {
                 return false;
+            }
+
             payload.CopyTo(dst);
             slab.Arena.Offset = uncompressedBytes;
             if (slab.Arena.Offset > slab.Arena.PeakOffset)
+            {
                 slab.Arena.PeakOffset = slab.Arena.Offset;
+            }
+
             return true;
         }
 
         // Validate LZ4 stream structurally before writing any bytes into slab (0 exceptions, 0 GC)
         if (!ValidateLz4Block(payload, rawLen))
+        {
             return false;
+        }
 
         int written = PackCompressionSystem.DecompressLz4Block(payload, dst);
         if (written != rawLen)
+        {
             return false;
+        }
 
         if (NetHash.Crc32(dst) != expectedCrc)
+        {
             return false;
+        }
 
         slab.Arena.Offset = uncompressedBytes;
         if (slab.Arena.Offset > slab.Arena.PeakOffset)
+        {
             slab.Arena.PeakOffset = slab.Arena.Offset;
+        }
+
         return true;
     }
 
@@ -219,41 +252,60 @@ public static unsafe class SimStateSlabSystem
         uint expectedUncompressedBytes = 0)
     {
         if (!TryParseHeader(in slab, src, expectedUncompressedBytes, out byte flags, out uint uncompressedBytes, out uint expectedCrc))
+        {
             return false;
+        }
 
         ReadOnlySpan<byte> payload = src.Slice(CompressedHeaderBytes);
         if (uncompressedBytes == 0)
         {
             if (flags != FlagRaw || !payload.IsEmpty || expectedCrc != 0u)
+            {
                 return false;
+            }
+
             slab.Arena.Offset = 0;
             return true;
         }
 
         int rawLen = (int)uncompressedBytes;
         if (scratchBuffer.Length < rawLen)
+        {
             return false;
+        }
 
         Span<byte> tmp = scratchBuffer.Slice(0, rawLen);
         if (flags == FlagRaw)
         {
             if (payload.Length != rawLen || NetHash.Crc32(payload) != expectedCrc)
+            {
                 return false;
+            }
+
             payload.CopyTo(new Span<byte>(slab.BasePtr, rawLen));
         }
         else
         {
             if (!ValidateLz4Block(payload, rawLen))
+            {
                 return false;
+            }
+
             int written = PackCompressionSystem.DecompressLz4Block(payload, tmp);
             if (written != rawLen || NetHash.Crc32(tmp) != expectedCrc)
+            {
                 return false;
+            }
+
             tmp.CopyTo(new Span<byte>(slab.BasePtr, rawLen));
         }
 
         slab.Arena.Offset = uncompressedBytes;
         if (slab.Arena.Offset > slab.Arena.PeakOffset)
+        {
             slab.Arena.PeakOffset = slab.Arena.Offset;
+        }
+
         return true;
     }
 
@@ -280,7 +332,9 @@ public static unsafe class SimStateSlabSystem
         expectedCrc = 0;
 
         if (!slab.IsValid || src.Length < CompressedHeaderBytes)
+        {
             return false;
+        }
 
         uint magic = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(0, 4));
         byte version = src[4];
@@ -290,15 +344,29 @@ public static unsafe class SimStateSlabSystem
         expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(12, 4));
 
         if (magic != SnapshotMagic || version != SnapshotVersion || reserved != 0)
+        {
             return false;
+        }
+
         if (flags != FlagRaw && flags != FlagLz4)
+        {
             return false;
+        }
+
         if (uncompressedBytes == 0 && flags != FlagRaw)
+        {
             return false;
+        }
+
         if (uncompressedBytes > slab.CapacityBytes || uncompressedBytes > int.MaxValue)
+        {
             return false;
+        }
+
         if (expectedUncompressedBytes > 0 && uncompressedBytes != expectedUncompressedBytes)
+        {
             return false;
+        }
 
         return true;
     }
@@ -309,7 +377,10 @@ public static unsafe class SimStateSlabSystem
     private static bool ValidateLz4Block(ReadOnlySpan<byte> src, int expectedDstLen)
     {
         int srcLen = src.Length;
-        if (srcLen == 0) return expectedDstLen == 0;
+        if (srcLen == 0)
+        {
+            return expectedDstLen == 0;
+        }
 
         int ip = 0;
         int op = 0;
@@ -321,39 +392,78 @@ public static unsafe class SimStateSlabSystem
             {
                 while (true)
                 {
-                    if (ip >= srcLen) return false;
+                    if (ip >= srcLen)
+                    {
+                        return false;
+                    }
+
                     byte b = src[ip++];
-                    if (litLen > expectedDstLen - op - b) return false;
+                    if (litLen > expectedDstLen - op - b)
+                    {
+                        return false;
+                    }
+
                     litLen += b;
-                    if (b != 255) break;
+                    if (b != 255)
+                    {
+                        break;
+                    }
                 }
             }
 
             if (litLen > srcLen - ip || litLen > expectedDstLen - op)
+            {
                 return false;
+            }
+
             ip += litLen;
             op += litLen;
-            if (ip >= srcLen) break;
+            if (ip >= srcLen)
+            {
+                break;
+            }
 
-            if (2 > srcLen - ip) return false;
+            if (2 > srcLen - ip)
+            {
+                return false;
+            }
+
             int offset = src[ip] | (src[ip + 1] << 8);
             ip += 2;
-            if (offset <= 0 || offset > op) return false;
+            if (offset <= 0 || offset > op)
+            {
+                return false;
+            }
 
             int matchLen = (token & 0x0F) + 4;
             if ((token & 0x0F) == 15)
             {
                 while (true)
                 {
-                    if (ip >= srcLen) return false;
+                    if (ip >= srcLen)
+                    {
+                        return false;
+                    }
+
                     byte b = src[ip++];
-                    if (matchLen > expectedDstLen - op - b) return false;
+                    if (matchLen > expectedDstLen - op - b)
+                    {
+                        return false;
+                    }
+
                     matchLen += b;
-                    if (b != 255) break;
+                    if (b != 255)
+                    {
+                        break;
+                    }
                 }
             }
 
-            if (matchLen > expectedDstLen - op) return false;
+            if (matchLen > expectedDstLen - op)
+            {
+                return false;
+            }
+
             op += matchLen;
         }
 
@@ -416,8 +526,15 @@ public unsafe struct SimSnapshotRing
     {
         if (_ownsMemory != 0)
         {
-            if (Buffer != null) NativeMemoryTracker.AlignedFree(Buffer, _bufferAllocBytes);
-            if (Meta != null) NativeMemoryTracker.AlignedFree(Meta, _metaAllocBytes);
+            if (Buffer != null)
+            {
+                NativeMemoryTracker.AlignedFree(Buffer, _bufferAllocBytes);
+            }
+
+            if (Meta != null)
+            {
+                NativeMemoryTracker.AlignedFree(Meta, _metaAllocBytes);
+            }
         }
         Buffer = null;
         Meta = null;
@@ -438,11 +555,21 @@ public static unsafe class SimSnapshotRingSystem
     private static int NextPowerOfTwo(int minCapacity, string paramName)
     {
         if (minCapacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(paramName, "minCapacity must be positive.");
+        }
+
         if (minCapacity > 0x4000_0000)
+        {
             throw new OutOfMemoryException($"Requested ring capacity {minCapacity} exceeds power-of-2 limit.");
+        }
+
         int cap = 1;
-        while (cap < minCapacity) cap <<= 1;
+        while (cap < minCapacity)
+        {
+            cap <<= 1;
+        }
+
         return cap;
     }
 
@@ -452,15 +579,22 @@ public static unsafe class SimSnapshotRingSystem
     public static SimSnapshotRing Create(ref LinearArena arena, int minCapacity, nuint slotBytes)
     {
         if (slotBytes == 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(slotBytes), "slotBytes must be positive.");
+        }
+
         if (slotBytes > nuint.MaxValue - 63)
+        {
             throw new OutOfMemoryException("SimSnapshotRing slotBytes overflow.");
+        }
 
         int cap = NextPowerOfTwo(minCapacity, nameof(minCapacity));
         nuint stride = LinearArena.AlignUp(slotBytes, 64);
         UInt128 totalBuf = (UInt128)cap * stride;
         if (totalBuf > nuint.MaxValue)
+        {
             throw new OutOfMemoryException("SimSnapshotRing buffer size overflow.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -482,16 +616,23 @@ public static unsafe class SimSnapshotRingSystem
     public static SimSnapshotRing CreateStandalone(int minCapacity, nuint slotBytes)
     {
         if (slotBytes == 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(slotBytes), "slotBytes must be positive.");
+        }
+
         if (slotBytes > nuint.MaxValue - 63)
+        {
             throw new OutOfMemoryException("SimSnapshotRing slotBytes overflow.");
+        }
 
         int cap = NextPowerOfTwo(minCapacity, nameof(minCapacity));
         nuint stride = LinearArena.AlignUp(slotBytes, 64);
         UInt128 totalBuf = (UInt128)cap * stride;
         UInt128 totalMeta = (UInt128)cap * (nuint)sizeof(SimSnapshotSlotMeta);
         if (totalBuf > nuint.MaxValue || totalMeta > nuint.MaxValue)
+        {
             throw new OutOfMemoryException("SimSnapshotRing standalone allocation size overflow.");
+        }
 
         byte* buf = null;
         SimSnapshotSlotMeta* meta = null;
@@ -503,8 +644,16 @@ public static unsafe class SimSnapshotRingSystem
         }
         catch
         {
-            if (meta != null) NativeMemoryTracker.AlignedFree(meta, (nuint)totalMeta);
-            if (buf != null) NativeMemoryTracker.AlignedFree(buf, (nuint)totalBuf);
+            if (meta != null)
+            {
+                NativeMemoryTracker.AlignedFree(meta, (nuint)totalMeta);
+            }
+
+            if (buf != null)
+            {
+                NativeMemoryTracker.AlignedFree(buf, (nuint)totalBuf);
+            }
+
             throw;
         }
     }
@@ -517,12 +666,16 @@ public static unsafe class SimSnapshotRingSystem
     public static bool Save(ref SimSnapshotRing ring, uint tick, in SimStateSlab slab, bool computeCrc32 = true)
     {
         if (!ring.IsValid || !slab.IsValid || slab.UsedBytes > ring.SlotBytes || slab.UsedBytes > uint.MaxValue)
+        {
             return false;
+        }
 
         int slot = (int)(tick & (uint)ring.Mask);
         byte* dst = ring.Buffer + ((nuint)slot * ring.SlotBytes);
         if (slab.UsedBytes > 0)
+        {
             Buffer.MemoryCopy(slab.BasePtr, dst, ring.SlotBytes, slab.UsedBytes);
+        }
 
         uint crc = computeCrc32 ? SimStateSlabSystem.ComputeCrc32(in slab) : 0u;
         ring.Meta[slot] = new SimSnapshotSlotMeta
@@ -541,20 +694,29 @@ public static unsafe class SimSnapshotRingSystem
     public static bool TryRestore(in SimSnapshotRing ring, uint tick, ref SimStateSlab slab)
     {
         if (!ring.IsValid || !slab.IsValid)
+        {
             return false;
+        }
 
         int slot = (int)(tick & (uint)ring.Mask);
         SimSnapshotSlotMeta meta = ring.Meta[slot];
         if (meta.Valid == 0 || meta.Tick != tick || meta.UsedBytes > slab.CapacityBytes || meta.UsedBytes > ring.SlotBytes)
+        {
             return false;
+        }
 
         byte* src = ring.Buffer + ((nuint)slot * ring.SlotBytes);
         if (meta.UsedBytes > 0)
+        {
             Buffer.MemoryCopy(src, slab.BasePtr, slab.CapacityBytes, meta.UsedBytes);
+        }
 
         slab.Arena.Offset = meta.UsedBytes;
         if (slab.Arena.Offset > slab.Arena.PeakOffset)
+        {
             slab.Arena.PeakOffset = slab.Arena.Offset;
+        }
+
         return true;
     }
 
@@ -582,7 +744,11 @@ public static unsafe class SimSnapshotRingSystem
 
     public static void Clear(ref SimSnapshotRing ring)
     {
-        if (!ring.IsValid) return;
+        if (!ring.IsValid)
+        {
+            return;
+        }
+
         NativeMemory.Clear(ring.Meta, (nuint)sizeof(SimSnapshotSlotMeta) * (nuint)ring.Capacity);
     }
 }
@@ -630,12 +796,20 @@ public static unsafe class SimPredictionSystem
         where TState : unmanaged
     {
         if (minCapacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(minCapacity), "minCapacity must be positive.");
+        }
+
         if (minCapacity > 0x4000_0000)
+        {
             throw new OutOfMemoryException($"Prediction buffer capacity {minCapacity} exceeds power-of-2 limit.");
+        }
 
         int cap = 1;
-        while (cap < minCapacity) cap <<= 1;
+        while (cap < minCapacity)
+        {
+            cap <<= 1;
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -666,7 +840,11 @@ public static unsafe class SimPredictionSystem
         where TInput : unmanaged
         where TState : unmanaged
     {
-        if (!buf.IsValid) return;
+        if (!buf.IsValid)
+        {
+            return;
+        }
+
         int slot = (int)(tick & (uint)buf.Mask);
         buf.Entries[slot] = new SimPredictionEntry<TInput, TState>
         {
@@ -714,11 +892,17 @@ public static unsafe class SimPredictionSystem
         where TInput : unmanaged
         where TState : unmanaged
     {
-        if (!buf.IsValid) return;
+        if (!buf.IsValid)
+        {
+            return;
+        }
+
         for (int i = 0; i < buf.Capacity; i++)
         {
             if (buf.Entries[i].Valid != 0 && SimClockSystem.TickDiff(buf.Entries[i].Tick, minTick) < 0)
+            {
                 buf.Entries[i].Valid = 0;
+            }
         }
     }
 
@@ -726,7 +910,11 @@ public static unsafe class SimPredictionSystem
         where TInput : unmanaged
         where TState : unmanaged
     {
-        if (!buf.IsValid) return;
+        if (!buf.IsValid)
+        {
+            return;
+        }
+
         NativeMemory.Clear(buf.Entries, (nuint)sizeof(SimPredictionEntry<TInput, TState>) * (nuint)buf.Capacity);
         buf.LatestTick = 0u;
         buf.HasLatest = 0;
@@ -786,16 +974,22 @@ public static unsafe class SimPredictionSystem
         reconciledState = authoritativeState;
 
         if (!buf.IsValid || statesEqual == null || stepFn == null)
+        {
             return false;
+        }
 
         int ahead = SimClockSystem.TickDiff(currentClientTick, serverTick);
         if (ahead < 0 || ahead >= buf.Capacity)
+        {
             return false;
+        }
 
         int srvSlot = (int)(serverTick & (uint)buf.Mask);
         ref SimPredictionEntry<TInput, TState> srvEntry = ref buf.Entries[srvSlot];
         if (srvEntry.Valid == 0 || srvEntry.Tick != serverTick)
+        {
             return false;
+        }
 
         // Fast path: predicted state matches server truth -> zero re-simulation!
         if (statesEqual(in srvEntry.State, in authoritativeState))
@@ -892,14 +1086,20 @@ public static unsafe class SimSyncTestSystem
             totalTicks <= 0 || rollbackDepth < 1 || rollbackInterval < 1 || ring.Capacity <= rollbackDepth)
         {
             if (log != null)
+            {
                 LogSystem.Error(log, $"[SimSyncTest] Invalid configuration (totalTicks={totalTicks}, rollbackDepth={rollbackDepth}, ringCap={ring.Capacity}).");
+            }
+
             return result;
         }
 
         if (!SimSnapshotRingSystem.Save(ref ring, startTick, in slab, computeCrc32: true))
         {
             if (log != null)
+            {
                 LogSystem.Error(log, $"[SimSyncTest] Failed to save initial snapshot at tick {startTick} (slabUsed={slab.UsedBytes}, slotBytes={ring.SlotBytes}).");
+            }
+
             return result;
         }
 
@@ -913,7 +1113,10 @@ public static unsafe class SimSyncTestSystem
             {
                 result.FailingTick = tick;
                 if (log != null)
+                {
                     LogSystem.Error(log, $"[SimSyncTest] Snapshot save failed at tick {tick} (slabUsed={slab.UsedBytes}, slotBytes={ring.SlotBytes}).");
+                }
+
                 return result;
             }
 
@@ -926,7 +1129,10 @@ public static unsafe class SimSyncTestSystem
                 {
                     result.FailingTick = rollbackTarget;
                     if (log != null)
+                    {
                         LogSystem.Error(log, $"[SimSyncTest] Failed to restore snapshot for rollback target tick {rollbackTarget}.");
+                    }
+
                     return result;
                 }
 
@@ -940,7 +1146,10 @@ public static unsafe class SimSyncTestSystem
                     {
                         result.FailingTick = rt;
                         if (log != null)
+                        {
                             LogSystem.Error(log, $"[SimSyncTest] Missing baseline metadata at re-simulated tick {rt}.");
+                        }
+
                         return result;
                     }
 
@@ -952,7 +1161,10 @@ public static unsafe class SimSyncTestSystem
                         result.ExpectedCrc32 = expectedCrc;
                         result.ActualCrc32 = actualCrc;
                         if (log != null)
+                        {
                             LogSystem.Error(log, $"[SimSyncTest] Determinism mismatch at tick {rt} (rollback {tick} -> {rollbackTarget}): expected CRC=0x{expectedCrc:X8}, actual CRC=0x{actualCrc:X8}");
+                        }
+
                         return result;
                     }
                 }

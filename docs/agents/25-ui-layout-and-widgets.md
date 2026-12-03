@@ -1,0 +1,231 @@
+# Agent Guide 25 — Data-Oriented UI Layout, Focus, Scissor-Clipping & Widgets (`UiSystem`)
+
+Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layout & widget system** (`BringEngine.Simulation.Ui`) paired with **hardware GPU scissor clipping** (`SDL_SetGPUScissor`) on sprites and SDF text. It supports Mouse, Keyboard, and SDL3 Gamepad / Steam Deck spatial focus navigation out of the box and runs 100% headlessly for deterministic unit testing.
+
+---
+
+## 1. Architecture & Memory Model
+
+- **Arena-Backed Immediate-Mode Context (`UiContext`)**: Allocated once in `EngineAllocators.Persistent` via `UiContext.Create(...)`. Every frame starts with `UiSystem.BeginFrame`, builds a flat unmanaged node tree (`UiNodeData* Nodes`) and per-frame UTF-8 text staging buffer (`byte* FrameTextBytes`), solves layout in `UiSystem.EndFrameAndLayout`, and syncs to `EngineWorld` via `UiSystem.SyncToWorld`.
+- **Persistent Cross-Frame State (`NativeHashMap<UiWidgetState> WidgetStates`)**: Keyed by 64-bit `StringId` to preserve previous-frame rects, clip rects, z-order, scroll owner, focusable flag, scroll offset (`ScrollY`), `ContentHeight`, and UTF-8 `TextInput` caret byte position across frames. Stale entries unseen for more than 2 frames are automatically evicted when load exceeds 75% capacity (while protecting `FocusedId` and `ActiveDragId`).
+- **2-Pass Flexbox-Lite Layout Solver (`EndFrameAndLayout`)**:
+  - **Pass 1 (bottom-up intrinsic measurement)**: Computes `IntrinsicSize` for `Fit`, `Fixed`, `Grow`, and `Percent` nodes, auto-measuring UTF-8 & rich text via `TextLayoutSystem.MeasureTextUtf8`. On `ScrollArea`, full scrollable `ContentHeight` is stored separately from `IntrinsicSize` so enclosing `Fit` containers size to the viewport height while scroll clamping uses full content height.
+  - **Pass 2 (top-down placement)**: Resolves `Column`, `Row`, `Overlay`, and `Grid` containers, `UiAnchor` presets (`TopLeft`..`BottomRight`), `UiEdges` padding, `Gap`/`CrossGap`, `UiAlign` (`Start`, `Center`, `End`, `Stretch`), `UiJustify` (`Start`, `Center`, `End`, `SpaceBetween`), `ScrollY` offsets, z-order, and nested scissor clip rect intersection.
+- **Coordinate System & `ClipRect`**:
+  - Virtual UI coordinates are **Y-up** (`(0, 0)` = bottom-left, `(ViewportWidth, ViewportHeight)` = top-right). `BeginFrame` automatically maps SDL top-left window mouse coordinates (`windowWidth`/`windowHeight`) into virtual UI Y-up coordinates (`viewportWidth`/`viewportHeight`).
+  - All rects — `UiNodeData.ResolvedRect`, `UiNodeData.ResolvedClip`, `UiWidgetState.PrevRect`, `UiWidgetState.PrevClipRect`, `SpriteData.ClipRect`, and `TextData.ClipRect` — use **`Vec4(x, y, width, height)`** in virtual UI Y-up pixels.
+- **Zero-Churn Pooled World Sync (`UiSystem.SyncToWorld`)**: Reuses persistent pooled `EntityId` / `SpriteHandle` / `TextHandle` slots in `EngineWorld` — zero entity spawn/despawn churn and 0 GC allocations in the steady-state frame loop. If the owning UI scene is unloaded via `EngineWorldSystem.DestroySceneObjects` without calling `ClearWorldPool`, dead pool slots are detected and cleanly respawned on the next `SyncToWorld`.
+- **Hardware GPU Scissor Clipping**: `BatchRenderer` splits sprite and SDF text batches on `HasClipRect`/`ClipRect` boundaries, projects `ClipRect (x, y, width, height)` through the camera `ViewProjMatrix`, intersects with the camera viewport, and issues `SDL_SetGPUScissor`.
+
+---
+
+## 2. Core Types & Style Descriptors (`UiTypes.cs`)
+
+### Enums
+| Enum | Values |
+|---|---|
+| `UiLayoutDirection` | `Column = 0`, `Row = 1`, `Overlay = 2`, `Grid = 3` |
+| `UiSizingMode` | `Fit = 0`, `Fixed = 1`, `Grow = 2`, `Percent = 3` |
+| `UiAlign` | `Start = 0`, `Center = 1`, `End = 2`, `Stretch = 3` |
+| `UiJustify` | `Start = 0`, `Center = 1`, `End = 2`, `SpaceBetween = 3` |
+| `UiAnchor` | `None = 0`, `TopLeft = 1`, `TopCenter = 2`, `TopRight = 3`, `MiddleLeft = 4`, `Center = 5`, `MiddleRight = 6`, `BottomLeft = 7`, `BottomCenter = 8`, `BottomRight = 9` |
+| `UiNodeKind` | `Container = 0`, `ScrollArea = 1`, `Label = 2`, `Image = 3`, `Button = 4`, `Toggle = 5`, `Slider = 6`, `ProgressBar = 7`, `TextInput = 8` |
+
+### `UiSize` & `UiEdges`
+- `UiSize.Fit(float minPixels = 0f)` — Shrink-wrap to children/text intrinsic size (at least `minPixels`).
+- `UiSize.Fixed(float pixels)` — Exact pixel size.
+- `UiSize.Grow(float weight = 1f)` — Share remaining parent main-axis space proportionally by `weight` (on cross axes, `Overlay`, `Grid`, or anchored children, resolves cleanly to parent inner size regardless of `weight`).
+- `UiSize.Percent(float fraction01)` — Fraction `[0..1]` of parent inner size (clamped to `[0..1]`).
+- `UiEdges` (`Left`, `Bottom`, `Right`, `Top`): `UiEdges.All(float v)`, `UiEdges.Symmetric(float horizontal, float vertical)`, `UiEdges.Create(float left, float bottom, float right, float top)`.
+
+### `UiStyle` Presets & Key Fields
+- **Presets**:
+  - `UiStyle.DefaultContainer()` — Transparent `Column`, `Fit`×`Fit`, padding `8`, gap `6`, `BlockPointer = 0`.
+  - `UiStyle.DefaultPanel(ColorF? bg = null)` — Dark panel background, padding `12`, gap `8`, `BlockPointer = 1`.
+  - `UiStyle.DefaultButton(FontHandle font)` — `180×40`, hover/pressed colors, centered label, `BlockPointer = 1`.
+  - `UiStyle.DefaultLabel(FontHandle font)` — Transparent, zero padding, left/top-aligned white text.
+- **9-Slice Atlas Backgrounds**: Assign an atlas `SpriteRegionData` (with `SliceBorders`) to `UiStyle.BackgroundRegion` — `SyncToWorld` automatically emits a single-draw-call `SpriteDrawMode.Sliced` sprite tinted by `BackgroundColor` / `HoverColor` / `PressedColor`.
+- **Flags (`byte`)**: `RichTextEnabled`, `WrapText`, `ClipChildren`, `BlockPointer`, `Disabled`.
+
+---
+
+## 3. Startup & Immediate-Mode Frame API (`UiSystem.cs`)
+
+### Context Creation (`UiContext.Create`)
+```csharp
+using BringEngine.Core.Handles;
+using BringEngine.Core.Math;
+using BringEngine.Core.Memory;
+using BringEngine.Simulation.Camera;
+using BringEngine.Simulation.Ui;
+
+// Startup (Persistent arena):
+CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, ownerScene: uiScene, depthOrder: 100, layerMask: 1u << 31);
+
+UiContext* ui = alloc.Persistent.Alloc<UiContext>(1, 64);
+*ui = UiContext.Create(
+    ref alloc.Persistent,
+    whiteTexture: whiteTex,
+    defaultFont: uiFont,
+    maxNodes: UiContext.DefaultMaxNodes,             // 1024
+    maxWidgets: UiContext.DefaultMaxWidgets,         // 1024
+    frameTextBytes: UiContext.DefaultFrameTextBytes, // 65536
+    uiLayerMask: 1u << 31,
+    baseOrderInLayer: 100);
+```
+
+### Complete Per-Frame Example (Logic Thread / `OnViewSync`)
+```csharp
+// Persistent UI state held in your game/view struct (0 GC):
+bool muteAudio = false;
+float masterVolume = 0.75f;
+float playerHp01 = 0.65f;
+FixedString256 playerName = FixedString256.From("Player1");
+
+// 1. Begin UI frame (scales window mouse coords -> virtual UI Y-up coords, hit-tests previous frame):
+UiSystem.BeginFrame(
+    ref *ui,
+    in input,
+    viewportWidth: 1280f,
+    viewportHeight: 720f,
+    deltaTime: dt,
+    windowWidth: windowWidth,
+    windowHeight: windowHeight);
+
+// 2. Build containers & interactive widgets immediately:
+UiStyle rootStyle = UiStyle.DefaultPanel();
+rootStyle.Direction = UiLayoutDirection.Column;
+rootStyle.Anchor = UiAnchor.Center;
+rootStyle.Width = UiSize.Fixed(420f);
+rootStyle.Height = UiSize.Fit();
+rootStyle.Padding = UiEdges.All(16f);
+rootStyle.Gap = 10f;
+rootStyle.BackgroundRegion = uiPanel9SliceRegion; // Optional 9-slice atlas region
+
+UiStyle btnStyle = UiStyle.DefaultButton(uiFont);
+btnStyle.Width = UiSize.Grow(1f);
+
+UiStyle labelStyle = UiStyle.DefaultLabel(uiFont);
+
+UiStyle sliderStyle = UiStyle.DefaultContainer();
+sliderStyle.Width = UiSize.Grow(1f);
+sliderStyle.Height = UiSize.Fixed(28f);
+sliderStyle.BackgroundColor = new ColorF(0.18f, 0.21f, 0.28f, 1f);
+
+UiStyle barStyle = UiStyle.DefaultContainer();
+barStyle.Width = UiSize.Grow(1f);
+barStyle.Height = UiSize.Fixed(20f);
+barStyle.BackgroundColor = new ColorF(0.14f, 0.16f, 0.22f, 1f);
+barStyle.AccentColor = new ColorF(0.20f, 0.80f, 0.42f, 1f);
+
+UiSystem.BeginContainer(ref *ui, StringId.Hash("main_menu"), in rootStyle);
+
+UiSystem.Label(ref *ui, StringId.Hash("title"), "SETTINGS", in labelStyle, in world.Assets);
+
+if (UiSystem.Button(ref *ui, StringId.Hash("btn_play"), "PLAY", in btnStyle, in world.Assets))
+{
+    StartMatch();
+}
+
+if (UiSystem.Toggle(ref *ui, StringId.Hash("chk_mute"), "Mute Audio", ref muteAudio, in btnStyle, in world.Assets))
+{
+    AudioSystem.SetBusMuted(audio, AudioBus.Master, muteAudio);
+}
+
+if (UiSystem.Slider(ref *ui, StringId.Hash("sld_vol"), ref masterVolume, 0f, 1f, in sliderStyle, in input, keyboardStep: 0.05f))
+{
+    AudioSystem.SetBusVolume(audio, AudioBus.Master, masterVolume);
+}
+
+if (UiSystem.TextInput(ref *ui, StringId.Hash("txt_name"), ref playerName, in btnStyle, in input, in world.Assets))
+{
+    // playerName updated in-place (UTF-8, 0 GC)
+}
+
+UiSystem.ProgressBar(ref *ui, StringId.Hash("bar_hp"), playerHp01, in barStyle);
+
+// Scrollable clipped list (GPU scissor clips children to padded inner rect):
+UiStyle scrollStyle = UiStyle.DefaultPanel(new ColorF(0.06f, 0.08f, 0.12f, 0.95f));
+scrollStyle.Width = UiSize.Grow(1f);
+scrollStyle.Height = UiSize.Fixed(140f);
+scrollStyle.Padding = UiEdges.All(8f);
+scrollStyle.Gap = 6f;
+
+UiSystem.BeginScrollArea(ref *ui, StringId.Hash("item_list"), in scrollStyle);
+for (int i = 0; i < 8; i++)
+{
+    // Pre-hash IDs at startup in hot loops to keep 0 GC!
+    if (UiSystem.Button(ref *ui, s_itemIds[i], s_itemLabels[i], in btnStyle, in world.Assets))
+    {
+        SelectItem(i);
+    }
+}
+
+UiSystem.EndScrollArea(ref *ui);
+UiSystem.EndContainer(ref *ui);
+
+// 3. Solve 2-pass layout, update WidgetStates, and process spatial keyboard/gamepad focus:
+UiSystem.EndFrameAndLayout(ref *ui, in input);
+
+// 4. Synchronize resolved sprites & SDF text into EngineWorld's reusable pool (0 GC, 0 churn):
+UiSystem.SyncToWorld(ref *ui, ref world, uiScene);
+
+// 5. Input consumption guards (prevent UI clicks/keys from triggering gameplay):
+bool blockGameplayMouse = ui->ConsumedMouse != 0;
+bool blockGameplayKeys = ui->ConsumedKeyboard != 0;
+```
+
+### Main-Thread OS Text Input Sync
+When a `TextInput` widget is focused, `ui->WantsOsTextInput` is set to `1` (clicking outside or pressing `Escape` / `GamepadButton.East` blurs it and resets `WantsOsTextInput` to `0`). Toggle SDL text input on the **Main Thread**:
+```csharp
+if (ui->WantsOsTextInput != 0 && !osTextInputActive)
+{
+    PlatformSystem.StartTextInput(ref window);
+    osTextInputActive = true;
+}
+else if (ui->WantsOsTextInput == 0 && osTextInputActive)
+{
+    PlatformSystem.StopTextInput(ref window);
+    osTextInputActive = false;
+}
+```
+
+---
+
+## 4. Complete `UiSystem` Method Reference
+
+| Method | Signature & Behavior |
+|---|---|
+| `BeginFrame` | `BeginFrame(ref UiContext ui, in InputState input, float viewportWidth, float viewportHeight, float deltaTime, float windowWidth = 0f, float windowHeight = 0f)` — Resets frame tree, maps pointer coordinates, hit-tests previous frame rects/clips, routes wheel/right-stick scroll to the topmost hit widget's `PrevScrollOwnerId`, and clears focus on outside/non-focusable click. |
+| `BeginContainer` / `EndContainer` | `int BeginContainer(ref UiContext ui, StringId id, in UiStyle style)` / `void EndContainer(ref UiContext ui)` — Opens/closes a `Column`, `Row`, `Overlay`, or `Grid` container. Tracks `ParentOverflowDepth` safely if `MaxNodes` or `MaxParentStack` is exceeded. |
+| `BeginScrollArea` / `EndScrollArea` | `int BeginScrollArea(ref UiContext ui, StringId id, in UiStyle style)` / `void EndScrollArea(ref UiContext ui)` — Vertically scrollable clipped container (`ClipChildren = 1`, `BlockPointer = 1`, mouse wheel + gamepad right stick + auto scroll-into-view). |
+| `Panel` | `int Panel(ref UiContext ui, StringId id, in UiStyle style)` — Decorative box, 9-slice panel, spacer, or pointer-blocking modal backdrop (`BlockPointer = 1`). |
+| `Label` | `int Label(ref UiContext ui, StringId id, ReadOnlySpan<char> text, in UiStyle style, in AssetRegistry assets)` — Static or inline rich-text (`RichTextEnabled = 1`) Unicode SDF label; auto-measures intrinsic size. |
+| `Image` | `int Image(ref UiContext ui, StringId id, in SpriteRegionData region, in UiStyle style, ColorF? tint = null)` — Atlas sprite/icon widget; defaults `Fit` dimensions to `region.PixelSize`. |
+| `Button` | `bool Button(ref UiContext ui, StringId id, ReadOnlySpan<char> label, in UiStyle style, in AssetRegistry assets)` — Focusable button; returns `true` on mouse click release or `Return`/`KpEnter`/`Space`/`GamepadButton.South` while focused. |
+| `Toggle` | `bool Toggle(ref UiContext ui, StringId id, ReadOnlySpan<char> label, ref bool isChecked, in UiStyle style, in AssetRegistry assets)` — Focusable checkbox; toggles `isChecked` and returns `true` when changed. |
+| `Slider` | `bool Slider(ref UiContext ui, StringId id, ref float value, float minValue, float maxValue, in UiStyle style, in InputState input, float keyboardStep = 0.05f)` — Horizontal slider supporting mouse drag and `Left`/`Right`/`DPadLeft`/`DPadRight` adjustment when focused; returns `true` when changed. |
+| `ProgressBar` | `int ProgressBar(ref UiContext ui, StringId id, float progress01, in UiStyle style)` — Non-interactive progress bar clamped to `[0..1]` filled with `Style.AccentColor`. |
+| `TextInput` | `bool TextInput(ref UiContext ui, StringId id, ref FixedString256 buffer, in UiStyle style, in InputState input, in AssetRegistry assets)` — Single-line UTF-8 text editor (Left/Right/Home/End, Backspace/Delete by full UTF-8 rune, OS text input, automatic caret snapping to valid UTF-8 leading byte); returns `true` when modified. |
+| `EndFrameAndLayout` | `void EndFrameAndLayout(ref UiContext ui, in InputState input)` — Runs 2-pass layout, evicts stale `WidgetStates` when needed, persists hit-test state, and runs keyboard/gamepad focus navigation. |
+| `SyncToWorld` | `void SyncToWorld(ref UiContext ui, ref EngineWorld world, SceneId uiScene)` — Updates pooled `SpriteData`/`TextData` entities on `EngineWorld` and hides unused pool slots (`Visible = 0`). |
+| `ClearWorldPool` | `void ClearWorldPool(ref UiContext ui, ref EngineWorld world)` — Destroys all pooled UI entities on `EngineWorld` and resets pool counters. |
+| `TryGetNodeRect` | `bool TryGetNodeRect(in UiContext ui, StringId id, out Vec4 rect)` — Reads the resolved `(x, y, width, height)` rect for a widget laid out on the current frame. |
+
+---
+
+## 5. Keyboard, Gamepad Navigation & Modal Rendering Order
+
+### Spatial Focus & Scrolling
+- **Linear & Spatial Navigation**: `Tab`/`Shift+Tab` cycles focus linearly; Arrow keys, Gamepad D-Pad (`DPadUp`/`Down`/`Left`/`Right`), and Gamepad Left Stick (with `0.45f` deadzone and `0.22s` repeat) move focus to the nearest focusable widget in that direction.
+- **Confirm / Cancel / Blur**: `Return`/`KpEnter`/`Space`/`GamepadButton.South` activates focused buttons and toggles (always setting `ui.ConsumedKeyboard = 1`); `Escape`/`GamepadButton.East` blurs a focused `TextInput`; clicking empty space or a non-focusable panel (`BlockPointer = 1`) also blurs `ui.FocusedId`.
+- **Auto Scroll-Into-View**: Focusing a widget inside a `ScrollArea` adjusts `ScrollY` against the `ScrollArea`'s padded inner rect so the focused control stays fully visible inside the scissor clip.
+- **Obscured Scroll Protection**: `BeginFrame` routes wheel / right-stick scroll only to the `PrevScrollOwnerId` of the topmost pointer hit — a covering `BlockPointer = 1` modal panel prevents scrolling an obscured `ScrollArea` behind it.
+
+> [!IMPORTANT]
+> **Overlapping Modal Dialogs & Sprite-Before-Text Render Order**:
+> Within a single camera pass, `BatchRenderer` renders **all sprites before all SDF text**. If a modal dialog panel is drawn on the same UI camera as underlying UI containing text, the lower panel's SDF text will draw on top of the modal's background sprite.
+> To render crisp overlapping modal dialogs cleanly, give the modal layer a **separate higher-`DepthOrder` orthographic UI camera** (for example, `DepthOrder = 110` on a dedicated layer mask such as `1u << 29`, excluded from your 3D world camera's `LayerMask`) and sync a dedicated modal `UiContext` created with the matching `uiLayerMask`.
+
+### Teardown & Scene Unload
+Call `UiSystem.ClearWorldPool(ref *ui, ref world)` when explicitly tearing down a UI screen or unloading its scene so pooled entities return immediately to `EngineWorld`.

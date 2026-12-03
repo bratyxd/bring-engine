@@ -23,13 +23,21 @@ public readonly struct StringId : IEquatable<StringId>
 
     public static unsafe StringId Hash(ReadOnlySpan<char> text)
     {
-        if (text.IsEmpty) return Empty;
+        if (text.IsEmpty)
+        {
+            return Empty;
+        }
+
         ulong h = 14695981039346656037UL;
         int i = 0;
         for (; i < text.Length; i++)
         {
             char c = text[i];
-            if (c > 0x7F) break;
+            if (c > 0x7F)
+            {
+                break;
+            }
+
             h ^= (byte)c;
             h *= 1099511628211UL;
         }
@@ -49,7 +57,11 @@ public readonly struct StringId : IEquatable<StringId>
                     h ^= stackBuf[b];
                     h *= 1099511628211UL;
                 }
-                if (charsRead <= 0) break;
+                if (charsRead <= 0)
+                {
+                    break;
+                }
+
                 remaining = remaining.Slice(charsRead);
             }
         }
@@ -58,7 +70,11 @@ public readonly struct StringId : IEquatable<StringId>
 
     public static StringId HashUtf8(ReadOnlySpan<byte> utf8)
     {
-        if (utf8.IsEmpty) return Empty;
+        if (utf8.IsEmpty)
+        {
+            return Empty;
+        }
+
         ulong h = 14695981039346656037UL;
         for (int i = 0; i < utf8.Length; i++)
         {
@@ -89,7 +105,11 @@ public unsafe struct FixedString64 : IEquatable<FixedString64>
     public static FixedString64 From(ReadOnlySpan<char> text)
     {
         FixedString64 s = default;
-        if (text.IsEmpty) return s;
+        if (text.IsEmpty)
+        {
+            return s;
+        }
+
         Span<byte> dst = new Span<byte>(s.Data, MaxBytes);
         OperationStatus status = Utf8.FromUtf16(
             text, dst, out int charsRead, out int bytesWritten,
@@ -114,35 +134,57 @@ public unsafe struct FixedString64 : IEquatable<FixedString64>
             len = MaxBytes;
             int minLen = len > 3 ? len - 3 : 0;
             while (len > minLen && (utf8[len] & 0xC0) == 0x80)
+            {
                 len--;
+            }
         }
         s.Length = len;
         if (len > 0)
+        {
             utf8.Slice(0, len).CopyTo(new Span<byte>(s.Data, len));
+        }
+
         return s;
     }
 
     public readonly StringId ToStringId()
     {
         fixed (byte* ptr = Data)
+        {
             return StringId.HashUtf8(new ReadOnlySpan<byte>(ptr, Length));
+        }
     }
 
-    public readonly override string ToString()
+    public override readonly string ToString()
     {
-        if (Length <= 0) return string.Empty;
+        if (Length <= 0)
+        {
+            return string.Empty;
+        }
+
         fixed (byte* ptr = Data)
+        {
             return Encoding.UTF8.GetString(ptr, Length);
+        }
     }
 
     public readonly bool Equals(FixedString64 other)
     {
-        if (Length != other.Length) return false;
+        if (Length != other.Length)
+        {
+            return false;
+        }
+
         fixed (byte* a = Data)
         {
             byte* b = other.Data;
             for (int i = 0; i < Length; i++)
-                if (a[i] != b[i]) return false;
+            {
+                if (a[i] != b[i])
+                {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -161,7 +203,11 @@ public unsafe struct FixedString256
     public static FixedString256 From(ReadOnlySpan<char> text)
     {
         FixedString256 s = default;
-        if (text.IsEmpty) return s;
+        if (text.IsEmpty)
+        {
+            return s;
+        }
+
         Span<byte> dst = new Span<byte>(s.Data, MaxBytes);
         OperationStatus status = Utf8.FromUtf16(
             text, dst, out int charsRead, out int bytesWritten,
@@ -186,31 +232,46 @@ public unsafe struct FixedString256
             len = MaxBytes;
             int minLen = len > 3 ? len - 3 : 0;
             while (len > minLen && (utf8[len] & 0xC0) == 0x80)
+            {
                 len--;
+            }
         }
         s.Length = len;
         if (len > 0)
+        {
             utf8.Slice(0, len).CopyTo(new Span<byte>(s.Data, len));
+        }
+
         return s;
     }
 
     public readonly ReadOnlySpan<byte> AsUtf8Span()
     {
         fixed (byte* ptr = Data)
+        {
             return new ReadOnlySpan<byte>(ptr, Length);
+        }
     }
 
     public readonly StringId ToStringId()
     {
         fixed (byte* ptr = Data)
+        {
             return StringId.HashUtf8(new ReadOnlySpan<byte>(ptr, Length));
+        }
     }
 
-    public readonly override string ToString()
+    public override readonly string ToString()
     {
-        if (Length <= 0) return string.Empty;
+        if (Length <= 0)
+        {
+            return string.Empty;
+        }
+
         fixed (byte* ptr = Data)
+        {
             return Encoding.UTF8.GetString(ptr, Length);
+        }
     }
 }
 
@@ -239,7 +300,9 @@ public unsafe struct NativeSlice<T> where T : unmanaged
         {
 #if DEBUG
             if ((uint)index >= (uint)Length)
+            {
                 throw new IndexOutOfRangeException();
+            }
 #endif
             return ref Ptr[index];
         }
@@ -271,7 +334,10 @@ public unsafe struct NativeList<T> where T : unmanaged
     public static NativeList<T> CreateInArena(ref LinearArena arena, int capacity, nuint alignment = 16)
     {
         if (capacity < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(capacity));
+        }
+
         T* data = capacity > 0 ? arena.AllocUninitialized<T>(capacity, alignment) : null;
         return new NativeList<T>
         {
@@ -285,11 +351,17 @@ public unsafe struct NativeList<T> where T : unmanaged
     public static NativeList<T> CreateGrowable(int initialCapacity = 16)
     {
         if (initialCapacity < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(initialCapacity));
+        }
+
         int cap = initialCapacity < 4 ? 4 : initialCapacity;
         ulong bytes = (ulong)sizeof(T) * (ulong)cap;
         if (bytes > int.MaxValue)
+        {
             throw new OutOfMemoryException($"NativeList<{typeof(T).Name}> initial capacity {cap} exceeds maximum.");
+        }
+
         T* data = (T*)NativeMemoryTracker.AlignedAllocZeroed((nuint)bytes, 64);
         return new NativeList<T>
         {
@@ -307,7 +379,9 @@ public unsafe struct NativeList<T> where T : unmanaged
         {
 #if DEBUG
             if ((uint)index >= (uint)Count)
+            {
                 throw new IndexOutOfRangeException();
+            }
 #endif
             return ref Data[index];
         }
@@ -319,7 +393,10 @@ public unsafe struct NativeList<T> where T : unmanaged
         if (Count >= Capacity)
         {
             if (_ownsMemory == 0)
+            {
                 throw new InvalidOperationException($"Arena-backed NativeList<{typeof(T).Name}> exceeded fixed capacity {Capacity}.");
+            }
+
             EnsureCapacity(Count + 1);
         }
         Data[Count++] = item;
@@ -331,7 +408,10 @@ public unsafe struct NativeList<T> where T : unmanaged
         if (Count >= Capacity)
         {
             if (_ownsMemory == 0)
+            {
                 throw new InvalidOperationException($"Arena-backed NativeList<{typeof(T).Name}> exceeded fixed capacity {Capacity}.");
+            }
+
             EnsureCapacity(Count + 1);
         }
         ref T slot = ref Data[Count++];
@@ -341,13 +421,22 @@ public unsafe struct NativeList<T> where T : unmanaged
 
     public void EnsureCapacity(int minCapacity)
     {
-        if (minCapacity <= Capacity) return;
+        if (minCapacity <= Capacity)
+        {
+            return;
+        }
+
         if (_ownsMemory == 0)
+        {
             throw new InvalidOperationException("Cannot grow an arena-backed NativeList.");
+        }
+
         int elemSize = sizeof(T);
         int maxElements = elemSize > 0 ? int.MaxValue / elemSize : int.MaxValue;
         if (minCapacity > maxElements)
+        {
             throw new OutOfMemoryException($"NativeList<{typeof(T).Name}> requested capacity {minCapacity} exceeds max elements ({maxElements}).");
+        }
 
         long newCap = Capacity <= 0 ? 8L : (long)Capacity;
         while (newCap < minCapacity)
@@ -369,7 +458,10 @@ public unsafe struct NativeList<T> where T : unmanaged
         if (Data != null)
         {
             if (Count > 0)
+            {
                 Buffer.MemoryCopy(Data, newData, newBytes, (nuint)sizeof(T) * (nuint)Count);
+            }
+
             NativeMemoryTracker.AlignedFree(Data, (nuint)sizeof(T) * (nuint)Capacity);
         }
         Data = newData;
@@ -380,10 +472,15 @@ public unsafe struct NativeList<T> where T : unmanaged
     public void RemoveAtSwapBack(int index)
     {
         if ((uint)index >= (uint)Count)
+        {
             throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
         int last = --Count;
         if (index != last)
+        {
             Data[index] = Data[last];
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -398,7 +495,10 @@ public unsafe struct NativeList<T> where T : unmanaged
     public void Dispose()
     {
         if (_ownsMemory != 0 && Data != null)
+        {
             NativeMemoryTracker.AlignedFree(Data, (nuint)sizeof(T) * (nuint)Capacity);
+        }
+
         Data = null;
         Count = 0;
         Capacity = 0;
@@ -423,15 +523,23 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     public static NativeSparseSet<T> Create(ref LinearArena arena, int maxEntityId, int denseCapacity)
     {
         if (maxEntityId <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(maxEntityId), "maxEntityId must be positive.");
+        }
+
         if (denseCapacity <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(denseCapacity), "denseCapacity must be positive.");
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
         {
             int* sparse = arena.AllocUninitialized<int>(maxEntityId, 64);
-            for (int i = 0; i < maxEntityId; i++) sparse[i] = -1;
+            for (int i = 0; i < maxEntityId; i++)
+            {
+                sparse[i] = -1;
+            }
 
             uint* denseIds = arena.AllocUninitialized<uint>(denseCapacity, 64);
             T* denseValues = arena.Alloc<T>(denseCapacity, 64);
@@ -456,7 +564,11 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool Has(uint entityIndex)
     {
-        if (entityIndex >= (uint)MaxEntityId) return false;
+        if (entityIndex >= (uint)MaxEntityId)
+        {
+            return false;
+        }
+
         int d = Sparse[entityIndex];
         return d >= 0 && d < Count && DenseIds[d] == entityIndex;
     }
@@ -464,7 +576,11 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly int GetDenseIndex(uint entityIndex)
     {
-        if (entityIndex >= (uint)MaxEntityId) return -1;
+        if (entityIndex >= (uint)MaxEntityId)
+        {
+            return -1;
+        }
+
         return Sparse[entityIndex];
     }
 
@@ -472,7 +588,10 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     public ref T AddOrReplace(uint entityIndex, in T value)
     {
         if (entityIndex >= (uint)MaxEntityId)
+        {
             throw new ArgumentOutOfRangeException(nameof(entityIndex));
+        }
+
         int existing = Sparse[entityIndex];
         if (existing >= 0 && existing < Count && DenseIds[existing] == entityIndex)
         {
@@ -481,7 +600,9 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
         }
 
         if (Count >= DenseCapacity)
+        {
             throw new OutOfMemoryException($"NativeSparseSet<{typeof(T).Name}> dense capacity {DenseCapacity} exceeded.");
+        }
 
         int denseIdx = Count++;
         Sparse[entityIndex] = denseIdx;
@@ -494,17 +615,27 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     public readonly ref T GetRef(uint entityIndex)
     {
         if (entityIndex >= (uint)MaxEntityId)
+        {
             throw new ArgumentOutOfRangeException(nameof(entityIndex));
+        }
+
         int d = Sparse[entityIndex];
         if (d < 0 || d >= Count || DenseIds[d] != entityIndex)
+        {
             throw new InvalidOperationException($"Entity {entityIndex} does not have component {typeof(T).Name}.");
+        }
+
         return ref DenseValues[d];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly T* TryGetPtr(uint entityIndex)
     {
-        if (entityIndex >= (uint)MaxEntityId) return null;
+        if (entityIndex >= (uint)MaxEntityId)
+        {
+            return null;
+        }
+
         int d = Sparse[entityIndex];
         return d >= 0 ? DenseValues + d : null;
     }
@@ -512,9 +643,16 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Remove(uint entityIndex)
     {
-        if (entityIndex >= (uint)MaxEntityId) return false;
+        if (entityIndex >= (uint)MaxEntityId)
+        {
+            return false;
+        }
+
         int d = Sparse[entityIndex];
-        if (d < 0) return false;
+        if (d < 0)
+        {
+            return false;
+        }
 
         int last = --Count;
         if (d != last)
@@ -532,7 +670,10 @@ public unsafe struct NativeSparseSet<T> where T : unmanaged
     public void Clear()
     {
         for (int i = 0; i < Count; i++)
+        {
             Sparse[DenseIds[i]] = -1;
+        }
+
         Count = 0;
     }
 }
@@ -554,12 +695,21 @@ public unsafe struct NativeHashMap<TValue> where TValue : unmanaged
     public static NativeHashMap<TValue> Create(ref LinearArena arena, int minCapacity)
     {
         if (minCapacity < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(minCapacity));
+        }
+
         long target = (long)minCapacity * 2L;
         if (target > 0x4000_0000L)
+        {
             throw new OutOfMemoryException($"NativeHashMap<{typeof(TValue).Name}> capacity {minCapacity} exceeds maximum.");
+        }
+
         int cap = 16;
-        while (cap < target) cap <<= 1;
+        while (cap < target)
+        {
+            cap <<= 1;
+        }
 
         ArenaMarker mark = arena.SaveMarker();
         try
@@ -624,8 +774,16 @@ public unsafe struct NativeHashMap<TValue> where TValue : unmanaged
         for (int probe = 0; probe < Capacity; probe++)
         {
             byte st = States[slot];
-            if (st == 0) return null;
-            if (st == 1 && Keys[slot] == key) return Values + slot;
+            if (st == 0)
+            {
+                return null;
+            }
+
+            if (st == 1 && Keys[slot] == key)
+            {
+                return Values + slot;
+            }
+
             slot = (slot + 1) & Mask;
         }
         return null;
@@ -654,7 +812,9 @@ public unsafe struct NativeHashMap<TValue> where TValue : unmanaged
                 return;
             }
             if (st == 2 && firstTombstone < 0)
+            {
                 firstTombstone = slot;
+            }
 
             slot = (slot + 1) & Mask;
         }
@@ -677,7 +837,11 @@ public unsafe struct NativeHashMap<TValue> where TValue : unmanaged
         for (int probe = 0; probe < Capacity; probe++)
         {
             byte st = States[slot];
-            if (st == 0) return false;
+            if (st == 0)
+            {
+                return false;
+            }
+
             if (st == 1 && Keys[slot] == key)
             {
                 Count--;

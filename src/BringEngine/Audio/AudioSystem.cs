@@ -38,6 +38,7 @@ public struct AudioConfig
     public int Channels;
     public int MaxClips;
     public int MaxVoices;
+    public int MaxStreams;
     public int MixBufferFrames;
     public byte HeadlessFallback; // 1 = gracefully fall back to software/headless mode if no OS audio device exists (CI-safe)
     public byte ForceHeadless;    // 1 = skip SDL audio device initialization (deterministic headless testing)
@@ -48,6 +49,7 @@ public struct AudioConfig
         Channels = 2,
         MaxClips = 128,
         MaxVoices = 64,
+        MaxStreams = 8,
         MixBufferFrames = 512,
         HeadlessFallback = 1,
         ForceHeadless = 0,
@@ -59,6 +61,7 @@ public struct AudioConfig
         Channels = 2,
         MaxClips = 128,
         MaxVoices = 64,
+        MaxStreams = 8,
         MixBufferFrames = 512,
         HeadlessFallback = 1,
         ForceHeadless = 1,
@@ -144,6 +147,11 @@ public unsafe struct AudioState
     public int MaxVoices;
     public int ActiveVoiceCount;
 
+    public AudioStreamSlot* Streams;
+    public uint* StreamGens;
+    public int MaxStreams;
+    public int ActiveStreamCount;
+
     public float* MixScratch;
     public nuint MixScratchBytes;
     public int MixBufferFrames;
@@ -204,9 +212,23 @@ public static unsafe class AudioSystem
         int sampleRate = config.SampleRate > 0 ? config.SampleRate : 48000;
         int channels = config.Channels <= 0 ? 2 : (config.Channels == 1 ? 1 : 2);
         int maxClips = config.MaxClips > 0 ? config.MaxClips : 128;
-        if (maxClips > maxHandleSlots) maxClips = maxHandleSlots;
+        if (maxClips > maxHandleSlots)
+        {
+            maxClips = maxHandleSlots;
+        }
+
         int maxVoices = config.MaxVoices > 0 ? config.MaxVoices : 64;
-        if (maxVoices > maxHandleSlots) maxVoices = maxHandleSlots;
+        if (maxVoices > maxHandleSlots)
+        {
+            maxVoices = maxHandleSlots;
+        }
+
+        int maxStreams = config.MaxStreams > 0 ? config.MaxStreams : 8;
+        if (maxStreams > 64)
+        {
+            maxStreams = 64;
+        }
+
         int mixFrames = config.MixBufferFrames <= 0
             ? 512
             : (config.MixBufferFrames < 64 ? 64 : (config.MixBufferFrames > 65536 ? 65536 : config.MixBufferFrames));
@@ -226,24 +248,41 @@ public static unsafe class AudioSystem
             }
         }
         if (syncSlot < 0)
+        {
             throw new InvalidOperationException("Maximum concurrent AudioSystem instances exceeded.");
+        }
 
         AudioState* state = null;
         Thread? thread = null;
         bool threadStarted = false;
+        bool streamRuntimeStarted = false;
         try
         {
             state = persistentArena.Alloc<AudioState>(1, 64);
             state->Clips = persistentArena.Alloc<AudioClipSlot>(maxClips, 64);
             state->ClipGens = persistentArena.AllocUninitialized<uint>(maxClips, 16);
-            for (int i = 0; i < maxClips; i++) state->ClipGens[i] = 1;
+            for (int i = 0; i < maxClips; i++)
+            {
+                state->ClipGens[i] = 1;
+            }
 
             state->Voices = persistentArena.Alloc<AudioVoiceSlot>(maxVoices, 64);
             state->VoiceGens = persistentArena.AllocUninitialized<uint>(maxVoices, 16);
-            for (int i = 0; i < maxVoices; i++) state->VoiceGens[i] = 1;
+            for (int i = 0; i < maxVoices; i++)
+            {
+                state->VoiceGens[i] = 1;
+            }
+
+            state->Streams = persistentArena.Alloc<AudioStreamSlot>(maxStreams, 64);
+            state->StreamGens = persistentArena.AllocUninitialized<uint>(maxStreams, 16);
+            for (int i = 0; i < maxStreams; i++)
+            {
+                state->StreamGens[i] = 1;
+            }
 
             state->MaxClips = maxClips;
             state->MaxVoices = maxVoices;
+            state->MaxStreams = maxStreams;
             state->MixBufferFrames = mixFrames;
             state->SampleRate = sampleRate;
             state->Channels = channels;
@@ -272,6 +311,9 @@ public static unsafe class AudioSystem
             Volatile.Write(ref state->ShutdownFlag, 0);
             Volatile.Write(ref state->Active, 1);
 
+            AudioStreamRuntime.Start(state, syncSlot, maxStreams);
+            streamRuntimeStarted = true;
+
             nint rawState = (nint)state;
             thread = new Thread(MixerThreadEntry)
             {
@@ -293,8 +335,20 @@ public static unsafe class AudioSystem
             }
             if (threadStarted)
             {
-                try { s_sync[syncSlot].StopSignal?.Set(); } catch { }
-                try { thread?.Join(); } catch { }
+                try
+                {
+                    s_sync[syncSlot].StopSignal?.Set();
+                }
+                catch { }
+                try
+                {
+                    thread?.Join();
+                }
+                catch { }
+            }
+            if (streamRuntimeStarted)
+            {
+                AudioStreamRuntime.Stop(state, syncSlot);
             }
             if (state != null)
             {
@@ -368,7 +422,11 @@ public static unsafe class AudioSystem
         nint stream = SDL.CreateAudioStream(in spec, in spec);
         if (stream == nint.Zero || !SDL.BindAudioStream(dev, stream))
         {
-            if (stream != nint.Zero) SDL.DestroyAudioStream(stream);
+            if (stream != nint.Zero)
+            {
+                SDL.DestroyAudioStream(stream);
+            }
+
             SDL.CloseAudioDevice(dev);
             if (state->SdlAudioInitialized != 0)
             {
@@ -389,11 +447,15 @@ public static unsafe class AudioSystem
     {
         string err = SDL.GetError() ?? "unknown";
         if (!allowFallback)
+        {
             throw new InvalidOperationException($"AudioSystem {stage} failed: {err}");
+        }
 
         state->IsHeadless = 1;
         if (state->Log != null && state->Log->Active != 0)
+        {
             LogSystem.Warn(state->Log, $"AudioSystem falling back to headless mixer ({stage} failed: {err})");
+        }
     }
 
     private static void MixerThreadEntry(object? arg)
@@ -445,13 +507,20 @@ public static unsafe class AudioSystem
     /// </summary>
     public static void Stop(AudioState* audio)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return;
+        }
 
         int syncSlot;
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             Volatile.Write(ref audio->Active, 0);
             Volatile.Write(ref audio->ShutdownFlag, 1);
             syncSlot = audio->SyncSlot;
@@ -465,6 +534,7 @@ public static unsafe class AudioSystem
         {
             s_sync[syncSlot].StopSignal?.Set();
             s_sync[syncSlot].MixerThread?.Join();
+            AudioStreamRuntime.Stop(audio, syncSlot);
             s_sync[syncSlot].StopSignal?.Dispose();
             lock (s_syncLock)
             {
@@ -504,7 +574,10 @@ public static unsafe class AudioSystem
             Volatile.Write(ref audio->LoadedClipCount, 0);
 
             for (int i = 0; i < audio->MaxVoices; i++)
+            {
                 audio->Voices[i] = default;
+            }
+
             Volatile.Write(ref audio->ActiveVoiceCount, 0);
 
             if (audio->MixScratch != null)
@@ -520,27 +593,41 @@ public static unsafe class AudioSystem
         }
 
         if (audio->Log != null && audio->Log->Active != 0)
+        {
             LogSystem.Info(audio->Log, $"AudioSystem stopped (totalMixedFrames={audio->MixedFramesTotal})");
+        }
     }
 
     // ==================== Clip Management ====================
 
     public static AudioClipHandle LoadClipFromWavFile(AudioState* audio, string wavPath, StringId name = default)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return AudioClipHandle.Invalid;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return AudioClipHandle.Invalid;
+        }
+
         if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath))
         {
             LogSystem.Warn(audio->Log, $"AudioSystem.LoadClipFromWavFile: file not found '{wavPath ?? ""}'");
             return AudioClipHandle.Invalid;
         }
         byte[] bytes = File.ReadAllBytes(wavPath);
-        if (name.Value == 0) name = StringId.Hash(Path.GetFileNameWithoutExtension(wavPath));
+        if (name.Value == 0)
+        {
+            name = StringId.Hash(Path.GetFileNameWithoutExtension(wavPath));
+        }
+
         return LoadClipFromWavMemory(audio, bytes, name);
     }
 
     public static AudioClipHandle LoadClipFromWavMemory(AudioState* audio, ReadOnlySpan<byte> wavBytes, StringId name = default)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return AudioClipHandle.Invalid;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return AudioClipHandle.Invalid;
+        }
+
         if (!WavDecoder.TryDecode(wavBytes, out DecodedPcmData decoded))
         {
             LogSystem.Warn(audio->Log, $"AudioSystem.LoadClipFromWavMemory: failed to decode WAV (clip={name}, bytes={wavBytes.Length})");
@@ -549,7 +636,10 @@ public static unsafe class AudioSystem
 
         AudioClipHandle h = CreateClipFromDecoded(audio, ref decoded, name);
         if (!h.IsValid)
+        {
             LogSystem.Warn(audio->Log, $"AudioSystem.LoadClipFromWavMemory: clip table full or inactive (maxClips={audio->MaxClips}, clip={name})");
+        }
+
         return h;
     }
 
@@ -562,7 +652,11 @@ public static unsafe class AudioSystem
         StringId blobName,
         ref LinearArena scratchArena)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return AudioClipHandle.Invalid;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return AudioClipHandle.Invalid;
+        }
+
         if (string.IsNullOrEmpty(bpackPath) || !File.Exists(bpackPath))
         {
             LogSystem.Warn(audio->Log, $"AudioSystem.LoadClipFromBpack: pack not found '{bpackPath ?? ""}' (blob={blobName})");
@@ -597,7 +691,9 @@ public static unsafe class AudioSystem
     {
         if (audio == null || Volatile.Read(ref audio->Active) == 0 || interleavedSamples == null ||
             frameCount <= 0 || sampleRate <= 0 || channels <= 0 || channels > 2)
+        {
             return AudioClipHandle.Invalid;
+        }
 
         nuint bytes = (nuint)((long)frameCount * channels * sizeof(float));
         float* copy = (float*)NativeMemoryTracker.AlignedAlloc(bytes, 64);
@@ -605,7 +701,10 @@ public static unsafe class AudioSystem
 
         AudioClipHandle h = RegisterOwnedPcm(audio, copy, bytes, frameCount, channels, sampleRate, name);
         if (!h.IsValid)
+        {
             NativeMemoryTracker.AlignedFree(copy, bytes);
+        }
+
         return h;
     }
 
@@ -622,13 +721,19 @@ public static unsafe class AudioSystem
             decoded.Samples == null || !dimsValid || decoded.AllocBytes < requiredBytes)
         {
             if (decoded.Samples != null && decoded.AllocBytes > 0)
+            {
                 WavDecoder.Free(ref decoded);
+            }
+
             decoded = default;
             return AudioClipHandle.Invalid;
         }
         AudioClipHandle h = RegisterOwnedPcm(audio, decoded.Samples, decoded.AllocBytes, decoded.FrameCount, decoded.Channels, decoded.SampleRate, name);
         if (!h.IsValid)
+        {
             WavDecoder.Free(ref decoded);
+        }
+
         decoded = default;
         return h;
     }
@@ -645,14 +750,24 @@ public static unsafe class AudioSystem
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return AudioClipHandle.Invalid;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return AudioClipHandle.Invalid;
+            }
 
             int slot = -1;
             for (int i = 0; i < audio->MaxClips; i++)
             {
-                if (audio->Clips[i].Alive == 0) { slot = i; break; }
+                if (audio->Clips[i].Alive == 0)
+                {
+                    slot = i;
+                    break;
+                }
             }
-            if (slot < 0) return AudioClipHandle.Invalid;
+            if (slot < 0)
+            {
+                return AudioClipHandle.Invalid;
+            }
 
             audio->Clips[slot] = new AudioClipSlot
             {
@@ -678,18 +793,31 @@ public static unsafe class AudioSystem
     /// </summary>
     public static bool UnloadClip(AudioState* audio, AudioClipHandle clip)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !clip.IsValid) return false;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !clip.IsValid)
+        {
+            return false;
+        }
+
         uint idx = clip.Index;
-        if (idx >= (uint)audio->MaxClips) return false;
+        if (idx >= (uint)audio->MaxClips)
+        {
+            return false;
+        }
 
         float* toFree = null;
         nuint toFreeBytes = 0;
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return false;
-            if (audio->Clips[idx].Alive == 0 || audio->ClipGens[idx] != clip.Generation)
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
                 return false;
+            }
+
+            if (audio->Clips[idx].Alive == 0 || audio->ClipGens[idx] != clip.Generation)
+            {
+                return false;
+            }
 
             // Stop all voices referencing this clip before freeing its sample buffer
             int activeVoices = Volatile.Read(ref audio->ActiveVoiceCount);
@@ -700,7 +828,10 @@ public static unsafe class AudioSystem
                 {
                     vs.State = AudioVoiceState.Inactive;
                     BumpGen(ref audio->VoiceGens[v]);
-                    if (activeVoices > 0) activeVoices--;
+                    if (activeVoices > 0)
+                    {
+                        activeVoices--;
+                    }
                 }
             }
             Volatile.Write(ref audio->ActiveVoiceCount, activeVoices);
@@ -710,14 +841,21 @@ public static unsafe class AudioSystem
             audio->Clips[idx] = default;
             BumpGen(ref audio->ClipGens[idx]);
             int loadedClips = Volatile.Read(ref audio->LoadedClipCount);
-            if (loadedClips > 0) Volatile.Write(ref audio->LoadedClipCount, loadedClips - 1);
+            if (loadedClips > 0)
+            {
+                Volatile.Write(ref audio->LoadedClipCount, loadedClips - 1);
+            }
         }
         finally
         {
             ReleaseLock(audio);
         }
 
-        if (toFree != null) NativeMemoryTracker.AlignedFree(toFree, toFreeBytes);
+        if (toFree != null)
+        {
+            NativeMemoryTracker.AlignedFree(toFree, toFreeBytes);
+        }
+
         return true;
     }
 
@@ -725,16 +863,29 @@ public static unsafe class AudioSystem
 
     public static AudioVoiceHandle Play(AudioState* audio, AudioClipHandle clip, in AudioPlayParams p)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !clip.IsValid) return AudioVoiceHandle.Invalid;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !clip.IsValid)
+        {
+            return AudioVoiceHandle.Invalid;
+        }
+
         uint clipIdx = clip.Index;
-        if (clipIdx >= (uint)audio->MaxClips) return AudioVoiceHandle.Invalid;
+        if (clipIdx >= (uint)audio->MaxClips)
+        {
+            return AudioVoiceHandle.Invalid;
+        }
 
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return AudioVoiceHandle.Invalid;
-            if (audio->Clips[clipIdx].Alive == 0 || audio->ClipGens[clipIdx] != clip.Generation)
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
                 return AudioVoiceHandle.Invalid;
+            }
+
+            if (audio->Clips[clipIdx].Alive == 0 || audio->ClipGens[clipIdx] != clip.Generation)
+            {
+                return AudioVoiceHandle.Invalid;
+            }
 
             int slot = -1;
             int oldestNonLoop = -1;
@@ -766,7 +917,11 @@ public static unsafe class AudioSystem
             if (slot < 0)
             {
                 slot = oldestNonLoop >= 0 ? oldestNonLoop : oldestAny;
-                if (slot < 0) return AudioVoiceHandle.Invalid;
+                if (slot < 0)
+                {
+                    return AudioVoiceHandle.Invalid;
+                }
+
                 BumpGen(ref audio->VoiceGens[slot]);
                 stolen = true;
             }
@@ -790,7 +945,11 @@ public static unsafe class AudioSystem
                 State = p.StartPaused != 0 ? AudioVoiceState.Paused : AudioVoiceState.Playing,
             };
 
-            if (!stolen) Volatile.Write(ref audio->ActiveVoiceCount, Volatile.Read(ref audio->ActiveVoiceCount) + 1);
+            if (!stolen)
+            {
+                Volatile.Write(ref audio->ActiveVoiceCount, Volatile.Read(ref audio->ActiveVoiceCount) + 1);
+            }
+
             return AudioVoiceHandle.Create((uint)slot, audio->VoiceGens[slot]);
         }
         finally
@@ -826,20 +985,34 @@ public static unsafe class AudioSystem
 
     public static void StopVoice(AudioState* audio, AudioVoiceHandle voice)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return;
+        }
 
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             if (audio->VoiceGens[idx] == voice.Generation && audio->Voices[idx].State != AudioVoiceState.Inactive)
             {
                 audio->Voices[idx].State = AudioVoiceState.Inactive;
                 BumpGen(ref audio->VoiceGens[idx]);
                 int active = Volatile.Read(ref audio->ActiveVoiceCount);
-                if (active > 0) Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                if (active > 0)
+                {
+                    Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                }
             }
         }
         finally
@@ -850,11 +1023,19 @@ public static unsafe class AudioSystem
 
     public static void StopBus(AudioState* audio, AudioBus bus)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return;
+        }
+
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             int active = Volatile.Read(ref audio->ActiveVoiceCount);
             for (int i = 0; i < audio->MaxVoices; i++)
             {
@@ -863,7 +1044,10 @@ public static unsafe class AudioSystem
                 {
                     audio->Voices[i].State = AudioVoiceState.Inactive;
                     BumpGen(ref audio->VoiceGens[i]);
-                    if (active > 0) active--;
+                    if (active > 0)
+                    {
+                        active--;
+                    }
                 }
             }
             Volatile.Write(ref audio->ActiveVoiceCount, active);
@@ -872,6 +1056,8 @@ public static unsafe class AudioSystem
         {
             ReleaseLock(audio);
         }
+
+        AudioStreamRuntime.CloseStreamsOnBus(audio, bus);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -879,16 +1065,29 @@ public static unsafe class AudioSystem
 
     public static void SetVoicePaused(AudioState* audio, AudioVoiceHandle voice, bool paused)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return;
+        }
 
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             if (audio->VoiceGens[idx] == voice.Generation && audio->Voices[idx].State != AudioVoiceState.Inactive)
+            {
                 audio->Voices[idx].State = paused ? AudioVoiceState.Paused : AudioVoiceState.Playing;
+            }
         }
         finally
         {
@@ -898,17 +1097,30 @@ public static unsafe class AudioSystem
 
     public static void SetVoiceVolume(AudioState* audio, AudioVoiceHandle voice, float volume)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return;
+        }
 
         float v = float.IsFinite(volume) ? DetMath.Clamp(volume, 0f, 4f) : 0f;
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             if (audio->VoiceGens[idx] == voice.Generation && audio->Voices[idx].State != AudioVoiceState.Inactive)
+            {
                 audio->Voices[idx].Volume = v;
+            }
         }
         finally
         {
@@ -918,17 +1130,30 @@ public static unsafe class AudioSystem
 
     public static void SetVoicePitch(AudioState* audio, AudioVoiceHandle voice, float pitch)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return;
+        }
 
         float p = float.IsFinite(pitch) ? DetMath.Clamp(pitch, 0.125f, 4f) : 1f;
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             if (audio->VoiceGens[idx] == voice.Generation && audio->Voices[idx].State != AudioVoiceState.Inactive)
+            {
                 audio->Voices[idx].Pitch = p;
+            }
         }
         finally
         {
@@ -938,17 +1163,30 @@ public static unsafe class AudioSystem
 
     public static void SetVoicePan(AudioState* audio, AudioVoiceHandle voice, float pan)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return;
+        }
 
         float p = float.IsFinite(pan) ? DetMath.Clamp(pan, -1f, 1f) : 0f;
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             if (audio->VoiceGens[idx] == voice.Generation && audio->Voices[idx].State != AudioVoiceState.Inactive)
+            {
                 audio->Voices[idx].Pan = p;
+            }
         }
         finally
         {
@@ -958,15 +1196,30 @@ public static unsafe class AudioSystem
 
     public static AudioVoiceState GetVoiceState(AudioState* audio, AudioVoiceHandle voice)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid) return AudioVoiceState.Inactive;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !voice.IsValid)
+        {
+            return AudioVoiceState.Inactive;
+        }
+
         uint idx = voice.Index;
-        if (idx >= (uint)audio->MaxVoices) return AudioVoiceState.Inactive;
+        if (idx >= (uint)audio->MaxVoices)
+        {
+            return AudioVoiceState.Inactive;
+        }
 
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return AudioVoiceState.Inactive;
-            if (audio->VoiceGens[idx] != voice.Generation) return AudioVoiceState.Inactive;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return AudioVoiceState.Inactive;
+            }
+
+            if (audio->VoiceGens[idx] != voice.Generation)
+            {
+                return AudioVoiceState.Inactive;
+            }
+
             return audio->Voices[idx].State;
         }
         finally
@@ -983,26 +1236,42 @@ public static unsafe class AudioSystem
 
     public static void SetBusVolume(AudioState* audio, AudioBus bus, float volume)
     {
-        if (audio == null || (byte)bus >= (byte)AudioBus.Count) return;
+        if (audio == null || (byte)bus >= (byte)AudioBus.Count)
+        {
+            return;
+        }
+
         float v = float.IsFinite(volume) ? DetMath.Clamp(volume, 0f, 2f) : 0f;
         Volatile.Write(ref audio->BusVolumes[(int)bus], v);
     }
 
     public static float GetBusVolume(AudioState* audio, AudioBus bus)
     {
-        if (audio == null || (byte)bus >= (byte)AudioBus.Count) return 0f;
+        if (audio == null || (byte)bus >= (byte)AudioBus.Count)
+        {
+            return 0f;
+        }
+
         return Volatile.Read(ref audio->BusVolumes[(int)bus]);
     }
 
     public static void SetBusMuted(AudioState* audio, AudioBus bus, bool muted)
     {
-        if (audio == null || (byte)bus >= (byte)AudioBus.Count) return;
+        if (audio == null || (byte)bus >= (byte)AudioBus.Count)
+        {
+            return;
+        }
+
         Volatile.Write(ref audio->BusMuted[(int)bus], (byte)(muted ? 1 : 0));
     }
 
     public static bool IsBusMuted(AudioState* audio, AudioBus bus)
     {
-        if (audio == null || (byte)bus >= (byte)AudioBus.Count) return true;
+        if (audio == null || (byte)bus >= (byte)AudioBus.Count)
+        {
+            return true;
+        }
+
         return Volatile.Read(ref audio->BusMuted[(int)bus]) != 0;
     }
 
@@ -1017,16 +1286,30 @@ public static unsafe class AudioSystem
     /// </summary>
     public static void SetPaused(AudioState* audio, bool paused)
     {
-        if (audio == null || Volatile.Read(ref audio->Active) == 0) return;
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return;
+        }
+
         AcquireLock(audio);
         try
         {
-            if (Volatile.Read(ref audio->Active) == 0) return;
+            if (Volatile.Read(ref audio->Active) == 0)
+            {
+                return;
+            }
+
             Volatile.Write(ref audio->GlobalPaused, (byte)(paused ? 1 : 0));
             if (audio->DeviceId != 0)
             {
-                if (paused) SDL.PauseAudioDevice(audio->DeviceId);
-                else SDL.ResumeAudioDevice(audio->DeviceId);
+                if (paused)
+                {
+                    SDL.PauseAudioDevice(audio->DeviceId);
+                }
+                else
+                {
+                    SDL.ResumeAudioDevice(audio->DeviceId);
+                }
             }
         }
         finally
@@ -1038,6 +1321,435 @@ public static unsafe class AudioSystem
     public static bool IsPaused(AudioState* audio) => audio == null || Volatile.Read(ref audio->GlobalPaused) != 0;
     public static int GetActiveVoiceCount(AudioState* audio) => audio == null ? 0 : Volatile.Read(ref audio->ActiveVoiceCount);
     public static int GetLoadedClipCount(AudioState* audio) => audio == null ? 0 : Volatile.Read(ref audio->LoadedClipCount);
+    public static int GetActiveStreamCount(AudioState* audio) => audio == null ? 0 : Volatile.Read(ref audio->ActiveStreamCount);
+
+    // ==================== Streaming Audio (OGG Vorbis & Chunked WAV) ====================
+
+    /// <summary>
+    /// Opens an OGG Vorbis or WAV file for zero-GC streaming playback via the background decoder thread.
+    /// Ideal for music tracks, ambient loops, and voice-over dialogue without loading full PCM into RAM.
+    /// </summary>
+    public static AudioStreamHandle OpenStreamFromFile(
+        AudioState* audio,
+        string filePath,
+        in AudioStreamParams p,
+        AudioStreamFormat format = AudioStreamFormat.Auto)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return AudioStreamHandle.Invalid;
+        }
+
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        {
+            LogSystem.Warn(audio->Log, $"AudioSystem.OpenStreamFromFile: file not found '{filePath ?? ""}'");
+            return AudioStreamHandle.Invalid;
+        }
+
+        FileStream fs;
+        try
+        {
+            fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 16384, FileOptions.SequentialScan);
+        }
+        catch (Exception ex)
+        {
+            LogSystem.Warn(audio->Log, $"AudioSystem.OpenStreamFromFile failed opening '{filePath}': {ex.Message}");
+            return AudioStreamHandle.Invalid;
+        }
+
+        return AudioStreamRuntime.OpenStream(audio, fs, filePath, in p, format);
+    }
+
+    /// <summary>
+    /// Opens an OGG Vorbis or WAV stream from an in-memory encoded byte span (e.g. decompressed asset blob).
+    /// </summary>
+    public static AudioStreamHandle OpenStreamFromMemory(
+        AudioState* audio,
+        ReadOnlySpan<byte> encodedBytes,
+        in AudioStreamParams p,
+        AudioStreamFormat format = AudioStreamFormat.Auto)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || encodedBytes.IsEmpty)
+        {
+            return AudioStreamHandle.Invalid;
+        }
+
+        var ms = new MemoryStream(encodedBytes.ToArray(), writable: false);
+        return AudioStreamRuntime.OpenStream(audio, ms, "memory", in p, format);
+    }
+
+    /// <summary>
+    /// Opens an OGG Vorbis or WAV stream stored as a RawBlob inside a .bpack asset bundle.
+    /// </summary>
+    public static AudioStreamHandle OpenStreamFromBpack(
+        AudioState* audio,
+        string bpackPath,
+        StringId blobName,
+        ref LinearArena scratchArena,
+        in AudioStreamParams p,
+        AudioStreamFormat format = AudioStreamFormat.Auto)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0)
+        {
+            return AudioStreamHandle.Invalid;
+        }
+
+        if (string.IsNullOrEmpty(bpackPath) || !File.Exists(bpackPath))
+        {
+            LogSystem.Warn(audio->Log, $"AudioSystem.OpenStreamFromBpack: pack not found '{bpackPath ?? ""}' (blob={blobName})");
+            return AudioStreamHandle.Invalid;
+        }
+
+        ArenaMarker mark = scratchArena.SaveMarker();
+        try
+        {
+            if (!AssetPackLoader.TryReadRawBlob(bpackPath, blobName, ref scratchArena, out NativeSlice<byte> raw))
+            {
+                LogSystem.Warn(audio->Log, $"AudioSystem.OpenStreamFromBpack: missing or invalid blob {blobName} in '{bpackPath}'");
+                return AudioStreamHandle.Invalid;
+            }
+
+            return OpenStreamFromMemory(audio, new ReadOnlySpan<byte>(raw.Ptr, raw.Length), in p, format);
+        }
+        finally
+        {
+            scratchArena.Rollback(mark);
+        }
+    }
+
+    /// <summary>
+    /// Stops and closes a streaming handle, disposing its decoder and freeing its native ring buffer (0 leaks).
+    /// </summary>
+    public static bool CloseStream(AudioState* audio, AudioStreamHandle stream)
+        => AudioStreamRuntime.CloseStream(audio, stream);
+
+    /// <summary>
+    /// Deterministically refills all active stream ring buffers synchronously (for headless CI tests).
+    /// </summary>
+    public static void PumpStreams(AudioState* audio)
+        => AudioStreamRuntime.PumpAllStreams(audio);
+
+    public static void SetStreamPaused(AudioState* audio, AudioStreamHandle stream, bool paused)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            AudioStreamState st = audio->Streams[idx].State;
+            if (st == AudioStreamState.Playing || st == AudioStreamState.Paused)
+            {
+                audio->Streams[idx].State = paused ? AudioStreamState.Paused : AudioStreamState.Playing;
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    public static void SetStreamVolume(AudioState* audio, AudioStreamHandle stream, float volume)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        float v = float.IsFinite(volume) ? DetMath.Clamp(volume, 0f, 4f) : 0f;
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            if (audio->Streams[idx].State != AudioStreamState.Inactive)
+            {
+                audio->Streams[idx].Volume = v;
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    public static void SetStreamPitch(AudioState* audio, AudioStreamHandle stream, float pitch)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        float p = float.IsFinite(pitch) ? DetMath.Clamp(pitch, 0.125f, 4f) : 1f;
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            if (audio->Streams[idx].State != AudioStreamState.Inactive)
+            {
+                audio->Streams[idx].Pitch = p;
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    public static void SetStreamPan(AudioState* audio, AudioStreamHandle stream, float pan)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        float p = float.IsFinite(pan) ? DetMath.Clamp(pan, -1f, 1f) : 0f;
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            if (audio->Streams[idx].State != AudioStreamState.Inactive)
+            {
+                audio->Streams[idx].Pan = p;
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    public static void SetStreamLoop(AudioState* audio, AudioStreamHandle stream, bool loop)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            if (audio->Streams[idx].State != AudioStreamState.Inactive)
+            {
+                Volatile.Write(ref audio->Streams[idx].Loop, (byte)(loop ? 1 : 0));
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    /// <summary>
+    /// Smoothly ramps the stream's fade multiplier [0..1] over <paramref name="durationSeconds"/> inside the mixer (0 GC).
+    /// Set <paramref name="stopWhenZero"/> = true to mark the stream Finished automatically once faded to 0.
+    /// </summary>
+    public static void FadeStreamVolume(
+        AudioState* audio,
+        AudioStreamHandle stream,
+        float targetFade01,
+        float durationSeconds,
+        bool stopWhenZero = false)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return;
+        }
+
+        float target = float.IsFinite(targetFade01) ? DetMath.Clamp01(targetFade01) : 0f;
+        float dur = float.IsFinite(durationSeconds) ? Math.Max(0f, durationSeconds) : 0f;
+
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return;
+            }
+
+            ref AudioStreamSlot slot = ref audio->Streams[idx];
+            if (slot.State == AudioStreamState.Inactive)
+            {
+                return;
+            }
+
+            slot.FadeTarget = target;
+            slot.StopWhenFadeZero = (byte)(stopWhenZero ? 1 : 0);
+            if (dur <= 1e-4f)
+            {
+                slot.FadeCurrent = target;
+                slot.FadeRatePerSecond = 0f;
+                if (stopWhenZero && target <= 1e-5f)
+                {
+                    slot.State = AudioStreamState.Finished;
+                }
+            }
+            else
+            {
+                float delta = DetMath.Abs(target - slot.FadeCurrent);
+                slot.FadeRatePerSecond = delta > 1e-5f ? (delta / dur) : 0f;
+            }
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    public static AudioStreamState GetStreamState(AudioState* audio, AudioStreamHandle stream)
+    {
+        if (audio == null || Volatile.Read(ref audio->Active) == 0 || !stream.IsValid || audio->Streams == null)
+        {
+            return AudioStreamState.Inactive;
+        }
+
+        uint idx = stream.Index;
+        if (idx >= (uint)audio->MaxStreams)
+        {
+            return AudioStreamState.Inactive;
+        }
+
+        AcquireLock(audio);
+        try
+        {
+            if (Volatile.Read(ref audio->Active) == 0 || audio->StreamGens[idx] != stream.Generation)
+            {
+                return AudioStreamState.Inactive;
+            }
+
+            return audio->Streams[idx].State;
+        }
+        finally
+        {
+            ReleaseLock(audio);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsStreamActive(AudioState* audio, AudioStreamHandle stream)
+    {
+        AudioStreamState st = GetStreamState(audio, stream);
+        return st == AudioStreamState.Playing || st == AudioStreamState.Paused;
+    }
+
+    // ==================== 3D Spatial Mix Helper ====================
+
+    /// <summary>
+    /// Computes distance-attenuated volume [0..1] and stereo pan [-1..+1] from a 3D listener and sound source.
+    /// Feed directly into <see cref="PlayOneShot"/>, <see cref="SetVoiceVolume"/>/<see cref="SetVoicePan"/>,
+    /// or <see cref="SetStreamVolume"/>/<see cref="SetStreamPan"/> (0 GC).
+    /// </summary>
+    public static void ComputeSpatialMix(
+        Vec3 listenerPos,
+        Vec3 listenerRight,
+        Vec3 sourcePos,
+        float minDist,
+        float maxDist,
+        out float volume,
+        out float pan)
+    {
+        Vec3 delta = sourcePos - listenerPos;
+        float distSq = delta.LengthSq();
+        if (!float.IsFinite(distSq))
+        {
+            volume = 0f;
+            pan = 0f;
+            return;
+        }
+
+        if (distSq <= 1e-8f)
+        {
+            volume = 1f;
+            pan = 0f;
+            return;
+        }
+
+        float dist = DetMath.Sqrt(distSq);
+        float minD = float.IsFinite(minDist) && minDist > 0f ? minDist : 0f;
+        float maxD = float.IsFinite(maxDist) && maxDist > minD + 1e-4f ? maxDist : minD + 1f;
+
+        if (dist <= minD)
+        {
+            volume = 1f;
+        }
+        else if (dist >= maxD)
+        {
+            volume = 0f;
+        }
+        else
+        {
+            float t = (dist - minD) / (maxD - minD);
+            float inv = 1f - t;
+            volume = inv * inv; // Smooth quadratic rolloff hitting exact 0 at maxDist
+        }
+
+        Vec3 dir = delta * (1f / dist);
+        float rightLenSq = listenerRight.LengthSq();
+        Vec3 rightNorm = (float.IsFinite(rightLenSq) && rightLenSq > 1e-8f)
+            ? listenerRight * (1f / DetMath.Sqrt(rightLenSq))
+            : Vec3.UnitX;
+        float rawPan = Vec3.Dot(dir, rightNorm);
+        pan = float.IsFinite(rawPan) ? DetMath.Clamp(rawPan, -1f, 1f) : 0f;
+    }
 
     // ==================== Deterministic Software Mixer ====================
 
@@ -1048,23 +1760,38 @@ public static unsafe class AudioSystem
     /// </summary>
     public static void RenderMixFrames(AudioState* audio, float* outInterleaved, int frameCount)
     {
-        if (audio == null || outInterleaved == null || frameCount <= 0) return;
+        if (audio == null || outInterleaved == null || frameCount <= 0)
+        {
+            return;
+        }
 
         int outCh = audio->Channels;
-        if (outCh <= 0) return;
+        if (outCh <= 0)
+        {
+            return;
+        }
+
         long totalOutSamplesLong = (long)frameCount * outCh;
-        if (totalOutSamplesLong > int.MaxValue) return;
+        if (totalOutSamplesLong > int.MaxValue)
+        {
+            return;
+        }
+
         int totalOutSamples = (int)totalOutSamplesLong;
         new Span<float>(outInterleaved, totalOutSamples).Clear();
 
         if (Volatile.Read(ref audio->Active) == 0 || Volatile.Read(ref audio->GlobalPaused) != 0)
+        {
             return;
+        }
 
         AcquireLock(audio);
         try
         {
             if (Volatile.Read(ref audio->Active) == 0 || Volatile.Read(ref audio->GlobalPaused) != 0)
+            {
                 return;
+            }
 
             float masterVolRaw = Volatile.Read(ref audio->BusMuted[(int)AudioBus.Master]) != 0 ? 0f : Volatile.Read(ref audio->BusVolumes[(int)AudioBus.Master]);
             float masterVol = float.IsFinite(masterVolRaw) ? masterVolRaw : 0f;
@@ -1073,7 +1800,10 @@ public static unsafe class AudioSystem
             for (int v = 0; v < audio->MaxVoices; v++)
             {
                 ref AudioVoiceSlot voice = ref audio->Voices[v];
-                if (voice.State != AudioVoiceState.Playing) continue;
+                if (voice.State != AudioVoiceState.Playing)
+                {
+                    continue;
+                }
 
                 int cIdx = voice.ClipIndex;
                 if ((uint)cIdx >= (uint)audio->MaxClips ||
@@ -1083,7 +1813,11 @@ public static unsafe class AudioSystem
                     voice.State = AudioVoiceState.Inactive;
                     BumpGen(ref audio->VoiceGens[v]);
                     int active = Volatile.Read(ref audio->ActiveVoiceCount);
-                    if (active > 0) Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    if (active > 0)
+                    {
+                        Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    }
+
                     continue;
                 }
 
@@ -1093,7 +1827,11 @@ public static unsafe class AudioSystem
                     voice.State = AudioVoiceState.Inactive;
                     BumpGen(ref audio->VoiceGens[v]);
                     int active = Volatile.Read(ref audio->ActiveVoiceCount);
-                    if (active > 0) Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    if (active > 0)
+                    {
+                        Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    }
+
                     continue;
                 }
 
@@ -1104,10 +1842,16 @@ public static unsafe class AudioSystem
                 float busVol = float.IsFinite(busVolRaw) ? busVolRaw : 0f;
                 float voiceVol = float.IsFinite(voice.Volume) ? voice.Volume : 0f;
                 float gain = masterVol * (busIdx == (int)AudioBus.Master ? 1f : busVol) * voiceVol;
-                if (!float.IsFinite(gain)) gain = 0f;
+                if (!float.IsFinite(gain))
+                {
+                    gain = 0f;
+                }
 
                 double step = ((double)clip.SampleRate / outRate) * voice.Pitch;
-                if (!double.IsFinite(step) || step <= 0.0) step = 1.0;
+                if (!double.IsFinite(step) || step <= 0.0)
+                {
+                    step = 1.0;
+                }
 
                 // Equal-power stereo panning (pan = 0 -> 1.0 unity each for mono; pan = +/-1 -> 1.4142 / 0.0)
                 float voicePan = float.IsFinite(voice.Pan) ? DetMath.Clamp(voice.Pan, -1f, 1f) : 0f;
@@ -1130,7 +1874,11 @@ public static unsafe class AudioSystem
                 float gainL = gain * panL;
                 float gainR = gain * panR;
                 double playhead = voice.PlayheadFrame;
-                if (!double.IsFinite(playhead) || playhead < 0.0) playhead = 0.0;
+                if (!double.IsFinite(playhead) || playhead < 0.0)
+                {
+                    playhead = 0.0;
+                }
+
                 int clipFrames = clip.FrameCount;
                 int clipCh = clip.Channels;
                 float* src = clip.Samples;
@@ -1143,8 +1891,14 @@ public static unsafe class AudioSystem
                     playhead += step * frameCount;
                     if (playhead >= clipFrames)
                     {
-                        if (loop) playhead %= clipFrames;
-                        else finished = true;
+                        if (loop)
+                        {
+                            playhead %= clipFrames;
+                        }
+                        else
+                        {
+                            finished = true;
+                        }
                     }
                 }
                 else
@@ -1167,7 +1921,10 @@ public static unsafe class AudioSystem
                         int i0 = (int)playhead;
                         float frac = (float)(playhead - i0);
                         int i1 = i0 + 1;
-                        if (i1 >= clipFrames) i1 = loop ? 0 : (clipFrames - 1);
+                        if (i1 >= clipFrames)
+                        {
+                            i1 = loop ? 0 : (clipFrames - 1);
+                        }
 
                         float sL, sR;
                         if (clipCh == 1)
@@ -1204,7 +1961,10 @@ public static unsafe class AudioSystem
                     voice.State = AudioVoiceState.Inactive;
                     BumpGen(ref audio->VoiceGens[v]);
                     int active = Volatile.Read(ref audio->ActiveVoiceCount);
-                    if (active > 0) Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    if (active > 0)
+                    {
+                        Volatile.Write(ref audio->ActiveVoiceCount, active - 1);
+                    }
                 }
                 else
                 {
@@ -1212,13 +1972,25 @@ public static unsafe class AudioSystem
                 }
             }
 
+            // Mix all active streaming tracks (OGG/WAV SPSC ring buffers, 0 GC)
+            AudioStreamRuntime.MixStreamsLocked(audio, outInterleaved, frameCount, outCh, outRate, masterVol);
+
             // Clamp final mix to [-1, 1] and sanitize non-finite samples
             for (int i = 0; i < totalOutSamples; i++)
             {
                 float x = outInterleaved[i];
-                if (!float.IsFinite(x)) outInterleaved[i] = 0f;
-                else if (x > 1f) outInterleaved[i] = 1f;
-                else if (x < -1f) outInterleaved[i] = -1f;
+                if (!float.IsFinite(x))
+                {
+                    outInterleaved[i] = 0f;
+                }
+                else if (x > 1f)
+                {
+                    outInterleaved[i] = 1f;
+                }
+                else if (x < -1f)
+                {
+                    outInterleaved[i] = -1f;
+                }
             }
 
             audio->MixedFramesTotal += (ulong)frameCount;
@@ -1230,14 +2002,33 @@ public static unsafe class AudioSystem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void AcquireLockInternal(AudioState* audio) => AcquireLock(audio);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ReleaseLockInternal(AudioState* audio) => ReleaseLock(audio);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void BumpGenInternal(ref uint gen) => BumpGen(ref gen);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AcquireLock(AudioState* audio)
     {
-        if (Interlocked.CompareExchange(ref audio->SpinLock, 1, 0) == 0) return;
+        if (Interlocked.CompareExchange(ref audio->SpinLock, 1, 0) == 0)
+        {
+            return;
+        }
+
         int spins = 0;
         while (Interlocked.CompareExchange(ref audio->SpinLock, 1, 0) != 0)
         {
-            if (++spins < 32) Thread.SpinWait(16);
-            else Thread.Yield();
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
         }
     }
 
@@ -1251,6 +2042,9 @@ public static unsafe class AudioSystem
     private static void BumpGen(ref uint gen)
     {
         gen = (gen + 1u) & HandlePacking.GenerationMask;
-        if (gen == 0) gen = 1;
+        if (gen == 0)
+        {
+            gen = 1;
+        }
     }
 }

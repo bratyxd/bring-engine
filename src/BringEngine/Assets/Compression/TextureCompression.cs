@@ -59,7 +59,11 @@ public static unsafe class TextureCompressionSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int CalcByteSize(TexturePixelFormat fmt, int width, int height)
     {
-        if (width <= 0 || height <= 0) return 0;
+        if (width <= 0 || height <= 0)
+        {
+            return 0;
+        }
+
         long bytes;
         switch (fmt)
         {
@@ -85,18 +89,32 @@ public static unsafe class TextureCompressionSystem
                 break;
         }
         if (bytes > int.MaxValue)
+        {
             throw new OverflowException($"Texture byte size exceeds 2GB ({width}x{height}, {fmt}).");
+        }
+
         return (int)bytes;
     }
 
     public static bool HasTransparency(byte* rgba, int width, int height)
     {
-        if (rgba == null) throw new ArgumentNullException(nameof(rgba));
-        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        if (rgba == null)
+        {
+            throw new ArgumentNullException(nameof(rgba));
+        }
+
+        if (width <= 0 || height <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        }
+
         long count = (long)width * height;
         for (long i = 0; i < count; i++)
         {
-            if (rgba[(nint)i * 4 + 3] < 255) return true;
+            if (rgba[(nint)i * 4 + 3] < 255)
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -104,13 +122,19 @@ public static unsafe class TextureCompressionSystem
     private static void ValidateBlockDimensions(int width, int height, int bytesPerBlock, out int blocksX, out int blocksY)
     {
         if (width <= 0 || height <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        }
+
         long bx = (width + 3L) >> 2;
         long by = (height + 3L) >> 2;
         long totalBlockBytes = bx * by * bytesPerBlock;
         long totalRgbaBytes = (long)width * height * 4L;
         if (bx > int.MaxValue || by > int.MaxValue || totalBlockBytes > int.MaxValue || totalRgbaBytes > int.MaxValue)
+        {
             throw new OverflowException($"Texture dimensions ({width}x{height}) exceed 2GB buffer limit.");
+        }
+
         blocksX = (int)bx;
         blocksY = (int)by;
     }
@@ -159,17 +183,29 @@ public static unsafe class TextureCompressionSystem
                 ExtractBlock4x4(src, w, h, px0, py0, block);
                 byte* outBlock = dst + ((nint)by * bxCount + bx) * stride;
                 if (isBc3)
+                {
                     EncodeBc3Block(block, outBlock);
+                }
                 else
+                {
                     EncodeBc1Block(block, outBlock);
+                }
             }
         }
     }
 
     public static void EncodeBc1(byte* rgba, int width, int height, byte* dstBlocks, JobScheduler* jobs = null)
     {
-        if (rgba == null) throw new ArgumentNullException(nameof(rgba));
-        if (dstBlocks == null) throw new ArgumentNullException(nameof(dstBlocks));
+        if (rgba == null)
+        {
+            throw new ArgumentNullException(nameof(rgba));
+        }
+
+        if (dstBlocks == null)
+        {
+            throw new ArgumentNullException(nameof(dstBlocks));
+        }
+
         ValidateBlockDimensions(width, height, 8, out int bx, out int by);
 
         var ctx = new BcEncodeJobCtx { SrcRgba = rgba, DstBlocks = dstBlocks, Width = width, Height = height, BlocksX = bx, IsBc3 = 0 };
@@ -178,8 +214,16 @@ public static unsafe class TextureCompressionSystem
 
     public static void EncodeBc3(byte* rgba, int width, int height, byte* dstBlocks, JobScheduler* jobs = null)
     {
-        if (rgba == null) throw new ArgumentNullException(nameof(rgba));
-        if (dstBlocks == null) throw new ArgumentNullException(nameof(dstBlocks));
+        if (rgba == null)
+        {
+            throw new ArgumentNullException(nameof(rgba));
+        }
+
+        if (dstBlocks == null)
+        {
+            throw new ArgumentNullException(nameof(dstBlocks));
+        }
+
         ValidateBlockDimensions(width, height, 16, out int bx, out int by);
 
         var ctx = new BcEncodeJobCtx { SrcRgba = rgba, DstBlocks = dstBlocks, Width = width, Height = height, BlocksX = bx, IsBc3 = 1 };
@@ -198,17 +242,31 @@ public static unsafe class TextureCompressionSystem
         out int outBytes,
         JobScheduler* jobs = null)
     {
-        if (rgba == null) throw new ArgumentNullException(nameof(rgba));
-        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        if (rgba == null)
+        {
+            throw new ArgumentNullException(nameof(rgba));
+        }
+
+        if (width <= 0 || height <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        }
 
         outBytes = CalcByteSize(targetFormat, width, height);
         byte* dst = dstArena.AllocUninitialized<byte>(outBytes, 64);
         if (targetFormat == TexturePixelFormat.Bc1Rgba)
+        {
             EncodeBc1(rgba, width, height, dst, jobs);
+        }
         else if (targetFormat == TexturePixelFormat.Bc3Rgba)
+        {
             EncodeBc3(rgba, width, height, dst, jobs);
+        }
         else
+        {
             Buffer.MemoryCopy(rgba, dst, outBytes, outBytes);
+        }
+
         return dst;
     }
 
@@ -225,8 +283,15 @@ public static unsafe class TextureCompressionSystem
         bool nearest = false,
         JobScheduler* jobs = null)
     {
-        if (rgba == null) throw new ArgumentNullException(nameof(rgba));
-        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        if (rgba == null)
+        {
+            throw new ArgumentNullException(nameof(rgba));
+        }
+
+        if (width <= 0 || height <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
+        }
 
         TexturePixelFormat fmt = ResolveFormat(policy, rgba, width, height);
         int dataBytes = CalcByteSize(fmt, width, height);
@@ -249,11 +314,17 @@ public static unsafe class TextureCompressionSystem
             *(BrtxHeader*)outPtr = hdr;
             byte* payload = outPtr + headerSize;
             if (fmt == TexturePixelFormat.Bc1Rgba)
+            {
                 EncodeBc1(rgba, width, height, payload, jobs);
+            }
             else if (fmt == TexturePixelFormat.Bc3Rgba)
+            {
                 EncodeBc3(rgba, width, height, payload, jobs);
+            }
             else
+            {
                 Buffer.MemoryCopy(rgba, payload, dataBytes, dataBytes);
+            }
         }
 
         return result;
@@ -261,8 +332,16 @@ public static unsafe class TextureCompressionSystem
 
     public static void DecodeBc1ToRgba(byte* srcBlocks, int width, int height, byte* dstRgba)
     {
-        if (srcBlocks == null) throw new ArgumentNullException(nameof(srcBlocks));
-        if (dstRgba == null) throw new ArgumentNullException(nameof(dstRgba));
+        if (srcBlocks == null)
+        {
+            throw new ArgumentNullException(nameof(srcBlocks));
+        }
+
+        if (dstRgba == null)
+        {
+            throw new ArgumentNullException(nameof(dstRgba));
+        }
+
         ValidateBlockDimensions(width, height, 8, out int bxCount, out int byCount);
         byte* blockOut = stackalloc byte[64];
 
@@ -278,8 +357,16 @@ public static unsafe class TextureCompressionSystem
 
     public static void DecodeBc3ToRgba(byte* srcBlocks, int width, int height, byte* dstRgba)
     {
-        if (srcBlocks == null) throw new ArgumentNullException(nameof(srcBlocks));
-        if (dstRgba == null) throw new ArgumentNullException(nameof(dstRgba));
+        if (srcBlocks == null)
+        {
+            throw new ArgumentNullException(nameof(srcBlocks));
+        }
+
+        if (dstRgba == null)
+        {
+            throw new ArgumentNullException(nameof(dstRgba));
+        }
+
         ValidateBlockDimensions(width, height, 16, out int bxCount, out int byCount);
         byte* blockOut = stackalloc byte[64];
 
@@ -301,11 +388,19 @@ public static unsafe class TextureCompressionSystem
         for (int y = 0; y < 4; y++)
         {
             int sy = py0 + y;
-            if (sy >= h) sy = h - 1;
+            if (sy >= h)
+            {
+                sy = h - 1;
+            }
+
             for (int x = 0; x < 4; x++)
             {
                 int sx = px0 + x;
-                if (sx >= w) sx = w - 1;
+                if (sx >= w)
+                {
+                    sx = w - 1;
+                }
+
                 nint si = ((nint)sy * w + sx) * 4;
                 int di = (y * 4 + x) * 4;
                 dst[di + 0] = src[si + 0];
@@ -322,11 +417,19 @@ public static unsafe class TextureCompressionSystem
         for (int y = 0; y < 4; y++)
         {
             int dy = py0 + y;
-            if (dy >= h) continue;
+            if (dy >= h)
+            {
+                continue;
+            }
+
             for (int x = 0; x < 4; x++)
             {
                 int dx = px0 + x;
-                if (dx >= w) continue;
+                if (dx >= w)
+                {
+                    continue;
+                }
+
                 int si = (y * 4 + x) * 4;
                 nint di = ((nint)dy * w + dx) * 4;
                 dst[di + 0] = block[si + 0];
@@ -357,7 +460,11 @@ public static unsafe class TextureCompressionSystem
         bool hasPunchthrough = false;
         for (int i = 0; i < 16; i++)
         {
-            if (rgba[i * 4 + 3] < 128) { hasPunchthrough = true; break; }
+            if (rgba[i * 4 + 3] < 128)
+            {
+                hasPunchthrough = true;
+                break;
+            }
         }
         EncodeColorBlock(rgba, outBlock, allowPunchthrough: hasPunchthrough);
     }
@@ -376,15 +483,42 @@ public static unsafe class TextureCompressionSystem
 
         for (int i = 0; i < 16; i++)
         {
-            if (rgba[i * 4 + 3] == 0) continue; // ignore fully transparent pixels for clean edges
+            if (rgba[i * 4 + 3] == 0)
+            {
+                continue; // ignore fully transparent pixels for clean edges
+            }
+
             opaqueCount++;
             int r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
-            if (r < minR) minR = r;
-            if (g < minG) minG = g;
-            if (b < minB) minB = b;
-            if (r > maxR) maxR = r;
-            if (g > maxG) maxG = g;
-            if (b > maxB) maxB = b;
+            if (r < minR)
+            {
+                minR = r;
+            }
+
+            if (g < minG)
+            {
+                minG = g;
+            }
+
+            if (b < minB)
+            {
+                minB = b;
+            }
+
+            if (r > maxR)
+            {
+                maxR = r;
+            }
+
+            if (g > maxG)
+            {
+                maxG = g;
+            }
+
+            if (b > maxB)
+            {
+                maxB = b;
+            }
         }
 
         if (opaqueCount == 0)
@@ -412,11 +546,21 @@ public static unsafe class TextureCompressionSystem
 
         if (allowPunchthrough)
         {
-            if (c0 > c1) { ushort tmp = c0; c0 = c1; c1 = tmp; }
+            if (c0 > c1)
+            {
+                ushort tmp = c0;
+                c0 = c1;
+                c1 = tmp;
+            }
         }
         else
         {
-            if (c0 < c1) { ushort tmp = c0; c0 = c1; c1 = tmp; }
+            if (c0 < c1)
+            {
+                ushort tmp = c0;
+                c0 = c1;
+                c1 = tmp;
+            }
             else if (c0 == c1)
             {
                 // Solid block
@@ -433,19 +577,29 @@ public static unsafe class TextureCompressionSystem
         int* pr = stackalloc int[4];
         int* pg = stackalloc int[4];
         int* pb = stackalloc int[4];
-        pr[0] = r0; pg[0] = g0; pb[0] = b0;
-        pr[1] = r1; pg[1] = g1; pb[1] = b1;
+        pr[0] = r0;
+        pg[0] = g0;
+        pb[0] = b0;
+        pr[1] = r1;
+        pg[1] = g1;
+        pb[1] = b1;
 
         int palCount;
         if (allowPunchthrough)
         {
-            pr[2] = (r0 + r1) >> 1; pg[2] = (g0 + g1) >> 1; pb[2] = (b0 + b1) >> 1;
+            pr[2] = (r0 + r1) >> 1;
+            pg[2] = (g0 + g1) >> 1;
+            pb[2] = (b0 + b1) >> 1;
             palCount = 3;
         }
         else
         {
-            pr[2] = (2 * r0 + r1 + 1) / 3; pg[2] = (2 * g0 + g1 + 1) / 3; pb[2] = (2 * b0 + b1 + 1) / 3;
-            pr[3] = (r0 + 2 * r1 + 1) / 3; pg[3] = (g0 + 2 * g1 + 1) / 3; pb[3] = (b0 + 2 * b1 + 1) / 3;
+            pr[2] = (2 * r0 + r1 + 1) / 3;
+            pg[2] = (2 * g0 + g1 + 1) / 3;
+            pb[2] = (2 * b0 + b1 + 1) / 3;
+            pr[3] = (r0 + 2 * r1 + 1) / 3;
+            pg[3] = (g0 + 2 * g1 + 1) / 3;
+            pb[3] = (b0 + 2 * b1 + 1) / 3;
             palCount = 4;
         }
 
@@ -466,7 +620,11 @@ public static unsafe class TextureCompressionSystem
                 {
                     int dr = r - pr[p], dg = g - pg[p], db = b - pb[p];
                     int err = dr * dr + dg * dg + db * db;
-                    if (err < bestErr) { bestErr = err; bestIdx = (uint)p; }
+                    if (err < bestErr)
+                    {
+                        bestErr = err;
+                        bestIdx = (uint)p;
+                    }
                 }
             }
             indices |= bestIdx << (i * 2);
@@ -486,14 +644,35 @@ public static unsafe class TextureCompressionSystem
         for (int i = 0; i < 16; i++)
         {
             int a = rgba[i * 4 + 3];
-            if (a < minA) minA = a;
-            if (a > maxA) maxA = a;
-            if (a == 0) hasZero = true;
-            else if (a == 255) hasFull = true;
+            if (a < minA)
+            {
+                minA = a;
+            }
+
+            if (a > maxA)
+            {
+                maxA = a;
+            }
+
+            if (a == 0)
+            {
+                hasZero = true;
+            }
+            else if (a == 255)
+            {
+                hasFull = true;
+            }
             else
             {
-                if (a < minMid) minMid = a;
-                if (a > maxMid) maxMid = a;
+                if (a < minMid)
+                {
+                    minMid = a;
+                }
+
+                if (a > maxMid)
+                {
+                    maxMid = a;
+                }
             }
         }
 
@@ -503,7 +682,12 @@ public static unsafe class TextureCompressionSystem
         {
             out8[0] = (byte)maxA;
             out8[1] = (byte)minA;
-            out8[2] = 0; out8[3] = 0; out8[4] = 0; out8[5] = 0; out8[6] = 0; out8[7] = 0;
+            out8[2] = 0;
+            out8[3] = 0;
+            out8[4] = 0;
+            out8[5] = 0;
+            out8[6] = 0;
+            out8[7] = 0;
             return;
         }
 
@@ -545,7 +729,11 @@ public static unsafe class TextureCompressionSystem
             {
                 int d = a - pal[p];
                 int err = d * d;
-                if (err < bestErr) { bestErr = err; bestIdx = (ulong)p; }
+                if (err < bestErr)
+                {
+                    bestErr = err;
+                    bestIdx = (ulong)p;
+                }
             }
             bits |= bestIdx << (i * 3);
         }
@@ -570,8 +758,14 @@ public static unsafe class TextureCompressionSystem
         UnpackRgb565(c1, out int r1, out int g1, out int b1);
 
         byte* pal = stackalloc byte[16];
-        pal[0] = (byte)r0; pal[1] = (byte)g0; pal[2] = (byte)b0; pal[3] = 255;
-        pal[4] = (byte)r1; pal[5] = (byte)g1; pal[6] = (byte)b1; pal[7] = 255;
+        pal[0] = (byte)r0;
+        pal[1] = (byte)g0;
+        pal[2] = (byte)b0;
+        pal[3] = 255;
+        pal[4] = (byte)r1;
+        pal[5] = (byte)g1;
+        pal[6] = (byte)b1;
+        pal[7] = 255;
 
         if (c0 > c1 || hasExplicitAlpha)
         {
@@ -590,7 +784,10 @@ public static unsafe class TextureCompressionSystem
             pal[9] = (byte)((g0 + g1) >> 1);
             pal[10] = (byte)((b0 + b1) >> 1);
             pal[11] = 255;
-            pal[12] = 0; pal[13] = 0; pal[14] = 0; pal[15] = 0;
+            pal[12] = 0;
+            pal[13] = 0;
+            pal[14] = 0;
+            pal[15] = 0;
         }
 
         for (int i = 0; i < 16; i++)

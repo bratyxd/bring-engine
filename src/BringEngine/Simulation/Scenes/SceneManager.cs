@@ -75,14 +75,22 @@ public unsafe struct SceneManager
         int maxActiveScenes = 8,
         LogState* log = null)
     {
-        const int maxCap = (int)(HandlePacking.IndexMask + 1u);
-        if (maxDefinitions < 1 || maxDefinitions > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxDefinitions), maxDefinitions, $"Capacity must be in [1, {maxCap}].");
-        if (maxActiveScenes < 1 || maxActiveScenes > maxCap)
-            throw new ArgumentOutOfRangeException(nameof(maxActiveScenes), maxActiveScenes, $"Capacity must be in [1, {maxCap}].");
+        const int MaxCap = (int)(HandlePacking.IndexMask + 1u);
+        if (maxDefinitions < 1 || maxDefinitions > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxDefinitions), maxDefinitions, $"Capacity must be in [1, {MaxCap}].");
+        }
+
+        if (maxActiveScenes < 1 || maxActiveScenes > MaxCap)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxActiveScenes), maxActiveScenes, $"Capacity must be in [1, {MaxCap}].");
+        }
 
         uint* gens = persistentArena.AllocUninitialized<uint>(maxActiveScenes, 16);
-        for (int i = 0; i < maxActiveScenes; i++) gens[i] = 1;
+        for (int i = 0; i < maxActiveScenes; i++)
+        {
+            gens[i] = 1;
+        }
 
         return new SceneManager
         {
@@ -118,10 +126,14 @@ public static unsafe class SceneSystem
     {
         StringId id = StringId.Hash(name);
         if (mgr.NameToDef.TryGet(id.Value, out int _))
+        {
             throw new InvalidOperationException($"Scene '{name.ToString()}' (hash={id.Value}) is already registered.");
+        }
 
         if (mgr.DefinitionCount >= mgr.MaxDefinitions)
+        {
             throw new OutOfMemoryException("SceneManager definition capacity exceeded.");
+        }
 
         int idx = mgr.DefinitionCount;
         BundleId* bundleCopy = null;
@@ -152,7 +164,13 @@ public static unsafe class SceneSystem
     private static int FindFreeActiveSlot(in SceneManager mgr)
     {
         for (int i = 0; i < mgr.MaxActiveScenes; i++)
-            if (mgr.ActiveScenes[i].Active == 0) return i;
+        {
+            if (mgr.ActiveScenes[i].Active == 0)
+            {
+                return i;
+            }
+        }
+
         return -1;
     }
 
@@ -166,7 +184,9 @@ public static unsafe class SceneSystem
         LogState* log = null)
     {
         if (!mgr.NameToDef.TryGet(sceneName.Value, out int defIdx))
+        {
             throw new InvalidOperationException($"Scene not registered (hash={sceneName.Value}).");
+        }
 
         LogState* activeLog = log != null ? log : mgr.Log;
         long startTicks = Stopwatch.GetTimestamp();
@@ -176,7 +196,9 @@ public static unsafe class SceneSystem
         if (mode == SceneLoadMode.Single)
         {
             if (mgr.MaxActiveScenes <= 0)
+            {
                 throw new OutOfMemoryException("Max active scenes exceeded.");
+            }
 
             ArenaMarker mark = alloc.Scratch.SaveMarker();
             byte* acquired = newDef.RequiredBundleCount > 0 ? alloc.Scratch.Alloc<byte>(newDef.RequiredBundleCount) : null;
@@ -210,7 +232,9 @@ public static unsafe class SceneSystem
                 for (int b = 0; b < newDef.RequiredBundleCount; b++)
                 {
                     if (acquired != null && acquired[b] != 0)
+                    {
                         BundleSystem.Release(ref bundles, newDef.RequiredBundles[b], ref world);
+                    }
                 }
                 throw;
             }
@@ -223,7 +247,10 @@ public static unsafe class SceneSystem
             if (slot < 0)
             {
                 for (int b = 0; b < newDef.RequiredBundleCount; b++)
+                {
                     BundleSystem.Release(ref bundles, newDef.RequiredBundles[b], ref world);
+                }
+
                 throw new OutOfMemoryException("Max active scenes exceeded.");
             }
         }
@@ -232,7 +259,9 @@ public static unsafe class SceneSystem
             // Check free active scene slot BEFORE acquiring any bundles to prevent bundle RefCount/arena leaks
             slot = FindFreeActiveSlot(in mgr);
             if (slot < 0)
+            {
                 throw new OutOfMemoryException("Max active scenes exceeded.");
+            }
 
             int acquiredCount = 0;
             try
@@ -246,7 +275,10 @@ public static unsafe class SceneSystem
             catch
             {
                 for (int b = acquiredCount - 1; b >= 0; b--)
+                {
                     BundleSystem.Release(ref bundles, newDef.RequiredBundles[b], ref world);
+                }
+
                 throw;
             }
         }
@@ -259,7 +291,10 @@ public static unsafe class SceneSystem
         catch
         {
             for (int b = 0; b < newDef.RequiredBundleCount; b++)
+            {
                 BundleSystem.Release(ref bundles, newDef.RequiredBundles[b], ref world);
+            }
+
             throw;
         }
 
@@ -309,17 +344,24 @@ public static unsafe class SceneSystem
                         mgr.SceneGens[slot] = HandlePacking.NextGeneration(mgr.SceneGens[slot]);
                         mgr.ActiveCount--;
                         for (int b = 0; b < newDef.RequiredBundleCount; b++)
+                        {
                             BundleSystem.Release(ref bundles, newDef.RequiredBundles[b], ref world);
+                        }
                     }
                 }
                 if (activeLog != null)
+                {
                     LogSystem.Error(activeLog, $"Scene '{newDef.NameText}' OnLoad failed; rolled back (handle={handle})");
+                }
+
                 throw;
             }
         }
 
         if (inst.Handle == handle && inst.Active == 1)
+        {
             inst.Active = 2; // Active
+        }
 
         if (activeLog != null)
         {
@@ -338,9 +380,16 @@ public static unsafe class SceneSystem
         SceneId sceneId,
         LogState* log = null)
     {
-        if (!sceneId.IsValid || sceneId.Index >= (uint)mgr.MaxActiveScenes) return false;
+        if (!sceneId.IsValid || sceneId.Index >= (uint)mgr.MaxActiveScenes)
+        {
+            return false;
+        }
+
         ref ActiveSceneData inst = ref mgr.ActiveScenes[sceneId.Index];
-        if ((inst.Active != 1 && inst.Active != 2) || inst.Handle != sceneId) return false;
+        if ((inst.Active != 1 && inst.Active != 2) || inst.Handle != sceneId)
+        {
+            return false;
+        }
 
         // Transition immediately to Unloading (3) before OnUnload so re-entrant UnloadScene/UnloadAllScenes skips this slot
         inst.Active = 3;
@@ -388,7 +437,9 @@ public static unsafe class SceneSystem
 
             // Release bundles (unloads any bundle whose RefCount hits 0)
             for (int b = 0; b < def.RequiredBundleCount; b++)
+            {
                 BundleSystem.Release(ref bundles, def.RequiredBundles[b], ref world);
+            }
         }
 
         if (activeLog != null)
@@ -412,7 +463,9 @@ public static unsafe class SceneSystem
         {
             byte st = mgr.ActiveScenes[i].Active;
             if (st == 1 || st == 2)
+            {
                 UnloadScene(ref mgr, ref world, ref alloc, ref bundles, mgr.ActiveScenes[i].Handle, log);
+            }
         }
     }
 
@@ -424,7 +477,10 @@ public static unsafe class SceneSystem
         float dt)
     {
         int maxSlots = mgr.MaxActiveScenes;
-        if (maxSlots <= 0 || mgr.ActiveCount <= 0) return;
+        if (maxSlots <= 0 || mgr.ActiveCount <= 0)
+        {
+            return;
+        }
 
         SceneId* stackSnap = stackalloc SceneId[64];
         ArenaMarker mark = default;
@@ -443,18 +499,31 @@ public static unsafe class SceneSystem
             for (int i = 0; i < maxSlots; i++)
             {
                 if (mgr.ActiveScenes[i].Active == 2)
+                {
                     snap[snapCount++] = mgr.ActiveScenes[i].Handle;
+                }
             }
 
             for (int s = 0; s < snapCount; s++)
             {
                 SceneId snapHandle = snap[s];
                 uint slot = snapHandle.Index;
-                if (slot >= (uint)mgr.MaxActiveScenes) continue;
+                if (slot >= (uint)mgr.MaxActiveScenes)
+                {
+                    continue;
+                }
+
                 ref ActiveSceneData inst = ref mgr.ActiveScenes[slot];
-                if (inst.Active != 2 || inst.Handle != snapHandle) continue;
+                if (inst.Active != 2 || inst.Handle != snapHandle)
+                {
+                    continue;
+                }
+
                 ref SceneDefinition def = ref mgr.Definitions[inst.DefinitionIndex];
-                if (def.OnFixedUpdate == null) continue;
+                if (def.OnFixedUpdate == null)
+                {
+                    continue;
+                }
 
                 fixed (LinearArena* sa = &inst.SceneArena)
                 fixed (EngineWorld* wp = &world)
@@ -478,7 +547,9 @@ public static unsafe class SceneSystem
         finally
         {
             if (usedScratch)
+            {
                 alloc.Scratch.Rollback(mark);
+            }
         }
     }
 
@@ -490,7 +561,10 @@ public static unsafe class SceneSystem
         float dt)
     {
         int maxSlots = mgr.MaxActiveScenes;
-        if (maxSlots <= 0 || mgr.ActiveCount <= 0) return;
+        if (maxSlots <= 0 || mgr.ActiveCount <= 0)
+        {
+            return;
+        }
 
         SceneId* stackSnap = stackalloc SceneId[64];
         ArenaMarker mark = default;
@@ -509,18 +583,31 @@ public static unsafe class SceneSystem
             for (int i = 0; i < maxSlots; i++)
             {
                 if (mgr.ActiveScenes[i].Active == 2)
+                {
                     snap[snapCount++] = mgr.ActiveScenes[i].Handle;
+                }
             }
 
             for (int s = 0; s < snapCount; s++)
             {
                 SceneId snapHandle = snap[s];
                 uint slot = snapHandle.Index;
-                if (slot >= (uint)mgr.MaxActiveScenes) continue;
+                if (slot >= (uint)mgr.MaxActiveScenes)
+                {
+                    continue;
+                }
+
                 ref ActiveSceneData inst = ref mgr.ActiveScenes[slot];
-                if (inst.Active != 2 || inst.Handle != snapHandle) continue;
+                if (inst.Active != 2 || inst.Handle != snapHandle)
+                {
+                    continue;
+                }
+
                 ref SceneDefinition def = ref mgr.Definitions[inst.DefinitionIndex];
-                if (def.OnViewSync == null) continue;
+                if (def.OnViewSync == null)
+                {
+                    continue;
+                }
 
                 fixed (LinearArena* sa = &inst.SceneArena)
                 fixed (EngineWorld* wp = &world)
@@ -544,7 +631,9 @@ public static unsafe class SceneSystem
         finally
         {
             if (usedScratch)
+            {
                 alloc.Scratch.Rollback(mark);
+            }
         }
     }
 }
