@@ -46,7 +46,10 @@ public unsafe struct EngineWorld
     {
         int maxAnimPlayers = maxEntities < 512 ? 128 : (maxEntities <= 1024 ? 256 : 1024);
         int maxSpritePlayers = maxEntities < 512 ? 512 : (maxEntities <= 1024 ? 1024 : 2048);
-        int maxLongTextBytes = maxEntities < 512 ? 16384 : 65536;
+        int maxMeshRenderers = maxEntities <= 256 ? 1024 : (maxEntities <= 1024 ? 4096 : 8192);
+        int maxSprites = maxEntities <= 256 ? 1024 : (maxEntities <= 1024 ? 2048 : 4096);
+        int maxTexts = maxEntities <= 256 ? 256 : (maxEntities <= 1024 ? 512 : 1024);
+        int maxLongTextBytes = maxEntities <= 256 ? 16384 : (maxEntities <= 1024 ? 32768 : 65536);
 
         return new EngineWorld
         {
@@ -57,7 +60,7 @@ public unsafe struct EngineWorld
             Animations = AnimationTable.Create(ref persistentArena, 256, 512, maxAnimPlayers, 256, maxSpritePlayers),
             Rigs = Rig2DTable.Create(ref persistentArena, maxRig2DAssets, maxRig2DInstances),
             Particles = ParticleTable.Create(ref persistentArena, maxParticles, 256),
-            RenderComponents = RenderComponentTables.Create(ref persistentArena, 8192, 4096, 1024, maxLongTextBytes),
+            RenderComponents = RenderComponentTables.Create(ref persistentArena, maxMeshRenderers, maxSprites, maxTexts, maxLongTextBytes),
             Assets = AssetRegistry.Create(ref persistentArena, 1024, 512, 1024, 64, 256),
             Input = default,
             TickCount = 0,

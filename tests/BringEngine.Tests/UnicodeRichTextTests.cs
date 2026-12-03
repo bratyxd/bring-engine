@@ -509,7 +509,7 @@ public static unsafe class UnicodeRichTextTests
             scaleSb.Append("<scale=1.0>");
         }
 
-        scaleSb.Append("<scale=2.0><scale=3.0>X</scale>Y</scale>Z");
+        scaleSb.Append("<scale=2.0><scale=3.0>X</scale>X</scale>X");
         for (int i = 0; i < 15; i++)
         {
             scaleSb.Append("</scale>");
@@ -518,9 +518,9 @@ public static unsafe class UnicodeRichTextTests
         byte[] deepScaleUtf8 = Encoding.UTF8.GetBytes(scaleSb.ToString());
         leftGlyphs.Clear();
         int scaleCount = TextLayoutSystem.LayoutTextIntoGlyphs(in tdRich, deepScaleUtf8, font, assetsPtr, in world.Transforms, in *cam, ref alloc.Scratch, ref leftGlyphs);
-        Assert.Equal(3, scaleCount, "Deeply nested >16 scale tags emit exactly 3 glyphs (X, Y, Z)");
-        Assert.Near(leftGlyphs[0].RightVec.X, leftGlyphs[1].RightVec.X, 0.01f, "Glyph 'Y' retains 16th active scale=2.0 after overflow close");
-        Assert.True(leftGlyphs[1].RightVec.X > leftGlyphs[2].RightVec.X * 1.4f, "Glyph 'Z' reverts to scale=1.0 after closing 16th tag");
+        Assert.Equal(3, scaleCount, "Deeply nested >16 scale tags emit exactly 3 glyphs");
+        Assert.Near(leftGlyphs[0].RightVec.X, leftGlyphs[1].RightVec.X, 0.01f, "Second 'X' retains 16th active scale=2.0 after overflow close");
+        Assert.True(leftGlyphs[1].RightVec.X > leftGlyphs[2].RightVec.X * 1.4f, "Third 'X' reverts to scale=1.0 after closing 16th tag");
 
         // 3. Tight Scratch arena caps maxChars safely without throwing OutOfMemoryException
         var tinyScratch = LinearArena.Create(4096);

@@ -823,6 +823,7 @@ public static unsafe class BatchRenderer
                     }
 
                     bool pipeChanged = sPipe != sBoundPipe;
+                    bool shadowStateChanged = pipeChanged;
                     if (pipeChanged)
                     {
                         SDL.BindGPUGraphicsPipeline(spass, sPipe);
@@ -838,6 +839,12 @@ public static unsafe class BatchRenderer
                         BindFragmentTexture(spass, in gpu, b.TextureGpuSlot, b.TextureGpuGen);
                         sBoundTex = b.TextureGpuSlot;
                         sBoundTexGen = b.TextureGpuGen;
+                        shadowStateChanged = true;
+                    }
+
+                    if (shadowStateChanged)
+                    {
+                        stats.SetPassCalls++;
                     }
 
                     if (b.MeshGpuSlot != sBoundMesh)

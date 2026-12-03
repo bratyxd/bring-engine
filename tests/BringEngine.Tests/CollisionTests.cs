@@ -387,8 +387,10 @@ public static unsafe class CollisionTests
         var missSphere = new Sphere3D(missStart, Fix32.One);
         Assert.True(!Collision3D.SweepSphereAabb(in missSphere, sweepDirVec, in cube, out _), "C4 corner miss at clearance 0.2 returns false");
 
-        // C4: Glancing corner hit at closest distance 0.6 -> hits with exact radial normal from (1,1,1)
-        FixVec3 hitClosest = FixVec3.FromFloat(1.3464f, 1.3464f, 1.3464f);
+        // C4: Glancing corner hit in the (+,+,+) corner Voronoi octant -> hits corner (1,1,1) with exact radial normal
+        // Closest point (1.55,1.55,1.55) has distance 0.9526 < 1 to (1,1,1), broadphase hit at y=2 is (1.10,2.0,1.55) (all > 1),
+        // and impact center (~1.335, 1.765, 1.55) stays strictly inside the (+,+,+) corner Voronoi region without touching edges first.
+        FixVec3 hitClosest = FixVec3.FromFloat(1.55f, 1.55f, 1.55f);
         FixVec3 hitStart = hitClosest - FixVec3.FromFloat(2f, -2f, 0f);
         var hitSphere = new Sphere3D(hitStart, Fix32.One);
         Assert.True(Collision3D.SweepSphereAabb(in hitSphere, sweepDirVec, in cube, out SweepHit3D cornerHit), "C4 glancing corner hit returns true");

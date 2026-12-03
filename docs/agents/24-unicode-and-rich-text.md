@@ -88,7 +88,7 @@ When `TextLayoutSystem` encounters a new Unicode codepoint during `BatchRenderer
 `TextData.Content` is a `FixedString256` (inline up to `FixedString256.MaxBytes == 252` UTF-8 bytes) for zero-overhead short HUD labels. For dialogue boxes, lore journals, tooltips, and multi-paragraph UI copy, `RenderComponentTables` includes a **native coalescing `TextByteRangePool`** backed by `RenderComponentTables.LongTextBuffer`:
 
 - `RenderComponentTables.Create(ref LinearArena arena, int maxMeshRenderers = 8192, int maxSprites = 4096, int maxTexts = 1024, int maxLongTextBytes = 65536)` — **default 64 KB (`65536` bytes)**.
-- `EngineWorld.Create` automatically sizes `maxLongTextBytes` to `16384` bytes when `maxEntities < 512` and `65536` bytes otherwise. Construct `RenderComponentTables.Create` directly if you need a larger custom pool.
+- `EngineWorld.Create` automatically scales `maxLongTextBytes` (`16384` bytes when `maxEntities <= 256`, `32768` bytes when `maxEntities <= 1024`, and `65536` bytes otherwise). Construct `RenderComponentTables.Create` directly if you need a larger custom pool.
 
 ```csharp
 // Automatically stores inline in TextData.Content if <= 252 UTF-8 bytes,
