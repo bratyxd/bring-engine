@@ -27,9 +27,50 @@ public enum LevelSelectionKind : byte
     Marker = 3,
 }
 
+public enum LevelHierarchyActionKind : byte
+{
+    None = 0,
+    SaveScene = 1,
+    SaveSceneAs = 2,
+    UnloadScene = 3,
+    OpenSceneAdditive = 4,
+    ReloadScene = 5,
+}
+
+public readonly struct LevelHierarchyAction
+{
+    public readonly LevelHierarchyActionKind Kind;
+    public readonly int SceneIndex;
+
+    public LevelHierarchyAction(LevelHierarchyActionKind kind, int sceneIndex)
+    {
+        Kind = kind;
+        SceneIndex = sceneIndex;
+    }
+}
+
 /// <summary>
-/// Workspace 2 — Level &amp; Scene Placement Studio with live Bring Engine 3D/2D preview,
-/// Unity-style camera navigation, interactive 3D gizmos, ray picking, hierarchy/inspector,
+/// Represents one loaded <see cref="LevelDocument"/> inside the multi-scene Level workspace,
+/// owning its own isolated <see cref="SceneId"/> and spawned entity mapping in <see cref="EngineWorld"/>.
+/// </summary>
+public sealed class LevelSceneSlot
+{
+    public readonly LevelDocument Doc;
+    public readonly SceneId RuntimeSceneId;
+    public readonly List<EntityId> ObjectEntities = new();
+    public bool Visible = true;
+
+    public LevelSceneSlot(LevelDocument doc, SceneId runtimeSceneId, bool visible = true)
+    {
+        Doc = doc;
+        RuntimeSceneId = runtimeSceneId;
+        Visible = visible;
+    }
+}
+
+/// <summary>
+/// Workspace 2 — Level &amp; Multi-Scene (Additive Sub-Scene) Placement Studio with live Bring Engine 3D/2D preview,
+/// Unity-style camera navigation, interactive 3D gizmos, cross-scene ray picking, hierarchy/inspector,
 /// and LDtk / Tiled (<c>.ldtk</c>/<c>.tmj</c>) tilemap import preview.
 /// </summary>
 public sealed unsafe class LevelWorkspace
@@ -55,15 +96,23 @@ public sealed unsafe class LevelWorkspace
     private static readonly string[] s_alignHNames = { "Left", "Center", "Right" };
     private static readonly string[] s_alignVNames = { "Top", "Middle", "Bottom" };
 
-    public readonly LevelDocument Doc = new();
     public GizmoSettings Gizmos = GizmoSettings.Default;
 
-    private SceneId _levelScene;
+    private readonly List<LevelSceneSlot> _scenes = new();
+    private readonly List<SceneId> _pendingDestroyScenes = new();
+
+    private SceneId _editorCameraScene = SceneId.Create(2u, 1u);
+    private uint _nextSceneSlotIndex = 100u;
+    private uint _sceneSlotGeneration = 1u;
+    private int _nextAdditiveSceneNumber = 1;
+    private int _activeSceneIndex;
+    private int _selectedSceneIndex;
+
     private CameraHandle _editorCamera;
+    private SceneLighting _baseLookLighting = SceneLighting.Default;
     private SceneLighting _levelLighting = SceneLighting.Default;
     private PostFxSettings _levelPostFx = PostFxSettings.Default;
 
-    private readonly List<EntityId> _objectEntities = new();
     private bool _sceneDirty = true;
     private bool _isActive;
 
@@ -81,6 +130,66 @@ public sealed unsafe class LevelWorkspace
     private Vec3 _orbitPivot = Vec3.Zero;
     private float _orbitDist = 12.5f;
 
+    public LevelWorkspace()
+    {
+        var initialDoc = new LevelDocument();
+        _scenes.Add(new LevelSceneSlot(initialDoc, AllocateSceneSlotId()));
+        _activeSceneIndex = 0;
+        _selectedSceneIndex = 0;
+    }
+
+    public IReadOnlyList<LevelSceneSlot> Scenes => _scenes;
+
+    public int ActiveSceneIndex => _activeSceneIndex;
+
+    public LevelSceneSlot ActiveScene => _scenes[_activeSceneIndex];
+
+    public LevelDocument Doc => _scenes[_activeSceneIndex].Doc;
+
+    public int SelectedSceneIndex => _selectedSceneIndex;
+
+    public LevelSceneSlot SelectedScene => (_selectedSceneIndex >= 0 && _selectedSceneIndex < _scenes.Count)
+        ? _scenes[_selectedSceneIndex]
+        : _scenes[_activeSceneIndex];
+
+    public int TargetSceneIndex => HasValidSelection() ? _selectedSceneIndex : _activeSceneIndex;
+
+    public LevelSceneSlot TargetScene => _scenes[TargetSceneIndex];
+
+    public bool ContainsSceneSlot(LevelSceneSlot? slot)
+    {
+        if (slot == null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _scenes.Count; i++)
+        {
+            if (ReferenceEquals(_scenes[i], slot))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool HasAnyDirtyScene
+    {
+        get
+        {
+            for (int i = 0; i < _scenes.Count; i++)
+            {
+                if (_scenes[i].Doc.IsDirty)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
     public CameraHandle Camera => _editorCamera;
 
     public LevelSelectionKind SelectionKind => _selectionKind;
@@ -91,14 +200,479 @@ public sealed unsafe class LevelWorkspace
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
-        _levelScene = SceneId.Create(2u, 1u);
+        _editorCameraScene = SceneId.Create(2u, 1u);
+        if (_scenes.Count == 0)
+        {
+            var initialDoc = new LevelDocument();
+            _scenes.Add(new LevelSceneSlot(initialDoc, AllocateSceneSlotId()));
+            _activeSceneIndex = 0;
+            _selectedSceneIndex = 0;
+        }
+
         _sceneDirty = true;
         RebuildScene(ref world, ref alloc, stageAssets, projectRoot);
-        if (Doc.Objects.Count > 1)
+        if (ActiveScene.Doc.Objects.Count > 1)
         {
-            _selectionKind = LevelSelectionKind.Object;
-            _selectionIndex = 1;
+            SetSelection(_activeSceneIndex, LevelSelectionKind.Object, 1);
         }
+    }
+
+    public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        _gizmoDrag = default;
+        if (world.Entities.Capacity <= 0)
+        {
+            _pendingDestroyScenes.Clear();
+            for (int i = 0; i < _scenes.Count; i++)
+            {
+                _scenes[i].ObjectEntities.Clear();
+            }
+
+            _editorCamera = CameraHandle.Invalid;
+            return;
+        }
+
+        if (_editorCameraScene.IsValid)
+        {
+            EngineWorldSystem.DestroySceneObjects(ref world, _editorCameraScene, ref alloc.Scratch);
+        }
+
+        for (int i = 0; i < _pendingDestroyScenes.Count; i++)
+        {
+            if (_pendingDestroyScenes[i].IsValid)
+            {
+                EngineWorldSystem.DestroySceneObjects(ref world, _pendingDestroyScenes[i], ref alloc.Scratch);
+            }
+        }
+
+        _pendingDestroyScenes.Clear();
+
+        for (int i = 0; i < _scenes.Count; i++)
+        {
+            LevelSceneSlot slot = _scenes[i];
+            if (slot.RuntimeSceneId.IsValid)
+            {
+                EngineWorldSystem.DestroySceneObjects(ref world, slot.RuntimeSceneId, ref alloc.Scratch);
+            }
+
+            slot.ObjectEntities.Clear();
+        }
+
+        _editorCamera = CameraHandle.Invalid;
+    }
+
+    public bool SetActiveScene(int sceneIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        if (_activeSceneIndex != sceneIndex)
+        {
+            _activeSceneIndex = sceneIndex;
+            _sceneDirty = true;
+        }
+
+        return true;
+    }
+
+    public bool SetSceneVisible(int sceneIndex, bool visible)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        if (slot.Visible == visible)
+        {
+            return true;
+        }
+
+        slot.Visible = visible;
+        _gizmoDrag = default;
+        _sceneDirty = true;
+        return true;
+    }
+
+    public void ResetToSingleNewScene(bool withStarterContent = true)
+    {
+        QueueAllScenesForDestroy();
+        _scenes.Clear();
+        _nextAdditiveSceneNumber = 1;
+
+        var doc = new LevelDocument();
+        if (!withStarterContent)
+        {
+            doc.NewEmpty("untitled_level");
+        }
+
+        _scenes.Add(new LevelSceneSlot(doc, AllocateSceneSlotId()));
+        _activeSceneIndex = 0;
+        _selectedSceneIndex = 0;
+        _selectionKind = LevelSelectionKind.None;
+        _selectionIndex = -1;
+        _gizmoDrag = default;
+        _sceneDirty = true;
+    }
+
+    public bool OpenSceneSingle(string filePath, out string error)
+    {
+        var doc = new LevelDocument();
+        if (!doc.TryLoadFromFile(filePath, out error))
+        {
+            return false;
+        }
+
+        QueueAllScenesForDestroy();
+        _scenes.Clear();
+
+        _scenes.Add(new LevelSceneSlot(doc, AllocateSceneSlotId()));
+        _activeSceneIndex = 0;
+        _selectedSceneIndex = 0;
+        _selectionKind = LevelSelectionKind.None;
+        _selectionIndex = -1;
+        _gizmoDrag = default;
+        _sceneDirty = true;
+        return true;
+    }
+
+    public bool OpenSceneAdditive(string filePath, out string error, out int openedSceneIndex, out bool alreadyOpen)
+    {
+        openedSceneIndex = -1;
+        alreadyOpen = false;
+
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            error = "Level file path cannot be empty.";
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid level file path '{filePath}': {ex.Message}";
+            return false;
+        }
+
+        int existingIdx = FindSceneIndexByFilePath(fullPath);
+        if (existingIdx >= 0)
+        {
+            alreadyOpen = true;
+            openedSceneIndex = existingIdx;
+            SetActiveScene(existingIdx);
+            error = string.Empty;
+            return true;
+        }
+
+        var doc = new LevelDocument();
+        if (!doc.TryLoadFromFile(fullPath, out error))
+        {
+            return false;
+        }
+
+        var slot = new LevelSceneSlot(doc, AllocateSceneSlotId());
+        _scenes.Add(slot);
+        openedSceneIndex = _scenes.Count - 1;
+        _activeSceneIndex = openedSceneIndex;
+        _gizmoDrag = default;
+        _sceneDirty = true;
+        return true;
+    }
+
+    public int AddNewAdditiveScene(string? baseName = null)
+    {
+        string name = string.IsNullOrWhiteSpace(baseName)
+            ? $"sub_scene_{_nextAdditiveSceneNumber++}"
+            : baseName;
+        var doc = new LevelDocument();
+        doc.NewEmpty(name);
+        var slot = new LevelSceneSlot(doc, AllocateSceneSlotId());
+        _scenes.Add(slot);
+        int idx = _scenes.Count - 1;
+        _activeSceneIndex = idx;
+        _gizmoDrag = default;
+        _sceneDirty = true;
+        return idx;
+    }
+
+    public bool UnloadScene(int sceneIndex, ref EngineWorld world, ref EngineAllocators alloc, out string unloadedName)
+    {
+        unloadedName = string.Empty;
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        unloadedName = slot.Doc.DisplayName;
+        if (world.Entities.Capacity > 0 && slot.RuntimeSceneId.IsValid)
+        {
+            EngineWorldSystem.DestroySceneObjects(ref world, slot.RuntimeSceneId, ref alloc.Scratch);
+        }
+
+        slot.ObjectEntities.Clear();
+        _gizmoDrag = default;
+
+        if (_scenes.Count == 1)
+        {
+            var emptyDoc = new LevelDocument();
+            emptyDoc.NewEmpty("untitled_level");
+            _scenes[0] = new LevelSceneSlot(emptyDoc, AllocateSceneSlotId());
+            _activeSceneIndex = 0;
+            _selectedSceneIndex = 0;
+            _selectionKind = LevelSelectionKind.None;
+            _selectionIndex = -1;
+            _sceneDirty = true;
+            if (world.Entities.Capacity > 0)
+            {
+                RefreshPointLightsLive(in world);
+            }
+
+            return true;
+        }
+
+        _scenes.RemoveAt(sceneIndex);
+
+        if (_activeSceneIndex == sceneIndex)
+        {
+            _activeSceneIndex = Math.Clamp(sceneIndex, 0, _scenes.Count - 1);
+        }
+        else if (_activeSceneIndex > sceneIndex)
+        {
+            _activeSceneIndex--;
+        }
+
+        if (_selectedSceneIndex == sceneIndex)
+        {
+            _selectedSceneIndex = _activeSceneIndex;
+            _selectionKind = LevelSelectionKind.None;
+            _selectionIndex = -1;
+        }
+        else if (_selectedSceneIndex > sceneIndex)
+        {
+            _selectedSceneIndex--;
+        }
+
+        _sceneDirty = true;
+        ValidateSelection();
+        if (world.Entities.Capacity > 0)
+        {
+            RefreshPointLightsLive(in world);
+        }
+
+        return true;
+    }
+
+    public bool MoveSelectedObjectToScene(int targetSceneIndex, EditorConsoleLog? console = null)
+    {
+        if (_selectionKind != LevelSelectionKind.Object)
+        {
+            return false;
+        }
+
+        if ((uint)_selectedSceneIndex >= (uint)_scenes.Count ||
+            (uint)targetSceneIndex >= (uint)_scenes.Count ||
+            targetSceneIndex == _selectedSceneIndex)
+        {
+            return false;
+        }
+
+        LevelSceneSlot srcSlot = _scenes[_selectedSceneIndex];
+        LevelSceneSlot dstSlot = _scenes[targetSceneIndex];
+        LevelDocument srcDoc = srcSlot.Doc;
+        LevelDocument dstDoc = dstSlot.Doc;
+
+        int rootIdx = _selectionIndex;
+        int srcCount = srcDoc.Objects.Count;
+        if ((uint)rootIdx >= (uint)srcCount)
+        {
+            return false;
+        }
+
+        // Collect selected root and all descendants in topological BFS order (parent always precedes children)
+        bool[] inSubtree = new bool[srcCount];
+        var movedOrder = new List<int>(8);
+        inSubtree[rootIdx] = true;
+        movedOrder.Add(rootIdx);
+
+        int cursor = 0;
+        while (cursor < movedOrder.Count)
+        {
+            int cur = movedOrder[cursor++];
+            for (int i = 0; i < srcCount; i++)
+            {
+                if (!inSubtree[i] && srcDoc.Objects[i].ParentIndex == cur)
+                {
+                    inSubtree[i] = true;
+                    movedOrder.Add(i);
+                }
+            }
+        }
+
+        int dstBase = dstDoc.Objects.Count;
+        int[] oldToDst = new int[srcCount];
+        for (int i = 0; i < srcCount; i++)
+        {
+            oldToDst[i] = -1;
+        }
+
+        for (int k = 0; k < movedOrder.Count; k++)
+        {
+            oldToDst[movedOrder[k]] = dstBase + k;
+        }
+
+        // Append subtree into destination scene with remapped ParentIndex (detached root -> -1)
+        for (int k = 0; k < movedOrder.Count; k++)
+        {
+            int oldIdx = movedOrder[k];
+            LevelObjectData obj = srcDoc.Objects[oldIdx];
+            if (k == 0)
+            {
+                if (obj.ParentIndex >= 0 &&
+                    TryComposeWorldTransform(srcDoc.Objects, oldIdx, out Vec3 worldPos, out Vec3 worldEulerDeg, out Vec3 worldScale))
+                {
+                    obj.Position = worldPos;
+                    obj.RotationEulerDeg = worldEulerDeg;
+                    obj.Scale = worldScale;
+                }
+
+                obj.ParentIndex = -1;
+            }
+            else
+            {
+                int oldParent = obj.ParentIndex;
+                obj.ParentIndex = (oldParent >= 0 && oldParent < srcCount && oldToDst[oldParent] >= 0)
+                    ? oldToDst[oldParent]
+                    : dstBase;
+            }
+
+            dstDoc.Objects.Add(obj);
+        }
+
+        // Remove moved objects from source scene and remap remaining ParentIndex values cleanly
+        int[] srcRemap = new int[srcCount];
+        int nextSrcIdx = 0;
+        for (int i = 0; i < srcCount; i++)
+        {
+            srcRemap[i] = inSubtree[i] ? -1 : nextSrcIdx++;
+        }
+
+        var kept = new List<LevelObjectData>(nextSrcIdx);
+        for (int i = 0; i < srcCount; i++)
+        {
+            if (inSubtree[i])
+            {
+                continue;
+            }
+
+            LevelObjectData obj = srcDoc.Objects[i];
+            if (obj.ParentIndex >= 0 && obj.ParentIndex < srcCount)
+            {
+                obj.ParentIndex = srcRemap[obj.ParentIndex];
+            }
+            else if (obj.ParentIndex >= srcCount)
+            {
+                obj.ParentIndex = -1;
+            }
+
+            kept.Add(obj);
+        }
+
+        string rootName = dstDoc.Objects[dstBase].Name.Length > 0
+            ? dstDoc.Objects[dstBase].Name.ToString()
+            : $"Object_{dstBase}";
+
+        srcDoc.Objects.Clear();
+        srcDoc.Objects.AddRange(kept);
+
+        srcDoc.CommitUndo();
+        dstDoc.CommitUndo();
+
+        SetSelection(targetSceneIndex, LevelSelectionKind.Object, dstBase);
+        _sceneDirty = true;
+
+        console?.Info($"Moved '{rootName}' ({movedOrder.Count} object(s)) from '{srcDoc.DisplayName}' to '{dstDoc.DisplayName}'.");
+        return true;
+    }
+
+    public int FindSceneIndexByFilePath(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return -1;
+        }
+
+        string normalizedTarget;
+        try
+        {
+            normalizedTarget = Path.GetFullPath(fullPath);
+        }
+        catch
+        {
+            return -1;
+        }
+
+        StringComparison comparison = OperatingSystem.IsLinux()
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
+        for (int i = 0; i < _scenes.Count; i++)
+        {
+            string? scenePath = _scenes[i].Doc.FilePath;
+            if (string.IsNullOrEmpty(scenePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (string.Equals(Path.GetFullPath(scenePath), normalizedTarget, comparison))
+                {
+                    return i;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return -1;
+    }
+
+    public bool ReloadSceneAt(int sceneIndex, out string error)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            error = $"Scene index {sceneIndex} is out of range.";
+            return false;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        if (string.IsNullOrWhiteSpace(slot.Doc.FilePath))
+        {
+            error = $"Scene '{slot.Doc.DisplayName}' has not been saved to disk yet.";
+            return false;
+        }
+
+        if (!slot.Doc.TryLoadFromFile(slot.Doc.FilePath, out error))
+        {
+            return false;
+        }
+
+        if (_selectedSceneIndex == sceneIndex)
+        {
+            _gizmoDrag = default;
+            ValidateSelection();
+        }
+
+        _sceneDirty = true;
+        return true;
     }
 
     public void SetActive(ref EngineWorld world, bool active)
@@ -113,37 +687,7 @@ public sealed unsafe class LevelWorkspace
         if (!active)
         {
             _gizmoDrag = default;
-            for (int i = 0; i < world.RenderComponents.MeshRendererCount; i++)
-            {
-                if (world.RenderComponents.MeshRenderers[i].OwnerScene == _levelScene)
-                {
-                    world.RenderComponents.MeshRenderers[i].Visible = 0;
-                }
-            }
-
-            for (int i = 0; i < world.RenderComponents.SpriteCount; i++)
-            {
-                if (world.RenderComponents.Sprites[i].OwnerScene == _levelScene)
-                {
-                    world.RenderComponents.Sprites[i].Visible = 0;
-                }
-            }
-
-            for (int i = 0; i < world.RenderComponents.TextCount; i++)
-            {
-                if (world.RenderComponents.Texts[i].OwnerScene == _levelScene)
-                {
-                    world.RenderComponents.Texts[i].Visible = 0;
-                }
-            }
-
-            for (int i = 0; i < world.Particles.EmitterCapacity; i++)
-            {
-                if (world.Particles.EmitterAlive[i] != 0 && world.Particles.Emitters[i].OwnerScene == _levelScene)
-                {
-                    world.Particles.Emitters[i].Enabled = 0;
-                }
-            }
+            HideAllOwnedSceneVisuals(ref world);
         }
         else if (changed)
         {
@@ -158,12 +702,18 @@ public sealed unsafe class LevelWorkspace
 
     public void Select(LevelSelectionKind kind, int index)
     {
-        SetSelection(kind, index);
+        Select(_activeSceneIndex, kind, index);
+    }
+
+    public void Select(int sceneIndex, LevelSelectionKind kind, int index)
+    {
+        SetSelection(sceneIndex, kind, index);
         ValidateSelection();
     }
 
-    private void SetSelection(LevelSelectionKind kind, int index)
+    private void SetSelection(int sceneIndex, LevelSelectionKind kind, int index)
     {
+        _selectedSceneIndex = (uint)sceneIndex < (uint)_scenes.Count ? sceneIndex : _activeSceneIndex;
         _selectionKind = kind;
         _selectionIndex = index;
         _gizmoDrag = default;
@@ -188,8 +738,33 @@ public sealed unsafe class LevelWorkspace
     public void RebuildScene(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
         _gizmoDrag = default;
-        EngineWorldSystem.DestroySceneObjects(ref world, _levelScene, ref alloc.Scratch);
-        _objectEntities.Clear();
+
+        // Destroy isolated editor camera scene, any queued unloaded scenes, and all currently loaded scene slots
+        if (_editorCameraScene.IsValid)
+        {
+            EngineWorldSystem.DestroySceneObjects(ref world, _editorCameraScene, ref alloc.Scratch);
+        }
+
+        for (int i = 0; i < _pendingDestroyScenes.Count; i++)
+        {
+            if (_pendingDestroyScenes[i].IsValid)
+            {
+                EngineWorldSystem.DestroySceneObjects(ref world, _pendingDestroyScenes[i], ref alloc.Scratch);
+            }
+        }
+
+        _pendingDestroyScenes.Clear();
+
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelSceneSlot slot = _scenes[s];
+            if (slot.RuntimeSceneId.IsValid)
+            {
+                EngineWorldSystem.DestroySceneObjects(ref world, slot.RuntimeSceneId, ref alloc.Scratch);
+            }
+
+            slot.ObjectEntities.Clear();
+        }
 
         _editorCamera = CameraSystem.CreatePerspective(
             ref world.Cameras,
@@ -198,7 +773,7 @@ public sealed unsafe class LevelWorkspace
             fovYDeg: 55f,
             nearPlane: 0.1f,
             farPlane: 400f,
-            ownerScene: _levelScene,
+            ownerScene: _editorCameraScene,
             depthOrder: 0,
             layerMask: 0x0FFF_FFFFu);
 
@@ -209,21 +784,59 @@ public sealed unsafe class LevelWorkspace
             camPtr->Enabled = (byte)(_isActive ? 1 : 0);
         }
 
-        _levelLighting = SceneLighting.Default;
+        // Load lighting & Post-FX from Active Scene's LookPresetPath
+        _baseLookLighting = SceneLighting.Default;
         _levelPostFx = PostFxSettings.Default;
-        if (!string.IsNullOrWhiteSpace(Doc.LookPresetPath))
+        LevelDocument activeDoc = ActiveScene.Doc;
+        if (!string.IsNullOrWhiteSpace(activeDoc.LookPresetPath))
         {
-            string? resolvedLook = PreviewStageAssets.ResolveAssetFilePath(projectRoot, Doc.LookPresetPath);
+            string? resolvedLook = PreviewStageAssets.ResolveAssetFilePath(projectRoot, activeDoc.LookPresetPath);
             if (resolvedLook != null && LookDataSystem.TryLoadFromFile(resolvedLook, out LookPresetData lookPreset, out _))
             {
-                LookDataSystem.ApplyTo(in lookPreset, out _levelLighting, out _levelPostFx);
+                LookDataSystem.ApplyTo(in lookPreset, out _baseLookLighting, out _levelPostFx);
             }
         }
 
-        // Pre-load referenced external project assets before instantiation
-        for (int i = 0; i < Doc.Objects.Count; i++)
+        _levelLighting = _baseLookLighting;
+
+        // Instantiate every visible scene slot under its own isolated RuntimeSceneId
+        for (int s = 0; s < _scenes.Count; s++)
         {
-            LevelObjectData obj = Doc.Objects[i];
+            LevelSceneSlot slot = _scenes[s];
+            if (!slot.Visible)
+            {
+                continue;
+            }
+
+            InstantiateSceneSlot(ref world, ref alloc, stageAssets, projectRoot, slot);
+        }
+
+        TransformSystem.PropagateHierarchy(ref world.Transforms);
+        RefreshPointLightsLive(in world);
+
+        if (!_isActive)
+        {
+            HideAllOwnedSceneVisuals(ref world);
+        }
+
+        _sceneDirty = false;
+        ValidateSelection();
+    }
+
+    private static void InstantiateSceneSlot(
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        string projectRoot,
+        LevelSceneSlot slot)
+    {
+        LevelDocument doc = slot.Doc;
+        SceneId runtimeScene = slot.RuntimeSceneId;
+
+        // Pre-load referenced external project assets before instantiation
+        for (int i = 0; i < doc.Objects.Count; i++)
+        {
+            LevelObjectData obj = doc.Objects[i];
             if (obj.AssetName.Length == 0)
             {
                 continue;
@@ -247,30 +860,31 @@ public sealed unsafe class LevelWorkspace
         ArenaMarker mark = alloc.Scratch.SaveMarker();
         try
         {
-            LevelAssetData asset = Doc.MaterializeIntoArena(ref alloc.Scratch);
-            EntityId* spawned = Doc.Objects.Count > 0 ? alloc.Scratch.Alloc<EntityId>(Doc.Objects.Count, 16) : null;
+            LevelAssetData asset = doc.MaterializeIntoArena(ref alloc.Scratch);
+            EntityId* spawned = doc.Objects.Count > 0 ? alloc.Scratch.Alloc<EntityId>(doc.Objects.Count, 16) : null;
+            SceneLighting scratchLighting = SceneLighting.Default;
 
             LevelDataSystem.InstantiateVisuals(
                 ref world,
                 in asset,
-                _levelScene,
-                ref _levelLighting,
+                runtimeScene,
+                ref scratchLighting,
                 ref alloc.Scratch,
                 spawned,
-                Doc.Objects.Count,
+                doc.Objects.Count,
                 baseDir: projectRoot);
 
-            for (int i = 0; i < Doc.Objects.Count; i++)
+            for (int i = 0; i < doc.Objects.Count; i++)
             {
                 EntityId ent = spawned != null ? spawned[i] : EntityId.Invalid;
-                _objectEntities.Add(ent);
+                slot.ObjectEntities.Add(ent);
 
                 if (!ent.IsValid)
                 {
                     continue;
                 }
 
-                LevelObjectData obj = Doc.Objects[i];
+                LevelObjectData obj = doc.Objects[i];
                 if (obj.Kind == LevelObjectKind.GltfModel)
                 {
                     bool hasAsset = obj.AssetName.Length > 0 && AssetSystem.FindGltf(in world.Assets, obj.AssetName.ToStringId()).IsValid;
@@ -284,7 +898,7 @@ public sealed unsafe class LevelWorkspace
                             Vec3.Zero,
                             Quat.Identity,
                             Vec3.One,
-                            _levelScene,
+                            runtimeScene,
                             obj.Color,
                             obj.LayerMask != 0u ? obj.LayerMask : 1u);
                         if (fallback.IsValid)
@@ -311,7 +925,7 @@ public sealed unsafe class LevelWorkspace
                             Vec3.Zero,
                             Quat.Identity,
                             new Vec3(0.8f, 1.4f, 0.15f),
-                            _levelScene,
+                            runtimeScene,
                             obj.Color,
                             obj.LayerMask != 0u ? obj.LayerMask : 1u);
                         if (fallback.IsValid)
@@ -335,7 +949,7 @@ public sealed unsafe class LevelWorkspace
                         Vec3.Zero,
                         Quat.Identity,
                         new Vec3(0.28f, 0.28f, 0.28f),
-                        _levelScene,
+                        runtimeScene,
                         obj.Color,
                         1u);
                     if (bulb.IsValid)
@@ -350,7 +964,6 @@ public sealed unsafe class LevelWorkspace
                 }
                 else if (obj.Kind == LevelObjectKind.Text)
                 {
-                    // Ensure preview text has a valid default font if no named font was assigned
                     for (int t = 0; t < world.RenderComponents.TextCount; t++)
                     {
                         ref TextData td = ref world.RenderComponents.Texts[t];
@@ -362,9 +975,9 @@ public sealed unsafe class LevelWorkspace
                 }
                 else if (obj.Kind == LevelObjectKind.Sprite)
                 {
-                    for (int s = 0; s < world.RenderComponents.SpriteCount; s++)
+                    for (int spIdx = 0; spIdx < world.RenderComponents.SpriteCount; spIdx++)
                     {
-                        ref SpriteData sp = ref world.RenderComponents.Sprites[s];
+                        ref SpriteData sp = ref world.RenderComponents.Sprites[spIdx];
                         if (sp.Entity == ent && !sp.Texture.IsValid)
                         {
                             sp.Texture = stageAssets.WhiteTexture;
@@ -373,7 +986,7 @@ public sealed unsafe class LevelWorkspace
                 }
             }
 
-            // Keep placed LevelObjectKind.Camera instances disabled in the editor viewport so _editorCamera owns rendering
+            // Keep placed LevelObjectKind.Camera instances disabled so _editorCamera owns viewport rendering
             for (int c = 0; c < world.Cameras.Capacity; c++)
             {
                 if (world.Cameras.Alive[c] == 0)
@@ -382,7 +995,7 @@ public sealed unsafe class LevelWorkspace
                 }
 
                 ref CameraData cd = ref world.Cameras.Slots[c];
-                if (cd.OwnerScene == _levelScene && cd.Handle != _editorCamera)
+                if (cd.OwnerScene == runtimeScene)
                 {
                     cd.Enabled = 0;
                 }
@@ -392,47 +1005,43 @@ public sealed unsafe class LevelWorkspace
             for (int e = 0; e < world.Particles.EmitterCapacity; e++)
             {
                 if (world.Particles.EmitterAlive[e] != 0 &&
-                    world.Particles.Emitters[e].OwnerScene == _levelScene &&
+                    world.Particles.Emitters[e].OwnerScene == runtimeScene &&
                     !world.Particles.Emitters[e].Texture.IsValid)
                 {
                     world.Particles.Emitters[e].Texture = stageAssets.RadialGlowTexture;
                 }
             }
-
-            TransformSystem.PropagateHierarchy(ref world.Transforms);
         }
         finally
         {
             alloc.Scratch.Rollback(mark);
         }
-
-        _sceneDirty = false;
-        ValidateSelection();
     }
 
     public void SyncSelectedObjectTransformLive(ref EngineWorld world, int objectIndex)
     {
-        if ((uint)objectIndex >= (uint)Doc.Objects.Count || (uint)objectIndex >= (uint)_objectEntities.Count)
+        SyncObjectTransformLive(ref world, SelectedScene, objectIndex);
+    }
+
+    private void SyncObjectTransformLive(ref EngineWorld world, LevelSceneSlot slot, int objectIndex)
+    {
+        if ((uint)objectIndex >= (uint)slot.Doc.Objects.Count || (uint)objectIndex >= (uint)slot.ObjectEntities.Count)
         {
             return;
         }
 
-        EntityId ent = _objectEntities[objectIndex];
+        EntityId ent = slot.ObjectEntities[objectIndex];
         if (!ent.IsValid)
         {
             return;
         }
 
-        LevelObjectData obj = Doc.Objects[objectIndex];
+        LevelObjectData obj = slot.Doc.Objects[objectIndex];
         TransformSystem.SetLocalPosition(ref world.Transforms, ent, obj.Position);
         TransformSystem.SetLocalRotation(ref world.Transforms, ent, LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg));
         TransformSystem.SetLocalScale(ref world.Transforms, ent, obj.Scale);
         TransformSystem.PropagateHierarchy(ref world.Transforms);
-
-        if (obj.Kind == LevelObjectKind.PointLight)
-        {
-            RefreshPointLightsLive(in world);
-        }
+        RefreshPointLightsLive(in world);
     }
 
     public void HandleViewportInputAndOverlay(ref EngineWorld world, Vector2 vpMin, Vector2 vpSize, bool viewportHovered, float dt)
@@ -541,7 +1150,7 @@ public sealed unsafe class LevelWorkspace
             }
         }
 
-        // Draw overlays & gizmos via ImDrawListPtr
+        // Draw overlays & gizmos via ImDrawListPtr across all visible scenes
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
         draw.PushClipRect(vpMin, vpMin + vpSize, true);
 
@@ -552,57 +1161,79 @@ public sealed unsafe class LevelWorkspace
 
         if (Gizmos.ShowWireframes)
         {
-            for (int i = 0; i < Doc.Colliders.Count; i++)
+            for (int s = 0; s < _scenes.Count; s++)
             {
-                bool sel = _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
-                ViewportGizmos.DrawCollider(draw, in cam->ViewProjMatrix, vpMin, vpSize, Doc.Colliders[i], sel);
-            }
-
-            for (int i = 0; i < Doc.Objects.Count; i++)
-            {
-                LevelObjectData obj = Doc.Objects[i];
-                bool sel = _selectionKind == LevelSelectionKind.Object && _selectionIndex == i;
-                Vec3 worldPos = GetObjectWorldPos(in world, i, obj.Position);
-
-                if (obj.Kind == LevelObjectKind.PointLight)
+                LevelSceneSlot slot = _scenes[s];
+                if (!slot.Visible)
                 {
-                    uint lCol = sel
-                        ? ImGuiFieldHelpers.PackRgba(255, 232, 95, 240)
-                        : ImGuiFieldHelpers.PackRgba(255, 210, 120, 110);
-                    ViewportGizmos.DrawWireSphere(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, Math.Max(0.4f, obj.LightRadius), lCol, sel ? 1.8f : 1.0f);
+                    continue;
                 }
-                else if (obj.Kind == LevelObjectKind.Camera)
-                {
-                    uint cCol = sel
-                        ? ImGuiFieldHelpers.PackRgba(100, 230, 255, 255)
-                        : ImGuiFieldHelpers.PackRgba(120, 185, 230, 175);
-                    ViewportGizmos.DrawWireBox(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, new Vec3(0.45f, 0.3f, 0.55f), LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg), cCol, 1.5f);
-                }
-                else if (obj.Kind == LevelObjectKind.Empty || sel)
-                {
-                    Mat4 worldMat = GetObjectWorldMatrix(in world, i, in obj);
-                    uint boxCol = sel
-                        ? ImGuiFieldHelpers.PackRgba(64, 224, 255, 245)
-                        : ImGuiFieldHelpers.PackRgba(165, 175, 195, 120);
-                    ViewportGizmos.DrawWireBoxMatrix(draw, in cam->ViewProjMatrix, vpMin, vpSize, in worldMat, minWorldHalfExtent: 0.35f, halfExtentScale: 0.52f, boxCol, sel ? 2.0f : 1.1f);
-                }
-            }
 
-            for (int i = 0; i < Doc.Markers.Count; i++)
-            {
-                LevelMarkerData mk = Doc.Markers[i];
-                bool sel = _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
-                string label = mk.Name.Length > 0 ? mk.Name.ToString() : (mk.KindText.Length > 0 ? mk.KindText.ToString() : $"Marker_{i}");
-                ViewportGizmos.DrawMarkerDiamond(draw, in cam->ViewProjMatrix, vpMin, vpSize, mk.Position, label, sel);
+                LevelDocument doc = slot.Doc;
+                bool isSelScene = s == _selectedSceneIndex;
+                bool isActiveScene = s == _activeSceneIndex;
+
+                for (int i = 0; i < doc.Colliders.Count; i++)
+                {
+                    bool sel = isSelScene && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
+                    ViewportGizmos.DrawCollider(draw, in cam->ViewProjMatrix, vpMin, vpSize, doc.Colliders[i], sel);
+                }
+
+                for (int i = 0; i < doc.Objects.Count; i++)
+                {
+                    LevelObjectData obj = doc.Objects[i];
+                    bool sel = isSelScene && _selectionKind == LevelSelectionKind.Object && _selectionIndex == i;
+                    Vec3 worldPos = GetObjectWorldPos(in world, slot, i, obj.Position);
+
+                    if (obj.Kind == LevelObjectKind.PointLight)
+                    {
+                        uint lCol = sel
+                            ? ImGuiFieldHelpers.PackRgba(255, 232, 95, 240)
+                            : ImGuiFieldHelpers.PackRgba(255, 210, 120, isActiveScene ? (byte)115 : (byte)80);
+                        ViewportGizmos.DrawWireSphere(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, Math.Max(0.4f, obj.LightRadius), lCol, sel ? 1.8f : 1.0f);
+                    }
+                    else if (obj.Kind == LevelObjectKind.ParticleEmitter)
+                    {
+                        uint eCol = sel
+                            ? ImGuiFieldHelpers.PackRgba(255, 215, 85, 245)
+                            : ImGuiFieldHelpers.PackRgba(255, 165, 70, isActiveScene ? (byte)150 : (byte)100);
+                        ViewportGizmos.DrawWireSphere(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, 0.35f, eCol, sel ? 1.8f : 1.0f);
+                    }
+                    else if (obj.Kind == LevelObjectKind.Camera)
+                    {
+                        uint cCol = sel
+                            ? ImGuiFieldHelpers.PackRgba(100, 230, 255, 255)
+                            : ImGuiFieldHelpers.PackRgba(120, 185, 230, isActiveScene ? (byte)175 : (byte)120);
+                        ViewportGizmos.DrawWireBox(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, new Vec3(0.45f, 0.3f, 0.55f), LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg), cCol, 1.5f);
+                    }
+                    else if (obj.Kind == LevelObjectKind.Empty || sel)
+                    {
+                        Mat4 worldMat = GetObjectWorldMatrix(in world, slot, i, in obj);
+                        uint boxCol = sel
+                            ? ImGuiFieldHelpers.PackRgba(64, 224, 255, 245)
+                            : ImGuiFieldHelpers.PackRgba(165, 175, 195, isActiveScene ? (byte)120 : (byte)82);
+                        ViewportGizmos.DrawWireBoxMatrix(draw, in cam->ViewProjMatrix, vpMin, vpSize, in worldMat, minWorldHalfExtent: 0.35f, halfExtentScale: 0.52f, boxCol, sel ? 2.0f : 1.1f);
+                    }
+                }
+
+                for (int i = 0; i < doc.Markers.Count; i++)
+                {
+                    LevelMarkerData mk = doc.Markers[i];
+                    bool sel = isSelScene && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
+                    string label = mk.Name.Length > 0 ? mk.Name.ToString() : (mk.KindText.Length > 0 ? mk.KindText.ToString() : $"Marker_{i}");
+                    ViewportGizmos.DrawMarkerDiamond(draw, in cam->ViewProjMatrix, vpMin, vpSize, mk.Position, label, sel);
+                }
             }
         }
 
-        // Interactive 3D Transform Gizmo on selected item
+        // Interactive 3D Transform Gizmo on selected item (only when owning scene is visible)
         bool gizmoConsumedMouse = false;
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)Doc.Objects.Count)
+        LevelSceneSlot selSlot = SelectedScene;
+        LevelDocument selDoc = selSlot.Doc;
+        if (selSlot.Visible && _selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)selDoc.Objects.Count)
         {
-            LevelObjectData obj = Doc.Objects[_selectionIndex];
-            Vec3 worldPos = GetObjectWorldPos(in world, _selectionIndex, obj.Position);
+            LevelObjectData obj = selDoc.Objects[_selectionIndex];
+            Vec3 worldPos = GetObjectWorldPos(in world, selSlot, _selectionIndex, obj.Position);
             Vec3 prevWorldPos = worldPos;
             Vec3 pos = worldPos;
             Vec3 rot = obj.RotationEulerDeg;
@@ -628,7 +1259,7 @@ public sealed unsafe class LevelWorkspace
                 Vec3 worldDelta = pos - prevWorldPos;
                 if (obj.ParentIndex >= 0)
                 {
-                    obj.Position += WorldDeltaToParentLocal(in world, obj.ParentIndex, worldDelta);
+                    obj.Position += WorldDeltaToParentLocal(in world, selSlot, obj.ParentIndex, worldDelta);
                 }
                 else
                 {
@@ -637,19 +1268,19 @@ public sealed unsafe class LevelWorkspace
 
                 obj.RotationEulerDeg = rot;
                 obj.Scale = scl;
-                Doc.Objects[_selectionIndex] = obj;
-                Doc.IsDirty = true;
-                SyncSelectedObjectTransformLive(ref world, _selectionIndex);
+                selDoc.Objects[_selectionIndex] = obj;
+                selDoc.IsDirty = true;
+                SyncObjectTransformLive(ref world, selSlot, _selectionIndex);
             }
 
             if (commitUndo)
             {
-                Doc.CommitUndo();
+                selDoc.CommitUndo();
             }
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)Doc.Colliders.Count)
+        else if (selSlot.Visible && _selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)selDoc.Colliders.Count)
         {
-            LevelColliderData col = Doc.Colliders[_selectionIndex];
+            LevelColliderData col = selDoc.Colliders[_selectionIndex];
             bool isSphere = col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D;
             Vec3 pos = col.Center;
             Vec3 rot = Vec3.Zero;
@@ -691,18 +1322,18 @@ public sealed unsafe class LevelWorkspace
                     }
                 }
 
-                Doc.Colliders[_selectionIndex] = col;
-                Doc.IsDirty = true;
+                selDoc.Colliders[_selectionIndex] = col;
+                selDoc.IsDirty = true;
             }
 
             if (commitUndo)
             {
-                Doc.CommitUndo();
+                selDoc.CommitUndo();
             }
         }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)Doc.Markers.Count)
+        else if (selSlot.Visible && _selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)selDoc.Markers.Count)
         {
-            LevelMarkerData mk = Doc.Markers[_selectionIndex];
+            LevelMarkerData mk = selDoc.Markers[_selectionIndex];
             Vec3 pos = mk.Position;
             Vec3 rot = mk.RotationEulerDeg;
             Vec3 scl = mk.Scale;
@@ -727,13 +1358,13 @@ public sealed unsafe class LevelWorkspace
                 mk.Position = pos;
                 mk.RotationEulerDeg = rot;
                 mk.Scale = scl;
-                Doc.Markers[_selectionIndex] = mk;
-                Doc.IsDirty = true;
+                selDoc.Markers[_selectionIndex] = mk;
+                selDoc.IsDirty = true;
             }
 
             if (commitUndo)
             {
-                Doc.CommitUndo();
+                selDoc.CommitUndo();
             }
         }
 
@@ -756,50 +1387,69 @@ public sealed unsafe class LevelWorkspace
     public bool PickByRay(in EngineWorld world, Vec3 rayOrigin, Vec3 rayDir)
     {
         float bestT = float.MaxValue;
+        int bestScene = _activeSceneIndex;
         LevelSelectionKind bestKind = LevelSelectionKind.None;
         int bestIdx = -1;
 
-        for (int i = 0; i < Doc.Markers.Count; i++)
+        for (int s = 0; s < _scenes.Count; s++)
         {
-            if (ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, Doc.Markers[i].Position, 0.55f, out float t) && t < bestT)
+            LevelSceneSlot slot = _scenes[s];
+            if (!slot.Visible)
             {
-                bestT = t;
-                bestKind = LevelSelectionKind.Marker;
-                bestIdx = i;
+                continue;
+            }
+
+            LevelDocument doc = slot.Doc;
+            for (int i = 0; i < doc.Markers.Count; i++)
+            {
+                if (ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, doc.Markers[i].Position, 0.55f, out float t) && t < bestT)
+                {
+                    bestT = t;
+                    bestScene = s;
+                    bestKind = LevelSelectionKind.Marker;
+                    bestIdx = i;
+                }
+            }
+
+            for (int i = 0; i < doc.Objects.Count; i++)
+            {
+                LevelObjectData obj = doc.Objects[i];
+                if (obj.Visible == 0)
+                {
+                    continue;
+                }
+
+                Vec3 pos = GetObjectWorldPos(in world, slot, i, obj.Position);
+                Vec3 half = new Vec3(
+                    Math.Max(0.4f, MathF.Abs(obj.Scale.X) * 0.5f),
+                    Math.Max(0.4f, MathF.Abs(obj.Scale.Y) * 0.5f),
+                    Math.Max(0.4f, MathF.Abs(obj.Scale.Z) * 0.5f));
+                if (ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, pos - half, pos + half, out float t) && t < bestT)
+                {
+                    bestT = t;
+                    bestScene = s;
+                    bestKind = LevelSelectionKind.Object;
+                    bestIdx = i;
+                }
+            }
+
+            for (int i = 0; i < doc.Colliders.Count; i++)
+            {
+                LevelColliderData col = doc.Colliders[i];
+                bool hit = col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D
+                    ? ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, col.Center, Math.Max(0.25f, col.Radius), out float ts)
+                    : ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, col.Center - col.HalfExtents, col.Center + col.HalfExtents, out ts);
+                if (hit && ts < bestT)
+                {
+                    bestT = ts;
+                    bestScene = s;
+                    bestKind = LevelSelectionKind.Collider;
+                    bestIdx = i;
+                }
             }
         }
 
-        for (int i = 0; i < Doc.Objects.Count; i++)
-        {
-            LevelObjectData obj = Doc.Objects[i];
-            Vec3 pos = GetObjectWorldPos(in world, i, obj.Position);
-            Vec3 half = new Vec3(
-                Math.Max(0.4f, MathF.Abs(obj.Scale.X) * 0.5f),
-                Math.Max(0.4f, MathF.Abs(obj.Scale.Y) * 0.5f),
-                Math.Max(0.4f, MathF.Abs(obj.Scale.Z) * 0.5f));
-            if (ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, pos - half, pos + half, out float t) && t < bestT)
-            {
-                bestT = t;
-                bestKind = LevelSelectionKind.Object;
-                bestIdx = i;
-            }
-        }
-
-        for (int i = 0; i < Doc.Colliders.Count; i++)
-        {
-            LevelColliderData col = Doc.Colliders[i];
-            bool hit = col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D
-                ? ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, col.Center, Math.Max(0.25f, col.Radius), out float ts)
-                : ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, col.Center - col.HalfExtents, col.Center + col.HalfExtents, out ts);
-            if (hit && ts < bestT)
-            {
-                bestT = ts;
-                bestKind = LevelSelectionKind.Collider;
-                bestIdx = i;
-            }
-        }
-
-        SetSelection(bestKind, bestIdx);
+        SetSelection(bestScene, bestKind, bestIdx);
         return bestKind != LevelSelectionKind.None;
     }
 
@@ -843,14 +1493,22 @@ public sealed unsafe class LevelWorkspace
         DrawImportTilemapModal(log);
     }
 
-    public void DrawHierarchyPanel(EditorConsoleLog log)
+    public LevelHierarchyAction DrawHierarchyPanel(EditorConsoleLog log)
     {
+        LevelHierarchyAction pendingAction = default;
         if (!ImGui.Begin("Hierarchy"))
         {
             ImGui.End();
-            return;
+            return pendingAction;
         }
 
+        if (ImGui.Button("+ Scene"))
+        {
+            int addedIdx = AddNewAdditiveScene();
+            log.Info($"Added new additive scene '{_scenes[addedIdx].Doc.DisplayName}'.");
+        }
+
+        ImGui.SameLine();
         if (ImGui.Button("+ Add"))
         {
             ImGui.OpenPopup("AddLevelElementPopup");
@@ -868,8 +1526,22 @@ public sealed unsafe class LevelWorkspace
             DeleteSelected(log);
         }
 
+        if (ImGui.SmallButton("Open +Additive"))
+        {
+            pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.OpenSceneAdditive, -1);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Import Tilemap"))
+        {
+            _openImportModal = true;
+        }
+
         if (ImGui.BeginPopup("AddLevelElementPopup"))
         {
+            ImGuiFieldHelpers.TextDisabledUnformatted($"Target: {ActiveScene.Doc.DisplayName}");
+            ImGui.Separator();
+
             if (ImGui.MenuItem("Empty Object"))
             {
                 AddObject(LevelObjectKind.Empty, "Empty", string.Empty);
@@ -959,60 +1631,198 @@ public sealed unsafe class LevelWorkspace
         ImGui.InputText("##HierSearch", ref _hierarchySearch, 64);
         ImGui.Separator();
 
-        if (ImGui.CollapsingHeader($"Objects ({Doc.Objects.Count})", ImGuiTreeNodeFlags.DefaultOpen))
+        // Unity-style collapsible scene list (Active Scene accented + per-scene controls)
+        for (int s = 0; s < _scenes.Count; s++)
         {
-            for (int i = 0; i < Doc.Objects.Count; i++)
+            LevelSceneSlot slot = _scenes[s];
+            LevelDocument doc = slot.Doc;
+            bool isActiveScene = s == _activeSceneIndex;
+
+            ImGui.PushID((int)slot.RuntimeSceneId.Raw);
+            try
             {
-                if (Doc.Objects[i].ParentIndex < 0)
+                if (isActiveScene)
                 {
-                    DrawObjectTreeNode(i, 0);
+                    ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.16f, 0.42f, 0.64f, 0.92f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.20f, 0.50f, 0.76f, 1.0f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.24f, 0.56f, 0.84f, 1.0f));
+                }
+                else if (!slot.Visible)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.14f, 0.15f, 0.18f, 0.72f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.20f, 0.22f, 0.26f, 0.85f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.24f, 0.26f, 0.32f, 0.92f));
+                }
+                else
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.18f, 0.22f, 0.28f, 0.88f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.24f, 0.30f, 0.38f, 0.95f));
+                    ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.28f, 0.35f, 0.44f, 1.0f));
+                }
+
+                string dirtyMark = doc.IsDirty ? "*" : string.Empty;
+                string activeTag = isActiveScene ? " [Active]" : string.Empty;
+                string hiddenTag = slot.Visible ? string.Empty : " [Hidden]";
+                string shortName = ImGuiFieldHelpers.SanitizeImGuiLabel(GetShortSceneLabel(doc.DisplayName));
+                string headerPrefix = $"{shortName}{dirtyMark}{activeTag}{hiddenTag}";
+                string headerSep = headerPrefix.EndsWith('#') ? " " : string.Empty;
+                string headerLabel = $"{headerPrefix}{headerSep}###SceneHeader";
+                bool sceneOpen = ImGui.CollapsingHeader(headerLabel, ImGuiTreeNodeFlags.DefaultOpen);
+                ImGui.PopStyleColor(3);
+
+                // Right-click context menu on scene header
+                if (ImGui.BeginPopupContextItem("SceneContextMenu"))
+                {
+                    ImGuiFieldHelpers.TextDisabledUnformatted(doc.DisplayName);
+                    ImGui.Separator();
+                    if (!isActiveScene && ImGui.MenuItem("Set Active Scene"))
+                    {
+                        SetActiveScene(s);
+                    }
+
+                    if (ImGui.MenuItem(slot.Visible ? "Hide Scene" : "Show Scene"))
+                    {
+                        SetSceneVisible(s, !slot.Visible);
+                    }
+
+                    if (ImGui.MenuItem("Save Scene"))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.SaveScene, s);
+                    }
+
+                    if (ImGui.MenuItem("Save Scene As..."))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.SaveSceneAs, s);
+                    }
+
+                    if (ImGui.MenuItem("Reload Scene", string.Empty, false, !string.IsNullOrEmpty(doc.FilePath)))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.ReloadScene, s);
+                    }
+
+                    ImGui.Separator();
+                    if (ImGui.MenuItem(_scenes.Count > 1 ? "Unload Scene" : "Clear Scene"))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.UnloadScene, s);
+                    }
+
+                    ImGui.EndPopup();
+                }
+
+                if (sceneOpen)
+                {
+                    // Compact per-scene quick action strip
+                    if (!isActiveScene)
+                    {
+                        if (ImGui.SmallButton("Set Active"))
+                        {
+                            SetActiveScene(s);
+                        }
+
+                        ImGui.SameLine();
+                    }
+
+                    if (ImGui.SmallButton(slot.Visible ? "Hide" : "Show"))
+                    {
+                        SetSceneVisible(s, !slot.Visible);
+                    }
+
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton(doc.IsDirty || string.IsNullOrEmpty(doc.FilePath) ? "Save*" : "Save"))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.SaveScene, s);
+                    }
+
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton(_scenes.Count > 1 ? "Unload" : "Clear"))
+                    {
+                        pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.UnloadScene, s);
+                    }
+
+                    ImGui.SameLine();
+                    ImGuiFieldHelpers.TextDisabledUnformatted($"{doc.Objects.Count}O/{doc.Colliders.Count}C/{doc.Markers.Count}M");
+
+                    ImGui.Indent(8f);
+
+                    if (ImGui.TreeNodeEx($"Objects ({doc.Objects.Count})###ObjectsNode", ImGuiTreeNodeFlags.DefaultOpen))
+                    {
+                        for (int i = 0; i < doc.Objects.Count; i++)
+                        {
+                            if (doc.Objects[i].ParentIndex < 0)
+                            {
+                                DrawObjectTreeNode(s, i, 0);
+                            }
+                        }
+
+                        ImGui.TreePop();
+                    }
+
+                    if (ImGui.TreeNodeEx($"Colliders ({doc.Colliders.Count})###CollidersNode", ImGuiTreeNodeFlags.DefaultOpen))
+                    {
+                        for (int i = 0; i < doc.Colliders.Count; i++)
+                        {
+                            LevelColliderData c = doc.Colliders[i];
+                            string rawLabel = c.Name.Length > 0 ? c.Name.ToString() : $"Collider_{i}";
+                            if (!MatchesSearch(rawLabel))
+                            {
+                                continue;
+                            }
+
+                            string label = ImGuiFieldHelpers.SanitizeImGuiLabel(rawLabel);
+                            bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
+                            ImGui.PushID(i);
+                            if (ImGui.Selectable($"[Col] {label} ({c.Kind})###col", selected))
+                            {
+                                SetSelection(s, LevelSelectionKind.Collider, i);
+                            }
+
+                            ImGui.PopID();
+                        }
+
+                        ImGui.TreePop();
+                    }
+
+                    if (ImGui.TreeNodeEx($"Markers ({doc.Markers.Count})###MarkersNode", ImGuiTreeNodeFlags.DefaultOpen))
+                    {
+                        for (int i = 0; i < doc.Markers.Count; i++)
+                        {
+                            LevelMarkerData mk = doc.Markers[i];
+                            string rawLabel = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{i}";
+                            if (!MatchesSearch(rawLabel))
+                            {
+                                continue;
+                            }
+
+                            string label = ImGuiFieldHelpers.SanitizeImGuiLabel(rawLabel);
+                            string rawKindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
+                            string kindTxt = ImGuiFieldHelpers.SanitizeImGuiLabel(rawKindTxt);
+                            bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
+                            ImGui.PushID(i);
+                            if (ImGui.Selectable($"[Mkr] {label} <{kindTxt}>###mkr", selected))
+                            {
+                                SetSelection(s, LevelSelectionKind.Marker, i);
+                            }
+
+                            ImGui.PopID();
+                        }
+
+                        ImGui.TreePop();
+                    }
+
+                    ImGui.Unindent(8f);
                 }
             }
-        }
-
-        if (ImGui.CollapsingHeader($"Colliders ({Doc.Colliders.Count})", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            for (int i = 0; i < Doc.Colliders.Count; i++)
+            finally
             {
-                LevelColliderData c = Doc.Colliders[i];
-                string label = c.Name.Length > 0 ? c.Name.ToString() : $"Collider_{i}";
-                if (!MatchesSearch(label))
-                {
-                    continue;
-                }
-
-                bool selected = _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
-                if (ImGui.Selectable($"[Col] {label} ({c.Kind})##col_{i}", selected))
-                {
-                    SetSelection(LevelSelectionKind.Collider, i);
-                }
-            }
-        }
-
-        if (ImGui.CollapsingHeader($"Markers ({Doc.Markers.Count})", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            for (int i = 0; i < Doc.Markers.Count; i++)
-            {
-                LevelMarkerData mk = Doc.Markers[i];
-                string label = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{i}";
-                if (!MatchesSearch(label))
-                {
-                    continue;
-                }
-
-                bool selected = _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
-                string kindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
-                if (ImGui.Selectable($"[Mkr] {label} <{kindTxt}>##mkr_{i}", selected))
-                {
-                    SetSelection(LevelSelectionKind.Marker, i);
-                }
+                ImGui.PopID();
             }
         }
 
         ImGui.End();
+        return pendingAction;
     }
 
-    public void DrawInspectorPanel(ref EngineWorld world)
+    public void DrawInspectorPanel(ref EngineWorld world, EditorConsoleLog? log = null)
     {
         if (!ImGui.Begin("Inspector"))
         {
@@ -1021,75 +1831,114 @@ public sealed unsafe class LevelWorkspace
         }
 
         ImGui.PushItemWidth(-130f);
-
-        if (ImGui.CollapsingHeader("Level Document"))
+        try
         {
-            bool docEdited = false;
-            if (ImGui.InputText("Level Name", ref Doc.Name, 60))
+            bool hasSelection = HasValidSelection();
+            int inspectedSceneIdx = hasSelection ? _selectedSceneIndex : _activeSceneIndex;
+            LevelSceneSlot inspectedSlot = _scenes[inspectedSceneIdx];
+            LevelDocument inspectedDoc = inspectedSlot.Doc;
+
+            ImGui.PushID((int)inspectedSlot.RuntimeSceneId.Raw);
+            try
             {
-                Doc.IsDirty = true;
+                // Owning scene badge
+                bool isActiveScene = inspectedSceneIdx == _activeSceneIndex;
+                string sceneRole = isActiveScene ? " (Active)" : " (Additive)";
+                string dirtyMark = inspectedDoc.IsDirty ? "*" : string.Empty;
+                DrawColoredText(
+                    isActiveScene ? new Vector4(0.35f, 0.85f, 1.0f, 1.0f) : new Vector4(0.76f, 0.84f, 0.94f, 1.0f),
+                    $"Scene: {inspectedDoc.DisplayName}{dirtyMark}{sceneRole}");
+
+                if (!inspectedSlot.Visible)
+                {
+                    ImGuiFieldHelpers.TextDisabledUnformatted("(Scene is currently hidden in Viewport)");
+                }
+
+                if (ImGui.CollapsingHeader("Level Document###InspLevelDoc"))
+                {
+                    bool docEdited = false;
+                    if (ImGui.InputText("Level Name", ref inspectedDoc.Name, 60))
+                    {
+                        inspectedDoc.IsDirty = true;
+                    }
+
+                    docEdited |= ImGui.IsItemDeactivatedAfterEdit();
+
+                    if (ImGui.InputText("Look Preset Path", ref inspectedDoc.LookPresetPath, 240))
+                    {
+                        inspectedDoc.IsDirty = true;
+                    }
+
+                    if (ImGui.IsItemDeactivatedAfterEdit())
+                    {
+                        docEdited = true;
+                        if (isActiveScene)
+                        {
+                            _sceneDirty = true;
+                        }
+                    }
+
+                    if (!isActiveScene)
+                    {
+                        ImGuiFieldHelpers.TextDisabledUnformatted("Note: Active Scene Look Preset drives viewport lighting.");
+                    }
+
+                    if (ImGui.InputText("Tilemap Path", ref inspectedDoc.TilemapPath, 240))
+                    {
+                        inspectedDoc.IsDirty = true;
+                    }
+
+                    docEdited |= ImGui.IsItemDeactivatedAfterEdit();
+
+                    if (docEdited)
+                    {
+                        inspectedDoc.CommitUndo();
+                    }
+                }
+
+                ImGui.Separator();
+
+                if (hasSelection && _selectionKind == LevelSelectionKind.Object)
+                {
+                    DrawObjectInspector(ref world, inspectedSceneIdx, _selectionIndex, log);
+                }
+                else if (hasSelection && _selectionKind == LevelSelectionKind.Collider)
+                {
+                    DrawColliderInspector(inspectedSceneIdx, _selectionIndex);
+                }
+                else if (hasSelection && _selectionKind == LevelSelectionKind.Marker)
+                {
+                    DrawMarkerInspector(inspectedSceneIdx, _selectionIndex);
+                }
+                else
+                {
+                    ImGuiFieldHelpers.TextDisabledUnformatted("Select an Object, Collider, or Marker in the Hierarchy or click in the Viewport.");
+                }
             }
-
-            docEdited |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.InputText("Look Preset Path", ref Doc.LookPresetPath, 240))
+            finally
             {
-                Doc.IsDirty = true;
-            }
-
-            if (ImGui.IsItemDeactivatedAfterEdit())
-            {
-                docEdited = true;
-                _sceneDirty = true;
-            }
-
-            if (ImGui.InputText("Tilemap Path", ref Doc.TilemapPath, 240))
-            {
-                Doc.IsDirty = true;
-            }
-
-            docEdited |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (docEdited)
-            {
-                Doc.CommitUndo();
+                ImGui.PopID();
             }
         }
-
-        ImGui.Separator();
-
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)Doc.Objects.Count)
+        finally
         {
-            DrawObjectInspector(ref world, _selectionIndex);
+            ImGui.PopItemWidth();
+            ImGui.End();
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)Doc.Colliders.Count)
-        {
-            DrawColliderInspector(_selectionIndex);
-        }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)Doc.Markers.Count)
-        {
-            DrawMarkerInspector(_selectionIndex);
-        }
-        else
-        {
-            ImGuiFieldHelpers.TextDisabledUnformatted("Select an Object, Collider, or Marker in the Hierarchy or click in the Viewport.");
-        }
-
-        ImGui.PopItemWidth();
-        ImGui.End();
     }
 
     public void InsertAssetFromBrowser(ProjectAssetItem item, EditorConsoleLog log)
     {
+        string targetSceneName = ActiveScene.Doc.DisplayName;
         if (item.Category == AssetCategory.Models3D)
         {
             AddObject(LevelObjectKind.GltfModel, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
-            log.Info($"Inserted 3D model '{item.RelativePath}' into Level.");
+            log.Info($"Inserted 3D model '{item.RelativePath}' into '{targetSceneName}'.");
         }
         else if (item.Category == AssetCategory.Vfx)
         {
             AddObject(LevelObjectKind.ParticleEmitter, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
-            log.Info($"Inserted VFX emitter '{item.RelativePath}' into Level.");
+            log.Info($"Inserted VFX emitter '{item.RelativePath}' into '{targetSceneName}'.");
         }
         else if (item.Category == AssetCategory.Art2D)
         {
@@ -1097,7 +1946,7 @@ public sealed unsafe class LevelWorkspace
                 ? LevelObjectKind.Rig2D
                 : LevelObjectKind.Sprite;
             AddObject(kind, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
-            log.Info($"Inserted {kind} '{item.RelativePath}' into Level.");
+            log.Info($"Inserted {kind} '{item.RelativePath}' into '{targetSceneName}'.");
         }
     }
 
@@ -1126,8 +1975,9 @@ public sealed unsafe class LevelWorkspace
         bool ok = ImportTilemapFromBytes(bytes, isLdtk, out summary, out error, commitUndo: false);
         if (ok)
         {
-            Doc.TilemapPath = path;
-            Doc.CommitUndo();
+            LevelDocument activeDoc = ActiveScene.Doc;
+            activeDoc.TilemapPath = path;
+            activeDoc.CommitUndo();
         }
 
         return ok;
@@ -1136,6 +1986,7 @@ public sealed unsafe class LevelWorkspace
     public bool ImportTilemapFromBytes(ReadOnlySpan<byte> utf8, bool isLdtk, out string summary, out string error, bool commitUndo = true)
     {
         summary = string.Empty;
+        LevelDocument targetDoc = ActiveScene.Doc;
         nuint cap = (nuint)Math.Max(512 * 1024, utf8.Length * 12 + 131072);
         LinearArena arena = LinearArena.Create(cap, StringId.Hash("TilemapImport").Value);
         try
@@ -1173,7 +2024,7 @@ public sealed unsafe class LevelWorkspace
                     tileObj.Position = new Vec3((cell.CellX + 0.5f) * tileWorld, (cell.CellY + 0.5f) * tileWorld, -cell.LayerIndex * 0.1f);
                     tileObj.Scale = new Vec3(tileWorld * 0.96f, tileWorld * 0.96f, tileWorld * 0.5f);
                     tileObj.Color = new ColorF(0.32f + (cell.TileId % 5) * 0.12f, 0.58f, 0.72f, 1f);
-                    Doc.Objects.Add(tileObj);
+                    targetDoc.Objects.Add(tileObj);
                     addedTiles++;
                 }
             }
@@ -1200,7 +2051,7 @@ public sealed unsafe class LevelWorkspace
                         tileObj.Color = tt == TileCellKind.OneWayPlatform
                             ? new ColorF(0.45f, 0.85f, 0.55f, 1f)
                             : new ColorF(0.42f, 0.50f, 0.62f, 1f);
-                        Doc.Objects.Add(tileObj);
+                        targetDoc.Objects.Add(tileObj);
                         addedTiles++;
                     }
                 }
@@ -1211,7 +2062,7 @@ public sealed unsafe class LevelWorkspace
             {
                 for (int i = 0; i < map.ColliderCount; i++)
                 {
-                    Doc.Colliders.Add(map.Colliders[i]);
+                    targetDoc.Colliders.Add(map.Colliders[i]);
                     addedColliders++;
                 }
             }
@@ -1224,7 +2075,7 @@ public sealed unsafe class LevelWorkspace
                     LevelMarkerData mk = map.Markers[i];
                     int origStart = mk.PropertyStart;
                     int origCount = mk.PropertyCount;
-                    mk.PropertyStart = origCount > 0 ? Doc.Properties.Count : 0;
+                    mk.PropertyStart = origCount > 0 ? targetDoc.Properties.Count : 0;
                     mk.PropertyCount = 0;
 
                     if (origCount > 0 && map.Properties != null)
@@ -1234,24 +2085,24 @@ public sealed unsafe class LevelWorkspace
                             int srcIdx = origStart + p;
                             if ((uint)srcIdx < (uint)map.PropertyCount)
                             {
-                                Doc.Properties.Add(map.Properties[srcIdx]);
+                                targetDoc.Properties.Add(map.Properties[srcIdx]);
                                 mk.PropertyCount++;
                             }
                         }
                     }
 
-                    Doc.Markers.Add(mk);
+                    targetDoc.Markers.Add(mk);
                     addedMarkers++;
                 }
             }
 
             if (commitUndo)
             {
-                Doc.CommitUndo();
+                targetDoc.CommitUndo();
             }
 
             _sceneDirty = true;
-            summary = $"Imported {(isLdtk ? "LDtk" : "Tiled")} '{map.Name}' ({map.GridWidth}x{map.GridHeight}): +{addedTiles} preview tiles, +{addedColliders} colliders, +{addedMarkers} markers.";
+            summary = $"Imported {(isLdtk ? "LDtk" : "Tiled")} '{map.Name}' into '{targetDoc.DisplayName}' ({map.GridWidth}x{map.GridHeight}): +{addedTiles} preview tiles, +{addedColliders} colliders, +{addedMarkers} markers.";
             error = string.Empty;
             return true;
         }
@@ -1264,96 +2115,123 @@ public sealed unsafe class LevelWorkspace
     public void DuplicateSelected(EditorConsoleLog log)
     {
         _gizmoDrag = default;
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)Doc.Objects.Count)
+        if (!HasValidSelection())
         {
-            LevelObjectData copy = Doc.Objects[_selectionIndex];
+            return;
+        }
+
+        LevelDocument doc = SelectedScene.Doc;
+        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)doc.Objects.Count)
+        {
+            LevelObjectData copy = doc.Objects[_selectionIndex];
             string newName = $"{(copy.Name.Length > 0 ? copy.Name.ToString() : "Object")}_Copy";
             copy.Name = FixedString64.From(newName);
-            copy.Id = StringId.Hash($"{newName}_{Doc.Objects.Count}");
+            copy.Id = StringId.Hash($"{newName}_{doc.Objects.Count}");
             copy.Position += new Vec3(0.75f, 0f, 0f);
-            Doc.Objects.Add(copy);
-            _selectionIndex = Doc.Objects.Count - 1;
-            Doc.CommitUndo();
+            doc.Objects.Add(copy);
+            _selectionIndex = doc.Objects.Count - 1;
+            doc.CommitUndo();
             _sceneDirty = true;
-            log.Info($"Duplicated object '{newName}'.");
+            log.Info($"Duplicated object '{newName}' in '{doc.DisplayName}'.");
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)Doc.Colliders.Count)
+        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)doc.Colliders.Count)
         {
-            LevelColliderData copy = Doc.Colliders[_selectionIndex];
+            LevelColliderData copy = doc.Colliders[_selectionIndex];
             string newName = $"{(copy.Name.Length > 0 ? copy.Name.ToString() : "Collider")}_Copy";
             copy.Name = FixedString64.From(newName);
-            copy.Id = StringId.Hash($"{newName}_{Doc.Colliders.Count}");
+            copy.Id = StringId.Hash($"{newName}_{doc.Colliders.Count}");
             copy.Center += new Vec3(0.75f, 0f, 0f);
-            Doc.Colliders.Add(copy);
-            _selectionIndex = Doc.Colliders.Count - 1;
-            Doc.CommitUndo();
-            log.Info($"Duplicated collider '{newName}'.");
+            doc.Colliders.Add(copy);
+            _selectionIndex = doc.Colliders.Count - 1;
+            doc.CommitUndo();
+            log.Info($"Duplicated collider '{newName}' in '{doc.DisplayName}'.");
         }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)Doc.Markers.Count)
+        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)doc.Markers.Count)
         {
-            LevelMarkerData src = Doc.Markers[_selectionIndex];
+            LevelMarkerData src = doc.Markers[_selectionIndex];
             LevelMarkerData copy = src;
             string newName = $"{(copy.Name.Length > 0 ? copy.Name.ToString() : "Marker")}_Copy";
             copy.Name = FixedString64.From(newName);
-            copy.Id = StringId.Hash($"{newName}_{Doc.Markers.Count}");
+            copy.Id = StringId.Hash($"{newName}_{doc.Markers.Count}");
             copy.Position += new Vec3(0.75f, 0f, 0f);
-            copy.PropertyStart = src.PropertyCount > 0 ? Doc.Properties.Count : 0;
+            copy.PropertyStart = src.PropertyCount > 0 ? doc.Properties.Count : 0;
             copy.PropertyCount = 0;
 
             for (int p = 0; p < src.PropertyCount; p++)
             {
                 int srcIdx = src.PropertyStart + p;
-                if ((uint)srcIdx < (uint)Doc.Properties.Count)
+                if ((uint)srcIdx < (uint)doc.Properties.Count)
                 {
-                    Doc.Properties.Add(Doc.Properties[srcIdx]);
+                    doc.Properties.Add(doc.Properties[srcIdx]);
                     copy.PropertyCount++;
                 }
             }
 
-            Doc.Markers.Add(copy);
-            _selectionIndex = Doc.Markers.Count - 1;
-            Doc.CommitUndo();
-            log.Info($"Duplicated marker '{newName}'.");
+            doc.Markers.Add(copy);
+            _selectionIndex = doc.Markers.Count - 1;
+            doc.CommitUndo();
+            log.Info($"Duplicated marker '{newName}' in '{doc.DisplayName}'.");
         }
     }
 
     public void DeleteSelected(EditorConsoleLog log)
     {
         _gizmoDrag = default;
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)Doc.Objects.Count)
+        if (!HasValidSelection())
         {
-            string name = Doc.Objects[_selectionIndex].Name.ToString();
-            Doc.RemoveObjectAt(_selectionIndex);
+            return;
+        }
+
+        LevelDocument doc = SelectedScene.Doc;
+        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)doc.Objects.Count)
+        {
+            string name = doc.Objects[_selectionIndex].Name.ToString();
+            doc.RemoveObjectAt(_selectionIndex);
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
-            Doc.CommitUndo();
+            doc.CommitUndo();
             _sceneDirty = true;
-            log.Info($"Deleted object '{name}'.");
+            log.Info($"Deleted object '{name}' from '{doc.DisplayName}'.");
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)Doc.Colliders.Count)
+        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)doc.Colliders.Count)
         {
-            string name = Doc.Colliders[_selectionIndex].Name.ToString();
-            Doc.Colliders.RemoveAt(_selectionIndex);
+            string name = doc.Colliders[_selectionIndex].Name.ToString();
+            doc.Colliders.RemoveAt(_selectionIndex);
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
-            Doc.CommitUndo();
-            log.Info($"Deleted collider '{name}'.");
+            doc.CommitUndo();
+            log.Info($"Deleted collider '{name}' from '{doc.DisplayName}'.");
         }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)Doc.Markers.Count)
+        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)doc.Markers.Count)
         {
-            string name = Doc.Markers[_selectionIndex].Name.ToString();
-            Doc.RemoveMarkerAt(_selectionIndex);
+            string name = doc.Markers[_selectionIndex].Name.ToString();
+            doc.RemoveMarkerAt(_selectionIndex);
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
-            Doc.CommitUndo();
-            log.Info($"Deleted marker '{name}'.");
+            doc.CommitUndo();
+            log.Info($"Deleted marker '{name}' from '{doc.DisplayName}'.");
         }
     }
 
     public bool TryUndo()
     {
+        return TryUndoScene(TargetSceneIndex);
+    }
+
+    public bool TryRedo()
+    {
+        return TryRedoScene(TargetSceneIndex);
+    }
+
+    public bool TryUndoScene(int sceneIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
         _gizmoDrag = default;
-        if (!Doc.TryUndo())
+        if (!_scenes[sceneIndex].Doc.TryUndo())
         {
             return false;
         }
@@ -1363,10 +2241,15 @@ public sealed unsafe class LevelWorkspace
         return true;
     }
 
-    public bool TryRedo()
+    public bool TryRedoScene(int sceneIndex)
     {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
         _gizmoDrag = default;
-        if (!Doc.TryRedo())
+        if (!_scenes[sceneIndex].Doc.TryRedo())
         {
             return false;
         }
@@ -1379,7 +2262,8 @@ public sealed unsafe class LevelWorkspace
     private void AddObject(LevelObjectKind kind, string baseName, string assetName)
     {
         _gizmoDrag = default;
-        int n = Doc.Objects.Count + 1;
+        LevelDocument doc = ActiveScene.Doc;
+        int n = doc.Objects.Count + 1;
         string name = $"{baseName}_{n}";
         LevelObjectData obj = LevelObjectData.Default;
         obj.Id = StringId.Hash(name);
@@ -1393,19 +2277,19 @@ public sealed unsafe class LevelWorkspace
             obj.TextScale = 0.03f;
         }
 
-        Doc.Objects.Add(obj);
-        _selectionKind = LevelSelectionKind.Object;
-        _selectionIndex = Doc.Objects.Count - 1;
-        Doc.CommitUndo();
+        doc.Objects.Add(obj);
+        SetSelection(_activeSceneIndex, LevelSelectionKind.Object, doc.Objects.Count - 1);
+        doc.CommitUndo();
         _sceneDirty = true;
     }
 
     private void AddCollider(LevelColliderKind kind)
     {
         _gizmoDrag = default;
-        int n = Doc.Colliders.Count + 1;
+        LevelDocument doc = ActiveScene.Doc;
+        int n = doc.Colliders.Count + 1;
         string name = $"{kind}_{n}";
-        Doc.Colliders.Add(new LevelColliderData
+        doc.Colliders.Add(new LevelColliderData
         {
             Id = StringId.Hash(name),
             Name = FixedString64.From(name),
@@ -1416,17 +2300,17 @@ public sealed unsafe class LevelWorkspace
             LayerMask = 1u,
             IsTrigger = 0,
         });
-        _selectionKind = LevelSelectionKind.Collider;
-        _selectionIndex = Doc.Colliders.Count - 1;
-        Doc.CommitUndo();
+        SetSelection(_activeSceneIndex, LevelSelectionKind.Collider, doc.Colliders.Count - 1);
+        doc.CommitUndo();
     }
 
     private void AddMarker(string baseName, string kindText)
     {
         _gizmoDrag = default;
-        int n = Doc.Markers.Count + 1;
+        LevelDocument doc = ActiveScene.Doc;
+        int n = doc.Markers.Count + 1;
         string name = $"{baseName}_{n}";
-        Doc.Markers.Add(new LevelMarkerData
+        doc.Markers.Add(new LevelMarkerData
         {
             Id = StringId.Hash(name),
             Name = FixedString64.From(name),
@@ -1438,580 +2322,667 @@ public sealed unsafe class LevelWorkspace
             PropertyStart = 0,
             PropertyCount = 0,
         });
-        _selectionKind = LevelSelectionKind.Marker;
-        _selectionIndex = Doc.Markers.Count - 1;
-        Doc.CommitUndo();
+        SetSelection(_activeSceneIndex, LevelSelectionKind.Marker, doc.Markers.Count - 1);
+        doc.CommitUndo();
     }
 
-    private void DrawObjectTreeNode(int index, int depth)
+    private void DrawObjectTreeNode(int sceneIdx, int index, int depth)
     {
-        if ((uint)index >= (uint)Doc.Objects.Count || depth > 16)
+        LevelDocument doc = _scenes[sceneIdx].Doc;
+        if ((uint)index >= (uint)doc.Objects.Count || depth > 16)
         {
             return;
         }
 
-        LevelObjectData obj = Doc.Objects[index];
-        string label = obj.Name.Length > 0 ? obj.Name.ToString() : $"Object_{index}";
+        LevelObjectData obj = doc.Objects[index];
+        string rawLabel = obj.Name.Length > 0 ? obj.Name.ToString() : $"Object_{index}";
 
         bool hasChildren = false;
-        for (int i = 0; i < Doc.Objects.Count; i++)
+        for (int i = 0; i < doc.Objects.Count; i++)
         {
-            if (Doc.Objects[i].ParentIndex == index)
+            if (doc.Objects[i].ParentIndex == index)
             {
                 hasChildren = true;
                 break;
             }
         }
 
-        if (!MatchesSearch(label) && !hasChildren)
+        if (!MatchesSearch(rawLabel) && !hasChildren)
         {
             return;
         }
 
+        string label = ImGuiFieldHelpers.SanitizeImGuiLabel(rawLabel);
+        string labelSep = label.EndsWith('#') ? " " : string.Empty;
+
         ImGui.PushID(index);
-        if (depth > 0)
+        try
         {
-            ImGui.Indent(14f);
-        }
-
-        bool vis = obj.Visible != 0;
-        if (ImGui.Checkbox("##vis", ref vis))
-        {
-            obj.Visible = (byte)(vis ? 1 : 0);
-            Doc.Objects[index] = obj;
-            Doc.CommitUndo();
-            _sceneDirty = true;
-        }
-
-        ImGui.SameLine();
-        bool selected = _selectionKind == LevelSelectionKind.Object && _selectionIndex == index;
-        if (ImGui.Selectable($"[{obj.Kind}] {label}", selected))
-        {
-            SetSelection(LevelSelectionKind.Object, index);
-        }
-
-        if (hasChildren)
-        {
-            for (int i = 0; i < Doc.Objects.Count; i++)
+            if (depth > 0)
             {
-                if (Doc.Objects[i].ParentIndex == index)
+                ImGui.Indent(14f);
+            }
+
+            bool vis = obj.Visible != 0;
+            if (ImGui.Checkbox("##vis", ref vis))
+            {
+                obj.Visible = (byte)(vis ? 1 : 0);
+                doc.Objects[index] = obj;
+                doc.CommitUndo();
+                _sceneDirty = true;
+            }
+
+            ImGui.SameLine();
+            bool selected = _selectedSceneIndex == sceneIdx && _selectionKind == LevelSelectionKind.Object && _selectionIndex == index;
+            if (ImGui.Selectable($"[{obj.Kind}] {label}{labelSep}###obj", selected))
+            {
+                SetSelection(sceneIdx, LevelSelectionKind.Object, index);
+            }
+
+            if (hasChildren)
+            {
+                for (int i = 0; i < doc.Objects.Count; i++)
                 {
-                    DrawObjectTreeNode(i, depth + 1);
+                    if (doc.Objects[i].ParentIndex == index)
+                    {
+                        DrawObjectTreeNode(sceneIdx, i, depth + 1);
+                    }
                 }
             }
-        }
 
-        if (depth > 0)
+            if (depth > 0)
+            {
+                ImGui.Unindent(14f);
+            }
+        }
+        finally
         {
-            ImGui.Unindent(14f);
+            ImGui.PopID();
         }
-
-        ImGui.PopID();
     }
 
-    private void DrawObjectInspector(ref EngineWorld world, int idx)
+    private void DrawObjectInspector(ref EngineWorld world, int sceneIdx, int idx, EditorConsoleLog? log)
     {
-        LevelObjectData obj = Doc.Objects[idx];
-        bool transformChanged = false;
-        bool structChanged = false;
-        bool commit = false;
-
-        ImGui.TextColored(new Vector4(0.35f, 0.85f, 1f, 1f), $"Object #{idx}");
-
-        if (ImGuiFieldHelpers.InputFixed64("Name", ref obj.Name))
+        ImGui.PushID((int)LevelSelectionKind.Object);
+        ImGui.PushID(idx);
+        try
         {
-            obj.Id = obj.Name.ToStringId();
-            Doc.IsDirty = true;
-        }
+            LevelSceneSlot slot = _scenes[sceneIdx];
+            LevelDocument doc = slot.Doc;
+            LevelObjectData obj = doc.Objects[idx];
+            bool transformChanged = false;
+            bool structChanged = false;
+            bool commit = false;
 
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
+            DrawColoredText(new Vector4(0.35f, 0.85f, 1f, 1f), $"Object #{idx}");
 
-        int kindIdx = (int)obj.Kind;
-        if (ImGui.Combo("Kind", ref kindIdx, s_objectKindNames, s_objectKindNames.Length))
-        {
-            obj.Kind = (LevelObjectKind)kindIdx;
-            structChanged = true;
-            commit = true;
-        }
-
-        // Parent selector dropdown
-        string parentPreview = obj.ParentIndex >= 0 && obj.ParentIndex < Doc.Objects.Count
-            ? $"{obj.ParentIndex}: {Doc.Objects[obj.ParentIndex].Name}"
-            : "<Root>";
-        if (ImGui.BeginCombo("Parent", parentPreview))
-        {
-            if (ImGui.Selectable("<Root>", obj.ParentIndex < 0))
+            if (_scenes.Count > 1)
             {
-                obj.ParentIndex = -1;
+                string movePreview = ImGuiFieldHelpers.SanitizeImGuiLabel($"{sceneIdx}: {doc.DisplayName}");
+                if (ImGui.BeginCombo("Move to Scene", movePreview))
+                {
+                    try
+                    {
+                        for (int targetIdx = 0; targetIdx < _scenes.Count; targetIdx++)
+                        {
+                            if (targetIdx == sceneIdx)
+                            {
+                                continue;
+                            }
+
+                            ImGui.PushID(targetIdx);
+                            try
+                            {
+                                string targetLabel = ImGuiFieldHelpers.SanitizeImGuiLabel($"{targetIdx}: {_scenes[targetIdx].Doc.DisplayName}");
+                                if (ImGui.Selectable(targetLabel, false))
+                                {
+                                    if (MoveSelectedObjectToScene(targetIdx, log))
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                ImGui.PopID();
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ImGui.EndCombo();
+                    }
+                }
+            }
+
+            if (ImGuiFieldHelpers.InputFixed64("Name", ref obj.Name))
+            {
+                obj.Id = obj.Name.ToStringId();
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            int kindIdx = (int)obj.Kind;
+            if (ImGui.Combo("Kind", ref kindIdx, s_objectKindNames, s_objectKindNames.Length))
+            {
+                obj.Kind = (LevelObjectKind)kindIdx;
                 structChanged = true;
                 commit = true;
             }
 
-            for (int p = 0; p < Doc.Objects.Count; p++)
+            // Parent selector dropdown (within owning scene)
+            string parentPreview = obj.ParentIndex >= 0 && obj.ParentIndex < doc.Objects.Count
+                ? ImGuiFieldHelpers.SanitizeImGuiLabel($"{obj.ParentIndex}: {doc.Objects[obj.ParentIndex].Name}")
+                : "<Root>";
+            if (ImGui.BeginCombo("Parent", parentPreview))
             {
-                if (p == idx || Doc.WouldCreateParentCycle(idx, p))
+                if (ImGui.Selectable("<Root>", obj.ParentIndex < 0))
                 {
-                    continue;
+                    obj.ParentIndex = -1;
+                    structChanged = true;
+                    commit = true;
                 }
 
-                string pLabel = $"{p}: {Doc.Objects[p].Name}";
-                if (ImGui.Selectable(pLabel, obj.ParentIndex == p))
+                for (int p = 0; p < doc.Objects.Count; p++)
                 {
-                    obj.ParentIndex = p;
+                    if (p == idx || doc.WouldCreateParentCycle(idx, p))
+                    {
+                        continue;
+                    }
+
+                    ImGui.PushID(p);
+                    string pLabel = ImGuiFieldHelpers.SanitizeImGuiLabel($"{p}: {doc.Objects[p].Name}");
+                    if (ImGui.Selectable(pLabel, obj.ParentIndex == p))
+                    {
+                        obj.ParentIndex = p;
+                        structChanged = true;
+                        commit = true;
+                    }
+
+                    ImGui.PopID();
+                }
+
+                ImGui.EndCombo();
+            }
+
+            if (ImGuiFieldHelpers.CheckboxByte("Visible", ref obj.Visible))
+            {
+                structChanged = true;
+                commit = true;
+            }
+
+            ImGui.SameLine();
+            if (ImGuiFieldHelpers.CheckboxByte("Cast Shadow", ref obj.CastShadow))
+            {
+                structChanged = true;
+                commit = true;
+            }
+
+            if (ImGui.CollapsingHeader("Transform", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                transformChanged |= ImGuiFieldHelpers.DragVec3("Position", ref obj.Position, 0.05f);
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                transformChanged |= ImGuiFieldHelpers.DragVec3("Rotation (deg)", ref obj.RotationEulerDeg, 0.5f);
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                transformChanged |= ImGuiFieldHelpers.DragVec3("Scale", ref obj.Scale, 0.02f, 0.01f, 200f);
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+            }
+
+            if (ImGui.CollapsingHeader("Asset & Appearance", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                if (ImGuiFieldHelpers.InputFixed256("Asset Key", ref obj.AssetName))
+                {
+                    doc.IsDirty = true;
+                }
+
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    structChanged = true;
+                    commit = true;
+                }
+
+                if (ImGuiFieldHelpers.InputFixed256("Secondary Asset", ref obj.SecondaryAssetName))
+                {
+                    doc.IsDirty = true;
+                }
+
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    structChanged = true;
+                    commit = true;
+                }
+
+                if (ImGuiFieldHelpers.EditColor4("Tint Color", ref obj.Color))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGuiFieldHelpers.EditLayerMask("Layer Mask", ref obj.LayerMask, out bool maskCommitted))
+                {
+                    structChanged = true;
+                }
+
+                commit |= maskCommitted;
+
+                int sortLayer = obj.SortingLayer;
+                if (ImGui.DragInt("Sorting Layer", ref sortLayer, 1f, short.MinValue, short.MaxValue))
+                {
+                    obj.SortingLayer = (short)sortLayer;
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                int sortOrder = obj.OrderInLayer;
+                if (ImGui.DragInt("Order In Layer", ref sortOrder, 1f, short.MinValue, short.MaxValue))
+                {
+                    obj.OrderInLayer = (short)sortOrder;
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+            }
+
+            // Kind-specific properties
+            if (obj.Kind == LevelObjectKind.Sprite && ImGui.CollapsingHeader("Sprite Settings", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                if (ImGuiFieldHelpers.DragVec2("Sprite Size", ref obj.SpriteSize, 0.05f, 0.01f, 100f))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGuiFieldHelpers.DragVec2("Sprite Pivot", ref obj.SpritePivot, 0.01f, 0f, 1f))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                int bb = (int)obj.SpriteBillboard;
+                if (ImGui.Combo("Billboard", ref bb, s_billboardNames, s_billboardNames.Length))
+                {
+                    obj.SpriteBillboard = (SpriteBillboardMode)bb;
+                    structChanged = true;
+                    commit = true;
+                }
+
+                int bl = (int)obj.SpriteBlend;
+                if (ImGui.Combo("Blend Mode", ref bl, s_spriteBlendNames, s_spriteBlendNames.Length))
+                {
+                    obj.SpriteBlend = (SpriteBlendMode)bl;
+                    structChanged = true;
+                    commit = true;
+                }
+
+                int dm = (int)obj.SpriteDrawMode;
+                if (ImGui.Combo("Draw Mode", ref dm, s_spriteDrawNames, s_spriteDrawNames.Length))
+                {
+                    obj.SpriteDrawMode = (SpriteDrawMode)dm;
+                    structChanged = true;
+                    commit = true;
+                }
+            }
+            else if (obj.Kind == LevelObjectKind.PointLight && ImGui.CollapsingHeader("Point Light", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                if (ImGui.DragFloat("Light Radius", ref obj.LightRadius, 0.1f, 0.1f, 100f))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGui.DragFloat("Light Intensity", ref obj.LightIntensity, 0.05f, 0f, 25f))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+            }
+            else if (obj.Kind == LevelObjectKind.Camera && ImGui.CollapsingHeader("Camera", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                int proj = (int)obj.CameraProjection;
+                if (ImGui.Combo("Projection", ref proj, s_camProjNames, s_camProjNames.Length))
+                {
+                    obj.CameraProjection = (CameraProjection)proj;
+                    commit = true;
+                }
+
+                if (ImGui.DragFloat("FOV / OrthoHeight", ref obj.CameraFovOrOrtho, 0.5f, 1f, 170f))
+                {
+                    doc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGui.DragFloat("Near", ref obj.CameraNear, 0.05f, 0.01f, 100f))
+                {
+                    doc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGui.DragFloat("Far", ref obj.CameraFar, 1f, 1f, 5000f))
+                {
+                    doc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGui.InputInt("Depth Order", ref obj.CameraDepthOrder))
+                {
+                    commit = true;
+                }
+            }
+            else if (obj.Kind == LevelObjectKind.Text && ImGui.CollapsingHeader("Text Settings", ImGuiTreeNodeFlags.DefaultOpen))
+            {
+                if (ImGuiFieldHelpers.InputFixed256("Text Content", ref obj.TextContent))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                if (ImGui.DragFloat("Text Scale", ref obj.TextScale, 0.002f, 0.001f, 5f))
+                {
+                    structChanged = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                int ah = (int)obj.TextAlignH;
+                if (ImGui.Combo("Align H", ref ah, s_alignHNames, s_alignHNames.Length))
+                {
+                    obj.TextAlignH = (TextAlignmentH)ah;
+                    structChanged = true;
+                    commit = true;
+                }
+
+                int av = (int)obj.TextAlignV;
+                if (ImGui.Combo("Align V", ref av, s_alignVNames, s_alignVNames.Length))
+                {
+                    obj.TextAlignV = (TextAlignmentV)av;
                     structChanged = true;
                     commit = true;
                 }
             }
 
-            ImGui.EndCombo();
-        }
-
-        if (ImGuiFieldHelpers.CheckboxByte("Visible", ref obj.Visible))
-        {
-            structChanged = true;
-            commit = true;
-        }
-
-        ImGui.SameLine();
-        if (ImGuiFieldHelpers.CheckboxByte("Cast Shadow", ref obj.CastShadow))
-        {
-            structChanged = true;
-            commit = true;
-        }
-
-        if (ImGui.CollapsingHeader("Transform", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            transformChanged |= ImGuiFieldHelpers.DragVec3("Position", ref obj.Position, 0.05f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            transformChanged |= ImGuiFieldHelpers.DragVec3("Rotation (deg)", ref obj.RotationEulerDeg, 0.5f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            transformChanged |= ImGuiFieldHelpers.DragVec3("Scale", ref obj.Scale, 0.02f, 0.01f, 200f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-
-        if (ImGui.CollapsingHeader("Asset & Appearance", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            if (ImGuiFieldHelpers.InputFixed256("Asset Key", ref obj.AssetName))
+            doc.Objects[idx] = obj;
+            if (transformChanged && !structChanged)
             {
-                Doc.IsDirty = true;
+                doc.IsDirty = true;
+                SyncObjectTransformLive(ref world, slot, idx);
             }
 
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            if (structChanged)
             {
-                structChanged = true;
+                doc.IsDirty = true;
+                _sceneDirty = true;
+            }
+
+            if (commit)
+            {
+                doc.CommitUndo();
+            }
+        }
+        finally
+        {
+            ImGui.PopID();
+            ImGui.PopID();
+        }
+    }
+
+    private void DrawColliderInspector(int sceneIdx, int idx)
+    {
+        ImGui.PushID((int)LevelSelectionKind.Collider);
+        ImGui.PushID(idx);
+        try
+        {
+            LevelDocument doc = _scenes[sceneIdx].Doc;
+            LevelColliderData col = doc.Colliders[idx];
+            bool commit = false;
+
+            DrawColoredText(new Vector4(0.35f, 0.90f, 0.55f, 1f), $"Collider #{idx}");
+            if (ImGuiFieldHelpers.InputFixed64("Name", ref col.Name))
+            {
+                col.Id = col.Name.ToStringId();
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            int kindIdx = (int)col.Kind;
+            if (ImGui.Combo("Shape Kind", ref kindIdx, s_colliderKindNames, s_colliderKindNames.Length))
+            {
+                col.Kind = (LevelColliderKind)kindIdx;
+                doc.IsDirty = true;
                 commit = true;
             }
 
-            if (ImGuiFieldHelpers.InputFixed256("Secondary Asset", ref obj.SecondaryAssetName))
+            if (ImGuiFieldHelpers.DragVec3("Center", ref col.Center, 0.05f))
             {
-                Doc.IsDirty = true;
-            }
-
-            if (ImGui.IsItemDeactivatedAfterEdit())
-            {
-                structChanged = true;
-                commit = true;
-            }
-
-            if (ImGuiFieldHelpers.EditColor4("Tint Color", ref obj.Color))
-            {
-                structChanged = true;
+                doc.IsDirty = true;
             }
 
             commit |= ImGui.IsItemDeactivatedAfterEdit();
 
-            if (ImGuiFieldHelpers.EditLayerMask("Layer Mask", ref obj.LayerMask, out bool maskCommitted))
+            if (col.Kind is LevelColliderKind.Box3D or LevelColliderKind.Box2D)
             {
-                structChanged = true;
+                if (ImGuiFieldHelpers.DragVec3("Half Extents", ref col.HalfExtents, 0.02f, 0.01f, 500f))
+                {
+                    doc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+            }
+            else
+            {
+                if (ImGui.DragFloat("Radius", ref col.Radius, 0.02f, 0.05f, 500f))
+                {
+                    doc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+            }
+
+            if (ImGuiFieldHelpers.EditLayerMask("Layer Mask", ref col.LayerMask, out bool maskCommitted))
+            {
+                doc.IsDirty = true;
             }
 
             commit |= maskCommitted;
 
-            int sortLayer = obj.SortingLayer;
-            if (ImGui.DragInt("Sorting Layer", ref sortLayer, 1f, short.MinValue, short.MaxValue))
+            if (ImGuiFieldHelpers.CheckboxByte("Is Trigger", ref col.IsTrigger))
             {
-                obj.SortingLayer = (short)sortLayer;
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int sortOrder = obj.OrderInLayer;
-            if (ImGui.DragInt("Order In Layer", ref sortOrder, 1f, short.MinValue, short.MaxValue))
-            {
-                obj.OrderInLayer = (short)sortOrder;
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-
-        // Kind-specific properties
-        if (obj.Kind == LevelObjectKind.Sprite && ImGui.CollapsingHeader("Sprite Settings", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            if (ImGuiFieldHelpers.DragVec2("Sprite Size", ref obj.SpriteSize, 0.05f, 0.01f, 100f))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.DragVec2("Sprite Pivot", ref obj.SpritePivot, 0.01f, 0f, 1f))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int bb = (int)obj.SpriteBillboard;
-            if (ImGui.Combo("Billboard", ref bb, s_billboardNames, s_billboardNames.Length))
-            {
-                obj.SpriteBillboard = (SpriteBillboardMode)bb;
-                structChanged = true;
+                doc.IsDirty = true;
                 commit = true;
             }
 
-            int bl = (int)obj.SpriteBlend;
-            if (ImGui.Combo("Blend Mode", ref bl, s_spriteBlendNames, s_spriteBlendNames.Length))
+            doc.Colliders[idx] = col;
+            if (commit)
             {
-                obj.SpriteBlend = (SpriteBlendMode)bl;
-                structChanged = true;
-                commit = true;
-            }
-
-            int dm = (int)obj.SpriteDrawMode;
-            if (ImGui.Combo("Draw Mode", ref dm, s_spriteDrawNames, s_spriteDrawNames.Length))
-            {
-                obj.SpriteDrawMode = (SpriteDrawMode)dm;
-                structChanged = true;
-                commit = true;
+                doc.CommitUndo();
             }
         }
-        else if (obj.Kind == LevelObjectKind.PointLight && ImGui.CollapsingHeader("Point Light", ImGuiTreeNodeFlags.DefaultOpen))
+        finally
         {
-            if (ImGui.DragFloat("Light Radius", ref obj.LightRadius, 0.1f, 0.1f, 100f))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Light Intensity", ref obj.LightIntensity, 0.05f, 0f, 25f))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-        else if (obj.Kind == LevelObjectKind.Camera && ImGui.CollapsingHeader("Camera", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            int proj = (int)obj.CameraProjection;
-            if (ImGui.Combo("Projection", ref proj, s_camProjNames, s_camProjNames.Length))
-            {
-                obj.CameraProjection = (CameraProjection)proj;
-                commit = true;
-            }
-
-            if (ImGui.DragFloat("FOV / OrthoHeight", ref obj.CameraFovOrOrtho, 0.5f, 1f, 170f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Near", ref obj.CameraNear, 0.05f, 0.01f, 100f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Far", ref obj.CameraFar, 1f, 1f, 5000f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.InputInt("Depth Order", ref obj.CameraDepthOrder))
-            {
-                commit = true;
-            }
-        }
-        else if (obj.Kind == LevelObjectKind.Text && ImGui.CollapsingHeader("Text Settings", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            if (ImGuiFieldHelpers.InputFixed256("Text Content", ref obj.TextContent))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Text Scale", ref obj.TextScale, 0.002f, 0.001f, 5f))
-            {
-                structChanged = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int ah = (int)obj.TextAlignH;
-            if (ImGui.Combo("Align H", ref ah, s_alignHNames, s_alignHNames.Length))
-            {
-                obj.TextAlignH = (TextAlignmentH)ah;
-                structChanged = true;
-                commit = true;
-            }
-
-            int av = (int)obj.TextAlignV;
-            if (ImGui.Combo("Align V", ref av, s_alignVNames, s_alignVNames.Length))
-            {
-                obj.TextAlignV = (TextAlignmentV)av;
-                structChanged = true;
-                commit = true;
-            }
-        }
-
-        Doc.Objects[idx] = obj;
-        if (transformChanged && !structChanged)
-        {
-            Doc.IsDirty = true;
-            SyncSelectedObjectTransformLive(ref world, idx);
-        }
-
-        if (structChanged)
-        {
-            Doc.IsDirty = true;
-            _sceneDirty = true;
-        }
-
-        if (commit)
-        {
-            Doc.CommitUndo();
+            ImGui.PopID();
+            ImGui.PopID();
         }
     }
 
-    private void DrawColliderInspector(int idx)
+    private void DrawMarkerInspector(int sceneIdx, int idx)
     {
-        LevelColliderData col = Doc.Colliders[idx];
-        bool commit = false;
-
-        ImGui.TextColored(new Vector4(0.35f, 0.90f, 0.55f, 1f), $"Collider #{idx}");
-        if (ImGuiFieldHelpers.InputFixed64("Name", ref col.Name))
+        ImGui.PushID((int)LevelSelectionKind.Marker);
+        ImGui.PushID(idx);
+        try
         {
-            col.Id = col.Name.ToStringId();
-            Doc.IsDirty = true;
-        }
+            LevelDocument doc = _scenes[sceneIdx].Doc;
+            LevelMarkerData mk = doc.Markers[idx];
+            bool commit = false;
 
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
+            DrawColoredText(new Vector4(0.84f, 0.52f, 1.0f, 1f), $"Marker #{idx}");
 
-        int kindIdx = (int)col.Kind;
-        if (ImGui.Combo("Shape Kind", ref kindIdx, s_colliderKindNames, s_colliderKindNames.Length))
-        {
-            col.Kind = (LevelColliderKind)kindIdx;
-            Doc.IsDirty = true;
-            commit = true;
-        }
-
-        if (ImGuiFieldHelpers.DragVec3("Center", ref col.Center, 0.05f))
-        {
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (col.Kind is LevelColliderKind.Box3D or LevelColliderKind.Box2D)
-        {
-            if (ImGuiFieldHelpers.DragVec3("Half Extents", ref col.HalfExtents, 0.02f, 0.01f, 500f))
+            if (ImGuiFieldHelpers.InputFixed64("Name", ref mk.Name))
             {
-                Doc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-        else
-        {
-            if (ImGui.DragFloat("Radius", ref col.Radius, 0.02f, 0.05f, 500f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-
-        if (ImGuiFieldHelpers.EditLayerMask("Layer Mask", ref col.LayerMask, out bool maskCommitted))
-        {
-            Doc.IsDirty = true;
-        }
-
-        commit |= maskCommitted;
-
-        if (ImGuiFieldHelpers.CheckboxByte("Is Trigger", ref col.IsTrigger))
-        {
-            Doc.IsDirty = true;
-            commit = true;
-        }
-
-        Doc.Colliders[idx] = col;
-        if (commit)
-        {
-            Doc.CommitUndo();
-        }
-    }
-
-    private void DrawMarkerInspector(int idx)
-    {
-        LevelMarkerData mk = Doc.Markers[idx];
-        bool commit = false;
-
-        ImGui.TextColored(new Vector4(0.84f, 0.52f, 1.0f, 1f), $"Marker #{idx}");
-
-        if (ImGuiFieldHelpers.InputFixed64("Name", ref mk.Name))
-        {
-            mk.Id = mk.Name.ToStringId();
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (ImGuiFieldHelpers.InputFixed64("Marker Kind", ref mk.KindText))
-        {
-            mk.Kind = mk.KindText.ToStringId();
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (ImGuiFieldHelpers.DragVec3("Position", ref mk.Position, 0.05f))
-        {
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (ImGuiFieldHelpers.DragVec3("Rotation (deg)", ref mk.RotationEulerDeg, 0.5f))
-        {
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (ImGuiFieldHelpers.DragVec3("Scale", ref mk.Scale, 0.02f, 0.01f, 100f))
-        {
-            Doc.IsDirty = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        Doc.Markers[idx] = mk;
-
-        ImGui.Separator();
-        ImGui.TextUnformatted($"Custom Properties ({mk.PropertyCount})");
-        ImGui.SameLine();
-        if (ImGui.SmallButton("+ Property"))
-        {
-            Doc.AddMarkerProperty(idx, new LevelPropertyData
-            {
-                Key = StringId.Hash($"prop_{mk.PropertyCount}"),
-                KeyText = FixedString64.From($"prop_{mk.PropertyCount}"),
-                Kind = LevelPropertyKind.Float,
-                FloatValue = 1f,
-            });
-            Doc.CommitUndo();
-            return;
-        }
-
-        mk = Doc.Markers[idx];
-        for (int p = 0; p < mk.PropertyCount; p++)
-        {
-            int absIdx = mk.PropertyStart + p;
-            if ((uint)absIdx >= (uint)Doc.Properties.Count)
-            {
-                break;
-            }
-
-            LevelPropertyData prop = Doc.Properties[absIdx];
-            ImGui.PushID(p);
-
-            ImGui.SetNextItemWidth(95f);
-            if (ImGuiFieldHelpers.InputFixed64("##Key", ref prop.KeyText))
-            {
-                prop.Key = prop.KeyText.ToStringId();
-                Doc.IsDirty = true;
+                mk.Id = mk.Name.ToStringId();
+                doc.IsDirty = true;
             }
 
             commit |= ImGui.IsItemDeactivatedAfterEdit();
 
+            if (ImGuiFieldHelpers.InputFixed64("Marker Kind", ref mk.KindText))
+            {
+                mk.Kind = mk.KindText.ToStringId();
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            if (ImGuiFieldHelpers.DragVec3("Position", ref mk.Position, 0.05f))
+            {
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            if (ImGuiFieldHelpers.DragVec3("Rotation (deg)", ref mk.RotationEulerDeg, 0.5f))
+            {
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            if (ImGuiFieldHelpers.DragVec3("Scale", ref mk.Scale, 0.02f, 0.01f, 100f))
+            {
+                doc.IsDirty = true;
+            }
+
+            commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+            doc.Markers[idx] = mk;
+
+            ImGui.Separator();
+            ImGui.TextUnformatted($"Custom Properties ({mk.PropertyCount})");
             ImGui.SameLine();
-            ImGui.SetNextItemWidth(68f);
-            int pk = (int)prop.Kind;
-            if (ImGui.Combo("##Kind", ref pk, s_propertyKindNames, s_propertyKindNames.Length))
+            if (ImGui.SmallButton("+ Property"))
             {
-                prop.Kind = (LevelPropertyKind)pk;
-                Doc.IsDirty = true;
-                commit = true;
-            }
-
-            ImGui.SameLine();
-            ImGui.SetNextItemWidth(90f);
-            if (prop.Kind == LevelPropertyKind.Float)
-            {
-                if (ImGui.DragFloat("##Val", ref prop.FloatValue, 0.05f))
+                doc.AddMarkerProperty(idx, new LevelPropertyData
                 {
-                    Doc.IsDirty = true;
-                }
-
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
-            }
-            else if (prop.Kind == LevelPropertyKind.Int)
-            {
-                if (ImGui.DragInt("##Val", ref prop.IntValue, 1f))
-                {
-                    prop.FloatValue = prop.IntValue;
-                    Doc.IsDirty = true;
-                }
-
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
-            }
-            else if (prop.Kind == LevelPropertyKind.Bool)
-            {
-                bool b = prop.IntValue != 0;
-                if (ImGui.Checkbox("##Val", ref b))
-                {
-                    prop.IntValue = b ? 1 : 0;
-                    prop.FloatValue = prop.IntValue;
-                    Doc.IsDirty = true;
-                    commit = true;
-                }
-            }
-            else
-            {
-                if (ImGuiFieldHelpers.InputFixed256("##Val", ref prop.StringValue))
-                {
-                    Doc.IsDirty = true;
-                }
-
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
-            }
-
-            Doc.Properties[absIdx] = prop;
-
-            ImGui.SameLine();
-            if (ImGui.SmallButton("X"))
-            {
-                Doc.RemoveMarkerProperty(idx, p);
-                Doc.CommitUndo();
-                ImGui.PopID();
+                    Key = StringId.Hash($"prop_{mk.PropertyCount}"),
+                    KeyText = FixedString64.From($"prop_{mk.PropertyCount}"),
+                    Kind = LevelPropertyKind.Float,
+                    FloatValue = 1f,
+                });
+                doc.CommitUndo();
                 return;
             }
 
-            ImGui.PopID();
-        }
+            mk = doc.Markers[idx];
+            for (int p = 0; p < mk.PropertyCount; p++)
+            {
+                int absIdx = mk.PropertyStart + p;
+                if ((uint)absIdx >= (uint)doc.Properties.Count)
+                {
+                    break;
+                }
 
-        if (commit)
+                LevelPropertyData prop = doc.Properties[absIdx];
+                ImGui.PushID(p);
+                try
+                {
+                    ImGui.SetNextItemWidth(95f);
+                    if (ImGuiFieldHelpers.InputFixed64("##Key", ref prop.KeyText))
+                    {
+                        prop.Key = prop.KeyText.ToStringId();
+                        doc.IsDirty = true;
+                    }
+
+                    commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                    ImGui.SameLine();
+                    ImGui.SetNextItemWidth(68f);
+                    int pk = (int)prop.Kind;
+                    if (ImGui.Combo("##Kind", ref pk, s_propertyKindNames, s_propertyKindNames.Length))
+                    {
+                        prop.Kind = (LevelPropertyKind)pk;
+                        doc.IsDirty = true;
+                        commit = true;
+                    }
+
+                    ImGui.SameLine();
+                    ImGui.SetNextItemWidth(90f);
+                    if (prop.Kind == LevelPropertyKind.Float)
+                    {
+                        if (ImGui.DragFloat("##Val", ref prop.FloatValue, 0.05f))
+                        {
+                            doc.IsDirty = true;
+                        }
+
+                        commit |= ImGui.IsItemDeactivatedAfterEdit();
+                    }
+                    else if (prop.Kind == LevelPropertyKind.Int)
+                    {
+                        if (ImGui.DragInt("##Val", ref prop.IntValue, 1f))
+                        {
+                            prop.FloatValue = prop.IntValue;
+                            doc.IsDirty = true;
+                        }
+
+                        commit |= ImGui.IsItemDeactivatedAfterEdit();
+                    }
+                    else if (prop.Kind == LevelPropertyKind.Bool)
+                    {
+                        bool b = prop.IntValue != 0;
+                        if (ImGui.Checkbox("##Val", ref b))
+                        {
+                            prop.IntValue = b ? 1 : 0;
+                            prop.FloatValue = prop.IntValue;
+                            doc.IsDirty = true;
+                            commit = true;
+                        }
+                    }
+                    else
+                    {
+                        if (ImGuiFieldHelpers.InputFixed256("##Val", ref prop.StringValue))
+                        {
+                            doc.IsDirty = true;
+                        }
+
+                        commit |= ImGui.IsItemDeactivatedAfterEdit();
+                    }
+
+                    doc.Properties[absIdx] = prop;
+
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton("X"))
+                    {
+                        doc.RemoveMarkerProperty(idx, p);
+                        doc.CommitUndo();
+                        return;
+                    }
+                }
+                finally
+                {
+                    ImGui.PopID();
+                }
+            }
+
+            if (commit)
+            {
+                doc.CommitUndo();
+            }
+        }
+        finally
         {
-            Doc.CommitUndo();
+            ImGui.PopID();
+            ImGui.PopID();
         }
     }
 
@@ -2025,6 +2996,7 @@ public sealed unsafe class LevelWorkspace
 
         if (ImGui.BeginPopupModal("Import LDtk / Tiled Tilemap", ImGuiWindowFlags.AlwaysAutoResize))
         {
+            ImGui.TextUnformatted($"Target scene: {ActiveScene.Doc.DisplayName}");
             ImGui.TextUnformatted("Enter path to an .ldtk, .ldtkl, or Tiled .tmj file:");
             ImGui.SetNextItemWidth(420f);
             ImGui.InputText("##TilemapPath", ref _importTilemapPath, 260);
@@ -2073,17 +3045,19 @@ public sealed unsafe class LevelWorkspace
     internal void FocusSelected(in EngineWorld world)
     {
         Vec3 target = Vec3.Zero;
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)Doc.Objects.Count)
+        LevelSceneSlot slot = SelectedScene;
+        LevelDocument doc = slot.Doc;
+        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)doc.Objects.Count)
         {
-            target = GetObjectWorldPos(in world, _selectionIndex, Doc.Objects[_selectionIndex].Position);
+            target = GetObjectWorldPos(in world, slot, _selectionIndex, doc.Objects[_selectionIndex].Position);
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)Doc.Colliders.Count)
+        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)doc.Colliders.Count)
         {
-            target = Doc.Colliders[_selectionIndex].Center;
+            target = doc.Colliders[_selectionIndex].Center;
         }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)Doc.Markers.Count)
+        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)doc.Markers.Count)
         {
-            target = Doc.Markers[_selectionIndex].Position;
+            target = doc.Markers[_selectionIndex].Position;
         }
 
         _orbitPivot = target;
@@ -2112,32 +3086,64 @@ public sealed unsafe class LevelWorkspace
 
     private void RefreshPointLightsLive(in EngineWorld world)
     {
-        _levelLighting.PointLightPos0 = default;
-        _levelLighting.PointLightPos1 = default;
-        _levelLighting.PointLightPos2 = default;
-        _levelLighting.PointLightPos3 = default;
-        _levelLighting.PointLightColor0 = default;
-        _levelLighting.PointLightColor1 = default;
-        _levelLighting.PointLightColor2 = default;
-        _levelLighting.PointLightColor3 = default;
+        _levelLighting.PointLightPos0 = _baseLookLighting.PointLightPos0;
+        _levelLighting.PointLightPos1 = _baseLookLighting.PointLightPos1;
+        _levelLighting.PointLightPos2 = _baseLookLighting.PointLightPos2;
+        _levelLighting.PointLightPos3 = _baseLookLighting.PointLightPos3;
+        _levelLighting.PointLightColor0 = _baseLookLighting.PointLightColor0;
+        _levelLighting.PointLightColor1 = _baseLookLighting.PointLightColor1;
+        _levelLighting.PointLightColor2 = _baseLookLighting.PointLightColor2;
+        _levelLighting.PointLightColor3 = _baseLookLighting.PointLightColor3;
 
-        int slot = 0;
-        for (int i = 0; i < Doc.Objects.Count && slot < 4; i++)
+        int lightSlot = 0;
+
+        // Prioritize Active Scene point lights first
+        if ((uint)_activeSceneIndex < (uint)_scenes.Count)
         {
-            LevelObjectData obj = Doc.Objects[i];
+            CollectScenePointLights(in world, _scenes[_activeSceneIndex], ref lightSlot);
+        }
+
+        // Fill remaining slots from other visible scenes in order
+        for (int s = 0; s < _scenes.Count && lightSlot < 4; s++)
+        {
+            if (s == _activeSceneIndex)
+            {
+                continue;
+            }
+
+            CollectScenePointLights(in world, _scenes[s], ref lightSlot);
+        }
+    }
+
+    private void CollectScenePointLights(in EngineWorld world, LevelSceneSlot sceneSlot, ref int lightSlot)
+    {
+        if (!sceneSlot.Visible)
+        {
+            return;
+        }
+
+        LevelDocument doc = sceneSlot.Doc;
+        for (int i = 0; i < doc.Objects.Count && lightSlot < 4; i++)
+        {
+            LevelObjectData obj = doc.Objects[i];
             if (obj.Kind == LevelObjectKind.PointLight && obj.Visible != 0)
             {
-                Vec3 pos = GetObjectWorldPos(in world, i, obj.Position);
-                _levelLighting.SetPointLight(slot++, pos, Math.Max(0.1f, obj.LightRadius), obj.Color, Math.Max(0f, obj.LightIntensity));
+                Vec3 pos = GetObjectWorldPos(in world, sceneSlot, i, obj.Position);
+                _levelLighting.SetPointLight(lightSlot++, pos, Math.Max(0.1f, obj.LightRadius), obj.Color, Math.Max(0f, obj.LightIntensity));
             }
         }
     }
 
     internal Vec3 WorldDeltaToParentLocal(in EngineWorld world, int parentIndex, Vec3 worldDelta)
     {
-        if ((uint)parentIndex < (uint)_objectEntities.Count && _objectEntities[parentIndex].IsValid)
+        return WorldDeltaToParentLocal(in world, ActiveScene, parentIndex, worldDelta);
+    }
+
+    private static Vec3 WorldDeltaToParentLocal(in EngineWorld world, LevelSceneSlot slot, int parentIndex, Vec3 worldDelta)
+    {
+        if ((uint)parentIndex < (uint)slot.ObjectEntities.Count && slot.ObjectEntities[parentIndex].IsValid)
         {
-            Mat4 parentWorld = TransformSystem.GetWorldMatrix(in world.Transforms, _objectEntities[parentIndex]);
+            Mat4 parentWorld = TransformSystem.GetWorldMatrix(in world.Transforms, slot.ObjectEntities[parentIndex]);
             if (Mat4.TryInvert(in parentWorld, out Mat4 invParent))
             {
                 return Mat4.TransformVector(in invParent, worldDelta);
@@ -2149,38 +3155,61 @@ public sealed unsafe class LevelWorkspace
 
     internal bool ApplyWorldTranslationDelta(ref EngineWorld world, int objectIndex, Vec3 worldDelta)
     {
-        if ((uint)objectIndex >= (uint)Doc.Objects.Count)
+        return ApplyWorldTranslationDelta(ref world, _activeSceneIndex, objectIndex, worldDelta);
+    }
+
+    internal bool ApplyWorldTranslationDelta(ref EngineWorld world, int sceneIndex, int objectIndex, Vec3 worldDelta)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
         {
             return false;
         }
 
-        LevelObjectData obj = Doc.Objects[objectIndex];
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        LevelDocument doc = slot.Doc;
+        if ((uint)objectIndex >= (uint)doc.Objects.Count)
+        {
+            return false;
+        }
+
+        LevelObjectData obj = doc.Objects[objectIndex];
         if (obj.ParentIndex >= 0)
         {
-            obj.Position += WorldDeltaToParentLocal(in world, obj.ParentIndex, worldDelta);
+            obj.Position += WorldDeltaToParentLocal(in world, slot, obj.ParentIndex, worldDelta);
         }
         else
         {
             obj.Position += worldDelta;
         }
 
-        Doc.Objects[objectIndex] = obj;
-        Doc.IsDirty = true;
-        SyncSelectedObjectTransformLive(ref world, objectIndex);
+        doc.Objects[objectIndex] = obj;
+        doc.IsDirty = true;
+        SyncObjectTransformLive(ref world, slot, objectIndex);
         return true;
     }
 
     internal Vec3 GetObjectWorldPosition(in EngineWorld world, int idx)
     {
-        Vec3 fallback = (uint)idx < (uint)Doc.Objects.Count ? Doc.Objects[idx].Position : Vec3.Zero;
-        return GetObjectWorldPos(in world, idx, fallback);
+        return GetObjectWorldPosition(in world, _activeSceneIndex, idx);
     }
 
-    private Mat4 GetObjectWorldMatrix(in EngineWorld world, int idx, in LevelObjectData obj)
+    internal Vec3 GetObjectWorldPosition(in EngineWorld world, int sceneIndex, int idx)
     {
-        if ((uint)idx < (uint)_objectEntities.Count && _objectEntities[idx].IsValid)
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
         {
-            int d = TransformSystem.GetDenseIndex(in world.Transforms, _objectEntities[idx]);
+            return Vec3.Zero;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        Vec3 fallback = (uint)idx < (uint)slot.Doc.Objects.Count ? slot.Doc.Objects[idx].Position : Vec3.Zero;
+        return GetObjectWorldPos(in world, slot, idx, fallback);
+    }
+
+    private static Mat4 GetObjectWorldMatrix(in EngineWorld world, LevelSceneSlot slot, int idx, in LevelObjectData obj)
+    {
+        if ((uint)idx < (uint)slot.ObjectEntities.Count && slot.ObjectEntities[idx].IsValid)
+        {
+            int d = TransformSystem.GetDenseIndex(in world.Transforms, slot.ObjectEntities[idx]);
             if (d >= 0)
             {
                 return world.Transforms.WorldMatrix[d];
@@ -2190,11 +3219,11 @@ public sealed unsafe class LevelWorkspace
         return Mat4.CreateTRS(obj.Position, LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg), obj.Scale);
     }
 
-    private Vec3 GetObjectWorldPos(in EngineWorld world, int idx, Vec3 fallback)
+    private static Vec3 GetObjectWorldPos(in EngineWorld world, LevelSceneSlot slot, int idx, Vec3 fallback)
     {
-        if ((uint)idx < (uint)_objectEntities.Count && _objectEntities[idx].IsValid)
+        if ((uint)idx < (uint)slot.ObjectEntities.Count && slot.ObjectEntities[idx].IsValid)
         {
-            int d = TransformSystem.GetDenseIndex(in world.Transforms, _objectEntities[idx]);
+            int d = TransformSystem.GetDenseIndex(in world.Transforms, slot.ObjectEntities[idx]);
             if (d >= 0)
             {
                 return world.Transforms.WorldPosition[d];
@@ -2204,25 +3233,320 @@ public sealed unsafe class LevelWorkspace
         return fallback;
     }
 
+    private void HideAllOwnedSceneVisuals(ref EngineWorld world)
+    {
+        for (int i = 0; i < world.RenderComponents.MeshRendererCount; i++)
+        {
+            if (IsOwnedLevelScene(world.RenderComponents.MeshRenderers[i].OwnerScene))
+            {
+                world.RenderComponents.MeshRenderers[i].Visible = 0;
+            }
+        }
+
+        for (int i = 0; i < world.RenderComponents.SpriteCount; i++)
+        {
+            if (IsOwnedLevelScene(world.RenderComponents.Sprites[i].OwnerScene))
+            {
+                world.RenderComponents.Sprites[i].Visible = 0;
+            }
+        }
+
+        for (int i = 0; i < world.RenderComponents.TextCount; i++)
+        {
+            if (IsOwnedLevelScene(world.RenderComponents.Texts[i].OwnerScene))
+            {
+                world.RenderComponents.Texts[i].Visible = 0;
+            }
+        }
+
+        for (int i = 0; i < world.Rigs.InstanceCount; i++)
+        {
+            if (IsOwnedLevelScene(world.Rigs.Instances[i].OwnerScene))
+            {
+                world.Rigs.Instances[i].Visible = 0;
+            }
+        }
+
+        for (int i = 0; i < world.Particles.EmitterCapacity; i++)
+        {
+            if (world.Particles.EmitterAlive[i] != 0 && IsOwnedLevelScene(world.Particles.Emitters[i].OwnerScene))
+            {
+                world.Particles.Emitters[i].Enabled = 0;
+            }
+        }
+    }
+
+    private bool IsOwnedLevelScene(SceneId sceneId)
+    {
+        if (!sceneId.IsValid)
+        {
+            return false;
+        }
+
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            if (_scenes[s].RuntimeSceneId == sceneId)
+            {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < _pendingDestroyScenes.Count; i++)
+        {
+            if (_pendingDestroyScenes[i] == sceneId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal void SetSceneSlotCursorForTest(uint nextIndex, uint generation)
+    {
+        _nextSceneSlotIndex = nextIndex;
+        _sceneSlotGeneration = generation;
+    }
+
+    internal SceneId AllocateSceneSlotIdForTest()
+    {
+        return AllocateSceneSlotId();
+    }
+
+    private SceneId AllocateSceneSlotId()
+    {
+        const uint MinSlotIndex = 100u;
+        int maxAttempts = _scenes.Count + _pendingDestroyScenes.Count + 2;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            if (_nextSceneSlotIndex > HandlePacking.IndexMask)
+            {
+                _nextSceneSlotIndex = MinSlotIndex;
+                _sceneSlotGeneration = HandlePacking.NextGeneration(_sceneSlotGeneration);
+            }
+
+            uint idx = _nextSceneSlotIndex++;
+            SceneId candidate = SceneId.Create(idx, _sceneSlotGeneration);
+            if (!IsOwnedLevelScene(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        _nextSceneSlotIndex = MinSlotIndex;
+        _sceneSlotGeneration = HandlePacking.NextGeneration(_sceneSlotGeneration);
+        return SceneId.Create(_nextSceneSlotIndex++, _sceneSlotGeneration);
+    }
+
+    private static bool TryComposeWorldTransform(
+        IReadOnlyList<LevelObjectData> objects,
+        int objectIndex,
+        out Vec3 worldPos,
+        out Vec3 worldEulerDeg,
+        out Vec3 worldScale)
+    {
+        worldPos = Vec3.Zero;
+        worldEulerDeg = Vec3.Zero;
+        worldScale = Vec3.One;
+
+        int count = objects.Count;
+        if ((uint)objectIndex >= (uint)count)
+        {
+            return false;
+        }
+
+        bool[] visited = new bool[count];
+        var chain = new List<int>(8);
+        int cur = objectIndex;
+        while ((uint)cur < (uint)count && !visited[cur])
+        {
+            visited[cur] = true;
+            chain.Add(cur);
+            cur = objects[cur].ParentIndex;
+        }
+
+        if (chain.Count <= 1)
+        {
+            return false;
+        }
+
+        Mat4 worldMat = Mat4.Identity;
+        Quat accumQuat = Quat.Identity;
+        for (int i = chain.Count - 1; i >= 0; i--)
+        {
+            LevelObjectData node = objects[chain[i]];
+            Quat localRot = LevelDataSystem.EulerDegToQuat(node.RotationEulerDeg);
+            Mat4 localMat = Mat4.CreateTRS(node.Position, localRot, node.Scale);
+            worldMat = Mat4.Multiply(in worldMat, in localMat);
+            accumQuat = Quat.Multiply(accumQuat, localRot).Normalized();
+        }
+
+        worldPos = new Vec3(worldMat.C3.X, worldMat.C3.Y, worldMat.C3.Z);
+
+        Vec3 c0 = new Vec3(worldMat.C0.X, worldMat.C0.Y, worldMat.C0.Z);
+        Vec3 c1 = new Vec3(worldMat.C1.X, worldMat.C1.Y, worldMat.C1.Z);
+        Vec3 c2 = new Vec3(worldMat.C2.X, worldMat.C2.Y, worldMat.C2.Z);
+
+        float sx = c0.Length();
+        float sy = c1.Length();
+        float sz = c2.Length();
+
+        float det = Vec3.Dot(c0, Vec3.Cross(c1, c2));
+        if (det < 0f)
+        {
+            sx = -sx;
+        }
+
+        worldScale = new Vec3(sx, sy, sz);
+
+        if (MathF.Abs(sx) < 1e-6f || MathF.Abs(sy) < 1e-6f || MathF.Abs(sz) < 1e-6f)
+        {
+            worldEulerDeg = LevelDataSystem.QuatToEulerDeg(accumQuat);
+            return true;
+        }
+
+        Vec3 r0 = (c0 / sx).Normalized();
+        Vec3 r1Raw = c1 / sy;
+        Vec3 ortho1 = r1Raw - r0 * Vec3.Dot(r0, r1Raw);
+        if (ortho1.LengthSq() < 1e-12f)
+        {
+            worldEulerDeg = LevelDataSystem.QuatToEulerDeg(accumQuat);
+            return true;
+        }
+
+        Vec3 r1 = ortho1.Normalized();
+        Vec3 r2 = Vec3.Cross(r0, r1);
+        Quat worldRot = RotationMatrixToQuat(r0, r1, r2);
+        worldEulerDeg = LevelDataSystem.QuatToEulerDeg(worldRot);
+        return true;
+    }
+
+    private static Quat RotationMatrixToQuat(Vec3 r0, Vec3 r1, Vec3 r2)
+    {
+        float m00 = r0.X;
+        float m01 = r1.X;
+        float m02 = r2.X;
+        float m10 = r0.Y;
+        float m11 = r1.Y;
+        float m12 = r2.Y;
+        float m20 = r0.Z;
+        float m21 = r1.Z;
+        float m22 = r2.Z;
+
+        float trace = m00 + m11 + m22;
+        if (trace > 0f)
+        {
+            float s = DetMath.Sqrt(trace + 1f) * 2f;
+            return new Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s).Normalized();
+        }
+
+        if (m00 > m11 && m00 > m22)
+        {
+            float s = DetMath.Sqrt(DetMath.Max(1e-12f, 1f + m00 - m11 - m22)) * 2f;
+            return new Quat(0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).Normalized();
+        }
+
+        if (m11 > m22)
+        {
+            float s = DetMath.Sqrt(DetMath.Max(1e-12f, 1f + m11 - m00 - m22)) * 2f;
+            return new Quat((m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s).Normalized();
+        }
+
+        float sz = DetMath.Sqrt(DetMath.Max(1e-12f, 1f + m22 - m00 - m11)) * 2f;
+        return new Quat((m02 + m20) / sz, (m12 + m21) / sz, 0.25f * sz, (m10 - m01) / sz).Normalized();
+    }
+
+    private void QueueAllScenesForDestroy()
+    {
+        for (int i = 0; i < _scenes.Count; i++)
+        {
+            SceneId sid = _scenes[i].RuntimeSceneId;
+            if (sid.IsValid)
+            {
+                _pendingDestroyScenes.Add(sid);
+            }
+
+            _scenes[i].ObjectEntities.Clear();
+        }
+    }
+
+    private static string GetShortSceneLabel(string displayName)
+    {
+        if (displayName.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return displayName.Substring(0, displayName.Length - ".blevel.json".Length);
+        }
+
+        if (displayName.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return displayName.Substring(0, displayName.Length - ".level.json".Length);
+        }
+
+        return displayName;
+    }
+
+    private static void DrawColoredText(Vector4 color, string text)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, color);
+        ImGui.TextUnformatted(text);
+        ImGui.PopStyleColor();
+    }
+
     private bool MatchesSearch(string text)
     {
         return string.IsNullOrWhiteSpace(_hierarchySearch) ||
                text.Contains(_hierarchySearch, StringComparison.OrdinalIgnoreCase);
     }
 
+    public bool HasValidSelection()
+    {
+        if (_selectionKind == LevelSelectionKind.None || (uint)_selectedSceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[_selectedSceneIndex].Doc;
+        return _selectionKind switch
+        {
+            LevelSelectionKind.Object => (uint)_selectionIndex < (uint)doc.Objects.Count,
+            LevelSelectionKind.Collider => (uint)_selectionIndex < (uint)doc.Colliders.Count,
+            LevelSelectionKind.Marker => (uint)_selectionIndex < (uint)doc.Markers.Count,
+            _ => false,
+        };
+    }
+
     private void ValidateSelection()
     {
-        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex >= (uint)Doc.Objects.Count)
+        if (_scenes.Count == 0)
+        {
+            _activeSceneIndex = 0;
+            _selectedSceneIndex = 0;
+            _selectionKind = LevelSelectionKind.None;
+            _selectionIndex = -1;
+            return;
+        }
+
+        _activeSceneIndex = Math.Clamp(_activeSceneIndex, 0, _scenes.Count - 1);
+        if ((uint)_selectedSceneIndex >= (uint)_scenes.Count)
+        {
+            _selectedSceneIndex = _activeSceneIndex;
+            _selectionKind = LevelSelectionKind.None;
+            _selectionIndex = -1;
+            return;
+        }
+
+        LevelDocument doc = _scenes[_selectedSceneIndex].Doc;
+        if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex >= (uint)doc.Objects.Count)
         {
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
         }
-        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex >= (uint)Doc.Colliders.Count)
+        else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex >= (uint)doc.Colliders.Count)
         {
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
         }
-        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex >= (uint)Doc.Markers.Count)
+        else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex >= (uint)doc.Markers.Count)
         {
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;

@@ -123,6 +123,9 @@ dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --projec
 # Open a specific file or workspace directly
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --workspace vfx --open assets/vfx/fire.vfx.json
 
+# Open a primary level alongside one or more additive sub-scenes (Unity-style multi-scene editing)
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --open assets/levels/arena.blevel.json --add-scene assets/levels/arena_props.blevel.json --add-scene assets/levels/arena_lights.blevel.json
+
 # Self-contained ReadyToRun publish for Windows, Linux, or macOS
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64   -o dist/editor-win-x64
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64 -o dist/editor-linux-x64
@@ -135,11 +138,19 @@ dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --verify
 
 ### Three Focused Visual Workspaces
 1. **VFX & Look-Dev (`--workspace vfx`)**: Live 3D PBR stage with orbit/pan/zoom camera, real-time `ParticleEmitterData` inspector (Play/Pause/Burst/Reset + starter presets), `SceneLighting` & `PostFxSettings` live sliders, saving `.vfx.json` and `.look.json`.
-2. **Level / Scene Placement (`--workspace level`)**: Unity-style viewport navigation (`RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, `F` focus), Hierarchy (Objects/Colliders/Markers), interactive 3D gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), ray picking, custom typed marker properties, `.ldtk`/`.tmj` tilemap preview import, saving `.blevel.json`.
+2. **Level / Scene Placement (`--workspace level`)**: Unity-style viewport navigation (`RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, `F` focus), **Multi-Scene (Additive Sub-Scene) Hierarchy** (Objects/Colliders/Markers grouped per loaded `.blevel.json`), interactive 3D gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), cross-scene ray picking, custom typed marker properties, `.ldtk`/`.tmj` tilemap preview import, saving `.blevel.json`.
 3. **UI Layout Designer (`--workspace ui`)**: Live `UiSystem` viewport with resolution presets (`1280×720`, `1920×1080`, `1280×800` Steam Deck, `2560×1080`, Custom), UI Tree, selection/clip/anchor overlays, `Interactive Preview` mode to test clicking widgets live, saving `.ui.json`.
 
+### Unity-Style Multi-Scene (Additive Sub-Scene) Editing
+- **Opening & Creating Sub-Scenes**: Pass repeatable `--add-scene <file>` flags on the CLI, use `File → Open Scene Additive...`, click `+Additive` beside any `.blevel.json` row in the **Asset Browser**, or create an empty sub-scene via `File → New Additive Scene` / `+ Scene` in the Hierarchy toolbar. Opening a file that is already loaded focuses the existing scene without duplicating it.
+- **Active Scene & Isolated Runtime Scenes**: Every loaded scene owns its own isolated `SceneId` in `EngineWorld` and its own Undo/Redo stack and dirty flag. Newly added objects, Asset Browser inserts, tilemap imports, and viewport `LookPresetPath` lighting target the **Active Scene** (accented in the Hierarchy; switch via `Set Active` or the scene header right-click menu). Visible `PointLight` objects aggregate up to 4 active lights across all visible scenes (Active Scene prioritized first).
+- **Per-Scene Visibility, Saving, Reloading & Unloading**: Each scene header in the Hierarchy provides `Set Active`, `Hide`/`Show` (hiding removes the scene's entities from `EngineWorld` and viewport overlays), `Save` / `Save Scene As...`, `Reload Scene` (via the scene header right-click menu), and `Unload` / `Clear` (immediately destroys its `SceneId` objects in `EngineWorld`). Use `File → Save All Scenes` (`Ctrl+Shift+S`) to save every dirty pathed scene immediately and prompt `Save As` sequentially for any unsaved dirty scenes.
+- **Cross-Scene Picking & Reparenting**: Viewport ray picking selects items across all visible scenes and edits dirty only the owning scene. When multiple scenes are open, selecting an Object reveals a **`Move to Scene`** dropdown in the Inspector that moves the selected object and its entire descendant subtree (preserving internal `ParentIndex` links and committing Undo on both source and destination scenes).
+- **Hot-Reload**: External edits to any loaded clean `.blevel.json` file automatically reload only that scene in-place without disturbing other open additive scenes.
+
 ### Common Shortcuts & Workflows
-- `Ctrl+S` — Atomic save active document (triggers live hot-reload in any running game watching the directory via `AssetWatchSystem`).
-- `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps).
+- `Ctrl+S` — Atomic save active document (in Level workspace, saves the selected item's owning scene or the Active Scene; triggers live hot-reload in any running game watching the directory via `AssetWatchSystem`).
+- `Ctrl+Shift+S` — Save all dirty open level scenes (`File → Save All Scenes`), saving pathed scenes immediately and queuing `Save As` for unsaved dirty scenes.
+- `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps; targets the selected item's owning scene in Level workspace).
 - `W` / `E` / `R` — Translate / Rotate / Scale gizmo mode in Level workspace.
 - `Tools → Launch Game` (`--game-exe <path>`) — Launches the game as an external process alongside the editor for live hot-reload iteration.

@@ -38,6 +38,7 @@ public sealed class EditorLaunchOptions
 {
     public string ProjectDir = Directory.GetCurrentDirectory();
     public string? OpenFile;
+    public readonly List<string> AdditiveScenes = new();
     public EditorWorkspaceKind InitialWorkspace = EditorWorkspaceKind.Level;
     public bool ExplicitWorkspace;
     public string? GameExePath;
@@ -77,13 +78,17 @@ public sealed unsafe class EditorApp
     private bool _hotReloadEnabled = true;
     private AssetWatchHandle _projectWatch = AssetWatchHandle.Invalid;
     private int _hotReloadEventCount;
-    private readonly Dictionary<string, long> _recentInternalSaves = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _recentInternalSaves = new(
+        OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
     // File modals
     private bool _openFileModal;
+    private bool _openFileAdditiveMode;
     private bool _saveAsModal;
     private string _modalFilePath = string.Empty;
-    private string _saveAsTarget = "active"; // "active", "vfx", "look", "level", "ui"
+    private string _saveAsTarget = "active"; // "active", "vfx", "look", "level", "level_slot", "ui"
+    private LevelSceneSlot? _saveAsSceneSlot;
+    private readonly Queue<LevelSceneSlot> _pendingSaveAsQueue = new();
     private string _lastWindowTitle = string.Empty;
 
     public EditorApp(EditorLaunchOptions options)
@@ -140,12 +145,27 @@ public sealed unsafe class EditorApp
             _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
             _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets);
 
+            bool openedPrimaryLevel = false;
             if (!string.IsNullOrWhiteSpace(_options.OpenFile))
             {
-                OpenDocumentFile(_options.OpenFile, ref world, ref alloc, projectRoot);
+                openedPrimaryLevel = OpenDocumentFile(_options.OpenFile, ref world, ref alloc, projectRoot) &&
+                                     _activeWorkspace == EditorWorkspaceKind.Level;
             }
 
-            SwitchWorkspace(_activeWorkspace, ref world);
+            if (_options.AdditiveScenes.Count > 0)
+            {
+                for (int i = 0; i < _options.AdditiveScenes.Count; i++)
+                {
+                    OpenSceneAdditiveFile(_options.AdditiveScenes[i], ref world, projectRoot);
+                }
+
+                if (openedPrimaryLevel)
+                {
+                    _levelWorkspace.SetActiveScene(0);
+                }
+            }
+
+            ApplyStartupWorkspace(ref world);
 
             // Start hot-reload watcher in interactive mode
             if (!captureMode && Directory.Exists(projectRoot))
@@ -221,6 +241,7 @@ public sealed unsafe class EditorApp
                 AssetWatchSystem.Stop(watchPtr);
             }
 
+            _levelWorkspace.Dispose(ref world, ref alloc);
             _uiWorkspace.Dispose();
             _imguiRenderer.Dispose();
 
@@ -442,10 +463,16 @@ public sealed unsafe class EditorApp
 
                 if (ImGui.MenuItem("New Level"))
                 {
-                    _levelWorkspace.Doc.NewDefault();
-                    _levelWorkspace.MarkSceneDirty();
+                    _levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
                     SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                    _console.Info("Created new Level document.");
+                    _console.Info("Created new empty Level document.");
+                }
+
+                if (ImGui.MenuItem("New Additive Scene"))
+                {
+                    int addedIdx = _levelWorkspace.AddNewAdditiveScene();
+                    SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                    _console.Info($"Added new additive scene '{_levelWorkspace.Scenes[addedIdx].Doc.DisplayName}'.");
                 }
 
                 if (ImGui.MenuItem("New UI Layout"))
@@ -459,6 +486,14 @@ public sealed unsafe class EditorApp
                 ImGui.Separator();
                 if (ImGui.MenuItem("Open File..."))
                 {
+                    _openFileAdditiveMode = false;
+                    _modalFilePath = projectRoot;
+                    _openFileModal = true;
+                }
+
+                if (ImGui.MenuItem("Open Scene Additive..."))
+                {
+                    _openFileAdditiveMode = true;
                     _modalFilePath = projectRoot;
                     _openFileModal = true;
                 }
@@ -466,6 +501,11 @@ public sealed unsafe class EditorApp
                 if (ImGui.MenuItem("Save", "Ctrl+S"))
                 {
                     SaveActiveDocument();
+                }
+
+                if (ImGui.MenuItem("Save All Scenes", "Ctrl+Shift+S", false, _activeWorkspace == EditorWorkspaceKind.Level))
+                {
+                    SaveAllLevelScenes();
                 }
 
                 if (ImGui.MenuItem("Save As..."))
@@ -633,7 +673,8 @@ public sealed unsafe class EditorApp
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
-            _levelWorkspace.DrawHierarchyPanel(_console);
+            LevelHierarchyAction hierAction = _levelWorkspace.DrawHierarchyPanel(_console);
+            HandleLevelHierarchyAction(hierAction, ref world, ref alloc, projectRoot);
         }
         else
         {
@@ -720,12 +761,17 @@ public sealed unsafe class EditorApp
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
-            _levelWorkspace.DrawInspectorPanel(ref world);
+            _levelWorkspace.DrawInspectorPanel(ref world, _console);
         }
         else
         {
             _uiWorkspace.DrawInspectorPanel();
         }
+    }
+
+    internal void ApplyStartupWorkspace(ref EngineWorld world)
+    {
+        SwitchWorkspace(_options.ExplicitWorkspace ? _options.InitialWorkspace : _activeWorkspace, ref world);
     }
 
     private void SwitchWorkspace(EditorWorkspaceKind target, ref EngineWorld world)
@@ -738,6 +784,11 @@ public sealed unsafe class EditorApp
 
     private void HandleGlobalShortcuts(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        if (ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+        {
+            return;
+        }
+
         ImGuiIOPtr io = ImGui.GetIO();
         bool ctrl = io.KeyCtrl;
         bool uiPreviewActive = _activeWorkspace == EditorWorkspaceKind.Ui && _uiWorkspace.InteractivePreview;
@@ -745,7 +796,14 @@ public sealed unsafe class EditorApp
             _uiWorkspace.WantsOsTextInput ||
             (uiPreviewActive && _lastViewportHovered);
 
-        if (ctrl && ImGui.IsKeyPressed(ImGuiKey.S))
+        if (ctrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
+        {
+            if (_activeWorkspace == EditorWorkspaceKind.Level)
+            {
+                SaveAllLevelScenes();
+            }
+        }
+        else if (ctrl && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
             SaveActiveDocument();
         }
@@ -887,19 +945,7 @@ public sealed unsafe class EditorApp
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
-            if (string.IsNullOrEmpty(_levelWorkspace.Doc.FilePath))
-            {
-                BeginSaveAs("level", _assetBrowser.ProjectRoot);
-            }
-            else if (_levelWorkspace.Doc.Save(out err))
-            {
-                RecordInternalSave(_levelWorkspace.Doc.FilePath);
-                _console.Info($"Saved Level: '{_levelWorkspace.Doc.FilePath}'");
-            }
-            else
-            {
-                _console.Error($"Save Level failed: {err}");
-            }
+            SaveLevelScene(_levelWorkspace.TargetSceneIndex);
         }
         else
         {
@@ -919,21 +965,106 @@ public sealed unsafe class EditorApp
         }
     }
 
+    private bool SaveLevelScene(int sceneIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_levelWorkspace.Scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _levelWorkspace.Scenes[sceneIndex];
+        if (string.IsNullOrEmpty(slot.Doc.FilePath))
+        {
+            BeginSaveAsLevelScene(sceneIndex, _assetBrowser.ProjectRoot);
+            return false;
+        }
+
+        if (slot.Doc.Save(out string err))
+        {
+            RecordInternalSave(slot.Doc.FilePath);
+            _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
+            return true;
+        }
+
+        _console.Error($"Save Level failed: {err}");
+        return false;
+    }
+
+    private void SaveAllLevelScenes()
+    {
+        _pendingSaveAsQueue.Clear();
+        int savedCount = 0;
+
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            LevelSceneSlot slot = _levelWorkspace.Scenes[i];
+            if (!slot.Doc.IsDirty)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrEmpty(slot.Doc.FilePath))
+            {
+                _pendingSaveAsQueue.Enqueue(slot);
+                continue;
+            }
+
+            if (slot.Doc.Save(out string err))
+            {
+                RecordInternalSave(slot.Doc.FilePath);
+                savedCount++;
+                _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
+            }
+            else
+            {
+                _console.Error($"Save Level failed for '{slot.Doc.DisplayName}': {err}");
+            }
+        }
+
+        if (savedCount > 0)
+        {
+            _assetBrowser.Refresh();
+        }
+
+        if (_pendingSaveAsQueue.Count > 0)
+        {
+            int queuedTotal = _pendingSaveAsQueue.Count;
+            if (TryPromptNextPendingSaveAs(_assetBrowser.ProjectRoot) && _saveAsSceneSlot != null)
+            {
+                _console.Info($"Prompting Save As for {queuedTotal} unsaved scene(s), starting with '{_saveAsSceneSlot.Doc.DisplayName}' (saved {savedCount} pathed scene(s)).");
+            }
+        }
+        else if (savedCount > 0)
+        {
+            _console.Info($"Saved all dirty scenes ({savedCount} file(s)).");
+        }
+        else
+        {
+            _console.Info("All open scenes are already clean.");
+        }
+    }
+
     private void BeginSaveAs(string target, string projectRoot)
     {
+        _pendingSaveAsQueue.Clear();
+        if (target == "level" || (target == "active" && _activeWorkspace == EditorWorkspaceKind.Level))
+        {
+            BeginSaveAsLevelScene(_levelWorkspace.TargetSceneIndex, projectRoot);
+            return;
+        }
+
         _saveAsTarget = target;
+        _saveAsSceneSlot = null;
         string defaultFile = target switch
         {
             "vfx" => _vfxWorkspace.VfxDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.VfxDoc.DisplayName),
             "look" => _vfxWorkspace.LookDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.LookDoc.DisplayName),
-            "level" => _levelWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _levelWorkspace.Doc.DisplayName),
             "ui" => _uiWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _uiWorkspace.Doc.DisplayName),
             _ => _activeWorkspace switch
             {
                 EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive
                     ? (_vfxWorkspace.LookDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.LookDoc.DisplayName))
                     : (_vfxWorkspace.VfxDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.VfxDoc.DisplayName)),
-                EditorWorkspaceKind.Level => _levelWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _levelWorkspace.Doc.DisplayName),
                 _ => _uiWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _uiWorkspace.Doc.DisplayName),
             },
         };
@@ -941,14 +1072,84 @@ public sealed unsafe class EditorApp
         _saveAsModal = true;
     }
 
+    private void BeginSaveAsLevelScene(int sceneIndex, string projectRoot, bool clearPendingQueue = true)
+    {
+        if (clearPendingQueue)
+        {
+            _pendingSaveAsQueue.Clear();
+        }
+
+        if ((uint)sceneIndex >= (uint)_levelWorkspace.Scenes.Count)
+        {
+            return;
+        }
+
+        BeginSaveAsLevelSceneSlot(_levelWorkspace.Scenes[sceneIndex], projectRoot);
+    }
+
+    private void BeginSaveAsLevelSceneSlot(LevelSceneSlot slot, string projectRoot)
+    {
+        _saveAsTarget = "level_slot";
+        _saveAsSceneSlot = slot;
+        _modalFilePath = slot.Doc.FilePath ?? Path.Combine(projectRoot, slot.Doc.DisplayName);
+        _saveAsModal = true;
+    }
+
+    private bool TryPromptNextPendingSaveAs(string projectRoot)
+    {
+        while (_pendingSaveAsQueue.Count > 0)
+        {
+            LevelSceneSlot next = _pendingSaveAsQueue.Dequeue();
+            if (!_levelWorkspace.ContainsSceneSlot(next) || !next.Doc.IsDirty || !string.IsNullOrEmpty(next.Doc.FilePath))
+            {
+                continue;
+            }
+
+            BeginSaveAsLevelSceneSlot(next, projectRoot);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool ReloadLevelScene(int sceneIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_levelWorkspace.Scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _levelWorkspace.Scenes[sceneIndex];
+        if (string.IsNullOrEmpty(slot.Doc.FilePath))
+        {
+            _console.Warn($"Scene '{slot.Doc.DisplayName}' has not been saved to disk yet.");
+            return false;
+        }
+
+        _stageAssets.ClearFailedCache();
+        if (_levelWorkspace.ReloadSceneAt(sceneIndex, out string err))
+        {
+            _console.Info($"Reloaded Level scene: '{slot.Doc.FilePath}'");
+            return true;
+        }
+
+        _console.Error($"Failed to reload Level scene: {err}");
+        return false;
+    }
+
     private void ReloadActiveDocument(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        if (_activeWorkspace == EditorWorkspaceKind.Level)
+        {
+            ReloadLevelScene(_levelWorkspace.TargetSceneIndex);
+            return;
+        }
+
         string? path = _activeWorkspace switch
         {
             EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive
                 ? (_vfxWorkspace.LookDoc.FilePath ?? _vfxWorkspace.VfxDoc.FilePath)
                 : (_vfxWorkspace.VfxDoc.FilePath ?? _vfxWorkspace.LookDoc.FilePath),
-            EditorWorkspaceKind.Level => _levelWorkspace.Doc.FilePath,
             EditorWorkspaceKind.Ui => _uiWorkspace.Doc.FilePath,
             _ => null,
         };
@@ -992,12 +1193,12 @@ public sealed unsafe class EditorApp
         }
     }
 
-    internal void OpenDocumentFile(string path, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    internal bool OpenDocumentFile(string path, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         if (!TryResolveDocumentFilePath(projectRoot, path, out string full, out string pathErr))
         {
             _console.Error(pathErr);
-            return;
+            return false;
         }
 
         _stageAssets.ClearFailedCache();
@@ -1010,55 +1211,126 @@ public sealed unsafe class EditorApp
                 _vfxWorkspace.SelectVfxTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info($"Opened VFX preset: '{full}'");
+                return true;
             }
-            else
-            {
-                _console.Error($"Failed to open VFX preset: {err}");
-            }
+
+            _console.Error($"Failed to open VFX preset: {err}");
+            return false;
         }
-        else if (full.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+
+        if (full.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
         {
             if (_vfxWorkspace.LookDoc.TryLoadFromFile(full, out string err))
             {
                 _vfxWorkspace.SelectLookTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info($"Opened Look preset: '{full}'");
+                return true;
             }
-            else
-            {
-                _console.Error($"Failed to open Look preset: {err}");
-            }
+
+            _console.Error($"Failed to open Look preset: {err}");
+            return false;
         }
-        else if (full.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
-                 full.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+
+        if (full.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+            full.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
         {
-            if (_levelWorkspace.Doc.TryLoadFromFile(full, out string err))
+            if (_levelWorkspace.OpenSceneSingle(full, out string err))
             {
-                _levelWorkspace.MarkSceneDirty();
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 _console.Info($"Opened Level: '{full}'");
+                return true;
             }
-            else
-            {
-                _console.Error($"Failed to open Level: {err}");
-            }
+
+            _console.Error($"Failed to open Level: {err}");
+            return false;
         }
-        else if (full.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
+
+        if (full.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
         {
             if (_uiWorkspace.Doc.TryLoadFromFile(full, out string err))
             {
                 _uiWorkspace.MarkLayoutDirty();
                 SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
                 _console.Info($"Opened UI Layout: '{full}'");
+                return true;
+            }
+
+            _console.Error($"Failed to open UI Layout: {err}");
+            return false;
+        }
+
+        _console.Warn($"Unsupported authoring file extension: '{full}'.");
+        return false;
+    }
+
+    internal bool OpenSceneAdditiveFile(string path, ref EngineWorld world, string projectRoot)
+    {
+        if (!TryResolveDocumentFilePath(projectRoot, path, out string full, out string pathErr))
+        {
+            _console.Error(pathErr);
+            return false;
+        }
+
+        if (!full.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) &&
+            !full.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+        {
+            _console.Warn($"Additive open requires a .blevel.json file: '{full}'.");
+            return false;
+        }
+
+        _stageAssets.ClearFailedCache();
+        if (_levelWorkspace.OpenSceneAdditive(full, out string err, out int openedIdx, out bool alreadyOpen))
+        {
+            SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            if (alreadyOpen)
+            {
+                _console.Info($"Focused already-open scene #{openedIdx}: '{full}'");
             }
             else
             {
-                _console.Error($"Failed to open UI Layout: {err}");
+                _console.Info($"Opened additive scene #{openedIdx}: '{full}'");
             }
+
+            return true;
         }
-        else
+
+        _console.Error($"Failed to open additive Level: {err}");
+        return false;
+    }
+
+    private void HandleLevelHierarchyAction(LevelHierarchyAction action, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        switch (action.Kind)
         {
-            _console.Warn($"Unsupported authoring file extension: '{full}'.");
+            case LevelHierarchyActionKind.SaveScene:
+                SaveLevelScene(action.SceneIndex);
+                break;
+
+            case LevelHierarchyActionKind.SaveSceneAs:
+                BeginSaveAsLevelScene(action.SceneIndex, projectRoot);
+                break;
+
+            case LevelHierarchyActionKind.ReloadScene:
+                ReloadLevelScene(action.SceneIndex);
+                break;
+
+            case LevelHierarchyActionKind.UnloadScene:
+                bool wasSingleScene = _levelWorkspace.Scenes.Count == 1;
+                if (_levelWorkspace.UnloadScene(action.SceneIndex, ref world, ref alloc, out string unloadedName))
+                {
+                    _console.Info(wasSingleScene
+                        ? $"Cleared scene '{unloadedName}'."
+                        : $"Unloaded scene '{unloadedName}'.");
+                }
+
+                break;
+
+            case LevelHierarchyActionKind.OpenSceneAdditive:
+                _openFileAdditiveMode = true;
+                _modalFilePath = projectRoot;
+                _openFileModal = true;
+                break;
         }
     }
 
@@ -1068,6 +1340,10 @@ public sealed unsafe class EditorApp
         {
             case AssetBrowserActionKind.OpenDocument:
                 OpenDocumentFile(action.Item.FullPath, ref world, ref alloc, projectRoot);
+                break;
+
+            case AssetBrowserActionKind.OpenDocumentAdditive:
+                OpenSceneAdditiveFile(action.Item.FullPath, ref world, projectRoot);
                 break;
 
             case AssetBrowserActionKind.InsertIntoLevel:
@@ -1106,12 +1382,23 @@ public sealed unsafe class EditorApp
 
         if (ImGui.BeginPopupModal("Open Authoring File", ImGuiWindowFlags.AlwaysAutoResize))
         {
-            ImGui.TextUnformatted("Path (.vfx.json, .look.json, .blevel.json, .ui.json):");
+            ImGui.TextUnformatted(_openFileAdditiveMode
+                ? "Level scene path (.blevel.json) to open additively:"
+                : "Path (.vfx.json, .look.json, .blevel.json, .ui.json):");
             ImGui.SetNextItemWidth(440f);
             ImGui.InputText("##OpenPath", ref _modalFilePath, 260);
-            if (ImGui.Button("Open"))
+            ImGui.Checkbox("Open Additive (.blevel.json)", ref _openFileAdditiveMode);
+            if (ImGui.Button(_openFileAdditiveMode ? "Open Additive" : "Open"))
             {
-                OpenDocumentFile(_modalFilePath, ref world, ref alloc, projectRoot);
+                if (_openFileAdditiveMode)
+                {
+                    OpenSceneAdditiveFile(_modalFilePath, ref world, projectRoot);
+                }
+                else
+                {
+                    OpenDocumentFile(_modalFilePath, ref world, ref alloc, projectRoot);
+                }
+
                 ImGui.CloseCurrentPopup();
             }
 
@@ -1132,62 +1419,162 @@ public sealed unsafe class EditorApp
 
         if (ImGui.BeginPopupModal("Save Document As", ImGuiWindowFlags.AlwaysAutoResize))
         {
+            string effectiveTarget = ResolveEffectiveSaveAsTarget();
+            ImGui.TextUnformatted(GetSaveAsTargetDisplayLabel(effectiveTarget));
             ImGui.TextUnformatted("Output file path:");
             ImGui.SetNextItemWidth(440f);
             ImGui.InputText("##SavePath", ref _modalFilePath, 260);
             if (ImGui.Button("Save"))
             {
-                string err;
-                bool ok;
-                string? savedPath = null;
-                string target = _saveAsTarget == "active"
-                    ? (_activeWorkspace == EditorWorkspaceKind.VfxLook
-                        ? (_vfxWorkspace.IsLookTabActive ? "look" : "vfx")
-                        : (_activeWorkspace == EditorWorkspaceKind.Level ? "level" : "ui"))
-                    : _saveAsTarget;
-
-                if (target == "vfx")
+                if (TryCommitSaveAs(projectRoot, out _))
                 {
-                    ok = _vfxWorkspace.VfxDoc.SaveAs(_modalFilePath, out err);
-                    savedPath = _vfxWorkspace.VfxDoc.FilePath;
-                }
-                else if (target == "look")
-                {
-                    ok = _vfxWorkspace.LookDoc.SaveAs(_modalFilePath, out err);
-                    savedPath = _vfxWorkspace.LookDoc.FilePath;
-                }
-                else if (target == "level")
-                {
-                    ok = _levelWorkspace.Doc.SaveAs(_modalFilePath, out err);
-                    savedPath = _levelWorkspace.Doc.FilePath;
-                }
-                else
-                {
-                    ok = _uiWorkspace.Doc.SaveAs(_modalFilePath, out err);
-                    savedPath = _uiWorkspace.Doc.FilePath;
-                }
-
-                if (ok)
-                {
-                    RecordInternalSave(savedPath ?? _modalFilePath);
-                    _console.Info($"Saved '{_modalFilePath}'.");
-                    _assetBrowser.Refresh();
                     ImGui.CloseCurrentPopup();
-                }
-                else
-                {
-                    _console.Error($"Save failed: {err}");
                 }
             }
 
             ImGui.SameLine();
             if (ImGui.Button("Cancel"))
             {
+                _saveAsSceneSlot = null;
+                _pendingSaveAsQueue.Clear();
                 ImGui.CloseCurrentPopup();
             }
 
             ImGui.EndPopup();
         }
+    }
+
+    private string ResolveEffectiveSaveAsTarget()
+    {
+        if (_saveAsTarget != "active")
+        {
+            return _saveAsTarget;
+        }
+
+        if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+        {
+            return _vfxWorkspace.IsLookTabActive ? "look" : "vfx";
+        }
+
+        return _activeWorkspace == EditorWorkspaceKind.Level ? "level" : "ui";
+    }
+
+    private string GetSaveAsTargetDisplayLabel(string target)
+    {
+        return target switch
+        {
+            "vfx" => $"Target VFX Preset: {_vfxWorkspace.VfxDoc.DisplayName}",
+            "look" => $"Target Look Preset: {_vfxWorkspace.LookDoc.DisplayName}",
+            "level_slot" => _saveAsSceneSlot != null && _levelWorkspace.ContainsSceneSlot(_saveAsSceneSlot)
+                ? $"Target Level Scene: {_saveAsSceneSlot.Doc.DisplayName}"
+                : "Target Level Scene: <unavailable>",
+            "level" => $"Target Level Scene: {_levelWorkspace.TargetScene.Doc.DisplayName}",
+            "ui" => $"Target UI Layout: {_uiWorkspace.Doc.DisplayName}",
+            _ => $"Unknown Save As Target: {target}",
+        };
+    }
+
+    internal bool TryCommitSaveAs(string projectRoot, out string error)
+    {
+        error = string.Empty;
+        bool ok;
+        string? savedPath = null;
+        string target = ResolveEffectiveSaveAsTarget();
+
+        if (target == "vfx")
+        {
+            ok = _vfxWorkspace.VfxDoc.SaveAs(_modalFilePath, out error);
+            savedPath = _vfxWorkspace.VfxDoc.FilePath;
+        }
+        else if (target == "look")
+        {
+            ok = _vfxWorkspace.LookDoc.SaveAs(_modalFilePath, out error);
+            savedPath = _vfxWorkspace.LookDoc.FilePath;
+        }
+        else if (target == "level_slot")
+        {
+            if (_saveAsSceneSlot == null || !_levelWorkspace.ContainsSceneSlot(_saveAsSceneSlot))
+            {
+                error = "Target level scene is no longer open.";
+                _console.Error($"Save failed: {error}");
+                return false;
+            }
+
+            if (!TryValidateLevelSaveAsPath(_modalFilePath, _saveAsSceneSlot, out error))
+            {
+                _console.Error($"Save failed: {error}");
+                return false;
+            }
+
+            ok = _saveAsSceneSlot.Doc.SaveAs(_modalFilePath, out error);
+            savedPath = _saveAsSceneSlot.Doc.FilePath;
+        }
+        else if (target == "level")
+        {
+            LevelSceneSlot targetSlot = _levelWorkspace.TargetScene;
+            if (!TryValidateLevelSaveAsPath(_modalFilePath, targetSlot, out error))
+            {
+                _console.Error($"Save failed: {error}");
+                return false;
+            }
+
+            ok = targetSlot.Doc.SaveAs(_modalFilePath, out error);
+            savedPath = targetSlot.Doc.FilePath;
+        }
+        else if (target == "ui")
+        {
+            ok = _uiWorkspace.Doc.SaveAs(_modalFilePath, out error);
+            savedPath = _uiWorkspace.Doc.FilePath;
+        }
+        else
+        {
+            error = $"Invalid Save As target '{_saveAsTarget}'.";
+            _console.Error($"Save failed: {error}");
+            return false;
+        }
+
+        if (ok)
+        {
+            RecordInternalSave(savedPath ?? _modalFilePath);
+            _console.Info($"Saved '{savedPath ?? _modalFilePath}'.");
+            _assetBrowser.Refresh();
+            _saveAsSceneSlot = null;
+            TryPromptNextPendingSaveAs(projectRoot);
+            return true;
+        }
+
+        _console.Error($"Save failed: {error}");
+        return false;
+    }
+
+    private bool TryValidateLevelSaveAsPath(string path, LevelSceneSlot targetSlot, out string error)
+    {
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            error = "Output file path cannot be empty.";
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid file path '{path}': {ex.Message}";
+            return false;
+        }
+
+        int existingIdx = _levelWorkspace.FindSceneIndexByFilePath(fullPath);
+        if (existingIdx >= 0 && _levelWorkspace.Scenes[existingIdx] != targetSlot)
+        {
+            error = $"Path '{fullPath}' is already open in another scene ('{_levelWorkspace.Scenes[existingIdx].Doc.DisplayName}').";
+            return false;
+        }
+
+        return true;
     }
 
     private void RecordInternalSave(string? path)
@@ -1250,6 +1637,27 @@ public sealed unsafe class EditorApp
             changedAny = true;
             string rel = ev.RelativePath.Length > 0 ? ev.RelativePath.ToString() : full;
             _console.Info($"[Hot-Reload] Detected file change: '{rel}'");
+
+            if (!string.IsNullOrEmpty(full))
+            {
+                int sceneIdx = _levelWorkspace.FindSceneIndexByFilePath(full);
+                if (sceneIdx >= 0)
+                {
+                    LevelSceneSlot slot = _levelWorkspace.Scenes[sceneIdx];
+                    if (slot.Doc.IsDirty)
+                    {
+                        _console.Warn($"[Hot-Reload] Skipping auto-reload of '{slot.Doc.DisplayName}' due to unsaved local edits.");
+                    }
+                    else if (_levelWorkspace.ReloadSceneAt(sceneIdx, out string reloadErr))
+                    {
+                        _console.Info($"[Hot-Reload] Reloaded level scene '{slot.Doc.DisplayName}'.");
+                    }
+                    else
+                    {
+                        _console.Error($"[Hot-Reload] Failed to reload '{slot.Doc.DisplayName}': {reloadErr}");
+                    }
+                }
+            }
         }
 
         if (changedAny)
@@ -1450,10 +1858,37 @@ public sealed unsafe class EditorApp
         EditorWorkspaceKind.VfxLook =>
             $"VFX: {_vfxWorkspace.VfxDoc.DisplayName}{(_vfxWorkspace.VfxDoc.IsDirty ? "*" : "")}  |  Look: {_vfxWorkspace.LookDoc.DisplayName}{(_vfxWorkspace.LookDoc.IsDirty ? "*" : "")}",
         EditorWorkspaceKind.Level =>
-            $"Level: {_levelWorkspace.Doc.DisplayName}{(_levelWorkspace.Doc.IsDirty ? "*" : "")}",
+            GetLevelDocumentBanner(),
         _ =>
             $"UI: {_uiWorkspace.Doc.DisplayName}{(_uiWorkspace.Doc.IsDirty ? "*" : "")}",
     };
+
+    private string GetLevelDocumentBanner()
+    {
+        int sceneCount = _levelWorkspace.Scenes.Count;
+        int additiveCount = sceneCount - 1;
+        int activeIdx = _levelWorkspace.ActiveSceneIndex;
+        string activeName = _levelWorkspace.ActiveScene.Doc.DisplayName;
+        string activeDirty = _levelWorkspace.ActiveScene.Doc.IsDirty ? "*" : string.Empty;
+
+        int dirtyAdditiveCount = 0;
+        for (int i = 0; i < sceneCount; i++)
+        {
+            if (i != activeIdx && _levelWorkspace.Scenes[i].Doc.IsDirty)
+            {
+                dirtyAdditiveCount++;
+            }
+        }
+
+        if (additiveCount <= 0)
+        {
+            return $"Level: {activeName}{activeDirty}";
+        }
+
+        return dirtyAdditiveCount > 0
+            ? $"Level: {activeName}{activeDirty} (+{additiveCount} additive, {dirtyAdditiveCount} dirty)"
+            : $"Level: {activeName}{activeDirty} (+{additiveCount} additive)";
+    }
 
     private void UpdateWindowTitle(ref PlatformWindow win)
     {
@@ -1738,6 +2173,7 @@ public sealed unsafe class EditorApp
                 }
                 finally
                 {
+                    testApp._levelWorkspace.Dispose(ref world, ref alloc);
                     testApp._uiWorkspace.Dispose();
                 }
 
@@ -1753,6 +2189,750 @@ public sealed unsafe class EditorApp
                     levelReload.Markers.Count != levelWs.Doc.Markers.Count)
                 {
                     throw new InvalidOperationException($"Level reload round-trip mismatch: {err}");
+                }
+
+                // --- 2b. Unity-Style Multi-Scene (Additive Sub-Scene) Regression Suite ---
+                string sceneAPath = Path.Combine(tempDir, "scene_a.blevel.json");
+                string sceneBPath = Path.Combine(tempDir, "scene_b.blevel.json");
+
+                var docA = new LevelDocument();
+                docA.NewEmpty("scene_a");
+                LevelObjectData aParent = LevelObjectData.Default;
+                aParent.Id = StringId.Hash("parent_prop");
+                aParent.Name = FixedString64.From("ParentProp");
+                aParent.Kind = LevelObjectKind.GltfModel;
+                aParent.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                aParent.Position = new Vec3(-2.5f, 0.5f, 0f);
+                aParent.Scale = Vec3.One;
+                docA.Objects.Add(aParent);
+
+                LevelObjectData aChild = LevelObjectData.Default;
+                aChild.Id = StringId.Hash("child_prop");
+                aChild.Name = FixedString64.From("ChildProp");
+                aChild.Kind = LevelObjectKind.GltfModel;
+                aChild.AssetName = FixedString256.From(PreviewStageAssets.PreviewCrystalAsset);
+                aChild.ParentIndex = 0;
+                aChild.Position = new Vec3(0f, 1.2f, 0f);
+                aChild.Scale = new Vec3(0.6f, 0.6f, 0.6f);
+                docA.Objects.Add(aChild);
+
+                LevelObjectData aLight = LevelObjectData.Default;
+                aLight.Id = StringId.Hash("light_a");
+                aLight.Name = FixedString64.From("LightA");
+                aLight.Kind = LevelObjectKind.PointLight;
+                aLight.Position = new Vec3(-3f, 3f, 2f);
+                aLight.Color = new ColorF(1f, 0.7f, 0.4f, 1f);
+                aLight.LightRadius = 12f;
+                aLight.LightIntensity = 2.5f;
+                docA.Objects.Add(aLight);
+
+                if (!docA.SaveAs(sceneAPath, out err))
+                {
+                    throw new InvalidOperationException($"Multi-scene save A failed: {err}");
+                }
+
+                var docB = new LevelDocument();
+                docB.NewEmpty("scene_b");
+                LevelObjectData bTarget = LevelObjectData.Default;
+                bTarget.Id = StringId.Hash("scene_b_target");
+                bTarget.Name = FixedString64.From("SceneBTarget");
+                bTarget.Kind = LevelObjectKind.GltfModel;
+                bTarget.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                bTarget.Position = new Vec3(3.5f, 0.5f, 0f);
+                bTarget.Scale = new Vec3(1.2f, 1.2f, 1.2f);
+                docB.Objects.Add(bTarget);
+
+                LevelObjectData bLight = LevelObjectData.Default;
+                bLight.Id = StringId.Hash("light_b");
+                bLight.Name = FixedString64.From("LightB");
+                bLight.Kind = LevelObjectKind.PointLight;
+                bLight.Position = new Vec3(4f, 3f, -2f);
+                bLight.Color = new ColorF(0.4f, 0.8f, 1f, 1f);
+                bLight.LightRadius = 10f;
+                bLight.LightIntensity = 1.8f;
+                docB.Objects.Add(bLight);
+
+                if (!docB.SaveAs(sceneBPath, out err))
+                {
+                    throw new InvalidOperationException($"Multi-scene save B failed: {err}");
+                }
+
+                levelWs.SetActive(ref world, true);
+                if (!levelWs.OpenSceneSingle(sceneAPath, out err) || levelWs.Scenes.Count != 1 || levelWs.ActiveSceneIndex != 0)
+                {
+                    throw new InvalidOperationException($"OpenSceneSingle(A) failed: {err}");
+                }
+
+                if (!levelWs.OpenSceneAdditive(sceneBPath, out err, out int idxB, out bool alreadyOpenB) ||
+                    levelWs.Scenes.Count != 2 || idxB != 1 || alreadyOpenB)
+                {
+                    throw new InvalidOperationException($"OpenSceneAdditive(B) failed: {err}");
+                }
+
+                // Duplicate additive open must focus existing scene without duplicating
+                if (!levelWs.OpenSceneAdditive(sceneBPath, out err, out int idxBDup, out bool alreadyOpenDup) ||
+                    levelWs.Scenes.Count != 2 || idxBDup != 1 || !alreadyOpenDup || levelWs.ActiveSceneIndex != 1)
+                {
+                    throw new InvalidOperationException($"Duplicate OpenSceneAdditive(B) did not deduplicate cleanly (count={levelWs.Scenes.Count}, alreadyOpen={alreadyOpenDup}).");
+                }
+
+                // Add new additive Scene C + prop + point light
+                int idxC = levelWs.AddNewAdditiveScene("scene_c");
+                if (levelWs.Scenes.Count != 3 || idxC != 2 || levelWs.ActiveSceneIndex != 2)
+                {
+                    throw new InvalidOperationException($"AddNewAdditiveScene failed (count={levelWs.Scenes.Count}, idxC={idxC}).");
+                }
+
+                LevelObjectData cProp = LevelObjectData.Default;
+                cProp.Id = StringId.Hash("scene_c_prop");
+                cProp.Name = FixedString64.From("SceneCProp");
+                cProp.Kind = LevelObjectKind.GltfModel;
+                cProp.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                cProp.Position = new Vec3(0f, 0.5f, -4f);
+                levelWs.Scenes[2].Doc.Objects.Add(cProp);
+
+                LevelObjectData cLight = LevelObjectData.Default;
+                cLight.Id = StringId.Hash("light_c");
+                cLight.Name = FixedString64.From("LightC");
+                cLight.Kind = LevelObjectKind.PointLight;
+                cLight.Position = new Vec3(0f, 4f, -4f);
+                cLight.Color = new ColorF(0.6f, 1f, 0.5f, 1f);
+                cLight.LightRadius = 9f;
+                cLight.LightIntensity = 1.5f;
+                levelWs.Scenes[2].Doc.Objects.Add(cLight);
+                levelWs.Scenes[2].Doc.CommitUndo();
+
+                SceneId sidA = levelWs.Scenes[0].RuntimeSceneId;
+                SceneId sidB = levelWs.Scenes[1].RuntimeSceneId;
+                SceneId sidC = levelWs.Scenes[2].RuntimeSceneId;
+                if (sidA == sidB || sidA == sidC || sidB == sidC)
+                {
+                    throw new InvalidOperationException("Loaded additive scenes did not receive distinct RuntimeSceneIds.");
+                }
+
+                // Hide Scene B, set Active Scene to Scene A, rebuild and verify isolated RuntimeSceneIds + lighting
+                levelWs.SetActiveScene(0);
+                levelWs.SetSceneVisible(1, false);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+                int countA = CountSceneEntities(in world, sidA, ref alloc.Scratch);
+                int countBHidden = CountSceneEntities(in world, sidB, ref alloc.Scratch);
+                int countC = CountSceneEntities(in world, sidC, ref alloc.Scratch);
+                if (countA <= 0 || countBHidden != 0 || countC <= 0)
+                {
+                    throw new InvalidOperationException($"Multi-scene visibility isolation failed (A={countA}, B_hidden={countBHidden}, C={countC}).");
+                }
+
+                levelWs.GetActiveLightingAndPostFx(out SceneLighting hiddenBLighting, out _);
+                if (MathF.Abs(hiddenBLighting.PointLightPos0.X - (-3f)) > 1e-2f ||
+                    MathF.Abs(hiddenBLighting.PointLightPos1.Z - (-4f)) > 1e-2f ||
+                    hiddenBLighting.PointLightColor2.W > 1e-4f)
+                {
+                    throw new InvalidOperationException("Active Scene + cross-scene point light aggregation mismatch when Scene B is hidden.");
+                }
+
+                // Re-show Scene B and verify all 3 scenes spawn entities & aggregate point lights (Active Scene A first)
+                levelWs.SetSceneVisible(1, true);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+                int countBVisible = CountSceneEntities(in world, sidB, ref alloc.Scratch);
+                if (countBVisible <= 0)
+                {
+                    throw new InvalidOperationException("Re-shown Scene B spawned 0 entities.");
+                }
+
+                levelWs.GetActiveLightingAndPostFx(out SceneLighting allVisibleLighting, out _);
+                if (MathF.Abs(allVisibleLighting.PointLightPos0.X - (-3f)) > 1e-2f ||
+                    MathF.Abs(allVisibleLighting.PointLightPos1.X - 4f) > 1e-2f ||
+                    MathF.Abs(allVisibleLighting.PointLightPos2.Z - (-4f)) > 1e-2f)
+                {
+                    throw new InvalidOperationException("Cross-scene point light aggregation order mismatch (expected Active A, then B, then C).");
+                }
+
+                // Move parented root object (with child!) from Scene A to Scene B and verify Undo on both scenes
+                int aCountBeforeMove = levelWs.Scenes[0].Doc.Objects.Count;
+                int bCountBeforeMove = levelWs.Scenes[1].Doc.Objects.Count;
+                levelWs.Select(0, LevelSelectionKind.Object, 0);
+                var multiLog = new EditorConsoleLog();
+                if (!levelWs.MoveSelectedObjectToScene(1, multiLog))
+                {
+                    throw new InvalidOperationException("MoveSelectedObjectToScene(0 -> 1) failed.");
+                }
+
+                if (levelWs.Scenes[0].Doc.Objects.Count != aCountBeforeMove - 2 ||
+                    levelWs.Scenes[1].Doc.Objects.Count != bCountBeforeMove + 2 ||
+                    levelWs.SelectedSceneIndex != 1 ||
+                    levelWs.SelectionIndex != bCountBeforeMove ||
+                    levelWs.Scenes[1].Doc.Objects[bCountBeforeMove].ParentIndex != -1 ||
+                    levelWs.Scenes[1].Doc.Objects[bCountBeforeMove + 1].ParentIndex != bCountBeforeMove ||
+                    levelWs.Scenes[1].Doc.Objects[bCountBeforeMove + 1].Name.ToString() != "ChildProp")
+                {
+                    throw new InvalidOperationException("MoveSelectedObjectToScene did not preserve parent-child hierarchy cleanly.");
+                }
+
+                if (!levelWs.TryUndoScene(1) || !levelWs.TryUndoScene(0) ||
+                    levelWs.Scenes[0].Doc.Objects.Count != aCountBeforeMove ||
+                    levelWs.Scenes[0].Doc.Objects[1].ParentIndex != 0 ||
+                    levelWs.Scenes[1].Doc.Objects.Count != bCountBeforeMove)
+                {
+                    throw new InvalidOperationException("Undo on Scene A and Scene B did not cleanly restore pre-move hierarchy.");
+                }
+
+                // Reload Scene A & Scene B in-place so both are clean while preserving additive Scene C
+                if (!levelWs.ReloadSceneAt(0, out err) || !levelWs.ReloadSceneAt(1, out err) ||
+                    levelWs.Scenes[0].Doc.IsDirty || levelWs.Scenes[1].Doc.IsDirty || levelWs.Scenes.Count != 3)
+                {
+                    throw new InvalidOperationException($"ReloadSceneAt failed to cleanly restore scenes in-place: {err}");
+                }
+
+                // Ray pick across multiple open scenes -> selects SceneBTarget in Scene B, edit marks ONLY Scene B dirty
+                levelWs.Select(1, LevelSelectionKind.Object, 0);
+                levelWs.FocusSelected(in world);
+                levelWs.Select(0, LevelSelectionKind.None, -1);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+                CameraData* multiCam = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+                if (multiCam == null ||
+                    !ViewportGizmos.WorldToScreen(new Vec3(3.5f, 0.5f, 0f), in multiCam->ViewProjMatrix, vpMin, vpSize, out Vector2 sceneBScreen, out float bClipW) ||
+                    bClipW <= 0f)
+                {
+                    throw new InvalidOperationException("Failed to project Scene B target object to screen.");
+                }
+
+                if (!levelWs.PickAtScreenPos(in world, in multiCam->InvViewProjMatrix, sceneBScreen, vpMin, vpSize) ||
+                    levelWs.SelectedSceneIndex != 1 ||
+                    levelWs.SelectionKind != LevelSelectionKind.Object ||
+                    levelWs.SelectionIndex != 0)
+                {
+                    throw new InvalidOperationException($"Cross-scene ray pick failed (got scene={levelWs.SelectedSceneIndex}, kind={levelWs.SelectionKind}, idx={levelWs.SelectionIndex}).");
+                }
+
+                if (!levelWs.ApplyWorldTranslationDelta(ref world, levelWs.SelectedSceneIndex, levelWs.SelectionIndex, new Vec3(0.5f, 0f, 0f)))
+                {
+                    throw new InvalidOperationException("ApplyWorldTranslationDelta on picked Scene B object failed.");
+                }
+
+                levelWs.SelectedScene.Doc.CommitUndo();
+                if (!levelWs.Scenes[1].Doc.IsDirty || levelWs.Scenes[0].Doc.IsDirty || !levelWs.HasAnyDirtyScene)
+                {
+                    throw new InvalidOperationException("Dirty state isolation failed: editing Scene B must dirty ONLY Scene B (Scene A must remain clean).");
+                }
+
+                // Unload Scene C and Scene B -> verify EngineWorld immediately cleans up their RuntimeSceneId entities
+                if (!levelWs.UnloadScene(2, ref world, ref alloc, out _) ||
+                    levelWs.Scenes.Count != 2 ||
+                    CountSceneEntities(in world, sidC, ref alloc.Scratch) != 0)
+                {
+                    throw new InvalidOperationException("UnloadScene(C) did not clean up Scene C entities.");
+                }
+
+                if (!levelWs.UnloadScene(1, ref world, ref alloc, out _) ||
+                    levelWs.Scenes.Count != 1 ||
+                    CountSceneEntities(in world, sidB, ref alloc.Scratch) != 0)
+                {
+                    throw new InvalidOperationException("UnloadScene(B) did not clean up Scene B entities.");
+                }
+
+                // --- 2c. Multi-Scene Review Fix Regression Tests (#1..#10) ---
+
+                // #6: ImGui label sanitization keeps "%s%n%p" intact while neutralizing "##" / "###" / "####"
+                string sanTwo = ImGuiFieldHelpers.SanitizeImGuiLabel("Room##Secret");
+                string sanThree = ImGuiFieldHelpers.SanitizeImGuiLabel("Node###Override");
+                string sanFour = ImGuiFieldHelpers.SanitizeImGuiLabel("Four####Hash");
+                string sanPct = ImGuiFieldHelpers.SanitizeImGuiLabel("obj_%s%n%p");
+                if (sanTwo != "Room# #Secret" || sanThree != "Node# # #Override" || sanFour != "Four# # # #Hash" ||
+                    sanThree.Contains("##", StringComparison.Ordinal) || sanFour.Contains("##", StringComparison.Ordinal) ||
+                    sanPct != "obj_%s%n%p")
+                {
+                    throw new InvalidOperationException($"SanitizeImGuiLabel mismatch: '{sanTwo}', '{sanThree}', '{sanFour}', '{sanPct}'.");
+                }
+
+                // #7: FindSceneIndexByFilePath and OpenSceneAdditive deduplicate unnormalized relative paths
+                if (!levelWs.OpenSceneSingle(sceneAPath, out err) ||
+                    !levelWs.OpenSceneAdditive(sceneBPath, out err, out _, out _))
+                {
+                    throw new InvalidOperationException($"Re-open A+B failed: {err}");
+                }
+
+                string unnormPathB = Path.Combine(tempDir, "sub", "..", "scene_b.blevel.json");
+                if (levelWs.FindSceneIndexByFilePath(unnormPathB) != 1 ||
+                    !levelWs.OpenSceneAdditive(unnormPathB, out err, out int unnormIdxB, out bool unnormDup) ||
+                    !unnormDup || unnormIdxB != 1 || levelWs.Scenes.Count != 2)
+                {
+                    throw new InvalidOperationException($"Unnormalized path deduplication failed for '{unnormPathB}'.");
+                }
+
+                // #1: Move child object (under translated+rotated+scaled parent, with grandchild) across scenes
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                LevelDocument moveSrcDoc = levelWs.Scenes[0].Doc;
+                LevelObjectData moveParent = LevelObjectData.Default;
+                moveParent.Id = StringId.Hash("move_parent");
+                moveParent.Name = FixedString64.From("MoveParent");
+                moveParent.Kind = LevelObjectKind.Empty;
+                moveParent.Position = new Vec3(4f, 1.5f, -2f);
+                moveParent.RotationEulerDeg = new Vec3(10f, 90f, -15f);
+                moveParent.Scale = new Vec3(2f, 2f, 2f);
+                moveSrcDoc.Objects.Add(moveParent);
+
+                LevelObjectData moveChild = LevelObjectData.Default;
+                moveChild.Id = StringId.Hash("move_child");
+                moveChild.Name = FixedString64.From("MoveChild");
+                moveChild.Kind = LevelObjectKind.GltfModel;
+                moveChild.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                moveChild.ParentIndex = 0;
+                moveChild.Position = new Vec3(1f, 0.5f, 2f);
+                moveChild.RotationEulerDeg = new Vec3(15f, 30f, 0f);
+                moveChild.Scale = new Vec3(0.5f, 0.5f, 0.5f);
+                moveSrcDoc.Objects.Add(moveChild);
+
+                LevelObjectData moveGrandchild = LevelObjectData.Default;
+                moveGrandchild.Id = StringId.Hash("move_grandchild");
+                moveGrandchild.Name = FixedString64.From("MoveGrandchild");
+                moveGrandchild.Kind = LevelObjectKind.GltfModel;
+                moveGrandchild.AssetName = FixedString256.From(PreviewStageAssets.PreviewCrystalAsset);
+                moveGrandchild.ParentIndex = 1;
+                moveGrandchild.Position = new Vec3(-2f, 1f, 0.5f);
+                moveGrandchild.RotationEulerDeg = new Vec3(0f, -45f, 20f);
+                moveGrandchild.Scale = new Vec3(1.2f, 0.8f, 1.5f);
+                moveSrcDoc.Objects.Add(moveGrandchild);
+                moveSrcDoc.CommitUndo();
+
+                int moveDstIdx = levelWs.AddNewAdditiveScene("move_dst");
+                levelWs.SetActiveScene(0);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+                Vec3 expectedChildWorld = levelWs.GetObjectWorldPosition(in world, 0, 1);
+                Vec3 expectedGrandchildWorld = levelWs.GetObjectWorldPosition(in world, 0, 2);
+
+                // Hide Scene 0 to prove MoveSelectedObjectToScene composes world TRS directly from document data
+                levelWs.SetSceneVisible(0, false);
+                levelWs.Select(0, LevelSelectionKind.Object, 1);
+                if (!levelWs.MoveSelectedObjectToScene(moveDstIdx, multiLog))
+                {
+                    throw new InvalidOperationException("MoveSelectedObjectToScene(child) failed.");
+                }
+
+                levelWs.SetSceneVisible(0, true);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+                Vec3 actualChildWorld = levelWs.GetObjectWorldPosition(in world, moveDstIdx, 0);
+                Vec3 actualGrandchildWorld = levelWs.GetObjectWorldPosition(in world, moveDstIdx, 1);
+                if (Vec3.Distance(expectedChildWorld, actualChildWorld) > 1e-3f ||
+                    Vec3.Distance(expectedGrandchildWorld, actualGrandchildWorld) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"MoveSelectedObjectToScene child/grandchild world drift: child {expectedChildWorld}->{actualChildWorld}, grandchild {expectedGrandchildWorld}->{actualGrandchildWorld}.");
+                }
+
+                if (!levelWs.TryUndoScene(moveDstIdx) || !levelWs.TryUndoScene(0) ||
+                    levelWs.Scenes[0].Doc.Objects.Count != 3 ||
+                    levelWs.Scenes[0].Doc.Objects[1].ParentIndex != 0 ||
+                    levelWs.Scenes[0].Doc.Objects[2].ParentIndex != 1 ||
+                    levelWs.Scenes[moveDstIdx].Doc.Objects.Count != 0)
+                {
+                    throw new InvalidOperationException("Dual-scene Undo did not restore moved child/grandchild hierarchy.");
+                }
+
+                // #1b: Out-of-order parent indices (child index < parent index) + zero-scale ancestor NaN guard
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                LevelDocument oooSrc = levelWs.Scenes[0].Doc;
+                LevelObjectData oooGrandchild = LevelObjectData.Default;
+                oooGrandchild.Id = StringId.Hash("ooo_gc");
+                oooGrandchild.Name = FixedString64.From("OooGrandchild");
+                oooGrandchild.Kind = LevelObjectKind.Empty;
+                oooGrandchild.ParentIndex = 1;
+                oooGrandchild.Position = new Vec3(0f, 0f, 3f);
+                oooSrc.Objects.Add(oooGrandchild);
+
+                LevelObjectData oooChild = LevelObjectData.Default;
+                oooChild.Id = StringId.Hash("ooo_child");
+                oooChild.Name = FixedString64.From("OooChild");
+                oooChild.Kind = LevelObjectKind.Empty;
+                oooChild.ParentIndex = 2;
+                oooChild.Position = new Vec3(2f, 0f, 0f);
+                oooChild.RotationEulerDeg = new Vec3(0f, 45f, 0f);
+                oooSrc.Objects.Add(oooChild);
+
+                LevelObjectData oooParent = LevelObjectData.Default;
+                oooParent.Id = StringId.Hash("ooo_parent");
+                oooParent.Name = FixedString64.From("OooParent");
+                oooParent.Kind = LevelObjectKind.Empty;
+                oooParent.ParentIndex = -1;
+                oooParent.Position = new Vec3(5f, 2f, -3f);
+                oooParent.RotationEulerDeg = new Vec3(0f, 90f, 0f);
+                oooParent.Scale = new Vec3(-2f, 2f, 2f);
+                oooSrc.Objects.Add(oooParent);
+
+                LevelObjectData oooSibling = LevelObjectData.Default;
+                oooSibling.Id = StringId.Hash("ooo_sibling");
+                oooSibling.Name = FixedString64.From("OooSibling");
+                oooSibling.Kind = LevelObjectKind.Empty;
+                oooSibling.ParentIndex = 2;
+                oooSibling.Position = new Vec3(0f, 1f, 0f);
+                oooSrc.Objects.Add(oooSibling);
+                oooSrc.CommitUndo();
+
+                int oooDstIdx = levelWs.AddNewAdditiveScene("ooo_dst");
+                levelWs.SetActiveScene(0);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                Vec3 expOooChild = levelWs.GetObjectWorldPosition(in world, 0, 1);
+                Vec3 expOooGrandchild = levelWs.GetObjectWorldPosition(in world, 0, 0);
+
+                levelWs.Select(0, LevelSelectionKind.Object, 1);
+                if (!levelWs.MoveSelectedObjectToScene(oooDstIdx, multiLog))
+                {
+                    throw new InvalidOperationException("MoveSelectedObjectToScene failed on out-of-order indices.");
+                }
+
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                Vec3 actOooChild = levelWs.GetObjectWorldPosition(in world, oooDstIdx, 0);
+                Vec3 actOooGrandchild = levelWs.GetObjectWorldPosition(in world, oooDstIdx, 1);
+                if (Vec3.Distance(expOooChild, actOooChild) > 1e-3f ||
+                    Vec3.Distance(expOooGrandchild, actOooGrandchild) > 1e-3f ||
+                    levelWs.Scenes[oooDstIdx].Doc.Objects[0].ParentIndex != -1 ||
+                    levelWs.Scenes[oooDstIdx].Doc.Objects[1].ParentIndex != 0 ||
+                    levelWs.Scenes[0].Doc.Objects.Count != 2 ||
+                    levelWs.Scenes[0].Doc.Objects[1].ParentIndex != 0)
+                {
+                    throw new InvalidOperationException("Out-of-order parent index move/remap failed.");
+                }
+
+                // Zero-scale ancestor NaN check
+                LevelObjectData zeroParent = LevelObjectData.Default;
+                zeroParent.Name = FixedString64.From("ZeroParent");
+                zeroParent.Scale = Vec3.Zero;
+                zeroParent.RotationEulerDeg = new Vec3(15f, 35f, 0f);
+                levelWs.Scenes[0].Doc.Objects.Add(zeroParent);
+                int zeroParentIdx = levelWs.Scenes[0].Doc.Objects.Count - 1;
+
+                LevelObjectData zeroChild = LevelObjectData.Default;
+                zeroChild.Name = FixedString64.From("ZeroChild");
+                zeroChild.ParentIndex = zeroParentIdx;
+                levelWs.Scenes[0].Doc.Objects.Add(zeroChild);
+                int zeroChildIdx = levelWs.Scenes[0].Doc.Objects.Count - 1;
+                levelWs.Select(0, LevelSelectionKind.Object, zeroChildIdx);
+                if (!levelWs.MoveSelectedObjectToScene(oooDstIdx, multiLog))
+                {
+                    throw new InvalidOperationException("MoveSelectedObjectToScene failed under zero-scale ancestor.");
+                }
+
+                LevelObjectData movedZero = levelWs.Scenes[oooDstIdx].Doc.Objects[^1];
+                if (!float.IsFinite(movedZero.Position.X) || !float.IsFinite(movedZero.RotationEulerDeg.Y) || !float.IsFinite(movedZero.Scale.X))
+                {
+                    throw new InvalidOperationException("Zero-scale ancestor fallback produced NaN/Infinity.");
+                }
+
+                // #3: Moving parent of a PointLight immediately updates shader PointLightPos via SyncObjectTransformLive
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                int bLightSceneIdx = levelWs.AddNewAdditiveScene("light_parent_b");
+                levelWs.SetActiveScene(0);
+                LevelDocument bLightDoc = levelWs.Scenes[bLightSceneIdx].Doc;
+
+                LevelObjectData lightParent = LevelObjectData.Default;
+                lightParent.Id = StringId.Hash("light_parent");
+                lightParent.Name = FixedString64.From("LightParent");
+                lightParent.Kind = LevelObjectKind.Empty;
+                lightParent.Position = new Vec3(1f, 0f, 0f);
+                bLightDoc.Objects.Add(lightParent);
+
+                LevelObjectData childLight = LevelObjectData.Default;
+                childLight.Id = StringId.Hash("child_point_light");
+                childLight.Name = FixedString64.From("ChildPointLight");
+                childLight.Kind = LevelObjectKind.PointLight;
+                childLight.ParentIndex = 0;
+                childLight.Position = new Vec3(0f, 2f, 1f);
+                childLight.LightIntensity = 2f;
+                childLight.LightRadius = 8f;
+                bLightDoc.Objects.Add(childLight);
+                bLightDoc.CommitUndo();
+
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                if (!levelWs.ApplyWorldTranslationDelta(ref world, bLightSceneIdx, 0, new Vec3(5f, 1f, -2f)))
+                {
+                    throw new InvalidOperationException("ApplyWorldTranslationDelta on PointLight parent failed.");
+                }
+
+                levelWs.GetActiveLightingAndPostFx(out SceneLighting parentMovedLighting, out _);
+                Vec3 movedLightWorld = new Vec3(
+                    parentMovedLighting.PointLightPos0.X,
+                    parentMovedLighting.PointLightPos0.Y,
+                    parentMovedLighting.PointLightPos0.Z);
+                if (Vec3.Distance(movedLightWorld, new Vec3(6f, 3f, -1f)) > 1e-2f)
+                {
+                    throw new InvalidOperationException($"PointLight child shader position did not refresh immediately on parent move (got {movedLightWorld}).");
+                }
+
+                // #4: IsOwnedLevelScene includes _pendingDestroyScenes when HideAllOwnedSceneVisuals runs before EnsureSynced
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                LevelObjectData pendingMesh = LevelObjectData.Default;
+                pendingMesh.Name = FixedString64.From("PendingMesh");
+                pendingMesh.Kind = LevelObjectKind.GltfModel;
+                pendingMesh.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                levelWs.Scenes[0].Doc.Objects.Add(pendingMesh);
+
+                LevelObjectData pendingEmitter = LevelObjectData.Default;
+                pendingEmitter.Name = FixedString64.From("PendingEmitter");
+                pendingEmitter.Kind = LevelObjectKind.ParticleEmitter;
+                levelWs.Scenes[0].Doc.Objects.Add(pendingEmitter);
+                levelWs.MarkSceneDirty();
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+
+                SceneId pendingOldSid = levelWs.Scenes[0].RuntimeSceneId;
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                levelWs.SetActive(ref world, false);
+
+                for (int m = 0; m < world.RenderComponents.MeshRendererCount; m++)
+                {
+                    if (world.RenderComponents.MeshRenderers[m].OwnerScene == pendingOldSid &&
+                        world.RenderComponents.MeshRenderers[m].Visible != 0)
+                    {
+                        throw new InvalidOperationException("HideAllOwnedSceneVisuals missed mesh in _pendingDestroyScenes.");
+                    }
+                }
+
+                for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+                {
+                    if (world.Particles.EmitterAlive[e] != 0 &&
+                        world.Particles.Emitters[e].OwnerScene == pendingOldSid &&
+                        world.Particles.Emitters[e].Enabled != 0)
+                    {
+                        throw new InvalidOperationException("HideAllOwnedSceneVisuals missed emitter in _pendingDestroyScenes.");
+                    }
+                }
+
+                // #8: AllocateSceneSlotId wraparound generation bump and collision skip
+                levelWs.SetActive(ref world, true);
+                levelWs.SetSceneSlotCursorForTest(HandlePacking.IndexMask, 1u);
+                SceneId wrapLast = levelWs.AllocateSceneSlotIdForTest();
+                SceneId wrapNext = levelWs.AllocateSceneSlotIdForTest();
+                if (wrapLast.Index != HandlePacking.IndexMask || wrapLast.Generation != 1u ||
+                    wrapNext.Index != 100u || wrapNext.Generation != 2u)
+                {
+                    throw new InvalidOperationException($"AllocateSceneSlotId wraparound mismatch: last=({wrapLast.Index},{wrapLast.Generation}), next=({wrapNext.Index},{wrapNext.Generation}).");
+                }
+
+                SceneId occupiedSid = levelWs.Scenes[0].RuntimeSceneId;
+                levelWs.SetSceneSlotCursorForTest(occupiedSid.Index, occupiedSid.Generation);
+                SceneId skippedSid = levelWs.AllocateSceneSlotIdForTest();
+                if (skippedSid == occupiedSid)
+                {
+                    throw new InvalidOperationException("AllocateSceneSlotId did not skip an active owned SceneId.");
+                }
+
+                // #10a: Monotonic sub_scene_N naming + UnloadScene when Scenes.Count == 1
+                levelWs.ResetToSingleNewScene(withStarterContent: false);
+                int addIdx1 = levelWs.AddNewAdditiveScene();
+                int addIdx2 = levelWs.AddNewAdditiveScene();
+                if (levelWs.Scenes[addIdx1].Doc.DisplayName != "sub_scene_1.blevel.json" ||
+                    levelWs.Scenes[addIdx2].Doc.DisplayName != "sub_scene_2.blevel.json")
+                {
+                    throw new InvalidOperationException("Initial monotonic additive scene naming mismatch.");
+                }
+
+                if (!levelWs.UnloadScene(addIdx1, ref world, ref alloc, out _))
+                {
+                    throw new InvalidOperationException("UnloadScene(addIdx1) failed.");
+                }
+
+                int addIdx3 = levelWs.AddNewAdditiveScene();
+                if (levelWs.Scenes[addIdx3].Doc.DisplayName != "sub_scene_3.blevel.json")
+                {
+                    throw new InvalidOperationException($"Expected monotonic sub_scene_3 after unloading sub_scene_1, got '{levelWs.Scenes[addIdx3].Doc.DisplayName}'.");
+                }
+
+                while (levelWs.Scenes.Count > 1)
+                {
+                    levelWs.UnloadScene(levelWs.Scenes.Count - 1, ref world, ref alloc, out _);
+                }
+
+                LevelObjectData clearObj = LevelObjectData.Default;
+                clearObj.Name = FixedString64.From("ObjToClear");
+                clearObj.Kind = LevelObjectKind.GltfModel;
+                clearObj.AssetName = FixedString256.From(PreviewStageAssets.PreviewBoxAsset);
+                levelWs.Scenes[0].Doc.Objects.Add(clearObj);
+                levelWs.MarkSceneDirty();
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempDir);
+                SceneId clearedSid = levelWs.Scenes[0].RuntimeSceneId;
+
+                if (!levelWs.UnloadScene(0, ref world, ref alloc, out _) ||
+                    levelWs.Scenes.Count != 1 ||
+                    levelWs.Scenes[0].Doc.Objects.Count != 0 ||
+                    levelWs.Scenes[0].Doc.IsDirty ||
+                    !string.IsNullOrEmpty(levelWs.Scenes[0].Doc.FilePath) ||
+                    CountSceneEntities(in world, clearedSid, ref alloc.Scratch) != 0)
+                {
+                    throw new InvalidOperationException("UnloadScene when Scenes.Count == 1 did not reset cleanly.");
+                }
+
+                levelWs.SetActive(ref world, false);
+
+                // #2, #5, #9, #10b: EditorApp multi-scene SaveAll queue, stale _saveAsSceneSlot safety, banner, TargetSceneIndex, OpenSceneAdditiveFile, ExplicitWorkspace, Cleared log
+                var multiApp = new EditorApp(new EditorLaunchOptions
+                {
+                    ProjectDir = tempDir,
+                    InitialWorkspace = EditorWorkspaceKind.Ui,
+                    ExplicitWorkspace = true,
+                    Headless = true,
+                });
+                multiApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                multiApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, tempDir);
+                multiApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                try
+                {
+                    // #9: Explicit --workspace preserved after OpenDocumentFile
+                    if (!multiApp.OpenDocumentFile(sceneAPath, ref world, ref alloc, tempDir))
+                    {
+                        throw new InvalidOperationException("multiApp.OpenDocumentFile(sceneA) failed.");
+                    }
+
+                    multiApp.ApplyStartupWorkspace(ref world);
+                    if (multiApp._activeWorkspace != EditorWorkspaceKind.Ui)
+                    {
+                        throw new InvalidOperationException($"Explicit --workspace was overridden (expected Ui, got {multiApp._activeWorkspace}).");
+                    }
+
+                    multiApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+
+                    // #10b: OpenSceneAdditiveFile rejects missing / non-.blevel.json and resolves relative paths
+                    if (multiApp.OpenSceneAdditiveFile("non_existent_additive.blevel.json", ref world, tempDir) ||
+                        multiApp.OpenSceneAdditiveFile("test.vfx.json", ref world, tempDir) ||
+                        !multiApp.OpenSceneAdditiveFile(relLevelPath, ref world, tempDir))
+                    {
+                        throw new InvalidOperationException("OpenSceneAdditiveFile validation/relative path behavior failed.");
+                    }
+
+                    // #5: Banner * only on dirty Active Scene; TargetSceneIndex follows selection
+                    multiApp._levelWorkspace.OpenSceneSingle(sceneAPath, out err);
+                    multiApp._levelWorkspace.OpenSceneAdditive(sceneBPath, out err, out _, out _);
+                    multiApp._levelWorkspace.SetActiveScene(0);
+                    multiApp._levelWorkspace.Scenes[1].Doc.Objects.Add(LevelObjectData.Default);
+                    multiApp._levelWorkspace.Scenes[1].Doc.CommitUndo();
+                    multiApp._levelWorkspace.Select(1, LevelSelectionKind.Object, 0);
+
+                    if (multiApp._levelWorkspace.TargetSceneIndex != 1)
+                    {
+                        throw new InvalidOperationException($"TargetSceneIndex expected 1, got {multiApp._levelWorkspace.TargetSceneIndex}.");
+                    }
+
+                    string multiBanner = multiApp.GetActiveDocumentBanner();
+                    if (multiBanner.Contains("scene_a.blevel.json*", StringComparison.Ordinal) ||
+                        !multiBanner.Contains("1 dirty", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException($"Banner dirty indicator mismatch: '{multiBanner}'.");
+                    }
+
+                    multiApp._levelWorkspace.Select(0, LevelSelectionKind.None, -1);
+                    if (multiApp._levelWorkspace.TargetSceneIndex != 0)
+                    {
+                        throw new InvalidOperationException("TargetSceneIndex did not fall back to ActiveSceneIndex when unselected.");
+                    }
+
+                    // #2: SaveAllLevelScenes with 1 pathed dirty + 2 unsaved dirty scenes
+                    multiApp._levelWorkspace.OpenSceneSingle(sceneAPath, out err);
+                    multiApp._levelWorkspace.Scenes[0].Doc.Objects.Add(LevelObjectData.Default);
+                    multiApp._levelWorkspace.Scenes[0].Doc.CommitUndo();
+
+                    int uIdx1 = multiApp._levelWorkspace.AddNewAdditiveScene("unsaved_one");
+                    multiApp._levelWorkspace.Scenes[uIdx1].Doc.Objects.Add(LevelObjectData.Default);
+                    multiApp._levelWorkspace.Scenes[uIdx1].Doc.CommitUndo();
+
+                    int uIdx2 = multiApp._levelWorkspace.AddNewAdditiveScene("unsaved_two");
+                    multiApp._levelWorkspace.Scenes[uIdx2].Doc.Objects.Add(LevelObjectData.Default);
+                    multiApp._levelWorkspace.Scenes[uIdx2].Doc.CommitUndo();
+
+                    LevelSceneSlot pathedSlot = multiApp._levelWorkspace.Scenes[0];
+                    LevelSceneSlot unsavedSlot1 = multiApp._levelWorkspace.Scenes[uIdx1];
+                    LevelSceneSlot unsavedSlot2 = multiApp._levelWorkspace.Scenes[uIdx2];
+
+                    multiApp.SaveAllLevelScenes();
+                    if (pathedSlot.Doc.IsDirty ||
+                        !multiApp._saveAsModal ||
+                        multiApp._saveAsTarget != "level_slot" ||
+                        !ReferenceEquals(multiApp._saveAsSceneSlot, unsavedSlot1) ||
+                        multiApp._pendingSaveAsQueue.Count != 1 ||
+                        !ReferenceEquals(multiApp._pendingSaveAsQueue.Peek(), unsavedSlot2))
+                    {
+                        throw new InvalidOperationException("SaveAllLevelScenes did not save pathed scene and queue both unsaved dirty scenes.");
+                    }
+
+                    // Duplicate open path rejection
+                    multiApp._modalFilePath = sceneAPath;
+                    if (multiApp.TryCommitSaveAs(tempDir, out _))
+                    {
+                        throw new InvalidOperationException("TryCommitSaveAs allowed overwriting a path already open in another scene slot.");
+                    }
+
+                    // Complete Save As for unsavedSlot1 -> drains to unsavedSlot2
+                    string savedU1 = Path.Combine(tempDir, "unsaved_one_saved.blevel.json");
+                    multiApp._modalFilePath = savedU1;
+                    if (!multiApp.TryCommitSaveAs(tempDir, out err) ||
+                        unsavedSlot1.Doc.IsDirty ||
+                        !multiApp._saveAsModal ||
+                        !ReferenceEquals(multiApp._saveAsSceneSlot, unsavedSlot2) ||
+                        multiApp._pendingSaveAsQueue.Count != 0)
+                    {
+                        throw new InvalidOperationException($"SaveAll queue did not advance from unsaved1 to unsaved2: {err}");
+                    }
+
+                    // Complete Save As for unsavedSlot2 -> finishes queue
+                    string savedU2 = Path.Combine(tempDir, "unsaved_two_saved.blevel.json");
+                    multiApp._modalFilePath = savedU2;
+                    multiApp._saveAsModal = false;
+                    if (!multiApp.TryCommitSaveAs(tempDir, out err) ||
+                        unsavedSlot2.Doc.IsDirty ||
+                        multiApp._saveAsSceneSlot != null ||
+                        multiApp._pendingSaveAsQueue.Count != 0)
+                    {
+                        throw new InvalidOperationException($"SaveAll queue did not complete cleanly on unsaved2: {err}");
+                    }
+
+                    // Stale/unloaded _saveAsSceneSlot must fail and NEVER write UI JSON
+                    multiApp._levelWorkspace.UnloadScene(2, ref world, ref alloc, out _);
+                    string staleForbiddenPath = Path.Combine(tempDir, "stale_must_not_write_ui.json");
+                    multiApp._saveAsTarget = "level_slot";
+                    multiApp._saveAsSceneSlot = unsavedSlot2;
+                    multiApp._modalFilePath = staleForbiddenPath;
+                    if (multiApp.TryCommitSaveAs(tempDir, out _) || File.Exists(staleForbiddenPath))
+                    {
+                        throw new InvalidOperationException("Stale/unloaded _saveAsSceneSlot wrote a file (UI JSON fallback bug)!");
+                    }
+
+                    // #10: Sole-scene Unload via HandleLevelHierarchyAction logs "Cleared scene ..."
+                    while (multiApp._levelWorkspace.Scenes.Count > 1)
+                    {
+                        multiApp._levelWorkspace.UnloadScene(multiApp._levelWorkspace.Scenes.Count - 1, ref world, ref alloc, out _);
+                    }
+
+                    multiApp._console.Clear();
+                    multiApp.HandleLevelHierarchyAction(new LevelHierarchyAction(LevelHierarchyActionKind.UnloadScene, 0), ref world, ref alloc, tempDir);
+                    bool foundClearedLog = false;
+                    for (int e = 0; e < multiApp._console.Entries.Count; e++)
+                    {
+                        if (multiApp._console.Entries[e].Message.StartsWith("Cleared scene ", StringComparison.Ordinal))
+                        {
+                            foundClearedLog = true;
+                            break;
+                        }
+                    }
+
+                    if (!foundClearedLog)
+                    {
+                        throw new InvalidOperationException("Unloading sole remaining scene did not log 'Cleared scene ...'.");
+                    }
+                }
+                finally
+                {
+                    multiApp._levelWorkspace.Dispose(ref world, ref alloc);
+                    multiApp._uiWorkspace.Dispose();
                 }
 
                 levelWs.SetActive(ref world, false);
@@ -1867,12 +3047,13 @@ public sealed unsafe class EditorApp
                     throw new InvalidOperationException("200-node UiDocument stress check count mismatch.");
                 }
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}).");
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}).");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
             finally
             {
+                levelWs.Dispose(ref world, ref alloc);
                 uiWs.Dispose();
                 if (world.Assets.MaxFonts > 0)
                 {
@@ -1904,6 +3085,19 @@ public sealed unsafe class EditorApp
             catch
             {
             }
+        }
+    }
+
+    private static int CountSceneEntities(in EngineWorld world, SceneId sceneId, ref LinearArena scratch)
+    {
+        ArenaMarker mark = scratch.SaveMarker();
+        try
+        {
+            return EntitySystem.CollectByScene(in world.Entities, sceneId, ref scratch).Length;
+        }
+        finally
+        {
+            scratch.Rollback(mark);
         }
     }
 }

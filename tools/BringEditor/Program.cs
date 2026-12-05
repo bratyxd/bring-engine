@@ -80,6 +80,16 @@ public static class Program
 
                 options.OpenFile = args[++i];
             }
+            else if (a == "--add-scene")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--add-scene requires a level file path.";
+                    return false;
+                }
+
+                options.AdditiveScenes.Add(args[++i]);
+            }
             else if (a == "--workspace")
             {
                 if (i + 1 >= args.Length)
@@ -137,21 +147,28 @@ public static class Program
             }
         }
 
-        // Auto-select workspace from --open extension if --workspace wasn't explicitly set
-        if (!options.ExplicitWorkspace && !string.IsNullOrWhiteSpace(options.OpenFile))
+        // Auto-select workspace from --open extension or --add-scene if --workspace wasn't explicitly set
+        if (!options.ExplicitWorkspace)
         {
-            string name = Path.GetFileName(options.OpenFile);
-            if (name.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(options.OpenFile))
             {
-                options.InitialWorkspace = EditorWorkspaceKind.VfxLook;
+                string name = Path.GetFileName(options.OpenFile);
+                if (name.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) ||
+                    name.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    options.InitialWorkspace = EditorWorkspaceKind.VfxLook;
+                }
+                else if (name.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    options.InitialWorkspace = EditorWorkspaceKind.Ui;
+                }
+                else if (name.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+                         name.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    options.InitialWorkspace = EditorWorkspaceKind.Level;
+                }
             }
-            else if (name.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
-            {
-                options.InitialWorkspace = EditorWorkspaceKind.Ui;
-            }
-            else if (name.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
-                     name.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+            else if (options.AdditiveScenes.Count > 0)
             {
                 options.InitialWorkspace = EditorWorkspaceKind.Level;
             }
@@ -166,6 +183,7 @@ public static class Program
         Console.WriteLine("Usage: BringEditor [options]");
         Console.WriteLine("  --project <dir>         Project root directory to scan and watch (default: cwd)");
         Console.WriteLine("  --open <file>           Open .vfx.json, .look.json, .blevel.json, or .ui.json on startup");
+        Console.WriteLine("  --add-scene <file>      Open an additional .blevel.json scene additively (repeatable)");
         Console.WriteLine("  --workspace <kind>      Initial workspace: level | vfx | ui (default: level)");
         Console.WriteLine("  --game-exe <path>       Optional target game executable for Tools -> Launch Game");
         Console.WriteLine("  --headless              Run deterministic non-GPU self-test across all 3 workspaces");

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using System.Text;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -546,6 +547,20 @@ public sealed unsafe class LevelDocument
             PropertyCount = 1,
         });
 
+        FilePath = null;
+        IsDirty = false;
+        Undo.Reset(SerializeToUtf8(indented: false));
+    }
+
+    public void NewEmpty(string? name = null)
+    {
+        Name = string.IsNullOrWhiteSpace(name) ? "empty_scene" : name;
+        LookPresetPath = string.Empty;
+        TilemapPath = string.Empty;
+        Objects.Clear();
+        Colliders.Clear();
+        Markers.Clear();
+        Properties.Clear();
         FilePath = null;
         IsDirty = false;
         Undo.Reset(SerializeToUtf8(indented: false));
@@ -1567,6 +1582,43 @@ public static class ImGuiFieldHelpers
         ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
         ImGui.TextUnformatted(text);
         ImGui.PopStyleColor();
+    }
+
+    public static string SanitizeImGuiLabel(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        if (!text.Contains("##", StringComparison.Ordinal))
+        {
+            return text;
+        }
+
+        var sb = new StringBuilder(text.Length + 4);
+        bool prevHash = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch == '#')
+            {
+                if (prevHash)
+                {
+                    sb.Append(' ');
+                }
+
+                sb.Append('#');
+                prevHash = true;
+            }
+            else
+            {
+                sb.Append(ch);
+                prevHash = false;
+            }
+        }
+
+        return sb.ToString();
     }
 
     public static unsafe bool EditLayerMask(string label, ref uint mask, out bool committed)

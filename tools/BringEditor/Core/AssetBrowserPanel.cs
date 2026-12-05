@@ -44,6 +44,7 @@ public enum AssetBrowserActionKind : byte
     InsertIntoLevel = 2,
     ImportTilemap = 3,
     AssignToVfx = 4,
+    OpenDocumentAdditive = 5,
 }
 
 public readonly struct AssetBrowserAction
@@ -220,7 +221,15 @@ public sealed class AssetBrowserPanel
                         pending = new AssetBrowserAction(AssetBrowserActionKind.OpenDocument, item);
                     }
 
-                    if (item.Category == AssetCategory.Vfx)
+                    if (item.Category == AssetCategory.Levels)
+                    {
+                        ImGui.SameLine();
+                        if (ImGui.SmallButton("+Additive"))
+                        {
+                            pending = new AssetBrowserAction(AssetBrowserActionKind.OpenDocumentAdditive, item);
+                        }
+                    }
+                    else if (item.Category == AssetCategory.Vfx)
                     {
                         ImGui.SameLine();
                         if (ImGui.SmallButton("+Level"))
