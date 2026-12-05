@@ -22,7 +22,7 @@ Games consume released SDK archives (`bring-sdk-vX.Y.Z.zip`) from GitHub Release
 
 ## 2. Mandatory Post-Implementation PR Review & Fix Phase (Engine Code Changes)
 
-> **Binding for every agent**: Whenever **engine code** is updated (any change to `src/BringEngine/`, `tools/BringPacker/`, `tools/BringRig2D/`, `src/ShowcaseGame/`, shaders, project files, or `tests/BringEngine.Tests/`), work is **NOT** complete when the implementor agent finishes. Every agent MUST run a PR-style review and fix phase before pushing to CI, tagging a release, or reporting done.
+> **Binding for every agent**: Whenever **engine code** is updated (any change to `src/BringEngine/`, `tools/BringPacker/`, `tools/BringRig2D/`, `tools/BringEditor/`, `src/ShowcaseGame/`, shaders, project files, or `tests/BringEngine.Tests/`), work is **NOT** complete when the implementor agent finishes. Every agent MUST run a PR-style review and fix phase before pushing to CI, tagging a release, or reporting done.
 
 1. **Implementation Phase (Implementor Agent)**:
    - Implement the engine change, add/update tests in `tests/BringEngine.Tests/`, update affected docs, and confirm a clean `dotnet build BringEngine.sln -c Release` (zero warnings).
@@ -70,9 +70,9 @@ Every push (excluding `v*` tags) and pull request starts with a lightweight `det
 
 - **Code, project, shader, or workflow changes**:
   - Runs the full 3-OS Desktop CoreCLR matrix:
-    - **`windows-x64`** (`windows-latest`): `dotnet build`, full `BringEngine.Tests` (WARP D3D12 + Headless), ReadyToRun `BringPacker` smoke test, ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
-    - **`linux-x64`** (`ubuntu-24.04`): `dotnet build`, full `BringEngine.Tests` (lavapipe Vulkan under `xvfb-run` + Headless), ReadyToRun `BringPacker`, ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
-    - **`macos-arm64`** (`macos-latest`): `dotnet build`, headless `BringEngine.Tests`, ReadyToRun `BringPacker`, ReadyToRun `ShowcaseGame --headless`.
+    - **`windows-x64`** (`windows-latest`): `dotnet build`, full `BringEngine.Tests` (WARP D3D12 + Headless), ReadyToRun `BringPacker`, `BringRig2D` (`--help`, `template`, `validate`), and `BringEditor` (`--help`, `--headless`, `--verify-render --workspace level`), plus ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
+    - **`linux-x64`** (`ubuntu-24.04`): `dotnet build`, full `BringEngine.Tests` (lavapipe Vulkan under `xvfb-run` + Headless), ReadyToRun `BringPacker`, `BringRig2D`, and `BringEditor` (`--help`, `--headless`, `xvfb-run -a BringEditor --verify-render --workspace level`), plus ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
+    - **`macos-arm64`** (`macos-latest`): `dotnet build`, headless `BringEngine.Tests`, ReadyToRun `BringPacker`, `BringRig2D`, and `BringEditor` (`--help`, `--headless`), plus ReadyToRun `ShowcaseGame --headless`.
 - **Docs / README-only changes (`*.md` and `docs/**` only)**:
   - **Skips all 3 test jobs** (`run_tests=false`) so documentation updates finish in seconds without wasting CI minutes.
 
@@ -126,4 +126,4 @@ Whenever engine, tool, shader, or project code has changed since the last releas
    gh run watch --exit-status
    gh release view vX.Y.Z
    ```
-4. `.github/workflows/release.yml` verifies `EngineInfo.Version == tag`, runs the full Windows/Linux/macOS test matrix, builds and verifies standalone `BringPacker` + `ShowcaseGame` against the extracted `bring-sdk-vX.Y.Z.zip`, and publishes the GitHub Release only if every check passes.
+4. `.github/workflows/release.yml` verifies `EngineInfo.Version == tag`, runs the full Windows/Linux/macOS test matrix, builds and verifies standalone `BringPacker`, `BringRig2D`, `BringEditor`, and `ShowcaseGame` against the extracted `bring-sdk-vX.Y.Z.zip`, and publishes the GitHub Release only if every check passes.

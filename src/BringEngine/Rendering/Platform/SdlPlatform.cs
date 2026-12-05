@@ -283,6 +283,19 @@ public static unsafe class PlatformSystem
         => SetWindowMode(ref win, win.Mode == WindowMode.BorderlessFullscreen ? WindowMode.Windowed : WindowMode.BorderlessFullscreen);
 
     /// <summary>
+    /// Updates the OS window title at runtime. Main Thread ONLY.
+    /// </summary>
+    public static void SetWindowTitle(ref PlatformWindow win, string title)
+    {
+        if (win.Window == nint.Zero || string.IsNullOrEmpty(title))
+        {
+            return;
+        }
+
+        SDL.SetWindowTitle(win.Window, title);
+    }
+
+    /// <summary>
     /// Converts SDL3 logical window coordinates into backing-pixel coordinates matching PixelWidth/PixelHeight
     /// (1x on standard displays, 1.5x/2x on Windows HiDPI and macOS Retina).
     /// </summary>
@@ -334,6 +347,20 @@ public static unsafe class PlatformSystem
 
     public static void PollEvents(ref PlatformWindow win, ref InputState input)
     {
+        PollEvents(ref win, ref input, null, null);
+    }
+
+    /// <summary>
+    /// Polls all pending SDL3 events into <paramref name="input"/> and optionally forwards each raw
+    /// <see cref="SDL.Event"/> to a zero-GC unmanaged callback before engine input processing.
+    /// Main Thread ONLY.
+    /// </summary>
+    public static void PollEvents(
+        ref PlatformWindow win,
+        ref InputState input,
+        delegate*<in SDL.Event, void*, void> onRawEvent,
+        void* rawEventUserData = null)
+    {
         input.BeginFrame();
         win.Resized = 0;
         input.SetWindowFocused(win.Focused != 0);
@@ -342,6 +369,11 @@ public static unsafe class PlatformSystem
 
         while (SDL.PollEvent(out SDL.Event ev))
         {
+            if (onRawEvent != null)
+            {
+                onRawEvent(in ev, rawEventUserData);
+            }
+
             SDL.EventType type = (SDL.EventType)ev.Type;
             switch (type)
             {

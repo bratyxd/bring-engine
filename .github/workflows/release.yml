@@ -76,6 +76,7 @@ jobs:
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = "${{ github.ref_name }}"
           $expected = $tag.TrimStart('v')
           $content = Get-Content -Raw src/BringEngine/EngineInfo.cs
@@ -85,6 +86,7 @@ jobs:
       - name: Build solution & run full CoreCLR test suite (WARP D3D12 + Headless)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet build BringEngine.sln -c Release
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
           dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r win-x64
@@ -146,6 +148,7 @@ jobs:
       - name: Assemble cross-platform Bring Engine SDK archive
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $root = "dist/$env:SDK_NAME"
           New-Item -ItemType Directory -Force "$root/docs" | Out-Null
           New-Item -ItemType Directory -Force "$root/src" | Out-Null
@@ -167,12 +170,14 @@ jobs:
           Copy-CleanTree src/ShowcaseGame "$root/src/ShowcaseGame"
           Copy-CleanTree tools/BringPacker "$root/tools/BringPacker"
           Copy-CleanTree tools/BringRig2D "$root/tools/BringRig2D"
+          Copy-CleanTree tools/BringEditor "$root/tools/BringEditor"
 
           Compress-Archive -Path $root -DestinationPath "dist/$env:SDK_NAME.zip" -Force
           Get-Item "dist/$env:SDK_NAME.zip"
-      - name: Verify standalone CoreCLR game, BringPacker & BringRig2D build against extracted SDK archive
+      - name: Verify standalone CoreCLR game, BringPacker, BringRig2D & BringEditor build against extracted SDK archive
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $verifyDir = Join-Path $env:RUNNER_TEMP "sdk-verify"
           if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
           Expand-Archive -Path "dist/$env:SDK_NAME.zip" -DestinationPath $verifyDir -Force
@@ -181,6 +186,9 @@ jobs:
           & "$verifyDir/packer/BringPacker.exe" --help
           dotnet publish "$sdkDir/tools/BringRig2D/BringRig2D.csproj" -c Release -r win-x64 -o "$verifyDir/rig2d"
           & "$verifyDir/rig2d/BringRig2D.exe" --help
+          dotnet publish "$sdkDir/tools/BringEditor/BringEditor.csproj" -c Release -r win-x64 -o "$verifyDir/editor"
+          & "$verifyDir/editor/BringEditor.exe" --help
+          & "$verifyDir/editor/BringEditor.exe" --headless
           dotnet publish "$sdkDir/src/ShowcaseGame/ShowcaseGame.csproj" -c Release -r win-x64 -o "$verifyDir/out"
           & "$verifyDir/out/ShowcaseGame.exe" --headless --ticks 600
       - uses: actions/upload-artifact@v4
@@ -208,6 +216,7 @@ jobs:
           rsync -a --exclude='bin/' --exclude='obj/' src/ShowcaseGame/ "${ROOT}/src/ShowcaseGame/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringPacker/ "${ROOT}/tools/BringPacker/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringRig2D/ "${ROOT}/tools/BringRig2D/"
+          rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor/ "${ROOT}/tools/BringEditor/"
           (cd dist && zip -qr "${SDK_NAME}.zip" "${SDK_NAME}")
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/AGENTS.md"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/src/BringEngine/BringEngine.csproj"

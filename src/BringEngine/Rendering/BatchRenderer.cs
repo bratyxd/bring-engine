@@ -606,8 +606,8 @@ public static unsafe class BatchRenderer
     /// <summary>
     /// Phase 2 (Main / Render Thread ONLY):
     /// Consumes an immutable RenderPacket (zero reads from EngineWorld!), uploads dynamic buffers in ONE CopyPass,
-    /// records state-deduplicated multi-camera RenderPasses with proper depth target cycling & pipeline-first binds,
-    /// submits to SDL3_gpu, and returns exact Render Thread CPU & GPU timings.
+    /// records state-deduplicated multi-camera RenderPasses with proper depth target cycling &amp; pipeline-first binds,
+    /// submits to SDL3_gpu, and returns exact Render Thread CPU &amp; GPU timings.
     /// </summary>
     public static RenderSubmitTimings SubmitRenderPacket(
         ref GpuContext gpu,
@@ -615,8 +615,35 @@ public static unsafe class BatchRenderer
         bool captureToOffscreen = false,
         bool measureGpuWithFence = true)
     {
+        return SubmitRenderPacket(
+            ref gpu,
+            in packet,
+            captureToOffscreen,
+            measureGpuWithFence,
+            presentToSwapchain: !captureToOffscreen,
+            overrideTargetWidth: 0u,
+            overrideTargetHeight: 0u);
+    }
+
+    /// <summary>
+    /// Phase 2 (Main / Render Thread ONLY) overload with explicit swapchain-present control and target dimension overrides.
+    /// Passing <paramref name="captureToOffscreen"/> = <c>false</c> and <paramref name="presentToSwapchain"/> = <c>false</c>
+    /// renders the full scene directly into <see cref="GpuContext.SceneColorTexture"/> (with <c>ColorTarget | Sampler</c> usage
+    /// and zero CPU readback transfer buffers) without acquiring or presenting the window swapchain.
+    /// </summary>
+    public static RenderSubmitTimings SubmitRenderPacket(
+        ref GpuContext gpu,
+        in RenderPacket packet,
+        bool captureToOffscreen,
+        bool measureGpuWithFence,
+        bool presentToSwapchain,
+        uint overrideTargetWidth = 0,
+        uint overrideTargetHeight = 0)
+    {
+        const uint MaxOverrideTargetExtent = 8192u;
+
         RenderSubmitTimings timings = default;
-        if (gpu.Initialized == 0 || packet.Valid == 0)
+        if (gpu.Initialized == 0 || gpu.Device == nint.Zero || packet.Valid == 0)
         {
             return timings;
         }
@@ -624,19 +651,37 @@ public static unsafe class BatchRenderer
         // 1. Determine render target dimensions & offscreen color target.
         //    Rendering to an offscreen SceneColorTexture on cmdRender and blitting to the swapchain on a separate
         //    cmdPresent completely decouples pure GPU execution time from swapchain VSync Present wait (~16ms)!
-        uint targetW, targetH;
+        bool shouldPresent = presentToSwapchain && !captureToOffscreen;
+        uint targetW;
+        uint targetH;
         nint colorTarget;
 
         if (captureToOffscreen)
         {
-            targetW = gpu.CaptureWidth > 0 ? gpu.CaptureWidth : 1280u;
-            targetH = gpu.CaptureHeight > 0 ? gpu.CaptureHeight : 720u;
+            if (overrideTargetWidth > 0u && overrideTargetHeight > 0u)
+            {
+                targetW = Math.Clamp(overrideTargetWidth, 1u, MaxOverrideTargetExtent);
+                targetH = Math.Clamp(overrideTargetHeight, 1u, MaxOverrideTargetExtent);
+            }
+            else
+            {
+                targetW = gpu.CaptureWidth > 0 ? gpu.CaptureWidth : 1280u;
+                targetH = gpu.CaptureHeight > 0 ? gpu.CaptureHeight : 720u;
+            }
+
             GpuSystem.EnsureCaptureTarget(ref gpu, targetW, targetH);
             colorTarget = gpu.CaptureColorTexture;
         }
+        else if (overrideTargetWidth > 0u && overrideTargetHeight > 0u)
+        {
+            targetW = Math.Clamp(overrideTargetWidth, 1u, MaxOverrideTargetExtent);
+            targetH = Math.Clamp(overrideTargetHeight, 1u, MaxOverrideTargetExtent);
+            GpuSystem.EnsureSceneColorTarget(ref gpu, targetW, targetH);
+            colorTarget = gpu.SceneColorTexture;
+        }
         else
         {
-            if (gpu.Window != nint.Zero && (SDL.GetWindowFlags(gpu.Window) & SDL.WindowFlags.Minimized) != 0)
+            if (gpu.Window == nint.Zero || (SDL.GetWindowFlags(gpu.Window) & SDL.WindowFlags.Minimized) != 0)
             {
                 if (packet.TextureUploads.Count > 0)
                 {
@@ -665,6 +710,11 @@ public static unsafe class BatchRenderer
 
         if (colorTarget == nint.Zero)
         {
+            if (packet.TextureUploads.Count > 0)
+            {
+                FlushTextureSubUploadsStandalone(ref gpu, in packet.TextureUploads);
+            }
+
             return timings;
         }
 
@@ -672,6 +722,11 @@ public static unsafe class BatchRenderer
         GpuSystem.EnsureDepthTexture(ref gpu, targetW, targetH);
         if (gpu.DepthTexture == nint.Zero)
         {
+            if (packet.TextureUploads.Count > 0)
+            {
+                FlushTextureSubUploadsStandalone(ref gpu, in packet.TextureUploads);
+            }
+
             return timings;
         }
 
@@ -704,7 +759,7 @@ public static unsafe class BatchRenderer
             stats.RenderPasses = 1;
             timings.TotalRenderCpuMs = (Stopwatch.GetTimestamp() - renderCpuStart) * s_ticksToMs;
             SDL.SubmitGPUCommandBuffer(cmd);
-            if (!captureToOffscreen)
+            if (shouldPresent)
             {
                 long presentStart = Stopwatch.GetTimestamp();
                 PresentSceneColorToSwapchain(in gpu, targetW, targetH);
@@ -961,7 +1016,7 @@ public static unsafe class BatchRenderer
         if (measureGpuWithFence)
         {
             long waitBegin = Stopwatch.GetTimestamp();
-            if (!captureToOffscreen)
+            if (shouldPresent)
             {
                 nint barrierCmd = SDL.AcquireGPUCommandBuffer(gpu.Device);
                 if (barrierCmd != nint.Zero)
@@ -995,7 +1050,7 @@ public static unsafe class BatchRenderer
 
         // 5. Blit offscreen SceneColorTexture -> swapchain & Present on a separate command buffer
         //    so VSync / monitor refresh wait NEVER pollutes GPU or Render Thread work measurements!
-        if (!captureToOffscreen)
+        if (shouldPresent)
         {
             long presentStart = Stopwatch.GetTimestamp();
             PresentSceneColorToSwapchain(in gpu, targetW, targetH);
@@ -1905,15 +1960,42 @@ public static unsafe class BatchRenderer
         return sSlot;
     }
 
-    private static void PresentSceneColorToSwapchain(in GpuContext gpu, uint srcW, uint srcH)
+    /// <summary>
+    /// Blits <see cref="GpuContext.SceneColorTexture"/> to the window swapchain and submits on a dedicated command buffer.
+    /// Main / Render Thread ONLY.
+    /// </summary>
+    public static void PresentSceneColorToSwapchain(in GpuContext gpu, uint srcW, uint srcH)
     {
+        if (gpu.Initialized == 0 ||
+            gpu.Device == nint.Zero ||
+            gpu.Window == nint.Zero ||
+            gpu.SceneColorTexture == nint.Zero ||
+            gpu.SceneColorWidth == 0u ||
+            gpu.SceneColorHeight == 0u ||
+            srcW == 0u ||
+            srcH == 0u)
+        {
+            return;
+        }
+
+        if ((SDL.GetWindowFlags(gpu.Window) & SDL.WindowFlags.Minimized) != 0)
+        {
+            return;
+        }
+
+        srcW = Math.Min(srcW, gpu.SceneColorWidth);
+        srcH = Math.Min(srcH, gpu.SceneColorHeight);
+
         nint presentCmd = SDL.AcquireGPUCommandBuffer(gpu.Device);
         if (presentCmd == nint.Zero)
         {
             return;
         }
 
-        if (SDL.WaitAndAcquireGPUSwapchainTexture(presentCmd, gpu.Window, out nint swapTex, out uint swapW, out uint swapH) && swapTex != nint.Zero)
+        if (SDL.WaitAndAcquireGPUSwapchainTexture(presentCmd, gpu.Window, out nint swapTex, out uint swapW, out uint swapH) &&
+            swapTex != nint.Zero &&
+            swapW > 0u &&
+            swapH > 0u)
         {
             var blit = new SDL.GPUBlitInfo
             {
@@ -1972,6 +2054,37 @@ public static unsafe class BatchRenderer
         bool captureToOffscreen = false,
         FrameProfiler* profiler = null)
     {
+        RenderFrame(
+            ref gpu,
+            ref world,
+            ref alloc,
+            in lighting,
+            in postFx,
+            captureToOffscreen,
+            presentToSwapchain: !captureToOffscreen,
+            overrideTargetWidth: 0u,
+            overrideTargetHeight: 0u,
+            profiler);
+    }
+
+    /// <summary>
+    /// Single-threaded convenience entry point with Post-FX and explicit swapchain-present / viewport-dimension overrides.
+    /// Passing <paramref name="captureToOffscreen"/> = <c>false</c> and <paramref name="presentToSwapchain"/> = <c>false</c>
+    /// renders the scene directly into <see cref="GpuContext.SceneColorTexture"/> at the requested dimensions without touching
+    /// the swapchain or allocating CPU readback buffers.
+    /// </summary>
+    public static void RenderFrame(
+        ref GpuContext gpu,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        in SceneLighting lighting,
+        in PostFxSettings postFx,
+        bool captureToOffscreen,
+        bool presentToSwapchain,
+        uint overrideTargetWidth,
+        uint overrideTargetHeight,
+        FrameProfiler* profiler = null)
+    {
         if (gpu.Initialized == 0)
         {
             return;
@@ -1982,7 +2095,14 @@ public static unsafe class BatchRenderer
         ExtractRenderPacket(in shaders, in world, in lighting, in postFx, ref alloc.Frame, ref alloc.Scratch, out RenderPacket packet, profiler, gpu.Log);
 
         bool measureGpu = profiler != null && profiler->Enabled != 0 && profiler->MeasureGpuWithFence != 0;
-        RenderSubmitTimings t = SubmitRenderPacket(ref gpu, in packet, captureToOffscreen, measureGpu);
+        RenderSubmitTimings t = SubmitRenderPacket(
+            ref gpu,
+            in packet,
+            captureToOffscreen,
+            measureGpu,
+            presentToSwapchain,
+            overrideTargetWidth,
+            overrideTargetHeight);
 
         if (profiler != null && profiler->Enabled != 0)
         {

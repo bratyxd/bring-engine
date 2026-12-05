@@ -34,6 +34,7 @@ public static class Program
         UiSystemTests.RunAll(headlessOnly);
         SafeHandlesAndContentTests.RunAll();
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
+        AuthoringDataTests.RunAll(headlessOnly);
         RenderTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
 

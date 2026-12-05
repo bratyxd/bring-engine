@@ -611,3 +611,24 @@ public readonly struct Rig2DInstanceHandle : IEquatable<Rig2DInstanceHandle>
     public static bool operator !=(Rig2DInstanceHandle a, Rig2DInstanceHandle b) => a.Raw != b.Raw;
     public override string ToString() => IsValid ? $"Rig2DInstance({Index}:g{Generation})" : "Rig2DInstance(Invalid)";
 }
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct AssetWatchHandle : IEquatable<AssetWatchHandle>
+{
+    public readonly uint Raw;
+    public static readonly AssetWatchHandle Invalid = default;
+    public bool IsValid => (Raw >> HandlePacking.GenerationShift) != 0;
+    public uint Index => HandlePacking.UnpackIndex(Raw);
+    public uint Generation => HandlePacking.UnpackGeneration(Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public AssetWatchHandle(uint raw) => Raw = raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static AssetWatchHandle Create(uint index, uint generation) => new AssetWatchHandle(HandlePacking.Pack(index, generation));
+    public bool Equals(AssetWatchHandle other) => Raw == other.Raw;
+    public override bool Equals(object? obj) => obj is AssetWatchHandle other && Raw == other.Raw;
+    public override int GetHashCode() => (int)Raw;
+    public static bool operator ==(AssetWatchHandle a, AssetWatchHandle b) => a.Raw == b.Raw;
+    public static bool operator !=(AssetWatchHandle a, AssetWatchHandle b) => a.Raw != b.Raw;
+    public override string ToString() => IsValid ? $"AssetWatch({Index}:g{Generation})" : "AssetWatch(Invalid)";
+}

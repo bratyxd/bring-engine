@@ -1,0 +1,145 @@
+# Agent Guide 29 — Authoring Data Formats, External Tilemap Importers, Hot-Reload & `BringEditor`
+
+> **Scope**: Pure data-driven visual authoring formats (`.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`), 2D external map importers (**LDtk** `.ldtk` & **Tiled** `.tmj`), dev-only hot-reload (`AssetWatchSystem`), and the standalone cross-platform CoreCLR visual studio (`tools/BringEditor/`).
+
+---
+
+## 1. Architecture: Strict Data Boundary (Zero Runtime Overhead)
+
+Bring Engine separates **visual authoring** from **runtime gameplay simulation**:
+
+- **`src/BringEngine/` stays 100% Zero-OOP, Zero-GC, and ImGui-free**: All authoring formats are unmanaged `[StructLayout(LayoutKind.Sequential)]` structs allocated inside caller `LinearArena`s and parsed via zero-reflection `Utf8JsonReader` / `Utf8JsonWriter`.
+- **`tools/BringEditor/` is a standalone CoreCLR `.NET 10` desktop tool** (Windows `win-x64`, Linux `linux-x64`, macOS `osx-arm64`). It embeds Bring Engine's own `SDL3_gpu` renderer via `BatchRenderer.SubmitRenderPacket(..., presentToSwapchain: false, overrideTargetWidth, overrideTargetHeight)` (1:1 PBR, shadows, HDR bloom, particles, Rig2D, SDF text, and `UiSystem` parity) and draws studio chrome with `Hexa.NET.ImGui` on a pure-C# `SDL3-CS` + `SDL_shadercross` backend.
+- **No Play-In-Editor assembly reload**: Gameplay logic remains 100% in deterministic C# `Simulation` systems. Levels export placed visuals, colliders, and **named gameplay markers**; saving files in `BringEditor` triggers live hot-reload in running games via `AssetWatchSystem`.
+- **Release shipping**: Pack `.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`, `.ldtk`, and `.tmj` inside `.bpack` via `BringPacker` (`PackEntryKind.RawBlob`) and load from memory via `AssetPackLoader.TryReadRawBlob` + `TryLoadFromBytes`.
+
+---
+
+## 2. VFX & Look-Dev Presets (`.vfx.json`, `.look.json`)
+
+Namespace: `BringEngine.Assets.Data` ([`VfxLookData.cs`](../../src/BringEngine/Assets/Data/VfxLookData.cs)).
+
+- **`VfxPresetData` & `VfxDataSystem`**:
+  - Maps 1:1 to `ParticleEmitterData` fields plus stable asset keys (`TextureName`, `SpriteRegionName`, `CustomShaderName`).
+  - `TryLoadFromFile` / `TryLoadFromBytes` / `SerializeToUtf8` / `SaveToFile` (atomic `.tmp` + move).
+  - `VfxDataSystem.SpawnEmitter(ref world, in preset, position, ownerScene, followEntity, GpuContext* gpu = null)` resolves `SpriteRegionName` or `TextureName` (and `CustomShaderName` when `gpu != null`) and triggers `InitialBurst`.
+  - `VfxDataSystem.ApplyToEmitter(ref world, emitterHandle, in preset, GpuContext* gpu = null)` updates an active emitter **in-place with 0 GC allocations** (resolving `CustomShaderName` when `gpu != null`) without clobbering `Position`, `FollowEntity`, `OwnerScene`, or `Rng` — ideal for live hot-reload.
+- **`LookPresetData` & `LookDataSystem`**:
+  - Serializes complete `SceneLighting` (sun direction/color/intensity, sky/ground ambient, fog, directional shadow map parameters, 4 point lights) + `PostFxSettings` (HDR, Bloom, tone-mapping, color grading, vignette, custom post-FX shader key).
+  - `LookDataSystem.ApplyTo(in preset, out lighting, out postFx)` (or overload taking `GpuContext*` to resolve `CustomPostFxShaderName`).
+
+---
+
+## 3. Declarative Level / Scene Placement (`.blevel.json`)
+
+Namespace: `BringEngine.Assets.Data` ([`LevelData.cs`](../../src/BringEngine/Assets/Data/LevelData.cs)).
+
+`LevelAssetData` is allocated inside a caller-owned `LinearArena` (automatic `ArenaMarker` rollback on malformed JSON or parent cycles) and contains:
+- **`Objects` (`LevelObjectData`)**: Parent-child hierarchy (`ParentIndex`) of `Empty`, `GltfModel`, `Sprite`, `Rig2D`, `ParticleEmitter`, `PointLight`, `Camera`, and `Text` with transforms (`Position`, `RotationEulerDeg`, `Scale`), stable asset keys, tints, sorting, and per-kind parameters.
+- **`Colliders` (`LevelColliderData`)**: `Box3D`, `Sphere3D`, `Box2D`, `Circle2D` shapes with `LayerMask` and `IsTrigger`.
+- **`Markers` (`LevelMarkerData`) & `Properties` (`LevelPropertyData`)**: Named gameplay anchors (e.g., `PlayerSpawn`, `EnemySpawner`, `TriggerZone`) with typed properties (`Float`, `Int`, `Bool`, `String`).
+
+```csharp
+if (LevelDataSystem.TryLoadFromFile("assets/levels/arena.blevel.json", ref levelArena, out LevelAssetData level, out string err))
+{
+    LevelInstanceSummary summary = LevelDataSystem.InstantiateVisuals(
+        ref world, in level, arenaScene, ref lighting, ref alloc.Scratch, baseDir: "assets/levels");
+
+    if (LevelDataSystem.TryFindMarker(in level, StringId.Hash("player_spawn"), out LevelMarkerData spawn))
+    {
+        SpawnPlayerAt(FixVec3.FromVec3(spawn.Position));
+    }
+}
+```
+
+All marker/property queries (`TryFindMarker`, `CountMarkersByKind`, `CopyMarkersByKind`, `TryGetProperty`) allocate **0 GC bytes**.
+
+---
+
+## 4. Declarative UI Layouts (`.ui.json`)
+
+Namespace: `BringEngine.Simulation.Ui` ([`UiLayoutAsset.cs`](../../src/BringEngine/Simulation/Ui/UiLayoutAsset.cs)).
+
+- Supports both flat `nodes` + `parentIndex` and nested `root`/`children` JSON trees mapping directly to `UiNodeKind` and `UiStyle`.
+- `UiLayoutSystem.CreateState(ref arena, in asset)` allocates persistent unmanaged runtime state (`UiLayoutState`) keyed by `StringId`.
+- `UiLayoutSystem.Render(ref ui, in asset, ref state, in input, in world.Assets)` traverses the tree iteratively (**0 GC allocations per frame**) and drives immediate-mode `UiSystem`.
+- Poll/mutate widgets cleanly with **0 GC**: `WasClicked`, `WasChanged`, `GetToggle`/`SetToggle`, `GetSlider`/`SetSlider`, `GetProgress`/`SetProgress`, `SetText`/`ClearTextOverride`, `TryGetTextInput`/`SetTextInput`.
+
+---
+
+## 5. External 2D Tilemap Importers: LDtk (`.ldtk`) & Tiled (`.tmj`)
+
+Namespace: `BringEngine.Assets.Data` ([`TilemapImporters.cs`](../../src/BringEngine/Assets/Data/TilemapImporters.cs)).
+
+- **`LdtkImporter.TryLoadFromFile` / `TryLoadFromBytes`**:
+  - Parses multi-level `.ldtk` projects (`options.LevelIndex`) and standalone `.ldtkl` files.
+  - Converts `IntGrid` layers (`intGridCsv`) into Bring Engine's Y-up `TileCollisionGrid` (`Solid`, `OneWayPlatform`, `Slope45UpRight`, `Slope45UpLeft`), ready for deterministic `TileCollisionSystem.MoveAndSlide2D`.
+  - Extracts `Tiles`/`AutoLayer` visual placements (`TileVisualCellData`) and `Entities` + `fieldInstances` into `LevelMarkerData` + `LevelPropertyData`.
+- **`TiledImporter.TryLoadFromFile` / `TryLoadFromBytes`**:
+  - Parses Tiled JSON (`.tmj`, including nested `group` layers).
+  - Decodes GID flip flags (`GidFlipHorizontal`, `GidFlipVertical`, `GidFlipDiagonal`), maps dedicated collision tile layers (`collision`/`colliders`/`solid` or `collision=true` property, falling back to the first tile layer) into Y-up `TileCollisionGrid`, and converts `objectgroup` entries into `LevelMarkerData`, `LevelColliderData` (`Box2D`/`Circle2D`), and `LevelPropertyData`.
+
+---
+
+## 6. Dev-Only Hot-Reload (`AssetWatchSystem`)
+
+Namespace: `BringEngine.Core.Storage` ([`AssetWatchSystem.cs`](../../src/BringEngine/Core/Storage/AssetWatchSystem.cs)), handle: `AssetWatchHandle` (`Handles.cs`).
+
+Follows Bring Engine's **Zone 1 Async Contract** (32-bit generational handle, quarantined `BringEngine.AssetWatcher` background thread, native ring-buffer mailbox, **0-GC `PollChanged`**, debounced atomic-save tolerance across Windows/Linux/macOS):
+
+```csharp
+AssetWatchState* watcher = alloc.Persistent.Alloc<AssetWatchState>(1, 64);
+AssetWatchSystem.Start(watcher, ref alloc.Persistent, log: log);
+AssetWatchHandle dirWatch = AssetWatchSystem.WatchDirectory(watcher, "assets", ".json", recursive: true);
+
+// Each Logic frame (0 GC allocations):
+while (AssetWatchSystem.PollChanged(watcher, out AssetWatchEvent ev))
+{
+    string path = ev.FullPath.ToString(); // Cold reload path only when a file actually changed
+    ReloadChangedDataFile(path);
+}
+
+// Shutdown: ALWAYS stop watcher BEFORE LogSystem.Stop(log) and arena disposal!
+AssetWatchSystem.Stop(watcher);
+```
+
+---
+
+## 7. Minimal Engine Hooks for Embedding Bring Renderer in Tools
+
+- **`PlatformSystem.PollEvents(ref win, ref input, &OnRawSdlEvent, userData)`** & **`PlatformSystem.SetWindowTitle(ref win, title)`** ([`SdlPlatform.cs`](../../src/BringEngine/Rendering/Platform/SdlPlatform.cs)): Zero-overhead unmanaged raw `SDL.Event` hook for forwarding OS events to tool UIs.
+- **`BatchRenderer.SubmitRenderPacket(..., captureToOffscreen: false, measureGpuWithFence: false, presentToSwapchain: false, overrideTargetWidth: vpW, overrideTargetHeight: vpH)`** ([`BatchRenderer.cs`](../../src/BringEngine/Rendering/BatchRenderer.cs)): Renders directly into `gpu.SceneColorTexture` (`ColorTarget | Sampler`, zero CPU readback transfer buffer) at exact viewport panel dimensions without touching the swapchain.
+
+---
+
+## 8. `BringEditor` — Cross-Platform CoreCLR Visual Studio (`tools/BringEditor/`)
+
+Launch directly from the repository or extracted SDK:
+
+```bash
+# Open BringEditor against a game project directory
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --project src/ShowcaseGame
+
+# Open a specific file or workspace directly
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --workspace vfx --open assets/vfx/fire.vfx.json
+
+# Self-contained ReadyToRun publish for Windows, Linux, or macOS
+dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64   -o dist/editor-win-x64
+dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64 -o dist/editor-linux-x64
+dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r osx-arm64 -o dist/editor-osx-arm64
+
+# Headless deterministic self-test & offscreen GPU verification (used by CI)
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --headless
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --verify-render --workspace level --out build/verify-editor
+```
+
+### Three Focused Visual Workspaces
+1. **VFX & Look-Dev (`--workspace vfx`)**: Live 3D PBR stage with orbit/pan/zoom camera, real-time `ParticleEmitterData` inspector (Play/Pause/Burst/Reset + starter presets), `SceneLighting` & `PostFxSettings` live sliders, saving `.vfx.json` and `.look.json`.
+2. **Level / Scene Placement (`--workspace level`)**: Unity-style viewport navigation (`RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, `F` focus), Hierarchy (Objects/Colliders/Markers), interactive 3D gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), ray picking, custom typed marker properties, `.ldtk`/`.tmj` tilemap preview import, saving `.blevel.json`.
+3. **UI Layout Designer (`--workspace ui`)**: Live `UiSystem` viewport with resolution presets (`1280×720`, `1920×1080`, `1280×800` Steam Deck, `2560×1080`, Custom), UI Tree, selection/clip/anchor overlays, `Interactive Preview` mode to test clicking widgets live, saving `.ui.json`.
+
+### Common Shortcuts & Workflows
+- `Ctrl+S` — Atomic save active document (triggers live hot-reload in any running game watching the directory via `AssetWatchSystem`).
+- `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps).
+- `W` / `E` / `R` — Translate / Rotate / Scale gizmo mode in Level workspace.
+- `Tools → Launch Game` (`--game-exe <path>`) — Launches the game as an external process alongside the editor for live hot-reload iteration.
