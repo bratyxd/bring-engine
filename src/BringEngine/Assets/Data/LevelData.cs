@@ -28,6 +28,7 @@ public enum LevelObjectKind : byte
     PointLight = 5,
     Camera = 6,
     Text = 7,
+    Tilemap = 8,
 }
 
 public enum LevelColliderKind : byte
@@ -88,6 +89,9 @@ public struct LevelObjectData
     public TextAlignmentH TextAlignH;
     public TextAlignmentV TextAlignV;
 
+    public float TilemapPixelsPerUnit;
+    public int TilemapLevelIndex;
+
     public static LevelObjectData Default => new LevelObjectData
     {
         Id = StringId.Empty,
@@ -121,6 +125,8 @@ public struct LevelObjectData
         TextScale = 0.02f,
         TextAlignH = TextAlignmentH.Center,
         TextAlignV = TextAlignmentV.Middle,
+        TilemapPixelsPerUnit = 16f,
+        TilemapLevelIndex = 0,
     };
 }
 
@@ -171,6 +177,11 @@ public unsafe struct LevelAssetData
     public int SchemaVersion;
     public FixedString64 Name;
     public FixedString256 LookPresetPath;
+
+    /// <summary>
+    /// Legacy single-tilemap header path kept for backward compatibility.
+    /// Prefer placing zero, one, or multiple <see cref="LevelObjectKind.Tilemap"/> objects inside <see cref="Objects"/>.
+    /// </summary>
     public FixedString256 TilemapPath;
 
     public LevelObjectData* Objects;
@@ -194,6 +205,7 @@ public struct LevelInstanceSummary
     public int SpawnedTexts;
     public int SpawnedCameras;
     public int AppliedPointLights;
+    public int SpawnedTilemaps;
 }
 
 /// <summary>
@@ -410,7 +422,10 @@ public static unsafe class LevelDataSystem
             writer.WriteNumber("schemaVersion"u8, level.SchemaVersion > 0 ? level.SchemaVersion : CurrentSchemaVersion);
             AuthoringJsonHelper.WriteFixedString64(writer, "name"u8, in level.Name);
             AuthoringJsonHelper.WriteFixedString256(writer, "lookPresetPath"u8, in level.LookPresetPath);
-            AuthoringJsonHelper.WriteFixedString256(writer, "tilemapPath"u8, in level.TilemapPath);
+            if (level.TilemapPath.Length > 0)
+            {
+                AuthoringJsonHelper.WriteFixedString256(writer, "tilemapPath"u8, in level.TilemapPath);
+            }
 
             // Objects
             writer.WriteStartArray("objects"u8);
@@ -836,6 +851,12 @@ public static unsafe class LevelDataSystem
                         summary.SpawnedTexts++;
                         break;
                     }
+
+                    case LevelObjectKind.Tilemap:
+                    {
+                        summary.SpawnedTilemaps++;
+                        break;
+                    }
                 }
             }
 
@@ -850,8 +871,47 @@ public static unsafe class LevelDataSystem
     }
 
     // =========================================================================
-    // Zero-GC Marker & Property Query Helpers
+    // Zero-GC Object, Marker & Property Query Helpers
     // =========================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int CountObjectsByKind(in LevelAssetData level, LevelObjectKind kind)
+    {
+        if (level.Objects == null || level.ObjectCount <= 0)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        for (int i = 0; i < level.ObjectCount; i++)
+        {
+            if (level.Objects[i].Kind == kind)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    public static int CopyObjectsByKind(in LevelAssetData level, LevelObjectKind kind, Span<LevelObjectData> dst)
+    {
+        if (level.Objects == null || level.ObjectCount <= 0 || dst.IsEmpty)
+        {
+            return 0;
+        }
+
+        int written = 0;
+        for (int i = 0; i < level.ObjectCount && written < dst.Length; i++)
+        {
+            if (level.Objects[i].Kind == kind)
+            {
+                dst[written++] = level.Objects[i];
+            }
+        }
+
+        return written;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryFindMarker(in LevelAssetData level, StringId id, out LevelMarkerData marker)
@@ -1620,6 +1680,22 @@ public static unsafe class LevelDataSystem
                     return false;
                 }
             }
+            else if (r.ValueTextEquals("tilemapPixelsPerUnit"u8))
+            {
+                if (!r.Read() || !AuthoringJsonHelper.TryReadFloat(ref r, out obj.TilemapPixelsPerUnit) || obj.TilemapPixelsPerUnit <= 0f)
+                {
+                    error = "Invalid 'tilemapPixelsPerUnit' in level object.";
+                    return false;
+                }
+            }
+            else if (r.ValueTextEquals("tilemapLevelIndex"u8))
+            {
+                if (!r.Read() || !AuthoringJsonHelper.TryReadInt32(ref r, out obj.TilemapLevelIndex) || obj.TilemapLevelIndex < 0)
+                {
+                    error = "Invalid 'tilemapLevelIndex' in level object.";
+                    return false;
+                }
+            }
             else
             {
                 if (!r.Read())
@@ -2234,6 +2310,17 @@ public static unsafe class LevelDataSystem
         w.WriteNumber("textScale"u8, AuthoringJsonHelper.SafeFloat(obj.TextScale, 0.02f));
         w.WriteString("textAlignH"u8, TextAlignHToUtf8(obj.TextAlignH));
         w.WriteString("textAlignV"u8, TextAlignVToUtf8(obj.TextAlignV));
+
+        float ppu = obj.TilemapPixelsPerUnit > 0f && float.IsFinite(obj.TilemapPixelsPerUnit)
+            ? obj.TilemapPixelsPerUnit
+            : 16f;
+        int tilemapLevelIdx = obj.TilemapLevelIndex >= 0 ? obj.TilemapLevelIndex : 0;
+        if (obj.Kind == LevelObjectKind.Tilemap || MathF.Abs(ppu - 16f) > 1e-4f || tilemapLevelIdx != 0)
+        {
+            w.WriteNumber("tilemapPixelsPerUnit"u8, ppu);
+            w.WriteNumber("tilemapLevelIndex"u8, tilemapLevelIdx);
+        }
+
         w.WriteEndObject();
     }
 
@@ -2328,7 +2415,7 @@ public static unsafe class LevelDataSystem
     {
         if (r.TokenType == JsonTokenType.Number && r.TryGetInt32(out int num))
         {
-            if (num >= (int)LevelObjectKind.Empty && num <= (int)LevelObjectKind.Text)
+            if (num >= (int)LevelObjectKind.Empty && num <= (int)LevelObjectKind.Tilemap)
             {
                 value = (LevelObjectKind)num;
                 return true;
@@ -2388,6 +2475,12 @@ public static unsafe class LevelDataSystem
                 value = LevelObjectKind.Text;
                 return true;
             }
+
+            if (AuthoringJsonHelper.EqualsAsciiIgnoreCase(s, "Tilemap"u8))
+            {
+                value = LevelObjectKind.Tilemap;
+                return true;
+            }
         }
 
         value = default;
@@ -2404,6 +2497,7 @@ public static unsafe class LevelDataSystem
         LevelObjectKind.PointLight => "PointLight"u8,
         LevelObjectKind.Camera => "Camera"u8,
         LevelObjectKind.Text => "Text"u8,
+        LevelObjectKind.Tilemap => "Tilemap"u8,
         _ => "Empty"u8,
     };
 

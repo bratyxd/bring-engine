@@ -58,6 +58,18 @@ public static unsafe class SoftwareRenderer
 
     public static int Run(string rigPath, string outDir, in RenderOptions opts)
     {
+        if (opts.Width <= 0 || opts.Width > 8192 || opts.Height <= 0 || opts.Height > 8192)
+        {
+            Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid render dimensions {opts.Width}x{opts.Height}. Expected [1..8192].");
+            return 2;
+        }
+
+        if (opts.StripFrames <= 0 || opts.GifFps <= 0)
+        {
+            Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid strip/gif parameters (frames={opts.StripFrames}, fps={opts.GifFps}). Expected > 0.");
+            return 2;
+        }
+
         if (!File.Exists(rigPath))
         {
             Console.Error.WriteLine($"[BringRig2D] ERROR: Rig file not found: '{rigPath}'.");
@@ -462,11 +474,18 @@ public static unsafe class SoftwareRenderer
         float spanX = MathF.Max(64f, maxX - minX);
         float spanY = MathF.Max(64f, maxY - minY);
         float pad = 1.28f;
-        scale = MathF.Min((imgW * 0.88f) / (spanX * pad), (imgH * 0.86f) / (spanY * pad));
+        int safeW = Math.Max(1, imgW);
+        int safeH = Math.Max(1, imgH);
+        scale = MathF.Min((safeW * 0.88f) / (spanX * pad), (safeH * 0.86f) / (spanY * pad));
+        if (!float.IsFinite(scale) || scale <= 1e-6f)
+        {
+            scale = 1f;
+        }
+
         float cx = (minX + maxX) * 0.5f;
         float cy = (minY + maxY) * 0.5f;
-        originPxX = imgW * 0.5f - cx * scale;
-        originPxY = imgH * 0.52f + cy * scale;
+        originPxX = safeW * 0.5f - cx * scale;
+        originPxY = safeH * 0.52f + cy * scale;
     }
 
     private static void Expand(float x, float y, ref float minX, ref float maxX, ref float minY, ref float maxY)
@@ -724,6 +743,11 @@ public static unsafe class SoftwareRenderer
 
     private static void DrawGridOverlay(byte[] buf, int w, int h, float ox, float oy, float scale)
     {
+        if (w <= 0 || h <= 0 || !float.IsFinite(scale) || scale <= 1e-6f || !float.IsFinite(ox) || !float.IsFinite(oy))
+        {
+            return;
+        }
+
         float gridStep = 50f;
         Color32 minor = new(34, 42, 60, 255);
         Color32 major = new(54, 68, 96, 255);

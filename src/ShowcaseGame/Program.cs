@@ -502,51 +502,78 @@ public static unsafe class Program
             frameBytes: 4 * 1024 * 1024,
             scratchBytes: 8 * 1024 * 1024,
             dynamicBytes: 4 * 1024 * 1024);
-        var gameAlloc = GameAllocators.Create();
 
-        // Keep top-level structs in native Persistent memory so pointers passed to Logic Thread stay 100% pinned & stable!
-        LogState* log = engAlloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(log, ref engAlloc.Persistent, appName: "BringArena", defaultFileName: "engine.log", minLevel: LogLevel.Info, mirrorToConsole: false);
-
-        SaveSystemState* save = engAlloc.Persistent.Alloc<SaveSystemState>(1, 64);
-        SaveSystem.Start(save, ref engAlloc.Persistent, appName: "BringArena", log: log);
-
-        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
-        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
-
-        BundleManager* bundles = engAlloc.Persistent.Alloc<BundleManager>(1, 64);
-        *bundles = BundleManager.Create(ref engAlloc.Persistent, maxBundles: 16, log: log);
-
-        SceneManager* scenes = engAlloc.Persistent.Alloc<SceneManager>(1, 64);
-        *scenes = SceneManager.Create(ref engAlloc.Persistent, maxDefinitions: 16, maxActiveScenes: 8, log: log);
-
-        FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
-        *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: true);
-
-        FramePacer* pacer = engAlloc.Persistent.Alloc<FramePacer>(1, 64);
-        *pacer = FramePacer.Create(targetFps, vsync);
-
-        ProfilerOverlay* profOverlay = engAlloc.Persistent.Alloc<ProfilerOverlay>(1, 64);
-        *profOverlay = default;
-
-        GameSimState* sim = gameAlloc.Persistent.Alloc<GameSimState>(1, 64);
-        *sim = GameSimState.Create(ref gameAlloc.Persistent, seed: 20260417UL);
-
-        GameViewState* view = gameAlloc.Persistent.Alloc<GameViewState>(1, 64);
-        *view = GameViewState.Create(ref gameAlloc.Persistent, sim);
-
-        EnginePipelineState* pipeline = engAlloc.Persistent.Alloc<EnginePipelineState>(1, 64);
-        *pipeline = default;
-
-        GameLogicContext* logicCtx = engAlloc.Persistent.Alloc<GameLogicContext>(1, 64);
-
-        var window = PlatformSystem.InitWindow("Bring Engine — Bring Arena", 1280, 720, hidden: verifyRender, mode: windowMode, log: log);
-        GpuContext* gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
-        GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
-        FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, vsync);
+        GameAllocators gameAlloc = default;
+        bool hasGameAlloc = false;
+        LogState* log = null;
+        bool logStarted = false;
+        SaveSystemState* save = null;
+        bool saveStarted = false;
+        EngineWorld* world = null;
+        bool worldInitialized = false;
+        BundleManager* bundles = null;
+        bool bundlesInitialized = false;
+        SceneManager* scenes = null;
+        bool scenesInitialized = false;
+        ProfilerOverlay* profOverlay = null;
+        bool overlayCreated = false;
+        EnginePipelineState* pipeline = null;
+        GpuContext* gpu = null;
+        bool gpuInitialized = false;
+        PlatformWindow window = default;
 
         try
         {
+            gameAlloc = GameAllocators.Create();
+            hasGameAlloc = true;
+
+            // Keep top-level structs in native Persistent memory so pointers passed to Logic Thread stay 100% pinned & stable!
+            log = engAlloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(log, ref engAlloc.Persistent, appName: "BringArena", defaultFileName: "engine.log", minLevel: LogLevel.Info, mirrorToConsole: false);
+            logStarted = true;
+
+            save = engAlloc.Persistent.Alloc<SaveSystemState>(1, 64);
+            SaveSystem.Start(save, ref engAlloc.Persistent, appName: "BringArena", log: log);
+            saveStarted = true;
+
+            world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+            *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
+            worldInitialized = true;
+
+            bundles = engAlloc.Persistent.Alloc<BundleManager>(1, 64);
+            *bundles = BundleManager.Create(ref engAlloc.Persistent, maxBundles: 16, log: log);
+            bundlesInitialized = true;
+
+            scenes = engAlloc.Persistent.Alloc<SceneManager>(1, 64);
+            *scenes = SceneManager.Create(ref engAlloc.Persistent, maxDefinitions: 16, maxActiveScenes: 8, log: log);
+            scenesInitialized = true;
+
+            FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
+            *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: true);
+
+            FramePacer* pacer = engAlloc.Persistent.Alloc<FramePacer>(1, 64);
+            *pacer = FramePacer.Create(targetFps, vsync);
+
+            profOverlay = engAlloc.Persistent.Alloc<ProfilerOverlay>(1, 64);
+            *profOverlay = default;
+
+            GameSimState* sim = gameAlloc.Persistent.Alloc<GameSimState>(1, 64);
+            *sim = GameSimState.Create(ref gameAlloc.Persistent, seed: 20260417UL);
+
+            GameViewState* view = gameAlloc.Persistent.Alloc<GameViewState>(1, 64);
+            *view = GameViewState.Create(ref gameAlloc.Persistent, sim);
+
+            pipeline = engAlloc.Persistent.Alloc<EnginePipelineState>(1, 64);
+            *pipeline = default;
+
+            GameLogicContext* logicCtx = engAlloc.Persistent.Alloc<GameLogicContext>(1, 64);
+
+            window = PlatformSystem.InitWindow("Bring Engine — Bring Arena", 1280, 720, hidden: verifyRender, mode: windowMode, log: log);
+            gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
+            GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
+            gpuInitialized = true;
+            FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, vsync);
+
             ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
             string holoPath = Path.Combine(GameAssets.ShadersDir, "hologram_energy.hlsl");
             view->HologramShader = ShaderSystem.CompileFromFile(ref *gpu, holoPath, "hologram_energy", ShaderVertexLayout.Mesh3D, SDL.GPUCullMode.None);
@@ -573,6 +600,7 @@ public static unsafe class Program
             FontHandle mainFont = AssetSystem.FindFont(in world->Assets, StringId.Hash("main_font"));
             TextureHandle whiteTex = AssetSystem.FindTexture(in world->Assets, StringId.Hash("white"));
             *profOverlay = ProfilerOverlaySystem.Create(ref *world, mainFont, whiteTex, window.PixelWidth, window.PixelHeight, ProfilerAnchor.TopRight, startVisible: true);
+            overlayCreated = true;
 
             *logicCtx = new GameLogicContext
             {
@@ -778,15 +806,48 @@ public static unsafe class Program
         }
         finally
         {
-            EnginePipelineSystem.Stop(pipeline);
-            ProfilerOverlaySystem.Destroy(ref *profOverlay, ref *world);
-            SceneSystem.UnloadAllScenes(ref *scenes, ref *world, ref engAlloc, ref *bundles);
-            BundleSystem.UnloadAll(ref *bundles, ref *world);
-            GpuSystem.Dispose(ref *gpu, ref world->Assets);
+            if (pipeline != null)
+            {
+                EnginePipelineSystem.Stop(pipeline);
+            }
+
+            if (overlayCreated && profOverlay != null && worldInitialized && world != null)
+            {
+                ProfilerOverlaySystem.Destroy(ref *profOverlay, ref *world);
+            }
+
+            if (scenesInitialized && scenes != null && worldInitialized && world != null && bundlesInitialized && bundles != null)
+            {
+                SceneSystem.UnloadAllScenes(ref *scenes, ref *world, ref engAlloc, ref *bundles);
+            }
+
+            if (bundlesInitialized && bundles != null && worldInitialized && world != null)
+            {
+                BundleSystem.UnloadAll(ref *bundles, ref *world);
+            }
+
+            if (gpuInitialized && gpu != null && worldInitialized && world != null)
+            {
+                GpuSystem.Dispose(ref *gpu, ref world->Assets);
+            }
+
             PlatformSystem.Shutdown(ref window);
-            SaveSystem.Stop(save);
-            LogSystem.Stop(log);
-            gameAlloc.Dispose();
+
+            if (saveStarted && save != null)
+            {
+                SaveSystem.Stop(save);
+            }
+
+            if (logStarted && log != null)
+            {
+                LogSystem.Stop(log);
+            }
+
+            if (hasGameAlloc)
+            {
+                gameAlloc.Dispose();
+            }
+
             engAlloc.Dispose();
         }
 

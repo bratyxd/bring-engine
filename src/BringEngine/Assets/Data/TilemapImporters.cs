@@ -1928,6 +1928,20 @@ public static unsafe class TiledImporter
                     return false;
                 }
             }
+            else if (metaReader.ValueTextEquals("infinite"u8))
+            {
+                if (!metaReader.Read() || !AuthoringJsonHelper.TryReadByteFlag(ref metaReader, out byte infiniteFlag))
+                {
+                    error = "Invalid Tiled root 'infinite'.";
+                    return false;
+                }
+
+                if (infiniteFlag != 0)
+                {
+                    error = "Tiled infinite maps ('infinite': true / chunked layers) are not supported; disable 'Infinite' in Tiled Map Properties and export a finite map.";
+                    return false;
+                }
+            }
             else
             {
                 if (!metaReader.Read())
@@ -2098,6 +2112,11 @@ public static unsafe class TiledImporter
                         error = $"Tiled tilelayer 'data' length {dataLen} does not match {layerW}x{layerH} ({expected}).";
                         return false;
                     }
+                }
+                else if (kind == TiledLayerKind.TileLayer && reader.ValueTextEquals("chunks"u8))
+                {
+                    error = "Tiled chunked tilelayer ('chunks') is not supported; disable 'Infinite' in Tiled Map Properties and export a finite uncompressed 'data' array.";
+                    return false;
                 }
                 else if (kind == TiledLayerKind.ObjectGroup && reader.ValueTextEquals("objects"u8))
                 {
@@ -2840,6 +2859,7 @@ public static unsafe class TiledImporter
         layerName = default;
         isTriggerGroup = false;
         error = string.Empty;
+        bool hasChunks = false;
 
         while (headerReader.Read() && headerReader.TokenType != JsonTokenType.EndObject)
         {
@@ -3032,6 +3052,21 @@ public static unsafe class TiledImporter
                     }
                 }
             }
+            else if (headerReader.ValueTextEquals("chunks"u8))
+            {
+                if (!headerReader.Read())
+                {
+                    error = "Unexpected end of Tiled layer 'chunks'.";
+                    return false;
+                }
+
+                if (headerReader.TokenType != JsonTokenType.Null)
+                {
+                    hasChunks = true;
+                }
+
+                headerReader.Skip();
+            }
             else
             {
                 if (!headerReader.Read())
@@ -3042,6 +3077,12 @@ public static unsafe class TiledImporter
 
                 headerReader.Skip();
             }
+        }
+
+        if (kind == TiledLayerKind.TileLayer && hasChunks)
+        {
+            error = "Tiled chunked tilelayer ('chunks') is not supported; disable 'Infinite' in Tiled Map Properties and export a finite uncompressed 'data' array.";
+            return false;
         }
 
         return true;

@@ -1420,62 +1420,94 @@ public static unsafe class TweenSystem
                 break;
 
             case TweenTargetKind.TransformPosition:
-                TransformSystem.SetLocalPosition(ref transforms, new EntityId(tw.TargetHandleRaw), new Vec3(v.X, v.Y, v.Z));
-                break;
+            {
+                var ent = new EntityId(tw.TargetHandleRaw);
+                if (TransformSystem.GetDenseIndex(in transforms, ent) < 0)
+                {
+                    return false;
+                }
+
+                TransformSystem.SetLocalPosition(ref transforms, ent, new Vec3(v.X, v.Y, v.Z));
+            }
+            break;
             case TweenTargetKind.TransformScale:
-                TransformSystem.SetLocalScale(ref transforms, new EntityId(tw.TargetHandleRaw), new Vec3(v.X, v.Y, v.Z));
-                break;
+            {
+                var ent = new EntityId(tw.TargetHandleRaw);
+                if (TransformSystem.GetDenseIndex(in transforms, ent) < 0)
+                {
+                    return false;
+                }
+
+                TransformSystem.SetLocalScale(ref transforms, ent, new Vec3(v.X, v.Y, v.Z));
+            }
+            break;
             case TweenTargetKind.TransformRotation:
             {
+                var ent = new EntityId(tw.TargetHandleRaw);
+                if (TransformSystem.GetDenseIndex(in transforms, ent) < 0)
+                {
+                    return false;
+                }
+
                 Quat qa = new Quat(tw.StartValue.X, tw.StartValue.Y, tw.StartValue.Z, tw.StartValue.W);
                 Quat qb = new Quat(tw.EndValue.X, tw.EndValue.Y, tw.EndValue.Z, tw.EndValue.W);
-                TransformSystem.SetLocalRotation(ref transforms, new EntityId(tw.TargetHandleRaw), Quat.Slerp(qa, qb, t));
+                TransformSystem.SetLocalRotation(ref transforms, ent, Quat.Slerp(qa, qb, t));
             }
             break;
 
             case TweenTargetKind.CameraPosition:
             {
                 CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                if (cam != null)
+                if (cam == null)
                 {
-                    cam->Position = new Vec3(v.X, v.Y, v.Z);
+                    return false;
                 }
+
+                cam->Position = new Vec3(v.X, v.Y, v.Z);
             }
             break;
             case TweenTargetKind.CameraFov:
             {
                 CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                if (cam != null)
+                if (cam == null)
                 {
-                    cam->FovYDeg = v.X;
+                    return false;
                 }
+
+                cam->FovYDeg = v.X;
             }
             break;
             case TweenTargetKind.CameraOrthoHeight:
             {
                 CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                if (cam != null)
+                if (cam == null)
                 {
-                    cam->OrthoHeight = v.X;
+                    return false;
                 }
+
+                cam->OrthoHeight = v.X;
             }
             break;
             case TweenTargetKind.CameraOrbitYaw:
             {
                 CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                if (cam != null)
+                if (cam == null)
                 {
-                    cam->OrbitYaw = v.X;
+                    return false;
                 }
+
+                cam->OrbitYaw = v.X;
             }
             break;
             case TweenTargetKind.CameraOrbitDistance:
             {
                 CameraData* cam = CameraSystem.TryGetPtr(in cameras, new CameraHandle(tw.TargetHandleRaw));
-                if (cam != null)
+                if (cam == null)
                 {
-                    cam->OrbitDistance = v.X;
+                    return false;
                 }
+
+                cam->OrbitDistance = v.X;
             }
             break;
 

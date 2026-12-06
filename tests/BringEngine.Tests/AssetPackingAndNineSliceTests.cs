@@ -16,6 +16,7 @@ using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Core.Threading;
+using BringEngine.Networking;
 using BringEngine.Rendering;
 using BringEngine.Rendering.Gpu;
 using BringEngine.Rendering.Platform;
@@ -1086,9 +1087,13 @@ public static unsafe class AssetPackingAndNineSliceTests
             // 3. VerifyNoLooseTextures on non-existent directory returns false
             Assert.True(!AssetPackBuilder.VerifyNoLooseTextures(Path.Combine(tmpRoot, "does_not_exist"), out _), "VerifyNoLooseTextures returns false on non-existent directory");
 
-            // 4. BringPacker CLI strict arg validation (when BringPacker.dll is present in sibling build output)
+            // 4. BringPacker CLI strict arg validation (mandatory in CI, auto-run locally when built)
             string? packerDll = FindBringPackerDll();
-            if (packerDll != null)
+            if (packerDll == null)
+            {
+                Assert.True(!IsCiEnvironment(), "WS10-02: BringPacker.dll must be present when running BringEngine.Tests in CI");
+            }
+            else
             {
                 Assert.Equal(2, RunBringPackerCli(packerDll, "--compresson"), "BringPacker rejects unknown flag with exit 2");
                 Assert.Equal(2, RunBringPackerCli(packerDll, "--input"), "BringPacker rejects missing value with exit 2");
@@ -1096,6 +1101,7 @@ public static unsafe class AssetPackingAndNineSliceTests
                 Assert.Equal(2, RunBringPackerCli(packerDll, "--max-atlas abc"), "BringPacker rejects non-int --max-atlas with exit 2");
                 Assert.Equal(2, RunBringPackerCli(packerDll, "--padding -1"), "BringPacker rejects negative --padding with exit 2");
                 Assert.Equal(1, RunBringPackerCli(packerDll, $"--verify-no-loose-textures \"{Path.Combine(tmpRoot, "missing_dist")}\""), "BringPacker --verify-no-loose-textures missing dir returns exit 1");
+                Assert.Equal(1, RunBringPackerCli(packerDll, $"--input \"{Path.Combine(tmpRoot, "missing_input")}\" --output \"{Path.Combine(tmpRoot, "bad.bpack")}\""), "WS9-02: BringPacker missing input dir exits cleanly with code 1");
             }
         }
         finally
@@ -1288,10 +1294,127 @@ public static unsafe class AssetPackingAndNineSliceTests
 
             // XMOD-14: BringPacker CLI --help precedence over --verify-no-loose-textures & flag-as-value rejection
             string? packerDll = FindBringPackerDll();
-            if (packerDll != null)
+            if (packerDll == null)
+            {
+                Assert.True(!IsCiEnvironment(), "WS10-02: BringPacker.dll must be present when running BringEngine.Tests in CI");
+            }
+            else
             {
                 Assert.Equal(0, RunBringPackerCli(packerDll, $"--verify-no-loose-textures \"{looseDir}\" --help"), "XMOD-14: --help takes precedence over --verify-no-loose-textures (exit 0)");
                 Assert.Equal(2, RunBringPackerCli(packerDll, "--input --output foo.bpack"), "XMOD-14: --input followed by --output rejected as missing value (exit 2)");
+            }
+
+            // WS6-05: TextureCompressionSystem.EncodeToArena R8 extraction & invalid enum rejection without advancing arena
+            byte[] rgbaR8 = new byte[4 * 2 * 4];
+            for (int px = 0; px < 8; px++)
+            {
+                rgbaR8[px * 4 + 0] = (byte)(10 + px * 25); // R
+                rgbaR8[px * 4 + 1] = (byte)(200 - px * 10); // G
+                rgbaR8[px * 4 + 2] = (byte)(50 + px * 5); // B
+                rgbaR8[px * 4 + 3] = 255; // A
+            }
+
+            fixed (byte* pRgbaR8 = rgbaR8)
+            {
+                ArenaMarker r8Mark = alloc.Scratch.SaveMarker();
+                byte* r8Out = TextureCompressionSystem.EncodeToArena(pRgbaR8, 4, 2, TexturePixelFormat.R8, ref alloc.Scratch, out int r8Bytes);
+                Assert.Equal(8, r8Bytes, "WS6-05: R8 EncodeToArena byte count == width * height");
+                for (int px = 0; px < 8; px++)
+                {
+                    Assert.Equal((byte)(10 + px * 25), r8Out[px], $"WS6-05: R8 byte[{px}] matches source R channel");
+                }
+
+                alloc.Scratch.Rollback(r8Mark);
+
+                nuint scratchBeforeBadFmt = alloc.Scratch.Offset;
+                bool badFmtThrew = false;
+                try
+                {
+                    TextureCompressionSystem.EncodeToArena(pRgbaR8, 4, 2, (TexturePixelFormat)255, ref alloc.Scratch, out _);
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    badFmtThrew = true;
+                }
+
+                Assert.True(badFmtThrew, "WS6-05: Unknown TexturePixelFormat throws ArgumentOutOfRangeException");
+                Assert.Equal(scratchBeforeBadFmt, alloc.Scratch.Offset, "WS6-05: Invalid TexturePixelFormat does not advance dstArena");
+            }
+
+            // WS6-03: AssetPackLoader.LoadFromMemoryIntoBundle rolls back entry 0 & bundleArena while preserving pre-existing assets
+            var preTexId = StringId.Hash("ws603_preexisting");
+            byte[] prePx = MakeSolidRgba(4, 4, 12, 34, 56, 255);
+            byte* preDst = bundleArena.AllocUninitialized<byte>(prePx.Length, 64);
+            prePx.AsSpan().CopyTo(new Span<byte>(preDst, prePx.Length));
+            TextureHandle preTexH = TextureLoader.RegisterCompressed(
+                preDst, prePx.Length, 4, 4, TexturePixelFormat.Rgba8,
+                ref world.Assets, bundleId, preTexId, srgb: true, clampEdge: true, nearest: false);
+            Assert.True(preTexH.IsValid, "WS6-03: Pre-existing bundle texture registered");
+
+            byte[] validEntryBrtx;
+            fixed (byte* pPre = prePx)
+            {
+                validEntryBrtx = TextureCompressionSystem.EncodeBrtxBytes(pPre, 4, 4, TextureCompressionPolicy.None);
+            }
+
+            byte[] corruptEntryBrtx = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4 };
+            byte[] multiPack = BuildTwoEntryTestPack(
+                StringId.Hash("ws603_entry0"), PackEntryKind.StandaloneTexture, validEntryBrtx,
+                StringId.Hash("ws603_entry1_bad"), PackEntryKind.StandaloneTexture, corruptEntryBrtx);
+
+            nuint bundleBeforeBadPack = bundleArena.Offset;
+            int liveTexBeforeBadPack = world.Assets.LiveTextureCount;
+            AssertThrows<InvalidDataException>(() =>
+                AssetPackLoader.LoadFromMemoryIntoBundle(multiPack, ref bundleArena, ref alloc.Scratch, ref world, bundleId),
+                "WS6-03: Multi-entry .bpack with corrupt entry 1 throws InvalidDataException");
+            Assert.Equal(bundleBeforeBadPack, bundleArena.Offset, "WS6-03: bundleArena.Offset restored on mid-load error");
+            Assert.Equal(liveTexBeforeBadPack, world.Assets.LiveTextureCount, "WS6-03: LiveTextureCount restored to pre-load count");
+            Assert.True(!AssetSystem.FindTexture(in world.Assets, StringId.Hash("ws603_entry0")).IsValid, "WS6-03: Entry 0 texture rolled back");
+            Assert.Equal(preTexH.Raw, AssetSystem.FindTexture(in world.Assets, preTexId).Raw, "WS6-03: Pre-existing bundle texture preserved");
+
+            // WS6-03: AtlasPacker.BuildAndRegisterInBundle rolls back texture + region + bundleArena on mid-registration failure
+            var tinyRegArena = LinearArena.Create(256 * 1024);
+            var tinyBundleArena = LinearArena.Create(256 * 1024);
+            try
+            {
+                AssetRegistry tinyAssets = AssetRegistry.Create(ref tinyRegArena, maxMeshes: 4, maxTextures: 8, maxMaterials: 4, maxFonts: 2, maxGltfs: 2, maxSpriteRegions: 1);
+                byte* keepDst = tinyBundleArena.AllocUninitialized<byte>(prePx.Length, 64);
+                prePx.AsSpan().CopyTo(new Span<byte>(keepDst, prePx.Length));
+                TextureHandle keepH = TextureLoader.RegisterCompressed(
+                    keepDst, prePx.Length, 4, 4, TexturePixelFormat.Rgba8,
+                    ref tinyAssets, bundleId, StringId.Hash("keep_tex"), srgb: true, clampEdge: true, nearest: false);
+                nuint tinyOffBefore = tinyBundleArena.Offset;
+
+                byte[] sA = MakeSolidRgba(8, 8, 255, 0, 0, 255);
+                byte[] sB = MakeSolidRgba(8, 8, 0, 255, 0, 255);
+                fixed (byte* psA = sA)
+                fixed (byte* psB = sB)
+                {
+                    Span<AtlasSourceImage> twoSrcs = stackalloc AtlasSourceImage[2];
+                    twoSrcs[0] = new AtlasSourceImage { Name = StringId.Hash("r0"), RgbaPixels = psA, Width = 8, Height = 8 };
+                    twoSrcs[1] = new AtlasSourceImage { Name = StringId.Hash("r1"), RgbaPixels = psB, Width = 8, Height = 8 };
+                    var opts = AtlasBuildOptions.Default();
+                    bool oomThrew = false;
+                    try
+                    {
+                        AtlasPacker.BuildAndRegisterInBundle(twoSrcs, in opts, "oom_atlas", ref tinyBundleArena, ref tinyAssets, bundleId);
+                    }
+                    catch (OutOfMemoryException)
+                    {
+                        oomThrew = true;
+                    }
+
+                    Assert.True(oomThrew, "WS6-03: BuildAndRegisterInBundle throws OutOfMemoryException when sprite region cap exceeded");
+                    Assert.Equal(tinyOffBefore, tinyBundleArena.Offset, "WS6-03: BuildAndRegisterInBundle restored bundleArena.Offset");
+                    Assert.Equal(1, tinyAssets.LiveTextureCount, "WS6-03: Only pre-existing texture remains live");
+                    Assert.Equal(0, tinyAssets.LiveSpriteRegionCount, "WS6-03: Partial sprite region rolled back");
+                    Assert.Equal(keepH.Raw, AssetSystem.FindTexture(in tinyAssets, StringId.Hash("keep_tex")).Raw, "WS6-03: Pre-existing texture preserved");
+                }
+            }
+            finally
+            {
+                tinyBundleArena.Dispose();
+                tinyRegArena.Dispose();
             }
         }
         finally
@@ -1305,6 +1428,71 @@ public static unsafe class AssetPackingAndNineSliceTests
             }
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after packing & atlas audit regression tests");
+    }
+
+    private static bool IsCiEnvironment()
+    {
+        return string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static byte[] BuildTwoEntryTestPack(
+        StringId name0,
+        PackEntryKind kind0,
+        byte[] payload0,
+        StringId name1,
+        PackEntryKind kind1,
+        byte[] payload1)
+    {
+        int hdrSize = sizeof(BringPackHeader);
+        int entrySize = sizeof(PackEntryHeader);
+        int off0 = hdrSize;
+        int off1 = off0 + payload0.Length;
+        int tableOff = off1 + payload1.Length;
+        int totalBytes = tableOff + entrySize * 2;
+        byte[] buf = new byte[totalBytes];
+
+        Buffer.BlockCopy(payload0, 0, buf, off0, payload0.Length);
+        Buffer.BlockCopy(payload1, 0, buf, off1, payload1.Length);
+
+        var e0 = new PackEntryHeader
+        {
+            NameHash = name0.Value,
+            Kind = kind0,
+            Compression = PackCompressionMode.None,
+            Flags = 0,
+            DataOffset = off0,
+            CompressedBytes = payload0.Length,
+            UncompressedBytes = payload0.Length,
+            PayloadCrc32 = NetHash.Crc32(payload0),
+        };
+        var e1 = new PackEntryHeader
+        {
+            NameHash = name1.Value,
+            Kind = kind1,
+            Compression = PackCompressionMode.None,
+            Flags = 0,
+            DataOffset = off1,
+            CompressedBytes = payload1.Length,
+            UncompressedBytes = payload1.Length,
+            PayloadCrc32 = NetHash.Crc32(payload1),
+        };
+
+        MemoryMarshal.Write(buf.AsSpan(tableOff, entrySize), in e0);
+        MemoryMarshal.Write(buf.AsSpan(tableOff + entrySize, entrySize), in e1);
+
+        var hdr = new BringPackHeader
+        {
+            Magic = BringPackHeader.MagicValue,
+            Version = BringPackHeader.CurrentVersion,
+            Compression = PackCompressionMode.None,
+            Reserved = 0,
+            EntryCount = 2,
+            TableOffset = tableOff,
+            TableCrc32 = NetHash.Crc32(buf.AsSpan(tableOff, entrySize * 2)),
+        };
+        MemoryMarshal.Write(buf.AsSpan(0, hdrSize), in hdr);
+        return buf;
     }
 
     private static void AssertThrows<TException>(Action act, string msg) where TException : Exception

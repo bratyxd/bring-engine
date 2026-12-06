@@ -138,6 +138,32 @@ public static unsafe class Rig2DSystem
         }
     }
 
+    internal static void UnregisterAsset(ref Rig2DTable table, Rig2DAssetHandle handle)
+    {
+        if (!handle.IsValid || handle.Index >= (uint)table.MaxAssets)
+        {
+            return;
+        }
+
+        uint i = handle.Index;
+        if (table.AssetAlive[i] == 0 || table.AssetGens[i] != handle.Generation)
+        {
+            return;
+        }
+
+        if (table.Assets[i].Name.IsValid &&
+            table.AssetByName.TryGet(table.Assets[i].Name.Value, out uint cur) &&
+            cur == handle.Raw)
+        {
+            table.AssetByName.Remove(table.Assets[i].Name.Value);
+        }
+
+        table.Assets[i] = default;
+        table.AssetAlive[i] = 0;
+        table.LiveAssetCount--;
+        table.AssetGens[i] = HandlePacking.NextGeneration(table.AssetGens[i]);
+    }
+
     public static int FindBoneIndex(Rig2DAssetData* asset, StringId name)
     {
         if (asset == null || !name.IsValid || asset->Bones == null)
@@ -2276,7 +2302,7 @@ public static unsafe class Rig2DSystem
                     bool freshSlot = slotStates[s].DeformVertexCount != vc;
                     if (freshSlot)
                     {
-                        if (deformCursor + vc > table.FrameDeformDeltas.Length)
+                        if ((long)deformCursor + vc > table.FrameDeformDeltas.Length)
                         {
                             continue;
                         }
@@ -2411,7 +2437,7 @@ public static unsafe class Rig2DSystem
                                 drawOrder[s] = s;
                             }
                         }
-                        else if (asset->DrawOrderPool != null && poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
+                        else if (asset->DrawOrderPool != null && (long)poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
                         {
                             for (int s = 0; s < asset->SlotCount; s++)
                             {
@@ -2613,7 +2639,7 @@ public static unsafe class Rig2DSystem
                                 drawOrder[s] = s;
                             }
                         }
-                        else if (asset->DrawOrderPool != null && poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
+                        else if (asset->DrawOrderPool != null && (long)poolOff + asset->SlotCount <= asset->DrawOrderPoolCount)
                         {
                             for (int s = 0; s < asset->SlotCount; s++)
                             {
@@ -2649,7 +2675,7 @@ public static unsafe class Rig2DSystem
                         bool freshSlot = slotStates[slotIdx].DeformVertexCount != vc;
                         if (freshSlot)
                         {
-                            if (deformCursor + vc > table.FrameDeformDeltas.Length)
+                            if ((long)deformCursor + vc > table.FrameDeformDeltas.Length)
                             {
                                 break;
                             }
@@ -2694,8 +2720,8 @@ public static unsafe class Rig2DSystem
 
         int off0 = keys[k0].IntVal;
         int off1 = keys[k1].IntVal;
-        bool valid0 = off0 >= 0 && off0 + vertCount <= deformPoolCount;
-        bool valid1 = off1 >= 0 && off1 + vertCount <= deformPoolCount;
+        bool valid0 = off0 >= 0 && (long)off0 + vertCount <= deformPoolCount;
+        bool valid1 = off1 >= 0 && (long)off1 + vertCount <= deformPoolCount;
 
         for (int v = 0; v < vertCount; v++)
         {

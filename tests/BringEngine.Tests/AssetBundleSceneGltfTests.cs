@@ -6,6 +6,7 @@ using BringEngine.Assets.Bundles;
 using BringEngine.Assets.Compression;
 using BringEngine.Assets.Fonts;
 using BringEngine.Assets.Gltf;
+using BringEngine.Assets.Packing;
 using BringEngine.Assets.Textures;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
@@ -1035,6 +1036,46 @@ public static unsafe class AssetBundleSceneGltfTests
             Assert.Equal(0, world.Assets.LiveMeshCount, "REV-ASSETS-10: LiveMeshCount == 0 after rollback");
             Assert.Equal(0, world.Assets.LiveMaterialCount, "REV-ASSETS-10: LiveMaterialCount == 0 after rollback");
             Assert.Equal(0, world.Assets.LiveGltfCount, "REV-ASSETS-10: LiveGltfCount == 0 after rollback");
+
+            // WS6-02: Cyclic, multi-parent, and OOB child node hierarchies rejected cleanly with 0 leaks
+            nuint nodeMark = bundleArena.Offset;
+            string selfCycleGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"Self\",\"children\":[0]}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(selfCycleGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("self_cycle")),
+                "WS6-02: Self-cycle node rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-02: Self-cycle rolled back bundleArena");
+
+            string twoNodeCycleGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"A\",\"children\":[1]},{\"name\":\"B\",\"children\":[0]}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(twoNodeCycleGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("two_cycle")),
+                "WS6-02: 2-node cycle rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-02: 2-node cycle rolled back bundleArena");
+
+            string multiParentGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[2]},{\"children\":[2]},{\"name\":\"Child\"}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(multiParentGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("multi_parent")),
+                "WS6-02: Multi-parent node rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-02: Multi-parent rolled back bundleArena");
+
+            string oobChildGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[5]}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(oobChildGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("oob_child")),
+                "WS6-02: OOB child index rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-02: OOB child rolled back bundleArena");
+
+            // WS6-04: Non-finite float (1e39 -> +Infinity) in node.translation and node.matrix rejected cleanly
+            string infTransGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"translation\":[1e39,0,0]}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(infTransGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("inf_trans")),
+                "WS6-04: 1e39 in node.translation rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-04: inf translation rolled back bundleArena");
+
+            string infMatrixGltf = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"matrix\":[1e39,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}";
+            AssertThrows<InvalidDataException>(() =>
+                GltfLoader.LoadFromMemory(Encoding.UTF8.GetBytes(infMatrixGltf), null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("inf_mat")),
+                "WS6-04: 1e39 in node.matrix rejected");
+            Assert.Equal(nodeMark, bundleArena.Offset, "WS6-04: inf matrix rolled back bundleArena");
+            Assert.Equal(0, world.Assets.LiveGltfCount, "WS6-02/WS6-04: 0 glTF models registered after rejections");
         }
         finally
         {
@@ -1305,6 +1346,71 @@ public static unsafe class AssetBundleSceneGltfTests
             Assert.Equal(0, world.Assets.LiveTextureCount, "REV-ASSETS-15: 0 textures registered on corrupt TTF");
             Assert.Equal(0, world.Assets.LiveFontCount, "REV-ASSETS-15: 0 fonts registered on corrupt TTF");
 
+            // WS6-01: Short / truncated TTF & TTC buffers rejected BEFORE StbTrueType pinning (direct & via .bpack)
+            byte[] oneByteTtf = new byte[] { 0x00 };
+            AssertThrows<InvalidOperationException>(() =>
+                SdfFontLoader.BakeSdfFromMemory(oneByteTtf, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("ttf_1b"), 32f, 256, 4),
+                "WS6-01: 1-byte TTF rejected");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: 1-byte TTF leaves bundleArena unchanged");
+
+            byte[] fourByteTtc = new byte[] { (byte)'t', (byte)'t', (byte)'c', (byte)'f' };
+            AssertThrows<InvalidOperationException>(() =>
+                SdfFontLoader.BakeSdfFromMemory(fourByteTtc, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("ttc_4b"), 32f, 256, 4),
+                "WS6-01: 4-byte 'ttcf' rejected");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: 4-byte 'ttcf' leaves bundleArena unchanged");
+
+            byte[] fourByteSfnt = new byte[] { 0x00, 0x01, 0x00, 0x00 };
+            AssertThrows<InvalidOperationException>(() =>
+                SdfFontLoader.BakeSdfFromMemory(fourByteSfnt, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("sfnt_4b"), 32f, 256, 4),
+                "WS6-01: 4-byte SFNT header rejected");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: 4-byte SFNT leaves bundleArena unchanged");
+
+            // Valid 12-byte SFNT header claiming 7 tables, but 0 bytes of table directory
+            byte[] truncDirTtf = new byte[12];
+            WriteBE32(truncDirTtf, 0, 0x00010000u);
+            WriteBE16(truncDirTtf, 4, 7);
+            AssertThrows<InvalidOperationException>(() =>
+                SdfFontLoader.BakeSdfFromMemory(truncDirTtf, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("ttf_trunc_dir"), 32f, 256, 4),
+                "WS6-01: Truncated SFNT table directory rejected");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: Truncated table dir leaves bundleArena unchanged");
+
+            // Valid 1-table directory whose table offset+length exceeds buffer length
+            byte[] oobTableTtf = new byte[12 + 16];
+            WriteBE32(oobTableTtf, 0, 0x00010000u);
+            WriteBE16(oobTableTtf, 4, 1);
+            Encoding.ASCII.GetBytes("head", 0, 4, oobTableTtf, 12);
+            WriteBE32(oobTableTtf, 12 + 8, 28);
+            WriteBE32(oobTableTtf, 12 + 12, 64);
+            AssertThrows<InvalidOperationException>(() =>
+                SdfFontLoader.BakeSdfFromMemory(oobTableTtf, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("ttf_oob_tbl"), 32f, 256, 4),
+                "WS6-01: OOB SFNT table offset+length rejected");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: OOB table leaves bundleArena unchanged");
+
+            // Same truncated 4-byte 'ttcf' delivered through an untrusted .bpack bundle
+            string tmpFontDir = Path.Combine(Path.GetTempPath(), $"bring_ws6_01_{Guid.NewGuid():N}");
+            string rawFontDir = Path.Combine(tmpFontDir, "raw");
+            Directory.CreateDirectory(rawFontDir);
+            try
+            {
+                File.WriteAllBytes(Path.Combine(rawFontDir, "bad_ttc.ttf"), fourByteTtc);
+                string badFontPack = Path.Combine(tmpFontDir, "bad_font.bpack");
+                AssetPackBuilder.BuildPackFromDirectory(rawFontDir, badFontPack, PackCompressionMode.Lz4);
+                byte[] packBytes = File.ReadAllBytes(badFontPack);
+                AssertThrows<InvalidOperationException>(() =>
+                    AssetPackLoader.LoadFromMemoryIntoBundle(packBytes, ref bundleArena, ref alloc.Scratch, ref world, bundleId),
+                    "WS6-01: Truncated 'ttcf' inside .bpack rejected cleanly");
+                Assert.Equal(offsetBefore, bundleArena.Offset, "WS6-01: .bpack font rejection leaves bundleArena unchanged");
+                Assert.Equal(0, world.Assets.LiveFontCount, "WS6-01: 0 fonts registered after .bpack rejection");
+                Assert.Equal(0, world.Assets.LiveTextureCount, "WS6-01: 0 textures registered after .bpack rejection");
+            }
+            finally
+            {
+                if (Directory.Exists(tmpFontDir))
+                {
+                    Directory.Delete(tmpFontDir, recursive: true);
+                }
+            }
+
             // REV-ASSETS-08: Valid minimal TTF wrapped in ttcf v1.0 TrueType Collection header succeeds cleanly!
             byte[] minimalTtf = BuildMinimalTtfBytes();
             byte[] ttcBytes = WrapTtfAsTtcV1(minimalTtf);
@@ -1414,23 +1520,24 @@ public static unsafe class AssetBundleSceneGltfTests
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after RegisterTexture overflow test");
     }
 
+    private static void WriteBE16(byte[] b, int o, ushort v)
+    {
+        b[o] = (byte)(v >> 8);
+        b[o + 1] = (byte)v;
+    }
+
+    private static void WriteBE32(byte[] b, int o, uint v)
+    {
+        b[o] = (byte)(v >> 24);
+        b[o + 1] = (byte)(v >> 16);
+        b[o + 2] = (byte)(v >> 8);
+        b[o + 3] = (byte)v;
+    }
+
     private static byte[] BuildMinimalTtfBytes()
     {
         // Minimal valid TrueType font containing 7 required tables: cmap, glyf, head, hhea, hmtx, loca, maxp
         // Glyph 0 = .notdef (empty), Glyph 1 = 'A' (simple 500x700 box contour)
-        static void WriteBE16(byte[] b, int o, ushort v)
-        {
-            b[o] = (byte)(v >> 8);
-            b[o + 1] = (byte)v;
-        }
-        static void WriteBE32(byte[] b, int o, uint v)
-        {
-            b[o] = (byte)(v >> 24);
-            b[o + 1] = (byte)(v >> 16);
-            b[o + 2] = (byte)(v >> 8);
-            b[o + 3] = (byte)v;
-        }
-
         byte[] head = new byte[54];
         WriteBE32(head, 0, 0x00010000u);
         WriteBE32(head, 12, 0x5F0F3CF5u); // magicNumber

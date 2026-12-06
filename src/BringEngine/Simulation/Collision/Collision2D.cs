@@ -174,39 +174,36 @@ public static class Collision2D
             return false;
         }
 
+        long ox = (long)Math.Min(a.Max.X.Raw, b.Max.X.Raw) - Math.Max(a.Min.X.Raw, b.Min.X.Raw);
+        if (ox < 0)
+        {
+            return false;
+        }
+
+        long oy = (long)Math.Min(a.Max.Y.Raw, b.Max.Y.Raw) - Math.Max(a.Min.Y.Raw, b.Min.Y.Raw);
+        if (oy < 0)
+        {
+            return false;
+        }
+
         FixVec2 ca = a.Center;
-        FixVec2 cb = b.Center;
-        FixVec2 ea = a.HalfExtents;
-        FixVec2 eb = b.HalfExtents;
-
-        Fix32 dx = ca.X - cb.X;
-        Fix32 px = (ea.X + eb.X) - Fix32.Abs(dx);
-        if (px < Fix32.Zero)
-        {
-            return false;
-        }
-
-        Fix32 dy = ca.Y - cb.Y;
-        Fix32 py = (ea.Y + eb.Y) - Fix32.Abs(dy);
-        if (py < Fix32.Zero)
-        {
-            return false;
-        }
+        long dx2 = ((long)a.Min.X.Raw + a.Max.X.Raw) - ((long)b.Min.X.Raw + b.Max.X.Raw);
+        long dy2 = ((long)a.Min.Y.Raw + a.Max.Y.Raw) - ((long)b.Min.Y.Raw + b.Max.Y.Raw);
 
         contact.Hit = 1;
-        if (px <= py)
+        if (ox <= oy)
         {
-            Fix32 sx = dx < Fix32.Zero ? Fix32.NegOne : Fix32.One;
+            Fix32 sx = dx2 < 0 ? Fix32.NegOne : Fix32.One;
             contact.Normal = new FixVec2(sx, Fix32.Zero);
-            contact.Penetration = px;
-            contact.Point = new FixVec2(cb.X + eb.X * sx, Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y));
+            contact.Penetration = new Fix32((int)Math.Clamp(ox, 0L, int.MaxValue));
+            contact.Point = new FixVec2(dx2 < 0 ? b.Min.X : b.Max.X, Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y));
         }
         else
         {
-            Fix32 sy = dy < Fix32.Zero ? Fix32.NegOne : Fix32.One;
+            Fix32 sy = dy2 < 0 ? Fix32.NegOne : Fix32.One;
             contact.Normal = new FixVec2(Fix32.Zero, sy);
-            contact.Penetration = py;
-            contact.Point = new FixVec2(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), cb.Y + eb.Y * sy);
+            contact.Penetration = new Fix32((int)Math.Clamp(oy, 0L, int.MaxValue));
+            contact.Point = new FixVec2(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), dy2 < 0 ? b.Min.Y : b.Max.Y);
         }
 
         return true;
@@ -465,10 +462,23 @@ public static class Collision2D
     public static bool TestObbObb(in Obb2D a, in Obb2D b, out Contact2D contact)
     {
         contact = default;
-        FixVec2 d = a.Center - b.Center;
+        if (a.HalfExtents.X.Raw < 0 || a.HalfExtents.Y.Raw < 0 ||
+            b.HalfExtents.X.Raw < 0 || b.HalfExtents.Y.Raw < 0 ||
+            a.AxisX.LengthSq64().Raw == 0 || a.AxisY.LengthSq64().Raw == 0 ||
+            b.AxisX.LengthSq64().Raw == 0 || b.AxisY.LengthSq64().Raw == 0)
+        {
+            return false;
+        }
 
-        Fix32 minOverlap = Fix32.MaxValue;
+        long dx = (long)a.Center.X.Raw - b.Center.X.Raw;
+        long dy = (long)a.Center.Y.Raw - b.Center.Y.Raw;
+
+        Fix64 minOverlap = Fix64.MaxValue;
         FixVec2 bestAxis = new FixVec2(Fix32.One, Fix32.Zero);
+        Fix64 aExtX = Fix64.FromFix32(a.HalfExtents.X);
+        Fix64 aExtY = Fix64.FromFix32(a.HalfExtents.Y);
+        Fix64 bExtX = Fix64.FromFix32(b.HalfExtents.X);
+        Fix64 bExtY = Fix64.FromFix32(b.HalfExtents.Y);
 
         for (int axisIdx = 0; axisIdx < 4; axisIdx++)
         {
@@ -480,13 +490,13 @@ public static class Collision2D
                 _ => b.AxisY,
             };
 
-            Fix32 ra = Fix32.Abs(FixVec2.Dot(a.AxisX, axis)) * a.HalfExtents.X +
-                       Fix32.Abs(FixVec2.Dot(a.AxisY, axis)) * a.HalfExtents.Y;
-            Fix32 rb = Fix32.Abs(FixVec2.Dot(b.AxisX, axis)) * b.HalfExtents.X +
-                       Fix32.Abs(FixVec2.Dot(b.AxisY, axis)) * b.HalfExtents.Y;
-            Fix32 dist = FixVec2.Dot(d, axis);
-            Fix32 overlap = (ra + rb) - Fix32.Abs(dist);
-            if (overlap < Fix32.Zero)
+            Fix64 ra = Fix64.Abs(Dot64(a.AxisX, axis)) * aExtX +
+                       Fix64.Abs(Dot64(a.AxisY, axis)) * aExtY;
+            Fix64 rb = Fix64.Abs(Dot64(b.AxisX, axis)) * bExtX +
+                       Fix64.Abs(Dot64(b.AxisY, axis)) * bExtY;
+            Fix64 dist = Dot64Delta(dx, dy, axis);
+            Fix64 overlap = (ra + rb) - Fix64.Abs(dist);
+            if (overlap < Fix64.Zero)
             {
                 return false;
             }
@@ -494,18 +504,18 @@ public static class Collision2D
             if (overlap < minOverlap)
             {
                 minOverlap = overlap;
-                bestAxis = dist < Fix32.Zero ? new FixVec2(-axis.X, -axis.Y) : axis;
+                bestAxis = dist < Fix64.Zero ? new FixVec2(-axis.X, -axis.Y) : axis;
             }
         }
 
-        Fix32 bxDot = FixVec2.Dot(bestAxis, b.AxisX);
-        Fix32 byDot = FixVec2.Dot(bestAxis, b.AxisY);
+        Fix64 bxDot = Dot64(bestAxis, b.AxisX);
+        Fix64 byDot = Dot64(bestAxis, b.AxisY);
         Fix32 sx = bxDot.Raw > 0 ? b.HalfExtents.X : (bxDot.Raw < 0 ? -b.HalfExtents.X : Fix32.Zero);
         Fix32 sy = byDot.Raw > 0 ? b.HalfExtents.Y : (byDot.Raw < 0 ? -b.HalfExtents.Y : Fix32.Zero);
 
         contact.Hit = 1;
         contact.Normal = bestAxis;
-        contact.Penetration = minOverlap;
+        contact.Penetration = minOverlap.ToFix32();
         contact.Point = b.Center + b.AxisX * sx + b.AxisY * sy;
         return true;
     }
@@ -819,6 +829,23 @@ public static class Collision2D
     private static Fix64 Dot64(FixVec2 a, FixVec2 b)
     {
         Int128 sum = (Int128)a.X.Raw * b.X.Raw + (Int128)a.Y.Raw * b.Y.Raw;
+        if (sum > long.MaxValue)
+        {
+            return Fix64.MaxValue;
+        }
+
+        if (sum < long.MinValue)
+        {
+            return Fix64.MinValue;
+        }
+
+        return new Fix64((long)sum);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Fix64 Dot64Delta(long dxRaw, long dyRaw, FixVec2 axis)
+    {
+        Int128 sum = (Int128)dxRaw * axis.X.Raw + (Int128)dyRaw * axis.Y.Raw;
         if (sum > long.MaxValue)
         {
             return Fix64.MaxValue;

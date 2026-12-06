@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using BringEditor.Core;
+using BringEditor.UI;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -374,59 +375,81 @@ public sealed unsafe class UiWorkspace
             _selectedNodeIndex = PickNodeAtCanvasPoint(uiX, uiY);
         }
 
-        if (!_showOverlays || _interactivePreview)
-        {
-            return;
-        }
-
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
         draw.PushClipRect(vpMin, vpMin + vpSize, true);
 
-        float sx = vpSize.X / Math.Max(1, _canvasWidth);
-        float sy = vpSize.Y / Math.Max(1, _canvasHeight);
-
-        // Subtle guides for all nodes
-        for (int i = 1; i < _uiCtx.NodeCount; i++)
+        if (_showOverlays && !_interactivePreview)
         {
-            ref readonly UiNodeData n = ref _uiCtx.Nodes[i];
-            int docIdx = FindDocNodeById(n.Id);
-            bool selected = docIdx >= 0 && docIdx == _selectedNodeIndex;
-            Vector2 rMin = UiRectToScreenMin(in n.ResolvedRect, vpMin, sx, sy);
-            Vector2 rMax = UiRectToScreenMax(in n.ResolvedRect, vpMin, sx, sy);
+            float sx = vpSize.X / Math.Max(1, _canvasWidth);
+            float sy = vpSize.Y / Math.Max(1, _canvasHeight);
 
-            if (!selected)
+            // Subtle guides for all nodes
+            for (int i = 1; i < _uiCtx.NodeCount; i++)
             {
-                draw.AddRect(rMin, rMax, ImGuiFieldHelpers.PackRgba(120, 150, 190, 55), 0f, ImDrawFlags.None, 1f);
-                continue;
+                ref readonly UiNodeData n = ref _uiCtx.Nodes[i];
+                int docIdx = FindDocNodeById(n.Id);
+                bool selected = docIdx >= 0 && docIdx == _selectedNodeIndex;
+                Vector2 rMin = UiRectToScreenMin(in n.ResolvedRect, vpMin, sx, sy);
+                Vector2 rMax = UiRectToScreenMax(in n.ResolvedRect, vpMin, sx, sy);
+
+                if (!selected)
+                {
+                    draw.AddRect(rMin, rMax, ImGuiFieldHelpers.PackRgba(120, 150, 190, 50), 0f, ImDrawFlags.None, 1f);
+                    continue;
+                }
+
+                // Highlight selected widget rect
+                uint selCol = EditorTheme.ColorU32(EditorTheme.AccentBright);
+                draw.AddRect(rMin, rMax, selCol, 0f, ImDrawFlags.None, 2.0f);
+
+                // Crisp corner handles
+                const float HandleHalf = 3.5f;
+                draw.AddRectFilled(rMin - new Vector2(HandleHalf, HandleHalf), rMin + new Vector2(HandleHalf, HandleHalf), selCol, 1.5f);
+                draw.AddRectFilled(rMax - new Vector2(HandleHalf, HandleHalf), rMax + new Vector2(HandleHalf, HandleHalf), selCol, 1.5f);
+                draw.AddRectFilled(new Vector2(rMax.X - HandleHalf, rMin.Y - HandleHalf), new Vector2(rMax.X + HandleHalf, rMin.Y + HandleHalf), selCol, 1.5f);
+                draw.AddRectFilled(new Vector2(rMin.X - HandleHalf, rMax.Y - HandleHalf), new Vector2(rMin.X + HandleHalf, rMax.Y + HandleHalf), selCol, 1.5f);
+
+                // Clip rect outline (amber) if clipped
+                if (n.HasResolvedClip != 0)
+                {
+                    Vector2 cMin = UiRectToScreenMin(in n.ResolvedClip, vpMin, sx, sy);
+                    Vector2 cMax = UiRectToScreenMax(in n.ResolvedClip, vpMin, sx, sy);
+                    draw.AddRect(cMin, cMax, EditorTheme.ColorU32(EditorTheme.Warning, 0.88f), 0f, ImDrawFlags.None, 1.5f);
+                }
+
+                // Anchor & rect badge + parent anchor pin overlay (anchored against parent's padded innerRect per UiSystem)
+                UiLayoutNodeData docNode = Doc.Nodes[docIdx];
+                if (docNode.Style.Anchor != UiAnchor.None)
+                {
+                    Vector4 parentInner = n.ParentIndex > 0 && n.ParentIndex < _uiCtx.NodeCount
+                        ? ComputeParentInnerRect(in _uiCtx.Nodes[n.ParentIndex])
+                        : new Vector4(0f, 0f, _canvasWidth, _canvasHeight);
+                    Vec4 parentInnerVec = new(parentInner.X, parentInner.Y, parentInner.Z, parentInner.W);
+                    Vector2 parentMin = UiRectToScreenMin(in parentInnerVec, vpMin, sx, sy);
+                    Vector2 parentMax = UiRectToScreenMax(in parentInnerVec, vpMin, sx, sy);
+
+                    DrawAnchorPinOverlay(draw, docNode.Style.Anchor, parentMin, parentMax, rMin, rMax, docNode.Style.AnchorOffset);
+                }
+
+                string badge = $"{docNode.Name}  [{docNode.Style.Anchor}]  {n.ResolvedRect.Z:F0}×{n.ResolvedRect.W:F0}";
+                bool sm = EditorUi.PushFontSize(12.0f);
+                Vector2 textSize = ImGui.CalcTextSize(badge);
+                Vector2 badgePos = new Vector2(rMin.X, Math.Max(vpMin.Y + 4f, rMin.Y - textSize.Y - 8f));
+                draw.AddRectFilled(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(new Vector4(0.06f, 0.09f, 0.14f, 0.92f)), 4f);
+                draw.AddRect(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(EditorTheme.AccentPrimary, 0.7f), 4f, ImDrawFlags.None, 1f);
+                draw.AddText(badgePos, selCol, badge);
+                EditorUi.PopFont(sm);
             }
-
-            // Highlight selected widget rect
-            uint selCol = ImGuiFieldHelpers.PackRgba(64, 224, 255, 245);
-            draw.AddRect(rMin, rMax, selCol, 0f, ImDrawFlags.None, 2.2f);
-
-            // Corner handles
-            const float HandleHalf = 3.5f;
-            draw.AddRectFilled(rMin - new Vector2(HandleHalf, HandleHalf), rMin + new Vector2(HandleHalf, HandleHalf), selCol);
-            draw.AddRectFilled(rMax - new Vector2(HandleHalf, HandleHalf), rMax + new Vector2(HandleHalf, HandleHalf), selCol);
-            draw.AddRectFilled(new Vector2(rMax.X - HandleHalf, rMin.Y - HandleHalf), new Vector2(rMax.X + HandleHalf, rMin.Y + HandleHalf), selCol);
-            draw.AddRectFilled(new Vector2(rMin.X - HandleHalf, rMax.Y - HandleHalf), new Vector2(rMin.X + HandleHalf, rMax.Y + HandleHalf), selCol);
-
-            // Clip rect outline (amber) if clipped
-            if (n.HasResolvedClip != 0)
-            {
-                Vector2 cMin = UiRectToScreenMin(in n.ResolvedClip, vpMin, sx, sy);
-                Vector2 cMax = UiRectToScreenMax(in n.ResolvedClip, vpMin, sx, sy);
-                draw.AddRect(cMin, cMax, ImGuiFieldHelpers.PackRgba(255, 184, 52, 220), 0f, ImDrawFlags.None, 1.5f);
-            }
-
-            // Anchor & rect badge
-            UiLayoutNodeData docNode = Doc.Nodes[docIdx];
-            string badge = $"{docNode.Name} [{docNode.Style.Anchor}] {n.ResolvedRect.Z:F0}x{n.ResolvedRect.W:F0}";
-            Vector2 badgePos = new Vector2(rMin.X, Math.Max(vpMin.Y + 2f, rMin.Y - 18f));
-            Vector2 textSize = ImGui.CalcTextSize(badge);
-            draw.AddRectFilled(badgePos - new Vector2(3f, 1f), badgePos + textSize + new Vector2(4f, 2f), ImGuiFieldHelpers.PackRgba(12, 24, 36, 220), 3f);
-            draw.AddText(badgePos, selCol, badge);
         }
+
+        // Translucent floating HUD pill (bottom-left of UI canvas, never clipped!)
+        EditorUi.DrawViewportHudPill(
+            draw,
+            new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
+            $"{_canvasWidth}×{_canvasHeight}   ·   {_lastInteractionNote}",
+            alignRight: false,
+            alignBottom: true,
+            accentDot: _interactivePreview ? EditorTheme.Success : EditorTheme.AccentBright);
 
         draw.PopClipRect();
     }
@@ -445,71 +468,79 @@ public sealed unsafe class UiWorkspace
 
         if (_resolutionPresetIndex == 4)
         {
-            ImGui.SameLine();
-            ImGui.SetNextItemWidth(65f);
+            ImGui.SameLine(0f, 5f);
+            ImGui.SetNextItemWidth(62f);
             if (ImGui.InputInt("##CW", ref _canvasWidth, 0))
             {
                 _canvasWidth = Math.Clamp(_canvasWidth, 320, 4096);
             }
 
-            ImGui.SameLine();
-            ImGui.Text("x");
-            ImGui.SameLine();
-            ImGui.SetNextItemWidth(65f);
+            ImGui.SameLine(0f, 4f);
+            ImGuiFieldHelpers.TextDisabledUnformatted("×");
+            ImGui.SameLine(0f, 4f);
+            ImGui.SetNextItemWidth(62f);
             if (ImGui.InputInt("##CH", ref _canvasHeight, 0))
             {
                 _canvasHeight = Math.Clamp(_canvasHeight, 240, 2160);
             }
         }
 
-        ImGui.SameLine();
-        if (ImGui.Checkbox("Interactive Preview", ref _interactivePreview))
+        ImGui.SameLine(0f, 6f);
+        EditorUi.VerticalSeparator(16f, 2f);
+        ImGui.SameLine(0f, 6f);
+
+        if (EditorUi.IconTogglePill(
+            "UiInteractive",
+            EditorIcons.MousePointerClick,
+            "Interactive Preview",
+            ref _interactivePreview,
+            "Test buttons, sliders, toggles, and text inputs live inside the canvas",
+            activeBg: EditorTheme.SuccessFill,
+            height: 24f))
         {
             _lastInteractionNote = _interactivePreview ? "Interactive Preview ON (click/drag widgets live)" : "Design mode (click widgets to select)";
         }
 
-        ImGui.SameLine();
-        ImGui.Checkbox("Overlays", ref _showOverlays);
-
-        ImGui.SameLine();
-        ImGuiFieldHelpers.TextDisabledUnformatted($"| {_canvasWidth}x{_canvasHeight} | {_lastInteractionNote}");
+        ImGui.SameLine(0f, 5f);
+        EditorUi.IconTogglePill("UiOverlays", EditorIcons.Frame, "Overlays", ref _showOverlays, "Show selection bounds and clip guides in design mode", height: 24f);
     }
 
     public void DrawHierarchyPanel(EditorConsoleLog log)
     {
-        if (!ImGui.Begin("Hierarchy"))
+        if (!ImGui.Begin(EditorPanels.Hierarchy))
         {
             ImGui.End();
             return;
         }
 
-        if (ImGui.Button("+ Widget"))
+        if (EditorUi.ToolbarButton("UiAddWidget", EditorIcons.Plus, "Widget", "Add new UI widget", fill: EditorTheme.AccentSoftBg, hover: EditorTheme.AccentSoftHover, active: EditorTheme.AccentPrimary, height: 24f))
         {
             ImGui.OpenPopup("AddUiWidgetPopup");
         }
 
-        ImGui.SameLine();
-        if (ImGui.Button("Dup"))
+        ImGui.SameLine(0f, 4f);
+        bool hasSel = (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count;
+        if (EditorUi.ToolbarButton("UiDup", EditorIcons.Copy, null, "Duplicate selected widget (Ctrl+D)", enabled: hasSel, height: 24f))
         {
             DuplicateSelected(log);
         }
 
-        ImGui.SameLine();
-        if (ImGui.Button("Del"))
+        ImGui.SameLine(0f, 4f);
+        if (EditorUi.ToolbarButton("UiDel", EditorIcons.Trash, null, "Delete selected widget (Del)", enabled: hasSel, height: 24f))
         {
             DeleteSelected(log);
         }
 
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Up") && (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count)
+        ImGui.SameLine(0f, 4f);
+        if (EditorUi.ToolbarButton("UiMoveUp", EditorIcons.ArrowUp, null, "Move widget up among siblings", enabled: hasSel, height: 24f))
         {
             _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, -1);
             Doc.CommitUndo();
             _layoutDirty = true;
         }
 
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Dn") && (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count)
+        ImGui.SameLine(0f, 4f);
+        if (EditorUi.ToolbarButton("UiMoveDn", EditorIcons.ArrowDown, null, "Move widget down among siblings", enabled: hasSel, height: 24f))
         {
             _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, 1);
             Doc.CommitUndo();
@@ -520,75 +551,87 @@ public sealed unsafe class UiWorkspace
         {
             for (int k = 0; k < s_nodeKindNames.Length; k++)
             {
-                if (ImGui.MenuItem(s_nodeKindNames[k]))
+                UiNodeKind kind = (UiNodeKind)k;
+                if (ImGui.MenuItem($"{GetUiKindIcon(kind)}  {s_nodeKindNames[k]}"))
                 {
-                    AddNode((UiNodeKind)k);
+                    AddNode(kind);
                 }
             }
 
             ImGui.EndPopup();
         }
 
-        ImGui.Separator();
+        ImGui.Dummy(new Vector2(0f, 3f));
 
-        for (int i = 0; i < Doc.Nodes.Count; i++)
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 6f));
+        if (ImGui.BeginChild("UiHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
-            if (Doc.Nodes[i].ParentIndex < 0)
+            for (int i = 0; i < Doc.Nodes.Count; i++)
             {
-                DrawUiTreeNode(i, 0);
+                if (Doc.Nodes[i].ParentIndex < 0)
+                {
+                    DrawUiTreeNode(i, 0);
+                }
             }
         }
 
+        ImGui.EndChild();
+        ImGui.PopStyleVar();
+        ImGui.PopStyleColor();
         ImGui.End();
     }
 
     public void DrawInspectorPanel()
     {
-        if (!ImGui.Begin("Inspector"))
+        if (!ImGui.Begin(EditorPanels.Inspector))
         {
             ImGui.End();
             return;
         }
 
-        ImGui.PushItemWidth(-130f);
-
-        if (ImGui.CollapsingHeader("UI Layout Document"))
+        if (EditorUi.BeginSection("UiDocSection", EditorIcons.LayoutTemplate, "UI Layout Document", defaultOpen: false))
         {
-            bool docCommit = false;
-            if (ImGui.InputText("Layout Name", ref Doc.Name, 60))
+            if (EditorUi.BeginPropertyGrid("UiDocGrid"))
             {
-                Doc.IsDirty = true;
+                bool docCommit = false;
+                if (EditorUi.PropertyText("Layout Name", ref Doc.Name, 60u, out bool c1))
+                {
+                    Doc.IsDirty = true;
+                }
+
+                docCommit |= c1;
+
+                if (EditorUi.PropertyFloat("Ref Width", ref Doc.ReferenceWidth, out bool c2, 2f, 320f, 4096f, "%.0f"))
+                {
+                    Doc.IsDirty = true;
+                }
+
+                docCommit |= c2;
+
+                if (EditorUi.PropertyFloat("Ref Height", ref Doc.ReferenceHeight, out bool c3, 2f, 240f, 2160f, "%.0f"))
+                {
+                    Doc.IsDirty = true;
+                }
+
+                docCommit |= c3;
+
+                if (docCommit)
+                {
+                    Doc.CommitUndo();
+                    _layoutDirty = true;
+                }
+
+                EditorUi.EndPropertyGrid();
             }
 
-            docCommit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Ref Width", ref Doc.ReferenceWidth, 2f, 320f, 4096f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            docCommit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.DragFloat("Ref Height", ref Doc.ReferenceHeight, 2f, 240f, 2160f))
-            {
-                Doc.IsDirty = true;
-            }
-
-            docCommit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (docCommit)
-            {
-                Doc.CommitUndo();
-                _layoutDirty = true;
-            }
+            EditorUi.EndSection();
         }
-
-        ImGui.Separator();
 
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
-            ImGuiFieldHelpers.TextDisabledUnformatted("Select a UI widget in the Hierarchy or Viewport.");
-            ImGui.PopItemWidth();
+            ImGui.Spacing();
+            ImGuiFieldHelpers.TextDisabledUnformatted("Select a UI widget in the Hierarchy or Viewport to inspect its properties.");
             ImGui.End();
             return;
         }
@@ -597,246 +640,278 @@ public sealed unsafe class UiWorkspace
         bool changed = false;
         bool commit = false;
 
-        ImGui.TextColored(new Vector4(0.35f, 0.85f, 1f, 1f), $"Widget #{_selectedNodeIndex} ({node.Kind})");
+        string widgetTitle = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
+        Vector4 kindCol = GetUiKindColor(node.Kind);
+        EditorUi.DrawInspectorHeader(
+            GetUiKindIcon(node.Kind),
+            kindCol,
+            widgetTitle,
+            node.Kind.ToString(),
+            kindCol,
+            $"Widget #{_selectedNodeIndex}  ·  id: {node.IdText}");
 
-        if (ImGuiFieldHelpers.InputFixed64("Id", ref node.IdText))
+        if (EditorUi.BeginPropertyGrid("UiBasicGrid"))
         {
-            node.Id = node.IdText.ToStringId();
-            changed = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        if (ImGuiFieldHelpers.InputFixed64("Name", ref node.Name))
-        {
-            changed = true;
-        }
-
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        int kindIdx = (int)node.Kind;
-        if (ImGui.Combo("Kind", ref kindIdx, s_nodeKindNames, s_nodeKindNames.Length))
-        {
-            node.Kind = (UiNodeKind)kindIdx;
-            changed = true;
-            commit = true;
-        }
-
-        string parentPreview = node.ParentIndex >= 0 && node.ParentIndex < Doc.Nodes.Count
-            ? $"{node.ParentIndex}: {Doc.Nodes[node.ParentIndex].Name}"
-            : "<Canvas Root>";
-        if (ImGui.BeginCombo("Parent", parentPreview))
-        {
-            if (ImGui.Selectable("<Canvas Root>", node.ParentIndex < 0))
+            if (EditorUi.PropertyText("Id", ref node.IdText, out bool cId))
             {
-                node.ParentIndex = -1;
+                node.Id = node.IdText.ToStringId();
+                changed = true;
+            }
+
+            commit |= cId;
+
+            changed |= EditorUi.PropertyText("Name", ref node.Name, out bool cName);
+            commit |= cName;
+
+            int kindIdx = (int)node.Kind;
+            if (EditorUi.PropertyCombo("Kind", ref kindIdx, s_nodeKindNames))
+            {
+                node.Kind = (UiNodeKind)kindIdx;
                 changed = true;
                 commit = true;
             }
 
-            for (int p = 0; p < Doc.Nodes.Count; p++)
+            EditorUi.PropertyRow("Parent");
+            string parentPreview = node.ParentIndex >= 0 && node.ParentIndex < Doc.Nodes.Count
+                ? ImGuiFieldHelpers.SanitizeImGuiLabel($"{node.ParentIndex}: {Doc.Nodes[node.ParentIndex].Name}")
+                : "<Canvas Root>";
+            if (ImGui.BeginCombo("##UiParent", parentPreview))
             {
-                if (p == _selectedNodeIndex || Doc.WouldCreateCycle(_selectedNodeIndex, p))
+                if (ImGui.Selectable("<Canvas Root>", node.ParentIndex < 0))
                 {
-                    continue;
-                }
-
-                if (Doc.Nodes[p].Kind is not (UiNodeKind.Container or UiNodeKind.ScrollArea))
-                {
-                    continue;
-                }
-
-                if (ImGui.Selectable($"{p}: {Doc.Nodes[p].Name}", node.ParentIndex == p))
-                {
-                    node.ParentIndex = p;
+                    node.ParentIndex = -1;
                     changed = true;
                     commit = true;
                 }
+
+                for (int p = 0; p < Doc.Nodes.Count; p++)
+                {
+                    if (p == _selectedNodeIndex || Doc.WouldCreateCycle(_selectedNodeIndex, p))
+                    {
+                        continue;
+                    }
+
+                    if (Doc.Nodes[p].Kind is not (UiNodeKind.Container or UiNodeKind.ScrollArea))
+                    {
+                        continue;
+                    }
+
+                    ImGui.PushID(p);
+                    string pLabel = ImGuiFieldHelpers.SanitizeImGuiLabel($"{p}: {Doc.Nodes[p].Name}");
+                    if (ImGui.Selectable(pLabel, node.ParentIndex == p))
+                    {
+                        node.ParentIndex = p;
+                        changed = true;
+                        commit = true;
+                    }
+
+                    ImGui.PopID();
+                }
+
+                ImGui.EndCombo();
             }
 
-            ImGui.EndCombo();
-        }
-
-        if (ImGuiFieldHelpers.CheckboxByte("Visible", ref node.Visible))
-        {
-            changed = true;
-            commit = true;
-        }
-
-        if (ImGui.CollapsingHeader("Content & Widget Values", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= ImGuiFieldHelpers.InputFixed256("Text", ref node.Text);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.InputFixed256("Atlas Region", ref node.AtlasRegionName);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.InputFixed256("Font Name", ref node.FontName);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (node.Kind is UiNodeKind.Slider or UiNodeKind.ProgressBar)
+            if (EditorUi.PropertyByteBool("Visible", ref node.Visible))
             {
-                changed |= ImGui.DragFloat("Min Value", ref node.MinValue, 0.1f);
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
-                changed |= ImGui.DragFloat("Max Value", ref node.MaxValue, 0.1f);
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
-                changed |= ImGui.DragFloat("Default Float", ref node.DefaultFloat, 0.1f, node.MinValue, Math.Max(node.MinValue + 0.01f, node.MaxValue));
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
+                changed = true;
+                commit = true;
             }
-            else if (node.Kind == UiNodeKind.Toggle)
+
+            EditorUi.EndPropertyGrid();
+        }
+
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        if (EditorUi.BeginSection("UiContent", EditorIcons.Type, "Content & Widget Values", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("UiContentGrid"))
             {
-                if (ImGuiFieldHelpers.CheckboxByte("Default Checked", ref node.DefaultBool))
+                changed |= EditorUi.PropertyText("Text", ref node.Text, out bool c1);
+                commit |= c1;
+
+                changed |= EditorUi.PropertyText("Atlas Region", ref node.AtlasRegionName, out bool c2);
+                commit |= c2;
+
+                changed |= EditorUi.PropertyText("Font Name", ref node.FontName, out bool c3);
+                commit |= c3;
+
+                if (node.Kind is UiNodeKind.Slider or UiNodeKind.ProgressBar)
+                {
+                    changed |= EditorUi.PropertyFloat("Min Value", ref node.MinValue, out bool c4, 0.1f, format: "%.2f");
+                    commit |= c4;
+                    changed |= EditorUi.PropertyFloat("Max Value", ref node.MaxValue, out bool c5, 0.1f, format: "%.2f");
+                    commit |= c5;
+                    changed |= EditorUi.PropertyFloat("Default", ref node.DefaultFloat, out bool c6, 0.1f, node.MinValue, Math.Max(node.MinValue + 0.01f, node.MaxValue), "%.2f");
+                    commit |= c6;
+                }
+                else if (node.Kind == UiNodeKind.Toggle)
+                {
+                    if (EditorUi.PropertyByteBool("Default On", ref node.DefaultBool))
+                    {
+                        changed = true;
+                        commit = true;
+                    }
+                }
+
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("UiLayout", EditorIcons.LayoutGrid, "Layout & Sizing", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("UiLayoutGrid"))
+            {
+                int dir = (int)node.Style.Direction;
+                if (EditorUi.PropertyCombo("Direction", ref dir, s_directionNames))
+                {
+                    node.Style.Direction = (UiLayoutDirection)dir;
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.PropertyRow("Anchor", "9-point parent anchor preset or Flex Flow (None)");
+                if (DrawAnchorPresetGrid(ref node.Style.Anchor))
                 {
                     changed = true;
                     commit = true;
                 }
+
+                changed |= EditorUi.PropertyVec2("Anchor Offset", ref node.Style.AnchorOffset, out bool cOff, 1f, 0f, format: "%.0f");
+                commit |= cOff;
+
+                int wMode = (int)node.Style.Width.Mode;
+                if (EditorUi.PropertyCombo("Width Mode", ref wMode, s_sizingNames))
+                {
+                    node.Style.Width.Mode = (UiSizingMode)wMode;
+                    changed = true;
+                    commit = true;
+                }
+
+                changed |= EditorUi.PropertyFloat("Width Value", ref node.Style.Width.Value, out bool cW, node.Style.Width.Mode == UiSizingMode.Percent ? 0.01f : 1f, 0f, 4096f, node.Style.Width.Mode == UiSizingMode.Percent ? "%.2f" : "%.0f");
+                commit |= cW;
+
+                int hMode = (int)node.Style.Height.Mode;
+                if (EditorUi.PropertyCombo("Height Mode", ref hMode, s_sizingNames))
+                {
+                    node.Style.Height.Mode = (UiSizingMode)hMode;
+                    changed = true;
+                    commit = true;
+                }
+
+                changed |= EditorUi.PropertyFloat("Height Value", ref node.Style.Height.Value, out bool cH, node.Style.Height.Mode == UiSizingMode.Percent ? 0.01f : 1f, 0f, 4096f, node.Style.Height.Mode == UiSizingMode.Percent ? "%.2f" : "%.0f");
+                commit |= cH;
+
+                changed |= EditorUi.PropertyEdges4("Padding", ref node.Style.Padding, out bool cPad, 0.5f, "Left / Right / Top / Bottom padding in UI pixels");
+                commit |= cPad;
+
+                changed |= EditorUi.PropertyFloat("Gap", ref node.Style.Gap, out bool cGap, 0.5f, 0f, 200f, "%.0f");
+                commit |= cGap;
+
+                changed |= EditorUi.PropertyFloat("Cross Gap", ref node.Style.CrossGap, out bool cCgap, 0.5f, 0f, 200f, "%.0f");
+                commit |= cCgap;
+
+                int align = (int)node.Style.AlignItems;
+                if (EditorUi.PropertyCombo("Align Items", ref align, s_alignNames))
+                {
+                    node.Style.AlignItems = (UiAlign)align;
+                    changed = true;
+                    commit = true;
+                }
+
+                int justify = (int)node.Style.JustifyContent;
+                if (EditorUi.PropertyCombo("Justify", ref justify, s_justifyNames))
+                {
+                    node.Style.JustifyContent = (UiJustify)justify;
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.EndPropertyGrid();
             }
+
+            EditorUi.EndSection();
         }
 
-        if (ImGui.CollapsingHeader("Layout & Sizing", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginSection("UiColors", EditorIcons.Palette, "Colors & Typography", defaultOpen: false))
         {
-            int dir = (int)node.Style.Direction;
-            if (ImGui.Combo("Direction", ref dir, s_directionNames, s_directionNames.Length))
+            if (EditorUi.BeginPropertyGrid("UiColorsGrid"))
             {
-                node.Style.Direction = (UiLayoutDirection)dir;
-                changed = true;
-                commit = true;
+                changed |= EditorUi.PropertyColor4("Background", ref node.Style.BackgroundColor, out bool c1);
+                commit |= c1;
+                changed |= EditorUi.PropertyColor4("Hover", ref node.Style.HoverColor, out bool c2);
+                commit |= c2;
+                changed |= EditorUi.PropertyColor4("Pressed", ref node.Style.PressedColor, out bool c3);
+                commit |= c3;
+                changed |= EditorUi.PropertyColor4("Focus Border", ref node.Style.FocusedBorderColor, out bool c4);
+                commit |= c4;
+                changed |= EditorUi.PropertyColor4("Accent", ref node.Style.AccentColor, out bool c5);
+                commit |= c5;
+                changed |= EditorUi.PropertyColor4("Text Color", ref node.Style.TextColor, out bool c6);
+                commit |= c6;
+                changed |= EditorUi.PropertyColor4("Disabled", ref node.Style.DisabledColor, out bool c7);
+                commit |= c7;
+
+                changed |= EditorUi.PropertyFloat("Font Scale", ref node.Style.FontScale, out bool c8, 0.01f, 0.1f, 3f, "%.2f");
+                commit |= c8;
+                changed |= EditorUi.PropertyFloat("Line Spacing", ref node.Style.LineSpacing, out bool c9, 0.02f, 0.5f, 3f, "%.2f");
+                commit |= c9;
+
+                int th = (int)node.Style.TextAlignH;
+                if (EditorUi.PropertyCombo("Text Align H", ref th, s_alignHNames))
+                {
+                    node.Style.TextAlignH = (TextAlignmentH)th;
+                    changed = true;
+                    commit = true;
+                }
+
+                int tv = (int)node.Style.TextAlignV;
+                if (EditorUi.PropertyCombo("Text Align V", ref tv, s_alignVNames))
+                {
+                    node.Style.TextAlignV = (TextAlignmentV)tv;
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.PropertyRow("Text Flags");
+                if (ImGuiFieldHelpers.CheckboxByte("Rich Text", ref node.Style.RichTextEnabled))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                ImGui.SameLine(0f, 10f);
+                if (ImGuiFieldHelpers.CheckboxByte("Wrap", ref node.Style.WrapText))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.PropertyRow("Behavior");
+                if (ImGuiFieldHelpers.CheckboxByte("Clip", ref node.Style.ClipChildren))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                ImGui.SameLine(0f, 10f);
+                if (ImGuiFieldHelpers.CheckboxByte("Block Ptr", ref node.Style.BlockPointer))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                if (EditorUi.PropertyByteBool("Disabled", ref node.Style.Disabled))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.EndPropertyGrid();
             }
 
-            int anchor = (int)node.Style.Anchor;
-            if (ImGui.Combo("Anchor", ref anchor, s_anchorNames, s_anchorNames.Length))
-            {
-                node.Style.Anchor = (UiAnchor)anchor;
-                changed = true;
-                commit = true;
-            }
-
-            changed |= ImGuiFieldHelpers.DragVec2("Anchor Offset", ref node.Style.AnchorOffset, 1f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int wMode = (int)node.Style.Width.Mode;
-            if (ImGui.Combo("Width Mode", ref wMode, s_sizingNames, s_sizingNames.Length))
-            {
-                node.Style.Width.Mode = (UiSizingMode)wMode;
-                changed = true;
-                commit = true;
-            }
-
-            changed |= ImGui.DragFloat("Width Value", ref node.Style.Width.Value, node.Style.Width.Mode == UiSizingMode.Percent ? 0.01f : 1f, 0f, 4096f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int hMode = (int)node.Style.Height.Mode;
-            if (ImGui.Combo("Height Mode", ref hMode, s_sizingNames, s_sizingNames.Length))
-            {
-                node.Style.Height.Mode = (UiSizingMode)hMode;
-                changed = true;
-                commit = true;
-            }
-
-            changed |= ImGui.DragFloat("Height Value", ref node.Style.Height.Value, node.Style.Height.Mode == UiSizingMode.Percent ? 0.01f : 1f, 0f, 4096f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            Vector4 pad = new Vector4(node.Style.Padding.Left, node.Style.Padding.Bottom, node.Style.Padding.Right, node.Style.Padding.Top);
-            if (ImGui.DragFloat4("Padding (L/B/R/T)", ref pad, 0.5f, 0f, 200f))
-            {
-                node.Style.Padding = UiEdges.Create(pad.X, pad.Y, pad.Z, pad.W);
-                changed = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragFloat("Gap", ref node.Style.Gap, 0.5f, 0f, 200f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragFloat("Cross Gap", ref node.Style.CrossGap, 0.5f, 0f, 200f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int align = (int)node.Style.AlignItems;
-            if (ImGui.Combo("Align Items", ref align, s_alignNames, s_alignNames.Length))
-            {
-                node.Style.AlignItems = (UiAlign)align;
-                changed = true;
-                commit = true;
-            }
-
-            int justify = (int)node.Style.JustifyContent;
-            if (ImGui.Combo("Justify Content", ref justify, s_justifyNames, s_justifyNames.Length))
-            {
-                node.Style.JustifyContent = (UiJustify)justify;
-                changed = true;
-                commit = true;
-            }
-        }
-
-        if (ImGui.CollapsingHeader("Colors & Typography"))
-        {
-            changed |= ImGuiFieldHelpers.EditColor4("Background", ref node.Style.BackgroundColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Hover", ref node.Style.HoverColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Pressed", ref node.Style.PressedColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Focus Border", ref node.Style.FocusedBorderColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Accent", ref node.Style.AccentColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Text Color", ref node.Style.TextColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGuiFieldHelpers.EditColor4("Disabled Color", ref node.Style.DisabledColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragFloat("Font Scale", ref node.Style.FontScale, 0.01f, 0.1f, 3f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("Line Spacing", ref node.Style.LineSpacing, 0.02f, 0.5f, 3f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int th = (int)node.Style.TextAlignH;
-            if (ImGui.Combo("Text Align H", ref th, s_alignHNames, s_alignHNames.Length))
-            {
-                node.Style.TextAlignH = (TextAlignmentH)th;
-                changed = true;
-                commit = true;
-            }
-
-            int tv = (int)node.Style.TextAlignV;
-            if (ImGui.Combo("Text Align V", ref tv, s_alignVNames, s_alignVNames.Length))
-            {
-                node.Style.TextAlignV = (TextAlignmentV)tv;
-                changed = true;
-                commit = true;
-            }
-
-            if (ImGuiFieldHelpers.CheckboxByte("Rich Text", ref node.Style.RichTextEnabled))
-            {
-                changed = true;
-                commit = true;
-            }
-
-            ImGui.SameLine();
-            if (ImGuiFieldHelpers.CheckboxByte("Wrap Text", ref node.Style.WrapText))
-            {
-                changed = true;
-                commit = true;
-            }
-
-            if (ImGuiFieldHelpers.CheckboxByte("Clip Children", ref node.Style.ClipChildren))
-            {
-                changed = true;
-                commit = true;
-            }
-
-            ImGui.SameLine();
-            if (ImGuiFieldHelpers.CheckboxByte("Block Pointer", ref node.Style.BlockPointer))
-            {
-                changed = true;
-                commit = true;
-            }
-
-            if (ImGuiFieldHelpers.CheckboxByte("Disabled", ref node.Style.Disabled))
-            {
-                changed = true;
-                commit = true;
-            }
+            EditorUi.EndSection();
         }
 
         if (changed)
@@ -851,7 +926,6 @@ public sealed unsafe class UiWorkspace
             Doc.CommitUndo();
         }
 
-        ImGui.PopItemWidth();
         ImGui.End();
     }
 
@@ -1081,7 +1155,7 @@ public sealed unsafe class UiWorkspace
         }
 
         bool vis = node.Visible != 0;
-        if (ImGui.Checkbox("##uvis", ref vis))
+        if (EditorUi.EyeToggleButton("##uvis", ref vis))
         {
             node.Visible = (byte)(vis ? 1 : 0);
             Doc.Nodes[index] = node;
@@ -1089,13 +1163,32 @@ public sealed unsafe class UiWorkspace
             _layoutDirty = true;
         }
 
-        ImGui.SameLine();
+        ImGui.SameLine(0f, 5f);
+        Vector4 kindCol = GetUiKindColor(node.Kind);
+        ImGui.PushStyleColor(ImGuiCol.Text, vis ? kindCol : EditorTheme.TextMuted);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(GetUiKindIcon(node.Kind));
+        ImGui.PopStyleColor();
+
+        ImGui.SameLine(0f, 6f);
         string label = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
         bool selected = _selectedNodeIndex == index;
-        if (ImGui.Selectable($"[{node.Kind}] {label}", selected))
+        if (!vis)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+        }
+
+        if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(label, "##unode"), selected, ImGuiSelectableFlags.None, new Vector2(0f, ImGui.GetFrameHeight())))
         {
             _selectedNodeIndex = index;
         }
+
+        if (!vis)
+        {
+            ImGui.PopStyleColor();
+        }
+
+        EditorUi.Tooltip($"{node.Kind} · id: {node.IdText}");
 
         for (int i = 0; i < Doc.Nodes.Count; i++)
         {
@@ -1112,6 +1205,29 @@ public sealed unsafe class UiWorkspace
 
         ImGui.PopID();
     }
+
+    private static string GetUiKindIcon(UiNodeKind kind) => kind switch
+    {
+        UiNodeKind.Container => EditorIcons.PanelTop,
+        UiNodeKind.ScrollArea => EditorIcons.Scroll,
+        UiNodeKind.Label => EditorIcons.Type,
+        UiNodeKind.Image => EditorIcons.Image,
+        UiNodeKind.Button => EditorIcons.MousePointerClick,
+        UiNodeKind.Toggle => EditorIcons.ToggleRight,
+        UiNodeKind.Slider => EditorIcons.Sliders,
+        UiNodeKind.ProgressBar => EditorIcons.Gauge,
+        UiNodeKind.TextInput => EditorIcons.TextCursorInput,
+        _ => EditorIcons.Box,
+    };
+
+    private static Vector4 GetUiKindColor(UiNodeKind kind) => kind switch
+    {
+        UiNodeKind.Container or UiNodeKind.ScrollArea => EditorTheme.KindUiContainer,
+        UiNodeKind.Button or UiNodeKind.Toggle => EditorTheme.KindUiAction,
+        UiNodeKind.Slider or UiNodeKind.ProgressBar or UiNodeKind.TextInput => EditorTheme.KindUiInput,
+        UiNodeKind.Image => EditorTheme.KindSprite2D,
+        _ => EditorTheme.KindText,
+    };
 
     private int FindDocNodeById(StringId id)
     {
@@ -1130,6 +1246,179 @@ public sealed unsafe class UiWorkspace
         }
 
         return -1;
+    }
+
+    public static Vector4 ComputeParentInnerRect(in UiNodeData parent)
+    {
+        float ix = parent.ResolvedRect.X + parent.Style.Padding.Left;
+        float iy = parent.ResolvedRect.Y + parent.Style.Padding.Bottom;
+        float iw = MathF.Max(0f, parent.ResolvedRect.Z - parent.Style.Padding.Left - parent.Style.Padding.Right);
+        float ih = MathF.Max(0f, parent.ResolvedRect.W - parent.Style.Padding.Bottom - parent.Style.Padding.Top);
+        return new Vector4(ix, iy, iw, ih);
+    }
+
+    public static Vector2 ComputeAnchorScreenPoint(UiAnchor anchor, Vector2 rectMin, Vector2 rectMax)
+    {
+        float cx = (rectMin.X + rectMax.X) * 0.5f;
+        float cy = (rectMin.Y + rectMax.Y) * 0.5f;
+        return anchor switch
+        {
+            UiAnchor.TopLeft => new Vector2(rectMin.X, rectMin.Y),
+            UiAnchor.TopCenter => new Vector2(cx, rectMin.Y),
+            UiAnchor.TopRight => new Vector2(rectMax.X, rectMin.Y),
+            UiAnchor.MiddleLeft => new Vector2(rectMin.X, cy),
+            UiAnchor.Center => new Vector2(cx, cy),
+            UiAnchor.MiddleRight => new Vector2(rectMax.X, cy),
+            UiAnchor.BottomLeft => new Vector2(rectMin.X, rectMax.Y),
+            UiAnchor.BottomCenter => new Vector2(cx, rectMax.Y),
+            UiAnchor.BottomRight => new Vector2(rectMax.X, rectMax.Y),
+            _ => new Vector2(rectMin.X, rectMin.Y),
+        };
+    }
+
+    private static bool DrawAnchorPresetGrid(ref UiAnchor anchor)
+    {
+        bool changed = false;
+        ImGui.PushID("UiAnchorPresetGrid");
+
+        const float CellW = 24f;
+        const float CellH = 20f;
+        const float Gap = 2f;
+
+        Vector2 gridOrigin = ImGui.GetCursorScreenPos();
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+
+        // Compact 3x3 visual preset grid (TopLeft..BottomRight)
+        for (int row = 0; row < 3; row++)
+        {
+            for (int col = 0; col < 3; col++)
+            {
+                if (col > 0)
+                {
+                    ImGui.SameLine(0f, Gap);
+                }
+
+                UiAnchor cellAnchor = (UiAnchor)(1 + row * 3 + col);
+                bool active = anchor == cellAnchor;
+                Vector2 min = ImGui.GetCursorScreenPos();
+                Vector2 max = min + new Vector2(CellW, CellH);
+
+                ImGui.PushID((int)cellAnchor);
+                bool clicked = ImGui.InvisibleButton("##anc", new Vector2(CellW, CellH));
+                bool hovered = ImGui.IsItemHovered();
+                ImGui.PopID();
+
+                if (clicked && anchor != cellAnchor)
+                {
+                    anchor = cellAnchor;
+                    changed = true;
+                }
+
+                EditorUi.Tooltip(s_anchorNames[(int)cellAnchor]);
+
+                Vector4 bg = active
+                    ? EditorTheme.AccentSoftBg
+                    : (hovered ? EditorTheme.BgButtonHover : EditorTheme.BgInput);
+                Vector4 border = active ? EditorTheme.AccentPrimary : EditorTheme.BorderSubtle;
+
+                draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), 3f);
+                draw.AddRect(min, max, EditorTheme.ColorU32(border), 3f, ImDrawFlags.None, 1f);
+
+                // Tiny schematic anchor dot inside the cell
+                float dotX = min.X + 5f + col * ((CellW - 10f) * 0.5f);
+                float dotY = min.Y + 5f + row * ((CellH - 10f) * 0.5f);
+                draw.AddRect(min + new Vector2(4f, 4f), max - new Vector2(4f, 4f), EditorTheme.ColorU32(EditorTheme.TextMuted, 0.35f), 1f, ImDrawFlags.None, 1f);
+                draw.AddCircleFilled(
+                    new Vector2(dotX, dotY),
+                    active ? 2.6f : 2.0f,
+                    EditorTheme.ColorU32(active ? EditorTheme.Warning : EditorTheme.TextSecondary),
+                    10);
+            }
+        }
+
+        // Right of the 3x3 grid: Flow (None) pill + current anchor name
+        Vector2 afterGridPos = ImGui.GetCursorScreenPos();
+        float gridRightX = gridOrigin.X + CellW * 3f + Gap * 2f + 8f;
+        ImGui.SetCursorScreenPos(new Vector2(gridRightX, gridOrigin.Y));
+
+        bool isFlow = anchor == UiAnchor.None;
+        if (EditorUi.IconTogglePill("AnchorFlowNone", EditorIcons.List, "Flow", ref isFlow, "Use normal parent Flexbox flow (UiAnchor.None)", height: 22f))
+        {
+            if (isFlow && anchor != UiAnchor.None)
+            {
+                anchor = UiAnchor.None;
+                changed = true;
+            }
+            else if (!isFlow && anchor == UiAnchor.None)
+            {
+                anchor = UiAnchor.Center;
+                changed = true;
+            }
+        }
+
+        ImGui.SetCursorScreenPos(new Vector2(gridRightX, gridOrigin.Y + 26f));
+        bool sm = EditorUi.PushFontSize(12.0f);
+        ImGui.PushStyleColor(ImGuiCol.Text, anchor == UiAnchor.None ? EditorTheme.TextMuted : EditorTheme.AccentBright);
+        int anchorIdx = (uint)anchor < (uint)s_anchorNames.Length ? (int)anchor : 0;
+        ImGui.TextUnformatted(s_anchorNames[anchorIdx]);
+        ImGui.PopStyleColor();
+        EditorUi.PopFont(sm);
+
+        // Restore cursor neatly below the 3x3 grid and commit table cell bounds (ImGui 1.92 requirement)
+        ImGui.SetCursorScreenPos(new Vector2(gridOrigin.X, MathF.Max(afterGridPos.Y, gridOrigin.Y + CellH * 3f + Gap * 2f + 2f)));
+        ImGui.Dummy(Vector2.Zero);
+        ImGui.PopID();
+        return changed;
+    }
+
+    private static void DrawAnchorPinOverlay(
+        ImDrawListPtr draw,
+        UiAnchor anchor,
+        Vector2 parentMin,
+        Vector2 parentMax,
+        Vector2 widgetMin,
+        Vector2 widgetMax,
+        Vec2 anchorOffset)
+    {
+        Vector2 pinPt = ComputeAnchorScreenPoint(anchor, parentMin, parentMax);
+        Vector2 widgetPt = ComputeAnchorScreenPoint(anchor, widgetMin, widgetMax);
+        uint pinCol = EditorTheme.ColorU32(EditorTheme.Warning, 0.95f);
+        uint lineCol = EditorTheme.ColorU32(EditorTheme.Warning, 0.65f);
+
+        // Dashed offset line when offset separates pin from widget reference point
+        Vector2 diff = widgetPt - pinPt;
+        float dist = diff.Length();
+        if (dist > 3f)
+        {
+            Vector2 dir = diff / dist;
+            const float DashLen = 5f;
+            const float GapLen = 4f;
+            for (float d = 0f; d < dist; d += DashLen + GapLen)
+            {
+                float d1 = MathF.Min(dist, d + DashLen);
+                draw.AddLine(pinPt + dir * d, pinPt + dir * d1, lineCol, 1.3f);
+            }
+
+            if (MathF.Abs(anchorOffset.X) > 0.5f || MathF.Abs(anchorOffset.Y) > 0.5f)
+            {
+                Vector2 mid = (pinPt + widgetPt) * 0.5f + new Vector2(6f, -8f);
+                string offTxt = $"{anchorOffset.X:+0;-0;0}, {anchorOffset.Y:+0;-0;0}";
+                bool sm = EditorUi.PushFontSize(11.0f);
+                Vector2 tsz = ImGui.CalcTextSize(offTxt);
+                draw.AddRectFilled(mid - new Vector2(4f, 1f), mid + tsz + new Vector2(4f, 2f), EditorTheme.ColorU32(new Vector4(0.08f, 0.08f, 0.10f, 0.88f)), 3f);
+                draw.AddText(mid, pinCol, offTxt);
+                EditorUi.PopFont(sm);
+            }
+        }
+
+        // Crisp 4-petal Unity-style anchor pin crosshair at parent anchor point
+        const float Arm = 7f;
+        const float Inner = 3f;
+        draw.AddTriangleFilled(pinPt + new Vector2(-Inner, -Arm), pinPt + new Vector2(Inner, -Arm), pinPt + new Vector2(0f, -Inner + 1f), pinCol);
+        draw.AddTriangleFilled(pinPt + new Vector2(-Inner, Arm), pinPt + new Vector2(Inner, Arm), pinPt + new Vector2(0f, Inner - 1f), pinCol);
+        draw.AddTriangleFilled(pinPt + new Vector2(-Arm, -Inner), pinPt + new Vector2(-Arm, Inner), pinPt + new Vector2(-Inner + 1f, 0f), pinCol);
+        draw.AddTriangleFilled(pinPt + new Vector2(Arm, -Inner), pinPt + new Vector2(Arm, Inner), pinPt + new Vector2(Inner - 1f, 0f), pinCol);
+        draw.AddCircleFilled(pinPt, 2.2f, EditorTheme.ColorU32(EditorTheme.TextPrimary), 10);
     }
 
     private Vector2 UiRectToScreenMin(in Vec4 rect, Vector2 vpMin, float sx, float sy)

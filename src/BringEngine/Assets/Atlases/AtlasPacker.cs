@@ -370,46 +370,71 @@ public static unsafe class AtlasPacker
             return 0;
         }
 
+        ArenaMarker bundleMark = bundleArena.SaveMarker();
         TextureHandle[] pageHandles = new TextureHandle[pages.Length];
-        for (int p = 0; p < pages.Length; p++)
+        int registeredPages = 0;
+        int[] registeredRegionSlots = regions.Length > 0 ? new int[regions.Length] : Array.Empty<int>();
+        int registeredRegions = 0;
+
+        try
         {
-            ref PackedAtlasPage pg = ref pages[p];
-            byte* dst = bundleArena.AllocUninitialized<byte>(pg.CompressedData.Length, 64);
-            pg.CompressedData.AsSpan().CopyTo(new Span<byte>(dst, pg.CompressedData.Length));
-
-            StringId texName = StringId.Hash($"{atlasNamePrefix.ToString()}_{p}");
-            pageHandles[p] = AssetSystem.RegisterTexture(ref assets, new TextureAssetData
+            for (int p = 0; p < pages.Length; p++)
             {
-                OwnerBundle = bundle,
-                Name = texName,
-                Pixels = dst,
-                Width = pg.Width,
-                Height = pg.Height,
-                DataBytes = pg.CompressedData.Length,
-                Format = pg.Format,
-                Channels = 4,
-                Srgb = pg.Srgb,
-                ClampEdge = 1,
-                NearestFilter = pg.NearestFilter,
-            });
-        }
+                ref PackedAtlasPage pg = ref pages[p];
+                byte* dst = bundleArena.AllocUninitialized<byte>(pg.CompressedData.Length, 64);
+                pg.CompressedData.AsSpan().CopyTo(new Span<byte>(dst, pg.CompressedData.Length));
 
-        for (int r = 0; r < regions.Length; r++)
+                StringId texName = StringId.Hash($"{atlasNamePrefix.ToString()}_{p}");
+                pageHandles[p] = AssetSystem.RegisterTexture(ref assets, new TextureAssetData
+                {
+                    OwnerBundle = bundle,
+                    Name = texName,
+                    Pixels = dst,
+                    Width = pg.Width,
+                    Height = pg.Height,
+                    DataBytes = pg.CompressedData.Length,
+                    Format = pg.Format,
+                    Channels = 4,
+                    Srgb = pg.Srgb,
+                    ClampEdge = 1,
+                    NearestFilter = pg.NearestFilter,
+                });
+                registeredPages++;
+            }
+
+            for (int r = 0; r < regions.Length; r++)
+            {
+                ref PackedAtlasRegion reg = ref regions[r];
+                registeredRegionSlots[registeredRegions] = AssetSystem.RegisterSpriteRegion(ref assets, new SpriteRegionData
+                {
+                    Name = reg.Name,
+                    OwnerBundle = bundle,
+                    AtlasTexture = pageHandles[reg.PageIndex],
+                    UvRect = reg.UvRect,
+                    PixelSize = reg.PixelSize,
+                    SliceBorders = reg.SliceBorders,
+                    Pivot = reg.Pivot,
+                });
+                registeredRegions++;
+            }
+
+            return pages.Length;
+        }
+        catch
         {
-            ref PackedAtlasRegion reg = ref regions[r];
-            AssetSystem.RegisterSpriteRegion(ref assets, new SpriteRegionData
+            for (int r = registeredRegions - 1; r >= 0; r--)
             {
-                Name = reg.Name,
-                OwnerBundle = bundle,
-                AtlasTexture = pageHandles[reg.PageIndex],
-                UvRect = reg.UvRect,
-                PixelSize = reg.PixelSize,
-                SliceBorders = reg.SliceBorders,
-                Pivot = reg.Pivot,
-            });
-        }
+                AssetSystem.UnregisterSpriteRegion(ref assets, registeredRegionSlots[r]);
+            }
 
-        return pages.Length;
+            for (int p = registeredPages - 1; p >= 0; p--)
+            {
+                AssetSystem.UnregisterTexture(ref assets, pageHandles[p]);
+            }
+
+            bundleArena.Rollback(bundleMark);
+            throw;
+        }
     }
 
     private static void BlitWithEdgeBleed(

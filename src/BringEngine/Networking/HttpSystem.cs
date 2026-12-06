@@ -224,6 +224,7 @@ public static unsafe class HttpSystem
             throw new InvalidOperationException("Maximum concurrent HttpClientState instances exceeded.");
         }
 
+        ArenaMarker mark = persistentArena.SaveMarker();
         try
         {
             *state = default;
@@ -243,6 +244,8 @@ public static unsafe class HttpSystem
         }
         catch
         {
+            *state = default;
+            persistentArena.Rollback(mark);
             client.Dispose();
             lock (s_poolLock)
             {

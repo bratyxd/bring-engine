@@ -746,6 +746,34 @@ public static unsafe class AudioStreamingPbrPostFxTests
             alloc.BeginFrame();
             BatchRenderer.RenderFrame(ref *gpu, ref world, ref alloc, SceneLighting.Default, in pfxNoBloom, captureToOffscreen: true);
 
+            // 2b. WS5-01: Radial vignette (strictly edge0 < edge1 smoothstep) produces finite pixels and darker corners than center
+            ColorF prevClearColor = sc->ClearColor;
+            sc->ClearColor = new ColorF(0.75f, 0.75f, 0.75f, 1f);
+            PostFxSettings pfxVig = PostFxSettings.Default;
+            pfxVig.BloomEnabled = 0;
+            pfxVig.ToneMap = ToneMapMode.None;
+            pfxVig.VignetteIntensity = 0.85f;
+            pfxVig.VignetteSmoothness = 0.6f;
+            alloc.BeginFrame();
+            BatchRenderer.RenderFrame(ref *gpu, ref world, ref alloc, SceneLighting.Default, in pfxVig, captureToOffscreen: true);
+            byte[] rgbaVig = new byte[320 * 180 * 4];
+            Assert.True(GpuSystem.ReadCaptureTextureRgba(ref *gpu, rgbaVig), "Read vignette Post-FX capture succeeded");
+            sc->ClearColor = prevClearColor;
+
+            int vigMidBgIdx = (90 * 320 + 230) * 4;
+            int vigCornerBrIdx = (178 * 320 + 318) * 4;
+            int vigCornerBlIdx = (178 * 320 + 2) * 4;
+            int vigCenterLuma = rgbaVig[centerIdx] + rgbaVig[centerIdx + 1] + rgbaVig[centerIdx + 2];
+            int vigMidBgLuma = rgbaVig[vigMidBgIdx] + rgbaVig[vigMidBgIdx + 1] + rgbaVig[vigMidBgIdx + 2];
+            int vigCornerBrLuma = rgbaVig[vigCornerBrIdx] + rgbaVig[vigCornerBrIdx + 1] + rgbaVig[vigCornerBrIdx + 2];
+            int vigCornerBlLuma = rgbaVig[vigCornerBlIdx] + rgbaVig[vigCornerBlIdx + 1] + rgbaVig[vigCornerBlIdx + 2];
+            Assert.True(vigCenterLuma > vigCornerBrLuma + 150 && vigCenterLuma > vigCornerBlLuma + 150,
+                $"Vignette center brighter than corners (center={vigCenterLuma}, br={vigCornerBrLuma}, bl={vigCornerBlLuma})");
+            Assert.True(vigMidBgLuma > vigCornerBrLuma + 150 && vigMidBgLuma > vigCornerBlLuma + 150,
+                $"Vignette uniform mid-background brighter than corners (midBg={vigMidBgLuma}, br={vigCornerBrLuma}, bl={vigCornerBlLuma})");
+            Assert.True(vigCornerBrLuma >= 15 && vigCornerBlLuma >= 15,
+                $"Vignette corners darkened smoothly without NaN/black clamp (br={vigCornerBrLuma}, bl={vigCornerBlLuma})");
+
             // 3. Regression D7: Custom 1-Sampler Post-FX blue tint -> background turns blue while HUD sprite stays PURE GREEN (zero blue bleed!)
             string customPostFxHlsl = """
             struct PSInput

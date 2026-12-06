@@ -285,7 +285,7 @@ public static unsafe class GltfLoader
                 ref materials, ref prims, ref meshes, ref nodes, ref nodeChildren,
                 ref skins, ref skinJoints, ref anims, ref animSamplers, ref animChannels);
 
-            // Wire parent links from node children
+            // Wire parent links from node children (reject OOB child, duplicate parent, and cycles)
             for (int n = 0; n < nodes.Count; n++)
             {
                 ref RawNode rn = ref nodes[n];
@@ -297,10 +297,39 @@ public static unsafe class GltfLoader
                 for (int c = 0; c < rn.ChildCount; c++)
                 {
                     int childIdx = nodeChildren[rn.ChildStart + c];
-                    if ((uint)childIdx < (uint)nodes.Count)
+                    if ((uint)childIdx >= (uint)nodes.Count)
                     {
-                        nodes[childIdx].ParentIndex = n;
+                        throw new InvalidDataException($"Corrupt glTF node {n}: child index {childIdx} out of range [0, {nodes.Count}).");
                     }
+
+                    if (childIdx == n)
+                    {
+                        throw new InvalidDataException($"Corrupt glTF node {n}: self-referencing child.");
+                    }
+
+                    if (nodes[childIdx].ParentIndex != -1)
+                    {
+                        throw new InvalidDataException($"Corrupt glTF node {childIdx}: multiple parents ({nodes[childIdx].ParentIndex} and {n}).");
+                    }
+
+                    nodes[childIdx].ParentIndex = n;
+                }
+            }
+
+            // Detect cycles in parent hierarchy via bounded ancestor walk
+            for (int n = 0; n < nodes.Count; n++)
+            {
+                int cur = nodes[n].ParentIndex;
+                int steps = 0;
+                while (cur >= 0)
+                {
+                    steps++;
+                    if (steps > nodes.Count || cur == n)
+                    {
+                        throw new InvalidDataException($"Corrupt glTF node hierarchy: cycle detected involving node {n}.");
+                    }
+
+                    cur = nodes[cur].ParentIndex;
                 }
             }
 
@@ -1526,9 +1555,9 @@ public static unsafe class GltfLoader
 
     private static float ReadSingleChecked(ref Utf8JsonReader r, string context)
     {
-        if (!r.Read() || r.TokenType != JsonTokenType.Number || !r.TryGetSingle(out float v))
+        if (!r.Read() || r.TokenType != JsonTokenType.Number || !r.TryGetSingle(out float v) || !float.IsFinite(v))
         {
-            throw new InvalidDataException($"Expected number in glTF {context}.");
+            throw new InvalidDataException($"Expected finite number in glTF {context}.");
         }
 
         return v;

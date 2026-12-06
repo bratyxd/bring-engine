@@ -70,7 +70,26 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix32 FromRatio(int num, int den) => new Fix32((int)(((long)num << Shift) / den));
+    public static Fix32 FromRatio(int num, int den)
+    {
+        if (den == 0)
+        {
+            return num > 0 ? MaxValue : (num < 0 ? MinValue : Zero);
+        }
+
+        long q = ((long)num << Shift) / den;
+        if (q > int.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (q < int.MinValue)
+        {
+            return MinValue;
+        }
+
+        return new Fix32((int)q);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float ToFloat() => Raw * (1.0f / OneRaw);
@@ -91,7 +110,7 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     public static Fix32 operator -(Fix32 a, Fix32 b) => new Fix32(a.Raw - b.Raw);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix32 operator -(Fix32 a) => new Fix32(-a.Raw);
+    public static Fix32 operator -(Fix32 a) => a.Raw == int.MinValue ? MaxValue : new Fix32(-a.Raw);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Fix32 operator *(Fix32 a, Fix32 b) => new Fix32((int)(((long)a.Raw * b.Raw) >> Shift));
@@ -103,10 +122,42 @@ public readonly struct Fix32 : IEquatable<Fix32>, IComparable<Fix32>
     public static Fix32 operator *(int a, Fix32 b) => new Fix32(a * b.Raw);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix32 operator /(Fix32 a, Fix32 b) => new Fix32((int)(((long)a.Raw << Shift) / b.Raw));
+    public static Fix32 operator /(Fix32 a, Fix32 b)
+    {
+        if (b.Raw == 0)
+        {
+            return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        }
+
+        long q = ((long)a.Raw << Shift) / b.Raw;
+        if (q > int.MaxValue)
+        {
+            return MaxValue;
+        }
+
+        if (q < int.MinValue)
+        {
+            return MinValue;
+        }
+
+        return new Fix32((int)q);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Fix32 operator /(Fix32 a, int b) => new Fix32(a.Raw / b);
+    public static Fix32 operator /(Fix32 a, int b)
+    {
+        if (b == 0)
+        {
+            return a.Raw > 0 ? MaxValue : (a.Raw < 0 ? MinValue : Zero);
+        }
+
+        if (a.Raw == int.MinValue && b == -1)
+        {
+            return MaxValue;
+        }
+
+        return new Fix32(a.Raw / b);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool operator ==(Fix32 a, Fix32 b) => a.Raw == b.Raw;

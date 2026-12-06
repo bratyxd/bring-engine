@@ -25,5 +25,7 @@
 
   <ItemGroup>
     <Content Include="Shaders\**\*.hlsl" CopyToOutputDirectory="PreserveNewest" LinkBase="Shaders" />
+    <Content Include="Fonts\THIRD_PARTY_LICENSES.txt" CopyToOutputDirectory="PreserveNewest" LinkBase="Fonts" />
+    <EmbeddedResource Include="Fonts\*.ttf" LogicalName="BringEditor.Fonts.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

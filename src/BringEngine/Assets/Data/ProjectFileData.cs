@@ -621,30 +621,56 @@ public static class BringProjectSystem
             return false;
         }
 
+        var expectedStems = BuildExpectedExecutableStems(in data);
+
         string distRoot = Path.Combine(fullRoot, "dist");
-        if (!Directory.Exists(distRoot))
+        if (Directory.Exists(distRoot))
         {
-            return false;
+            var distDirs = new List<string>(3) { distRoot };
+            AddCurrentOsRidSubdirs(distDirs, distRoot, tailSubdir: null);
+            if (TryFindRunnableInDirectories(distDirs, expectedStems, out exePath))
+            {
+                return true;
+            }
         }
 
-        var searchDirs = new List<string>(3) { distRoot };
+        // Fallback: dotnet publish -c Release -r <rid> outputs under bin/Release/net10.0/<rid>/publish
+        string binPublishRoot = Path.Combine(fullRoot, "bin", "Release", "net10.0");
+        if (Directory.Exists(binPublishRoot))
+        {
+            var publishDirs = new List<string>(2);
+            AddCurrentOsRidSubdirs(publishDirs, binPublishRoot, tailSubdir: "publish");
+            if (publishDirs.Count > 0 && TryFindRunnableInDirectories(publishDirs, expectedStems, out exePath))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AddCurrentOsRidSubdirs(List<string> dirs, string rootDir, string? tailSubdir)
+    {
         if (OperatingSystem.IsWindows())
         {
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "win-x64"));
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "win-arm64"));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "win-x64") : Path.Combine(rootDir, "win-x64", tailSubdir));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "win-arm64") : Path.Combine(rootDir, "win-arm64", tailSubdir));
         }
         else if (OperatingSystem.IsMacOS())
         {
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "osx-arm64"));
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "osx-x64"));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "osx-arm64") : Path.Combine(rootDir, "osx-arm64", tailSubdir));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "osx-x64") : Path.Combine(rootDir, "osx-x64", tailSubdir));
         }
         else
         {
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "linux-x64"));
-            AddDirectoryIfExists(searchDirs, Path.Combine(distRoot, "linux-arm64"));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "linux-x64") : Path.Combine(rootDir, "linux-x64", tailSubdir));
+            AddDirectoryIfExists(dirs, tailSubdir == null ? Path.Combine(rootDir, "linux-arm64") : Path.Combine(rootDir, "linux-arm64", tailSubdir));
         }
+    }
 
-        var expectedStems = BuildExpectedExecutableStems(in data);
+    private static bool TryFindRunnableInDirectories(List<string> searchDirs, List<string> expectedStems, out string exePath)
+    {
+        exePath = string.Empty;
 
         // Pass 1: Prefer a runnable binary matching the expected stem derived from ProjectFile or Name
         if (expectedStems.Count > 0)
@@ -658,7 +684,7 @@ public static class BringProjectSystem
             }
         }
 
-        // Pass 2: Fall back to the first runnable non-tool binary in dist/
+        // Pass 2: Fall back to the first runnable non-tool binary
         for (int d = 0; d < searchDirs.Count; d++)
         {
             if (TryFindRunnableInDirectory(searchDirs[d], expectedStems: null, out exePath))

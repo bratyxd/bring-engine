@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -327,6 +328,8 @@ public static unsafe class SdfFontLoader
         {
             throw new ArgumentOutOfRangeException(nameof(maxUnicodeGlyphs), maxUnicodeGlyphs, "maxUnicodeGlyphs must be >= 0.");
         }
+
+        ValidateTrueTypeBuffer(ttfData);
 
         // Symmetric SDF edge (128 = 0.502) gives full [128..255] interior range so small UI glyphs stay 100% opaque
         const byte OnEdgeValue = 128;
@@ -1153,6 +1156,79 @@ public static unsafe class SdfFontLoader
 
             bundleArena.Rollback(bundleMark);
             throw;
+        }
+    }
+
+    private static void ValidateTrueTypeBuffer(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 12)
+        {
+            throw new InvalidOperationException($"Invalid TrueType font: buffer too short ({data.Length} bytes).");
+        }
+
+        uint tag = BinaryPrimitives.ReadUInt32BigEndian(data);
+        int fontOffset = 0;
+
+        if (tag == 0x74746366u) // "ttcf"
+        {
+            if (data.Length < 16)
+            {
+                throw new InvalidOperationException($"Invalid TrueType collection: buffer too short ({data.Length} bytes).");
+            }
+
+            uint ttcVersion = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(4, 4));
+            if (ttcVersion != 0x00010000u && ttcVersion != 0x00020000u)
+            {
+                throw new InvalidOperationException($"Unsupported TrueType collection version 0x{ttcVersion:X8}.");
+            }
+
+            uint numFonts = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(8, 4));
+            if (numFonts == 0u || 12UL + (ulong)numFonts * 4UL > (ulong)data.Length)
+            {
+                throw new InvalidOperationException($"Invalid TrueType collection font count ({numFonts}).");
+            }
+
+            uint firstOffset = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(12, 4));
+            if (firstOffset < 12u || firstOffset > (uint)(data.Length - 12))
+            {
+                throw new InvalidOperationException($"Invalid TrueType collection font offset ({firstOffset}).");
+            }
+
+            fontOffset = (int)firstOffset;
+        }
+
+        uint sfntTag = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(fontOffset, 4));
+        bool validSfntTag =
+            sfntTag == 0x00010000u ||
+            sfntTag == 0x74727565u || // "true"
+            sfntTag == 0x74797031u || // "typ1"
+            sfntTag == 0x4F54544Fu;   // "OTTO"
+        if (!validSfntTag)
+        {
+            throw new InvalidOperationException($"Invalid TrueType SFNT scaler tag 0x{sfntTag:X8}.");
+        }
+
+        ushort numTables = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(fontOffset + 4, 2));
+        if (numTables == 0)
+        {
+            throw new InvalidOperationException("Invalid TrueType font: zero SFNT tables.");
+        }
+
+        ulong tableDirEnd = (ulong)fontOffset + 12UL + (ulong)numTables * 16UL;
+        if (tableDirEnd > (ulong)data.Length)
+        {
+            throw new InvalidOperationException($"Invalid TrueType font: truncated table directory ({numTables} tables exceed {data.Length} bytes).");
+        }
+
+        for (int i = 0; i < numTables; i++)
+        {
+            int entryOff = fontOffset + 12 + i * 16;
+            uint tblOffset = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(entryOff + 8, 4));
+            uint tblLength = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(entryOff + 12, 4));
+            if ((ulong)tblOffset + (ulong)tblLength > (ulong)data.Length)
+            {
+                throw new InvalidOperationException($"Invalid TrueType font: table {i} range [{tblOffset}..{(ulong)tblOffset + tblLength}] exceeds buffer length {data.Length}.");
+            }
         }
     }
 }

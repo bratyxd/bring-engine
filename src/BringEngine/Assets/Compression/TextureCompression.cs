@@ -252,6 +252,11 @@ public static unsafe class TextureCompressionSystem
             throw new ArgumentOutOfRangeException(nameof(width), "Texture dimensions must be > 0.");
         }
 
+        if (targetFormat is not (TexturePixelFormat.Rgba8 or TexturePixelFormat.R8 or TexturePixelFormat.Bc1Rgba or TexturePixelFormat.Bc3Rgba))
+        {
+            throw new ArgumentOutOfRangeException(nameof(targetFormat), targetFormat, "Unsupported target texture pixel format.");
+        }
+
         outBytes = CalcByteSize(targetFormat, width, height);
         byte* dst = dstArena.AllocUninitialized<byte>(outBytes, 64);
         if (targetFormat == TexturePixelFormat.Bc1Rgba)
@@ -261,6 +266,13 @@ public static unsafe class TextureCompressionSystem
         else if (targetFormat == TexturePixelFormat.Bc3Rgba)
         {
             EncodeBc3(rgba, width, height, dst, jobs);
+        }
+        else if (targetFormat == TexturePixelFormat.R8)
+        {
+            for (int i = 0; i < outBytes; i++)
+            {
+                dst[i] = rgba[(nint)i * 4];
+            }
         }
         else
         {

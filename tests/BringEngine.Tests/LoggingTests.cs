@@ -25,6 +25,7 @@ public static unsafe class LoggingTests
         Assert.Run("LogSystem_TruncationNonAsciiZeroGcAllHandlesAndRuntimeMinLevel", &TestTruncationNonAsciiAllHandlesAndMinLevel);
         Assert.Run("LogSystem_UnobservedCancellationSkipAndCloseRace", &TestUnobservedCancellationSkipAndCloseRace);
         Assert.Run("LogSystem_MultiInstanceHooksPostStopRaceStartFailureAndUtf8Cap", &TestMultiInstanceHooksPostStopStartFailureAndUtf8Cap);
+        Assert.Run("LogSystem_OpenFileVsStopRaceAndAll30HandlesZeroGc", &TestOpenFileStopRaceAndAll30HandlesZeroGc);
     }
 
     private static string CreateTempLogDir(string suffix)
@@ -938,5 +939,148 @@ public static unsafe class LoggingTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after CORE-04/05/07/10/17/20 LoggingTests");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after CORE-04/05/07/10/17/20 LoggingTests");
+    }
+
+    private static void TestOpenFileStopRaceAndAll30HandlesZeroGc()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempLogDir("open_stop_handles30");
+
+        try
+        {
+            // 1. WS2-04: Zero-GC interpolation across ALL 30 generational handle structs
+            var alloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+            LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
+            try
+            {
+                LogSystem.Start(log, ref alloc.Persistent, appName: "All30Handles", minLevel: LogLevel.Info, directoryOverride: tempDir, hookExceptions: false);
+
+                EntityId h01 = EntityId.Create(1, 1);
+                SceneId h02 = SceneId.Create(2, 1);
+                BundleId h03 = BundleId.Create(3, 1);
+                MeshHandle h04 = MeshHandle.Create(4, 1);
+                TextureHandle h05 = TextureHandle.Create(5, 1);
+                MaterialHandle h06 = MaterialHandle.Create(6, 1);
+                ShaderHandle h07 = ShaderHandle.Create(7, 1);
+                FontHandle h08 = FontHandle.Create(8, 1);
+                GltfHandle h09 = GltfHandle.Create(9, 1);
+                AnimClipHandle h10 = AnimClipHandle.Create(10, 1);
+                SkeletonHandle h11 = SkeletonHandle.Create(11, 1);
+                AnimPlayerHandle h12 = AnimPlayerHandle.Create(12, 1);
+                SpriteAnimPlayerHandle h13 = SpriteAnimPlayerHandle.Create(13, 1);
+                SpriteAnimClipHandle h14 = SpriteAnimClipHandle.Create(14, 1);
+                Rig2DAssetHandle h15 = Rig2DAssetHandle.Create(15, 2);
+                Rig2DInstanceHandle h16 = Rig2DInstanceHandle.Create(16, 3);
+                TweenHandle h17 = TweenHandle.Create(17, 1);
+                EmitterHandle h18 = EmitterHandle.Create(18, 1);
+                CameraHandle h19 = CameraHandle.Create(19, 1);
+                SpriteHandle h20 = SpriteHandle.Create(20, 1);
+                TextHandle h21 = TextHandle.Create(21, 1);
+                JobHandle h22 = JobHandle.Create(22, 1);
+                HttpRequestHandle h23 = HttpRequestHandle.Create(23, 1);
+                WebSocketHandle h24 = WebSocketHandle.Create(24, 1);
+                LogFileHandle h25 = LogFileHandle.Create(25, 1);
+                SaveOpHandle h26 = SaveOpHandle.Create(26, 1);
+                AssetWatchHandle h27 = AssetWatchHandle.Create(27, 4);
+                AudioClipHandle h28 = AudioClipHandle.Create(28, 1);
+                AudioVoiceHandle h29 = AudioVoiceHandle.Create(29, 1);
+                AudioStreamHandle h30 = AudioStreamHandle.Create(30, 5);
+
+                // Warmup JIT generic instantiations
+                LogSystem.Info(log, $"W1 {h01} {h02} {h03} {h04} {h05} {h06} {h07} {h08} {h09} {h10}");
+                LogSystem.Info(log, $"W2 {h11} {h12} {h13} {h14} {h15} {h16} {h17} {h18} {h19} {h20}");
+                LogSystem.Info(log, $"W3 {h21} {h22} {h23} {h24} {h25} {h26} {h27} {h28} {h29} {h30}");
+                LogSystem.Flush(log);
+
+                long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 20; i++)
+                {
+                    LogSystem.Info(log, $"A1 {h01} {h02} {h03} {h04} {h05} {h06} {h07} {h08} {h09} {h10}");
+                    LogSystem.Info(log, $"A2 {h11} {h12} {h13} {h14} {h15} {h16} {h17} {h18} {h19} {h20}");
+                    LogSystem.Info(log, $"A3 {h21} {h22} {h23} {h24} {h25} {h26} {h27} {h28} {h29} {h30}");
+                }
+                long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, gcAfter - gcBefore, "Formatting all 30 engine handle structs allocates 0 GC bytes");
+
+                LogSystem.Flush(log);
+                string text = Encoding.UTF8.GetString(ReadAllBytesShared(LogSystem.GetFilePath(log)));
+                Assert.True(text.Contains("Rig2DAsset(15:g2)", StringComparison.Ordinal), "Rig2DAssetHandle formatted zero-GC");
+                Assert.True(text.Contains("Rig2DInstance(16:g3)", StringComparison.Ordinal), "Rig2DInstanceHandle formatted zero-GC");
+                Assert.True(text.Contains("AssetWatch(27:g4)", StringComparison.Ordinal), "AssetWatchHandle formatted zero-GC");
+                Assert.True(text.Contains("AudioStream(30:g5)", StringComparison.Ordinal), "AudioStreamHandle formatted zero-GC");
+            }
+            finally
+            {
+                LogSystem.Stop(log);
+                alloc.Dispose();
+            }
+
+            // 2. WS2-01: Concurrent LogSystem.OpenFile vs LogSystem.Stop stress test (0 exceptions, 0 leaks)
+            var cycleAlloc = EngineAllocators.Create(4 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+            try
+            {
+                Exception? raceErr = null;
+                for (int c = 0; c < 20; c++)
+                {
+                    cycleAlloc.Persistent.Reset();
+                    LogState* cycleLog = cycleAlloc.Persistent.Alloc<LogState>(1, 64);
+                    LogSystem.Start(cycleLog, ref cycleAlloc.Persistent, maxFiles: 32, directoryOverride: tempDir, defaultFileName: $"openrace_{c}.log", hookExceptions: false);
+
+                    int stopWorkers = 0;
+                    nint logPtr = (nint)cycleLog;
+                    using var startBarrier = new Barrier(5);
+                    var workers = new Thread[4];
+                    for (int t = 0; t < workers.Length; t++)
+                    {
+                        int tid = t;
+                        int cycleIdx = c;
+                        workers[t] = new Thread(() =>
+                        {
+                            try
+                            {
+                                startBarrier.SignalAndWait();
+                                int seq = 0;
+                                while (Volatile.Read(ref stopWorkers) == 0)
+                                {
+                                    LogFileHandle fh = LogSystem.OpenFile((LogState*)logPtr, $"r_{cycleIdx}_{tid}_{seq++}.log", maxLines: 64);
+                                    if (fh.IsValid && (seq & 1) == 0)
+                                    {
+                                        LogSystem.CloseFile((LogState*)logPtr, fh);
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.CompareExchange(ref raceErr, ex, null);
+                            }
+                        });
+                        workers[t].Start();
+                    }
+
+                    startBarrier.SignalAndWait();
+                    Thread.Sleep(2);
+                    LogSystem.Stop(cycleLog);
+
+                    Volatile.Write(ref stopWorkers, 1);
+                    for (int t = 0; t < workers.Length; t++)
+                    {
+                        workers[t].Join();
+                    }
+                }
+
+                Assert.True(raceErr == null, $"20 OpenFile vs Stop race cycles had 0 exceptions ({raceErr?.Message})");
+            }
+            finally
+            {
+                cycleAlloc.Dispose();
+            }
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after OpenFile vs Stop race and 30-handle test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after OpenFile vs Stop race and 30-handle test");
     }
 }

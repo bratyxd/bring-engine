@@ -96,8 +96,9 @@ public static unsafe class Program
             }
             else if (a == "--key")
             {
-                if (!NextVal(args, ref i, a, out string? v))
+                if (!NextVal(args, ref i, a, out string? v) || !ImagePrep.IsValidKeyMode(v))
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --key value '{(v ?? "<missing>")}'. Expected auto|none|green|magenta|#RRGGBB.");
                     return 2;
                 }
 
@@ -340,29 +341,33 @@ public static unsafe class Program
             }
             else if (a == "--width")
             {
-                if (!NextInt(args, ref i, a, out opts.Width))
+                if (!NextInt(args, ref i, a, out opts.Width) || opts.Width <= 0 || opts.Width > 8192)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --width value '{opts.Width}'. Expected integer in [1, 8192].");
                     return 2;
                 }
             }
             else if (a == "--height")
             {
-                if (!NextInt(args, ref i, a, out opts.Height))
+                if (!NextInt(args, ref i, a, out opts.Height) || opts.Height <= 0 || opts.Height > 8192)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --height value '{opts.Height}'. Expected integer in [1, 8192].");
                     return 2;
                 }
             }
             else if (a == "--frames")
             {
-                if (!NextInt(args, ref i, a, out opts.StripFrames))
+                if (!NextInt(args, ref i, a, out opts.StripFrames) || opts.StripFrames <= 0)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --frames value '{opts.StripFrames}'. Expected positive integer.");
                     return 2;
                 }
             }
             else if (a == "--fps")
             {
-                if (!NextInt(args, ref i, a, out opts.GifFps))
+                if (!NextInt(args, ref i, a, out opts.GifFps) || opts.GifFps <= 0)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --fps value '{opts.GifFps}'. Expected positive integer.");
                     return 2;
                 }
             }
@@ -497,44 +502,33 @@ public static unsafe class Program
             }
             else if (a == "--compression")
             {
-                if (!NextVal(args, ref i, a, out string? v))
+                if (!NextVal(args, ref i, a, out string? v) || !TryParseComp(v, out comp))
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --compression value '{(v ?? "<missing>")}'. Expected brotli|lz4|none.");
                     return 2;
                 }
-
-                comp = v!.ToLowerInvariant() switch
-                {
-                    "none" => PackCompressionMode.None,
-                    "lz4" => PackCompressionMode.Lz4,
-                    _ => PackCompressionMode.Brotli
-                };
             }
             else if (a == "--atlas-compression")
             {
-                if (!NextVal(args, ref i, a, out string? v))
+                if (!NextVal(args, ref i, a, out string? v) || !TryParseTex(v, out atlasComp))
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --atlas-compression value '{(v ?? "<missing>")}'. Expected auto|bc1|bc3|none.");
                     return 2;
                 }
-
-                atlasComp = v!.ToLowerInvariant() switch
-                {
-                    "bc1" => TextureCompressionPolicy.Bc1,
-                    "bc3" => TextureCompressionPolicy.Bc3,
-                    "none" or "rgba8" => TextureCompressionPolicy.None,
-                    _ => TextureCompressionPolicy.Auto
-                };
             }
             else if (a == "--max-atlas")
             {
-                if (!NextInt(args, ref i, a, out maxAtlas))
+                if (!NextInt(args, ref i, a, out maxAtlas) || maxAtlas <= 0)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --max-atlas value '{maxAtlas}'. Expected positive integer.");
                     return 2;
                 }
             }
             else if (a == "--padding")
             {
-                if (!NextInt(args, ref i, a, out padding))
+                if (!NextInt(args, ref i, a, out padding) || padding < 0)
                 {
+                    Console.Error.WriteLine($"[BringRig2D] ERROR: Invalid --padding value '{padding}'. Expected integer >= 0.");
                     return 2;
                 }
             }
@@ -552,20 +546,30 @@ public static unsafe class Program
         }
 
         var arena = LinearArena.Create(2 * 1024 * 1024, StringId.Hash("BringRig2DPack").Value);
-        JobScheduler* jobs = arena.Alloc<JobScheduler>(1, 64);
-        JobSystem.Start(jobs, ref arena, workerCount: -1);
+        JobScheduler* jobs = null;
+        bool jobsStarted = false;
         try
         {
+            jobs = arena.Alloc<JobScheduler>(1, 64);
+            JobSystem.Start(jobs, ref arena, workerCount: -1);
+            jobsStarted = true;
+
             AssetPackBuildSummary s = AssetPackBuilder.BuildPackFromDirectory(inputDir, outputPack, comp, atlasComp, TextureCompressionPolicy.Auto, maxAtlas, padding, jobs);
             Console.WriteLine($"[BringRig2D] Packed '{inputDir}' -> '{outputPack}': rigs2d={s.Rig2DCount}, atlases={s.AtlasPageCount} ({s.AtlasedSpriteCount} sprites), size={s.PackedOutputBytes / 1024.0:F1}KB");
             return 0;
         }
         finally
         {
-            JobSystem.Stop(jobs);
+            if (jobsStarted && jobs != null)
+            {
+                JobSystem.Stop(jobs);
+            }
+
             arena.Dispose();
         }
     }
+
+    private static bool IsKnownShortFlag(string arg) => arg is "-h" or "-i" or "-o" or "-r";
 
     private static bool NextVal(string[] args, ref int i, string flag, out string? val)
     {
@@ -575,8 +579,58 @@ public static unsafe class Program
             val = null;
             return false;
         }
+
+        string next = args[i + 1];
+        if (next.StartsWith("--", StringComparison.Ordinal) || IsKnownShortFlag(next))
+        {
+            Console.Error.WriteLine($"[BringRig2D] ERROR: Missing value for '{flag}' (got flag '{next}').");
+            val = null;
+            return false;
+        }
+
         val = args[++i];
         return true;
+    }
+
+    private static bool TryParseComp(string? s, out PackCompressionMode mode)
+    {
+        switch (s?.ToLowerInvariant())
+        {
+            case "none":
+                mode = PackCompressionMode.None;
+                return true;
+            case "lz4":
+                mode = PackCompressionMode.Lz4;
+                return true;
+            case "brotli":
+                mode = PackCompressionMode.Brotli;
+                return true;
+            default:
+                mode = PackCompressionMode.Brotli;
+                return false;
+        }
+    }
+
+    private static bool TryParseTex(string? s, out TextureCompressionPolicy policy)
+    {
+        switch (s?.ToLowerInvariant())
+        {
+            case "auto":
+                policy = TextureCompressionPolicy.Auto;
+                return true;
+            case "bc1" or "dxt1":
+                policy = TextureCompressionPolicy.Bc1;
+                return true;
+            case "bc3" or "dxt5":
+                policy = TextureCompressionPolicy.Bc3;
+                return true;
+            case "none" or "rgba8":
+                policy = TextureCompressionPolicy.None;
+                return true;
+            default:
+                policy = TextureCompressionPolicy.Auto;
+                return false;
+        }
     }
 
     private static bool NextInt(string[] args, ref int i, string flag, out int val)

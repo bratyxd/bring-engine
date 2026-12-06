@@ -130,12 +130,12 @@ public static unsafe class Rig2DLoader
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} slot index {a.SlotIndex}.");
                 }
 
-                if (a.VertexStart < 0 || a.VertexCount < 0 || a.VertexStart + a.VertexCount > hdr.MeshVertexCount)
+                if (a.VertexStart < 0 || a.VertexCount < 0 || (long)a.VertexStart + a.VertexCount > hdr.MeshVertexCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} vertex range.");
                 }
 
-                if (a.IndexStart < 0 || a.IndexCount < 0 || (a.IndexCount % 3) != 0 || a.IndexStart + a.IndexCount > hdr.MeshIndexCount)
+                if (a.IndexStart < 0 || a.IndexCount < 0 || (a.IndexCount % 3) != 0 || (long)a.IndexStart + a.IndexCount > hdr.MeshIndexCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} index range.");
                 }
@@ -147,14 +147,14 @@ public static unsafe class Rig2DLoader
                         throw new InvalidDataException($"Corrupt BRIG attachment {i} triangle index out of range.");
                     }
                 }
-                if (a.SeqFrameStart < 0 || a.SeqFrameCount < 0 || a.SeqFrameStart + a.SeqFrameCount > hdr.SequenceFrameNameCount)
+                if (a.SeqFrameStart < 0 || a.SeqFrameCount < 0 || (long)a.SeqFrameStart + a.SeqFrameCount > hdr.SequenceFrameNameCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG attachment {i} sequence range.");
                 }
             }
             for (int i = 0; i < hdr.SkinCount; i++)
             {
-                if (skins[i].EntryStart < 0 || skins[i].EntryCount < 0 || skins[i].EntryStart + skins[i].EntryCount > hdr.SkinEntryCount)
+                if (skins[i].EntryStart < 0 || skins[i].EntryCount < 0 || (long)skins[i].EntryStart + skins[i].EntryCount > hdr.SkinEntryCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG skin {i} entry range.");
                 }
@@ -205,12 +205,12 @@ public static unsafe class Rig2DLoader
             }
             for (int i = 0; i < hdr.ClipCount; i++)
             {
-                if (clips[i].TimelineStart < 0 || clips[i].TimelineCount < 0 || clips[i].TimelineStart + clips[i].TimelineCount > hdr.TimelineCount)
+                if (clips[i].TimelineStart < 0 || clips[i].TimelineCount < 0 || (long)clips[i].TimelineStart + clips[i].TimelineCount > hdr.TimelineCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG clip {i} timeline range.");
                 }
 
-                if (clips[i].EventStart < 0 || clips[i].EventCount < 0 || clips[i].EventStart + clips[i].EventCount > hdr.EventKeyCount)
+                if (clips[i].EventStart < 0 || clips[i].EventCount < 0 || (long)clips[i].EventStart + clips[i].EventCount > hdr.EventKeyCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG clip {i} event range.");
                 }
@@ -218,7 +218,7 @@ public static unsafe class Rig2DLoader
             for (int i = 0; i < hdr.TimelineCount; i++)
             {
                 ref readonly Rig2DTimelineData tl = ref timelines[i];
-                if (tl.KeyStart < 0 || tl.KeyCount < 0 || tl.KeyStart + tl.KeyCount > hdr.KeyframeCount)
+                if (tl.KeyStart < 0 || tl.KeyCount < 0 || (long)tl.KeyStart + tl.KeyCount > hdr.KeyframeCount)
                 {
                     throw new InvalidDataException($"Corrupt BRIG timeline {i} keyframe range.");
                 }
@@ -259,7 +259,7 @@ public static unsafe class Rig2DLoader
                         for (int k = 0; k < tl.KeyCount; k++)
                         {
                             int off = keyframes[tl.KeyStart + k].IntVal;
-                            if (off != -1 && (off < 0 || off + hdr.SlotCount > hdr.DrawOrderPoolCount))
+                            if (off != -1 && (off < 0 || (long)off + hdr.SlotCount > hdr.DrawOrderPoolCount))
                             {
                                 throw new InvalidDataException($"Corrupt BRIG drawOrder keyframe pool offset {off}.");
                             }
@@ -287,7 +287,7 @@ public static unsafe class Rig2DLoader
                         for (int k = 0; k < tl.KeyCount; k++)
                         {
                             int off = keyframes[tl.KeyStart + k].IntVal;
-                            if (off < 0 || off + vc > hdr.DeformPoolCount)
+                            if (off < 0 || (long)off + vc > hdr.DeformPoolCount)
                             {
                                 throw new InvalidDataException($"Corrupt BRIG deform keyframe pool offset {off}.");
                             }

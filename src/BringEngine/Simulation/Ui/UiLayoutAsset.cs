@@ -535,21 +535,21 @@ public static unsafe class UiLayoutSystem
         in InputState input,
         in AssetRegistry assets)
     {
-        int count = asset.NodeCount;
-        if (asset.Nodes == null || count <= 0)
-        {
-            return;
-        }
-
-        // Clear per-frame transient flags before traversal (including for hidden nodes)
+        // Clear per-frame transient flags across all widget slots before early-out
+        // (including hidden/tail widgets when the layout shrinks or becomes empty)
         if (state.Widgets != null && state.WidgetCount > 0)
         {
-            int resetCount = count < state.WidgetCount ? count : state.WidgetCount;
-            for (int i = 0; i < resetCount; i++)
+            for (int i = 0; i < state.WidgetCount; i++)
             {
                 state.Widgets[i].Clicked = 0;
                 state.Widgets[i].Changed = 0;
             }
+        }
+
+        int count = asset.NodeCount;
+        if (asset.Nodes == null || count <= 0)
+        {
+            return;
         }
 
         if (count <= StackNodeCap)

@@ -68,6 +68,12 @@ public static unsafe class SafeHandlesAndContentTests
     }
 
     private static NullSceneReport s_nullReport;
+    private static int s_cancelledTweenCompleteCount;
+
+    private static void OnCancelledTweenComplete(uint userData)
+    {
+        s_cancelledTweenCompleteCount++;
+    }
 
     public static void RunAll()
     {
@@ -520,6 +526,52 @@ public static unsafe class SafeHandlesAndContentTests
             Assert.True(!TweenSystem.IsActive(in world.Tweens, tMatPw), "MaterialCustomParamW tween inactive");
             Assert.True(!TweenSystem.IsActive(in world.Tweens, tMatAll), "MaterialCustomParams tween inactive");
             Assert.True(!TweenSystem.IsActive(in world.Tweens, tMatChained), "Chained follower tween auto-killed with orphaned head");
+
+            // WS8-04: Destroyed Transform & Camera targets auto-cancel looping & chained tweens without firing OnComplete
+            s_cancelledTweenCompleteCount = 0;
+            EntityId trEnt = EntitySystem.Spawn(ref world.Entities, sc);
+            TransformSystem.Add(ref world.Transforms, trEnt, Vec3.Zero);
+            CameraHandle camH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 5f, 10f), Vec3.Zero, 60f, 0.1f, 500f, sc);
+
+            TweenHandle tTrPos = TweenSystem.TweenTransformPos(ref world.Tweens, trEnt, Vec3.Zero, new Vec3(10f, 0f, 0f), 0.2f, EaseType.Linear, loopMode: TweenLoopMode.Loop, loops: -1, scene: sc);
+            TweenHandle tTrScl = TweenSystem.TweenTransformScale(ref world.Tweens, trEnt, Vec3.One, new Vec3(2f, 2f, 2f), 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tTrRot = TweenSystem.TweenTransformRot(ref world.Tweens, trEnt, Quat.Identity, Quat.FromAxisAngle(Vec3.UnitY, 1f), 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tTrChain = TweenSystem.TweenTransformPos(ref world.Tweens, trEnt, new Vec3(10f, 0f, 0f), new Vec3(20f, 0f, 0f), 0.2f, EaseType.Linear, scene: sc);
+            TweenSystem.TryGetPtr(in world.Tweens, tTrScl)->OnComplete = &OnCancelledTweenComplete;
+            TweenSystem.Chain(ref world.Tweens, tTrScl, tTrChain);
+
+            TweenHandle tCamPos = TweenSystem.CameraPosition(ref world.Tweens, camH, new Vec3(0f, 5f, 10f), new Vec3(5f, 5f, 10f), 0.2f, EaseType.Linear, loopMode: TweenLoopMode.Loop, loops: -1, scene: sc);
+            TweenHandle tCamFov = TweenSystem.TweenCameraFov(ref world.Tweens, camH, 60f, 90f, 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tCamOrtho = TweenSystem.CameraOrthoHeight(ref world.Tweens, camH, 10f, 20f, 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tCamYaw = TweenSystem.CameraOrbitYaw(ref world.Tweens, camH, 0f, 1.5f, 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tCamDist = TweenSystem.CameraOrbitDistance(ref world.Tweens, camH, 10f, 25f, 0.2f, EaseType.Linear, scene: sc);
+            TweenHandle tCamChain = TweenSystem.TweenCameraFov(ref world.Tweens, camH, 90f, 45f, 0.2f, EaseType.Linear, scene: sc);
+            TweenSystem.TryGetPtr(in world.Tweens, tCamFov)->OnComplete = &OnCancelledTweenComplete;
+            TweenSystem.Chain(ref world.Tweens, tCamFov, tCamChain);
+
+            // Step once while targets are alive
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 0.05f);
+            Assert.True(TweenSystem.IsActive(in world.Tweens, tTrPos), "WS8-04: TransformPos tween active while transform alive");
+            Assert.True(TweenSystem.IsActive(in world.Tweens, tCamPos), "WS8-04: CameraPosition tween active while camera alive");
+
+            // Remove Transform & destroy Camera mid-tween (before completion)
+            TransformSystem.Remove(ref world.Transforms, trEnt);
+            CameraSystem.Destroy(ref world.Cameras, camH);
+
+            // Step past full duration (dt=0.5s > 0.2s) -> must auto-cancel without firing OnComplete or next sequence step!
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 0.5f);
+            Assert.Equal(0, world.Tweens.ActiveCount, "WS8-04: All Transform* & Camera* tweens (incl. looping & chained) auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tTrPos), "WS8-04: Looping TransformPosition auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tTrScl), "WS8-04: TransformScale auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tTrRot), "WS8-04: TransformRotation auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tTrChain), "WS8-04: Chained Transform follower auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamPos), "WS8-04: Looping CameraPosition auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamFov), "WS8-04: CameraFov auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamOrtho), "WS8-04: CameraOrthoHeight auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamYaw), "WS8-04: CameraOrbitYaw auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamDist), "WS8-04: CameraOrbitDistance auto-cancelled");
+            Assert.True(!TweenSystem.IsActive(in world.Tweens, tCamChain), "WS8-04: Chained Camera follower auto-cancelled");
+            Assert.Equal(0, s_cancelledTweenCompleteCount, "WS8-04: OnComplete did NOT fire for auto-cancelled tweens");
         }
         finally
         {

@@ -532,6 +532,11 @@ public static unsafe class SaveSystem
             return MakeErrorResult(SaveOpKind.Save, slotName, SaveStatus.IoError, "SaveSystem is not active.");
         }
 
+        if (payload.Length > state->MaxSaveBytes)
+        {
+            return MakeErrorResult(SaveOpKind.Save, slotName, SaveStatus.IoError, "Save payload exceeds MaxSaveBytes.");
+        }
+
         int poolSlot = state->PoolSlot;
         string? savesDir = s_pools[poolSlot].SavesDirectory;
         object? ioLock = s_pools[poolSlot].IoLock;
@@ -540,7 +545,8 @@ public static unsafe class SaveSystem
             return MakeErrorResult(SaveOpKind.Save, slotName, SaveStatus.IoError, "SaveSystem is not active.");
         }
 
-        string safeName = PlatformPaths.SanitizeFileName(slotName, "save.bsav");
+        string fallback = kind == SavePayloadKind.Raw ? "settings.json" : "save.bsav";
+        string safeName = PlatformPaths.SanitizeFileName(slotName, fallback);
         return ExecuteSaveFile(state, savesDir, ioLock, safeName, payload, schemaVersion, kind, compression, createBackup);
     }
 
@@ -926,6 +932,11 @@ public static unsafe class SaveSystem
         PackCompressionMode compression,
         bool createBackup)
     {
+        if (state != null && payload.Length > state->MaxSaveBytes)
+        {
+            return MakeErrorResult(SaveOpKind.Save, safeName, SaveStatus.IoError, "Save payload exceeds MaxSaveBytes.");
+        }
+
         var result = new SaveResult
         {
             OpKind = SaveOpKind.Save,

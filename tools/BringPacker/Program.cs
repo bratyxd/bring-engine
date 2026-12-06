@@ -141,10 +141,14 @@ public static unsafe class Program
         }
 
         var arena = LinearArena.Create(2 * 1024 * 1024, StringId.Hash("BringPacker").Value);
-        JobScheduler* jobs = arena.Alloc<JobScheduler>(1, 64);
-        JobSystem.Start(jobs, ref arena, workerCount: -1);
+        JobScheduler* jobs = null;
+        bool jobsStarted = false;
         try
         {
+            jobs = arena.Alloc<JobScheduler>(1, 64);
+            JobSystem.Start(jobs, ref arena, workerCount: -1);
+            jobsStarted = true;
+
             AssetPackBuildSummary s = AssetPackBuilder.BuildPackFromDirectory(
                 inputDir, outputPack, compression, atlasComp, gltfTexComp, maxAtlas, padding, jobs);
 
@@ -156,9 +160,18 @@ public static unsafe class Program
                 $"size={s.PackedOutputBytes / 1024.0:F1}KB ({ratio:F1}% of raw {s.RawInputBytes / 1024.0:F1}KB)");
             return 0;
         }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[BringPacker] ERROR ({ex.GetType().Name}): {ex.Message}");
+            return 1;
+        }
         finally
         {
-            JobSystem.Stop(jobs);
+            if (jobsStarted && jobs != null)
+            {
+                JobSystem.Stop(jobs);
+            }
+
             arena.Dispose();
         }
     }

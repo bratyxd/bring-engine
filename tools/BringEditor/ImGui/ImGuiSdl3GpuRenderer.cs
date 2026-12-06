@@ -113,6 +113,143 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         };
     }
 
+    /// <summary>
+    /// Creates an owned <c>R8G8B8A8Unorm</c> GPU texture for editor thumbnails/previews and returns its ImGui texture ID,
+    /// or <c>0</c> if the renderer is uninitialized or upload fails.
+    /// </summary>
+    public ulong UploadOwnedRgbaTexture(ReadOnlySpan<byte> rgba, int width, int height)
+    {
+        if (!_initialized || _device == nint.Zero || width <= 0 || height <= 0)
+        {
+            return 0UL;
+        }
+
+        long expectedBytes = (long)width * height * 4L;
+        if (expectedBytes <= 0L || expectedBytes > int.MaxValue || rgba.Length < (int)expectedBytes)
+        {
+            return 0UL;
+        }
+
+        var texInfo = new SDL.GPUTextureCreateInfo
+        {
+            Type = SDL.GPUTextureType.TextureType2D,
+            Format = SDL.GPUTextureFormat.R8G8B8A8Unorm,
+            Usage = SDL.GPUTextureUsageFlags.Sampler,
+            Width = (uint)width,
+            Height = (uint)height,
+            LayerCountOrDepth = 1u,
+            NumLevels = 1u,
+            SampleCount = SDL.GPUSampleCount.SampleCount1,
+        };
+
+        nint gpuTex = SDL.CreateGPUTexture(_device, in texInfo);
+        if (gpuTex == nint.Zero)
+        {
+            return 0UL;
+        }
+
+        uint uploadBytes = (uint)expectedBytes;
+        var tbInfo = new SDL.GPUTransferBufferCreateInfo
+        {
+            Usage = SDL.GPUTransferBufferUsage.Upload,
+            Size = uploadBytes,
+        };
+        nint tb = SDL.CreateGPUTransferBuffer(_device, in tbInfo);
+        if (tb == nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(_device, gpuTex);
+            return 0UL;
+        }
+
+        bool isMapped = false;
+        bool uploaded = false;
+        try
+        {
+            nint mapped = SDL.MapGPUTransferBuffer(_device, tb, false);
+            if (mapped != nint.Zero)
+            {
+                isMapped = true;
+                fixed (byte* src = rgba)
+                {
+                    Buffer.MemoryCopy(src, (void*)mapped, uploadBytes, uploadBytes);
+                }
+
+                SDL.UnmapGPUTransferBuffer(_device, tb);
+                isMapped = false;
+
+                nint cmd = SDL.AcquireGPUCommandBuffer(_device);
+                if (cmd != nint.Zero)
+                {
+                    nint copyPass = SDL.BeginGPUCopyPass(cmd);
+                    if (copyPass != nint.Zero)
+                    {
+                        var srcInfo = new SDL.GPUTextureTransferInfo
+                        {
+                            TransferBuffer = tb,
+                            Offset = 0u,
+                            PixelsPerRow = (uint)width,
+                            RowsPerLayer = (uint)height,
+                        };
+                        var dstRegion = new SDL.GPUTextureRegion
+                        {
+                            Texture = gpuTex,
+                            X = 0u,
+                            Y = 0u,
+                            W = (uint)width,
+                            H = (uint)height,
+                            D = 1u,
+                        };
+                        SDL.UploadToGPUTexture(copyPass, in srcInfo, in dstRegion, false);
+                        SDL.EndGPUCopyPass(copyPass);
+                        uploaded = true;
+                    }
+
+                    SDL.SubmitGPUCommandBuffer(cmd);
+                }
+            }
+        }
+        finally
+        {
+            if (isMapped)
+            {
+                SDL.UnmapGPUTransferBuffer(_device, tb);
+            }
+
+            SDL.ReleaseGPUTransferBuffer(_device, tb);
+        }
+
+        if (!uploaded)
+        {
+            SDL.ReleaseGPUTexture(_device, gpuTex);
+            return 0UL;
+        }
+
+        ulong id = _nextTextureId++;
+        _textures[id] = new TextureEntry
+        {
+            SdlTexture = gpuTex,
+            Width = width,
+            Height = height,
+            Owned = true,
+        };
+        return id;
+    }
+
+    public void ReleaseOwnedTexture(ulong id)
+    {
+        if (id == 0UL || !_textures.TryGetValue(id, out TextureEntry entry))
+        {
+            return;
+        }
+
+        if (entry.Owned && entry.SdlTexture != nint.Zero && _device != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(_device, entry.SdlTexture);
+        }
+
+        _textures.Remove(id);
+    }
+
     public void Render(
         ref GpuContext gpu,
         ImDrawDataPtr drawData,
@@ -248,7 +385,7 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         var colorTarget = new SDL.GPUColorTargetInfo
         {
             Texture = targetTex,
-            ClearColor = new SDL.FColor { R = 0.06f, G = 0.07f, B = 0.09f, A = 1.0f },
+            ClearColor = new SDL.FColor { R = 0.051f, G = 0.057f, B = 0.070f, A = 1.0f },
             LoadOp = SDL.GPULoadOp.Clear,
             StoreOp = SDL.GPUStoreOp.Store,
             Cycle = captureToOffscreen,

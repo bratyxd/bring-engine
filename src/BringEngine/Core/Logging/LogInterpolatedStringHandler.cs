@@ -452,6 +452,16 @@ public unsafe ref struct LogUtf8Builder
             AppendHandle("SpriteAnimClip"u8, Unsafe.As<T, SpriteAnimClipHandle>(ref value).Raw);
             return;
         }
+        if (typeof(T) == typeof(Rig2DAssetHandle))
+        {
+            AppendHandle("Rig2DAsset"u8, Unsafe.As<T, Rig2DAssetHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(Rig2DInstanceHandle))
+        {
+            AppendHandle("Rig2DInstance"u8, Unsafe.As<T, Rig2DInstanceHandle>(ref value).Raw);
+            return;
+        }
         if (typeof(T) == typeof(TweenHandle))
         {
             AppendHandle("Tween"u8, Unsafe.As<T, TweenHandle>(ref value).Raw);
@@ -502,6 +512,11 @@ public unsafe ref struct LogUtf8Builder
             AppendHandle("SaveOp"u8, Unsafe.As<T, SaveOpHandle>(ref value).Raw);
             return;
         }
+        if (typeof(T) == typeof(AssetWatchHandle))
+        {
+            AppendHandle("AssetWatch"u8, Unsafe.As<T, AssetWatchHandle>(ref value).Raw);
+            return;
+        }
         if (typeof(T) == typeof(AudioClipHandle))
         {
             AppendHandle("AudioClip"u8, Unsafe.As<T, AudioClipHandle>(ref value).Raw);
@@ -510,6 +525,11 @@ public unsafe ref struct LogUtf8Builder
         if (typeof(T) == typeof(AudioVoiceHandle))
         {
             AppendHandle("AudioVoice"u8, Unsafe.As<T, AudioVoiceHandle>(ref value).Raw);
+            return;
+        }
+        if (typeof(T) == typeof(AudioStreamHandle))
+        {
+            AppendHandle("AudioStream"u8, Unsafe.As<T, AudioStreamHandle>(ref value).Raw);
             return;
         }
         if (typeof(T) == typeof(LogLevel))

@@ -64,6 +64,9 @@ internal readonly struct EditorPlayPlan
         psi.ArgumentList.Add(TargetPath);
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add("Release");
+        psi.ArgumentList.Add("--disable-build-servers");
+        psi.ArgumentList.Add("-nr:false");
+        psi.ArgumentList.Add("--nologo");
         return psi;
     }
 

@@ -35,7 +35,7 @@ Namespace: `BringEngine.Assets.Data` ([`VfxLookData.cs`](../../src/BringEngine/A
 Namespace: `BringEngine.Assets.Data` ([`LevelData.cs`](../../src/BringEngine/Assets/Data/LevelData.cs)).
 
 `LevelAssetData` is allocated inside a caller-owned `LinearArena` (automatic `ArenaMarker` rollback on malformed JSON or parent cycles) and contains:
-- **`Objects` (`LevelObjectData`)**: Parent-child hierarchy (`ParentIndex`) of `Empty`, `GltfModel`, `Sprite`, `Rig2D`, `ParticleEmitter`, `PointLight`, `Camera`, and `Text` with transforms (`Position`, `RotationEulerDeg`, `Scale`), stable asset keys, tints, sorting, and per-kind parameters.
+- **`Objects` (`LevelObjectData`)**: Parent-child hierarchy (`ParentIndex`) of `Empty`, `GltfModel`, `Sprite`, `Rig2D`, `ParticleEmitter`, `PointLight`, `Camera`, `Text`, and `Tilemap` (zero, one, or multiple `.ldtk`/`.tmj` tilemaps per level, each with its own transform, sorting layer, `TilemapPixelsPerUnit`, and `TilemapLevelIndex`) with transforms (`Position`, `RotationEulerDeg`, `Scale`), stable asset keys, tints, sorting, and per-kind parameters.
 - **`Colliders` (`LevelColliderData`)**: `Box3D`, `Sphere3D`, `Box2D`, `Circle2D` shapes with `LayerMask` and `IsTrigger`.
 - **`Markers` (`LevelMarkerData`) & `Properties` (`LevelPropertyData`)**: Named gameplay anchors (e.g., `PlayerSpawn`, `EnemySpawner`, `TriggerZone`) with typed properties (`Float`, `Int`, `Bool`, `String`).
 
@@ -52,7 +52,7 @@ if (LevelDataSystem.TryLoadFromFile("assets/levels/arena.blevel.json", ref level
 }
 ```
 
-All marker/property queries (`TryFindMarker`, `CountMarkersByKind`, `CopyMarkersByKind`, `TryGetProperty`) allocate **0 GC bytes**.
+All object, marker, and property queries (`CountObjectsByKind`, `CopyObjectsByKind`, `TryFindMarker`, `CountMarkersByKind`, `CopyMarkersByKind`, `TryGetProperty`) allocate **0 GC bytes**. (`LevelAssetData.TilemapPath` is kept only as a legacy single-tilemap header for backward compatibility; prefer `LevelObjectKind.Tilemap` objects.)
 
 ---
 
@@ -175,14 +175,55 @@ dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --verify
 
 ### Prebuilt GitHub Release Archives (`bring-editor-<tag>-<rid>.zip`)
 Every tagged code release in `.github/workflows/release.yml` publishes prebuilt, self-contained ReadyToRun `BringEditor` archives alongside `bring-sdk-<tag>.zip`:
-- **`bring-editor-<tag>-win-x64.zip`**: Published with `-p:BringEditorGui=true` (`OutputType=WinExe` — no background console window on double-click), flat root containing `BringEditor.exe`, native DLLs (`SDL3.dll`, `SDL3_shadercross.dll`, `cimgui.dll`, etc.), `Shaders/`, and `editor-version.txt`.
-- **`bring-editor-<tag>-linux-x64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.so` libraries, `Shaders/`, and `editor-version.txt`.
-- **`bring-editor-<tag>-osx-arm64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.dylib` libraries, `Shaders/`, and `editor-version.txt`.
+- **`bring-editor-<tag>-win-x64.zip`**: Published with `-p:BringEditorGui=true` (`OutputType=WinExe` — no background console window on double-click), flat root containing `BringEditor.exe`, native DLLs (`SDL3.dll`, `SDL3_shadercross.dll`, `cimgui.dll`, etc.), `Shaders/`, `Fonts/THIRD_PARTY_LICENSES.txt`, and `editor-version.txt`.
+- **`bring-editor-<tag>-linux-x64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.so` libraries, `Shaders/`, `Fonts/THIRD_PARTY_LICENSES.txt`, and `editor-version.txt`.
+- **`bring-editor-<tag>-osx-arm64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.dylib` libraries, `Shaders/`, `Fonts/THIRD_PARTY_LICENSES.txt`, and `editor-version.txt`.
+
+### Studio UI Architecture (`tools/BringEditor/UI/` & `Fonts/`)
+- **Single-Pass SDL3 + Dear ImGui 1.92**: All chrome, panels, icons, 2D thumbnails, 9-slice guides, and overlays render inside `ImGuiSdl3GpuRenderer`'s existing single batched draw pass with zero extra GPU passes or runtime engine dependencies.
+- **Embedded Open-Source Typography**: `Inter-Regular.ttf`, `Inter-SemiBold.ttf`, `JetBrainsMonoNL-Regular.ttf` (SIL OFL 1.1), and `lucide.ttf` (ISC/MIT) are embedded directly into `BringEditor` as `<EmbeddedResource>` streams (single-file ReadyToRun safe across all 3 OSes), and `Fonts/THIRD_PARTY_LICENSES.txt` (containing complete verbatim SIL OFL 1.1, ISC, and MIT license texts) is copied to build output and shipped alongside `BringEditor` release archives. Private-use glyph exclusion (`0xE000..0xF8FF`) on base text fonts ensures Lucide icons merge cleanly into all 3 fonts on ImGui 1.92's on-demand dynamic font atlas.
+- **Studio Shell & Widgets (`EditorTheme`, `EditorIcons`, `EditorUi`)**: Dedicated top studio toolbar (Save/Undo/Redo, segmented workspace switcher, centered Play/Stop/Restart + Build/Exe + Windowed controls, Live Hot-Reload pill, Pack), bottom status bar (active document, console error/warn counts, viewport resolution, FPS/ms), edge-to-edge live viewport with translucent floating HUD pills, 2-column inspector property grids with RGB `X / Y / Z` reset controls and 2×2 edge padding controls, and severity-filtered monospace Console.
+- **Two-Pane Asset Browser Scoped to Canonical Content Roots (`AssetBrowserPanel`, `EditorThumbnailCache`)**: Following an Unreal `Content/`-directory model, the Asset Browser mounts **strictly `assets/`** (authored `.blevel.json`, `.ui.json`, `.look.json`, `.vfx.json`, tilemaps) and **`raw_assets/`** (source `.png`/`.jpg`, `.glb`/`.gltf`, `.rig2d.json`) — hiding compiled `.bpack` outputs and non-content folders (`build/`, `dist/`, scratch workspaces). Pairs a collapsible folder tree (with recursive asset counts), clickable breadcrumbs, subfolder toggle, wrapping category pills, and Grid/List views. For `.png`/`.jpg`/`.jpeg` 2D assets, `EditorThumbnailCache` decodes at most 3 visible images per frame into aspect-preserving 96×96 RGBA8 LRU GPU thumbnails (128-entry VRAM cap) rendered over a dark alpha checkerboard, with 128×128 hover previews and exact pixel dimensions.
+- **Hardcoded Multi-Bundle Async Pack (`EditorPackController`)**: Clicking **`Pack`** on the toolbar (or `Tools → Pack Assets`) requires the canonical `raw_assets/` folder, discovers every bundle subfolder `raw_assets/<bundle>/` (or single root `raw_assets/pack.json`), runs `BringPacker` asynchronously in the background to compile **`assets/bundles/<bundle>.bpack`** (building `BringPacker` once when running from source across multiple bundles), streams `BringPacker` stdout/stderr and per-bundle size summaries into the **Console**, and refreshes the Asset Browser upon completion.
+- **Visual Sprite 9-Slice & Pivot Editor (`SpriteSliceEditor`)**: Open via right-click (`Edit 9-Slice & Pivot (pack.json)...`) or the List view `9-Slice` button on any `.png`/`.jpg` asset. Displays the full-res sprite over an alpha checkerboard with draggable emerald 9-slice border lines (`Left`/`Bottom`/`Right`/`Top` in source pixels), draggable sky-blue pivot crosshair + 3×3 quick presets, `Auto 25%` / `Sym` / `0-Slice` reset controls, a live stretched 9-quad UV preview matching `BatchRenderer.EmitNineSliceSubQuads`, and atomic `.tmp` write directly into the bundle's `pack.json` (preserving all unrelated manifest keys).
 
 ### Three Focused Visual Workspaces
 1. **VFX & Look-Dev (`--workspace vfx`)**: Live 3D PBR stage with orbit/pan/zoom camera, real-time `ParticleEmitterData` inspector (Play/Pause/Burst/Reset + starter presets), `SceneLighting` & `PostFxSettings` live sliders, saving `.vfx.json` and `.look.json`.
 2. **Level / Scene Placement (`--workspace level`)**: Unity-style viewport navigation (`RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, `F` focus), **Multi-Scene (Additive Sub-Scene) Hierarchy** (Objects/Colliders/Markers grouped per loaded `.blevel.json`), interactive 3D gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), cross-scene ray picking, custom typed marker properties, `.ldtk`/`.tmj` tilemap preview import, saving `.blevel.json`.
-3. **UI Layout Designer (`--workspace ui`)**: Live `UiSystem` viewport with resolution presets (`1280×720`, `1920×1080`, `1280×800` Steam Deck, `2560×1080`, Custom), UI Tree, selection/clip/anchor overlays, `Interactive Preview` mode to test clicking widgets live, saving `.ui.json`.
+3. **UI Layout Designer (`--workspace ui`)**: Live `UiSystem` viewport with resolution presets (`1280×720`, `1920×1080`, `1280×800` Steam Deck, `2560×1080`, Custom), UI Tree, **3×3 Visual Anchor Preset Picker** (`TopLeft..BottomRight` + `Flow` toggle) in the Inspector, **Viewport Anchor Pin & dashed offset overlay**, selection/clip/anchor bounds, `Interactive Preview` mode to test clicking widgets live, saving `.ui.json`.
+
+---
+
+## 10. Authoring-First Game Folder Structure & Hybrid Scene Convention (Mandatory for AI Game Agents)
+
+Every new Bring Engine game MUST structure its folders and author its scenes in Bring Engine's serialized editor formats so the project can always be opened, inspected, and tweaked visually in `BringEditor`:
+
+```text
+<GameRoot>/
+├── <GameName>.bproj          # startup_scene -> primary assets/scenes/*.blevel.json
+├── raw_assets/               # REQUIRED canonical source media root (Unreal Content model; never shipped)
+│   └── <bundle>/             # e.g. common/, level1/ — each subfolder packs to assets/bundles/<bundle>.bpack
+│       └── pack.json         # 9-slice borders ("slice": [L,B,R,T]), pivots, atlas & font settings
+├── assets/                   # REQUIRED canonical runtime content root (ZERO loose PNG/JPGs)
+│   ├── bundles/              # compiled compressed *.bpack bundles emitted by Pack / BringPacker (hidden in Asset Browser)
+│   ├── scenes/               # *.blevel.json — every inspectable base game scene / stage / diorama
+│   ├── ui/                   # *.ui.json — title, HUD shell, pause, settings, shop, victory/defeat layouts
+│   ├── looks/                # *.look.json — directional lighting, shadows, fog, HDR bloom & tone-mapping presets
+│   ├── vfx/                  # *.vfx.json — reusable particle emitter presets
+│   ├── shaders/              # custom *.hlsl shaders
+│   ├── audio/                # *.ogg / *.wav music & SFX
+│   └── tuning.json           # gameplay balance parameters
+└── src/                      # Simulation/ (deterministic rules) + View/ (loads authoring files + dynamic spawns)
+```
+
+### Hybrid Authoring vs. Runtime Boundary
+- **MUST live in serialized editor files (NEVER hardcoded as static entities in C#)**:
+  - Base levels, arenas, rooms, tabletop stages, and title dioramas (`assets/scenes/*.blevel.json`: props, sprites, rigs, cameras, point lights, static colliders, and `LevelMarkerData` spawn/slot/trigger points, referencing `look_preset_path`).
+  - Lighting & Post-FX presets (`assets/looks/*.look.json`) and reusable particle presets (`assets/vfx/*.vfx.json`).
+  - Static and shell UI screens (`assets/ui/*.ui.json` rendered at 0 GC via `UiLayoutSystem`).
+  - `<GameName>.bproj` MUST point `startup_scene` to the real primary `.blevel.json` so double-clicking `<GameName>.bproj` opens the game's actual scene in `BringEditor`.
+- **Keep in runtime code (`Simulation/` + `View/`)**:
+  - Dynamic, per-tick, or procedural gameplay objects (projectiles, spawned enemy waves, roguelite hand cards, dynamic inventory rows, pooled damage numbers) — anchored to the serialized `LevelMarkerData` markers, `UiLayoutAsset` containers, and `.vfx.json` emitter presets.
 
 ### Unity-Style Multi-Scene (Additive Sub-Scene) Editing
 - **Opening & Creating Sub-Scenes**: Pass repeatable `--add-scene <file>` flags on the CLI, use `File → Open Scene Additive...`, click `+Additive` beside any `.blevel.json` row in the **Asset Browser**, or create an empty sub-scene via `File → New Additive Scene` / `+ Scene` in the Hierarchy toolbar. Opening a file that is already loaded focuses the existing scene without duplicating it.
@@ -209,3 +250,4 @@ Every tagged code release in `.github/workflows/release.yml` publishes prebuilt,
 - `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps; targets the selected item's owning scene in Level workspace).
 - `W` / `E` / `R` — Translate / Rotate / Scale gizmo mode in Level workspace.
 - `File → Save Project (.bproj)` — Creates or updates `<ProjectName>.bproj` atomically (preserves existing manifest fields, updates `default_workspace`, updates `startup_scene` if a primary level is open inside `projectRoot`, fills `engine_version` only when blank, and auto-populates `project_file`/`game_exe` on initial creation).
+- **Unsaved Changes Quit Guard**: Closing the window (`X` / `Alt+F4` / `Cmd+Q`) or choosing `File → Exit` quits immediately when all documents are clean, or prompts a Unity-style **Unsaved Changes** dialog listing all dirty Levels, VFX/Look presets, UI layouts, and open 9-Slice edits with **`Save & Quit`**, **`Don't Save`**, and **`Cancel`** (sequentially prompting `Save As` for new unpathed files before exiting).

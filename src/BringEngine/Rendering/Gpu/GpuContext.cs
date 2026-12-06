@@ -220,12 +220,46 @@ public unsafe struct GpuContext
     public RenderStats LastFrameStats;
     public SDL.GPUPresentMode ActivePresentMode;
     public uint WarnedCapsMask;
+    internal ulong LastDepthFailDimKey;
+    internal ulong LastShadowFailDimKey;
+    internal ulong LastSceneColorFailDimKey;
+    internal ulong LastSceneHdrFailDimKey;
+    internal ulong LastBloomFailDimKey;
     public byte VSyncEnabled;
     public byte Initialized;
 }
 
 public static unsafe class GpuSystem
 {
+    // Target allocation failure log latch bits (bits 16..20 of GpuContext.WarnedCapsMask; bits 0..8 belong to BatchRenderer)
+    internal const uint TargetFailLatchDepth = 1u << 16;
+    internal const uint TargetFailLatchShadow = 1u << 17;
+    internal const uint TargetFailLatchSceneColor = 1u << 18;
+    internal const uint TargetFailLatchSceneHdr = 1u << 19;
+    internal const uint TargetFailLatchBloom = 1u << 20;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong PackTargetFailDimKey(uint width, uint height) => ((ulong)width << 32) | height;
+
+    internal static bool TryLatchTargetFailLog(ref uint warnedMask, ref ulong lastDimKey, uint bit, uint width, uint height)
+    {
+        ulong dimKey = PackTargetFailDimKey(width, height);
+        if ((warnedMask & bit) != 0u && lastDimKey == dimKey)
+        {
+            return false;
+        }
+
+        warnedMask |= bit;
+        lastDimKey = dimKey;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ClearTargetFailLogLatch(ref uint warnedMask, ref ulong lastDimKey, uint bit)
+    {
+        warnedMask &= ~bit;
+        lastDimKey = 0UL;
+    }
     /// <summary>
     /// Initializes a pinned <see cref="GpuContext"/> in-place and automatically binds deferred GPU cleanup hooks onto
     /// <paramref name="assets"/>. Recommended canonical entry point for all games and tests.
@@ -963,9 +997,9 @@ public static unsafe class GpuSystem
         nint tex = SDL.CreateGPUTexture(ctx.Device, in info);
         if (tex == nint.Zero)
         {
-            string err = SDL.GetError();
-            if (ctx.Log != null)
+            if (ctx.Log != null && TryLatchTargetFailLog(ref ctx.WarnedCapsMask, ref ctx.LastDepthFailDimKey, TargetFailLatchDepth, width, height))
             {
+                string err = SDL.GetError();
                 LogSystem.Error(ctx.Log, $"EnsureDepthTexture({width}x{height}) failed: {err}");
             }
 
@@ -974,6 +1008,7 @@ public static unsafe class GpuSystem
         ctx.DepthTexture = tex;
         ctx.DepthWidth = width;
         ctx.DepthHeight = height;
+        ClearTargetFailLogLatch(ref ctx.WarnedCapsMask, ref ctx.LastDepthFailDimKey, TargetFailLatchDepth);
     }
 
     public static bool EnsureShadowMapTexture(ref GpuContext ctx, uint size)
@@ -1019,7 +1054,7 @@ public static unsafe class GpuSystem
         nint tex = SDL.CreateGPUTexture(ctx.Device, in info);
         if (tex == nint.Zero)
         {
-            if (ctx.Log != null)
+            if (ctx.Log != null && TryLatchTargetFailLog(ref ctx.WarnedCapsMask, ref ctx.LastShadowFailDimKey, TargetFailLatchShadow, size, size))
             {
                 LogSystem.Warn(ctx.Log, $"EnsureShadowMapTexture({size}) failed: {SDL.GetError()}");
             }
@@ -1028,6 +1063,7 @@ public static unsafe class GpuSystem
         }
         ctx.ShadowDepthTexture = tex;
         ctx.ShadowMapSize = size;
+        ClearTargetFailLogLatch(ref ctx.WarnedCapsMask, ref ctx.LastShadowFailDimKey, TargetFailLatchShadow);
         return true;
     }
 
@@ -1065,9 +1101,9 @@ public static unsafe class GpuSystem
         nint tex = SDL.CreateGPUTexture(ctx.Device, in info);
         if (tex == nint.Zero)
         {
-            string err = SDL.GetError();
-            if (ctx.Log != null)
+            if (ctx.Log != null && TryLatchTargetFailLog(ref ctx.WarnedCapsMask, ref ctx.LastSceneColorFailDimKey, TargetFailLatchSceneColor, width, height))
             {
+                string err = SDL.GetError();
                 LogSystem.Error(ctx.Log, $"EnsureSceneColorTarget({width}x{height}) failed: {err}");
             }
 
@@ -1076,6 +1112,7 @@ public static unsafe class GpuSystem
         ctx.SceneColorTexture = tex;
         ctx.SceneColorWidth = width;
         ctx.SceneColorHeight = height;
+        ClearTargetFailLogLatch(ref ctx.WarnedCapsMask, ref ctx.LastSceneColorFailDimKey, TargetFailLatchSceneColor);
     }
 
     public static bool EnsurePostFxTargets(ref GpuContext ctx, uint width, uint height, bool needBloom)
@@ -1109,7 +1146,7 @@ public static unsafe class GpuSystem
             nint hdrTex = SDL.CreateGPUTexture(ctx.Device, in hdrInfo);
             if (hdrTex == nint.Zero)
             {
-                if (ctx.Log != null)
+                if (ctx.Log != null && TryLatchTargetFailLog(ref ctx.WarnedCapsMask, ref ctx.LastSceneHdrFailDimKey, TargetFailLatchSceneHdr, width, height))
                 {
                     LogSystem.Error(ctx.Log, $"EnsurePostFxTargets SceneHdr({width}x{height}, {ctx.HdrFormat}) failed: {SDL.GetError()}");
                 }
@@ -1120,6 +1157,7 @@ public static unsafe class GpuSystem
             ctx.SceneHdrTexture = hdrTex;
             ctx.SceneHdrWidth = width;
             ctx.SceneHdrHeight = height;
+            ClearTargetFailLogLatch(ref ctx.WarnedCapsMask, ref ctx.LastSceneHdrFailDimKey, TargetFailLatchSceneHdr);
         }
 
         if (needBloom)
@@ -1168,7 +1206,7 @@ public static unsafe class GpuSystem
                         SDL.ReleaseGPUTexture(ctx.Device, texB);
                     }
 
-                    if (ctx.Log != null)
+                    if (ctx.Log != null && TryLatchTargetFailLog(ref ctx.WarnedCapsMask, ref ctx.LastBloomFailDimKey, TargetFailLatchBloom, bw, bh))
                     {
                         LogSystem.Warn(ctx.Log, $"EnsurePostFxTargets Bloom({bw}x{bh}) failed: {SDL.GetError()}");
                     }
@@ -1179,6 +1217,7 @@ public static unsafe class GpuSystem
                     ctx.BloomTexB = texB;
                     ctx.BloomWidth = bw;
                     ctx.BloomHeight = bh;
+                    ClearTargetFailLogLatch(ref ctx.WarnedCapsMask, ref ctx.LastBloomFailDimKey, TargetFailLatchBloom);
                 }
             }
         }

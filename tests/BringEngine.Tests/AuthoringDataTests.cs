@@ -931,6 +931,8 @@ public static unsafe class AuthoringDataTests
             Assert.Near(eo.TextScale, ao.TextScale, 1e-4f, $"{context}: Obj[{i}].TextScale");
             Assert.Equal((byte)eo.TextAlignH, (byte)ao.TextAlignH, $"{context}: Obj[{i}].TextAlignH");
             Assert.Equal((byte)eo.TextAlignV, (byte)ao.TextAlignV, $"{context}: Obj[{i}].TextAlignV");
+            Assert.Near(eo.TilemapPixelsPerUnit, ao.TilemapPixelsPerUnit, 1e-4f, $"{context}: Obj[{i}].TilemapPixelsPerUnit");
+            Assert.Equal(eo.TilemapLevelIndex, ao.TilemapLevelIndex, $"{context}: Obj[{i}].TilemapLevelIndex");
         }
 
         for (int i = 0; i < expected.ColliderCount; i++)
@@ -2288,6 +2290,96 @@ public static unsafe class AuthoringDataTests
             {
                 tinyArena.Dispose();
             }
+
+            // Multi-Tilemap LevelObjectKind.Tilemap objects, 0-GC object kind queries, clean header omission & validation
+            LevelObjectData* tmObjs = levelArena.Alloc<LevelObjectData>(2, 64);
+            tmObjs[0] = LevelObjectData.Default;
+            tmObjs[0].Id = StringId.Hash("bg_tilemap");
+            tmObjs[0].Name = FixedString64.From("BackgroundMap");
+            tmObjs[0].Kind = LevelObjectKind.Tilemap;
+            tmObjs[0].AssetName = FixedString256.From("assets/tilemaps/bg.ldtk");
+            tmObjs[0].SecondaryAssetName = FixedString256.From("tiles/bg_atlas");
+            tmObjs[0].Position = new Vec3(-4f, 0f, -2f);
+            tmObjs[0].SortingLayer = -10;
+            tmObjs[0].TilemapPixelsPerUnit = 32f;
+            tmObjs[0].TilemapLevelIndex = 2;
+
+            tmObjs[1] = LevelObjectData.Default;
+            tmObjs[1].Id = StringId.Hash("main_tilemap");
+            tmObjs[1].Name = FixedString64.From("MainStage");
+            tmObjs[1].Kind = LevelObjectKind.Tilemap;
+            tmObjs[1].AssetName = FixedString256.From("assets/tilemaps/stage.tmj");
+            tmObjs[1].Position = new Vec3(12f, 2f, 0f);
+            tmObjs[1].SortingLayer = 0;
+            tmObjs[1].TilemapPixelsPerUnit = 16f;
+            tmObjs[1].TilemapLevelIndex = 0;
+
+            LevelAssetData multiTmLevel = new LevelAssetData
+            {
+                SchemaVersion = LevelDataSystem.CurrentSchemaVersion,
+                Name = FixedString64.From("multi_tilemap_stage"),
+                LookPresetPath = FixedString256.From("assets/looks/day.look.json"),
+                Objects = tmObjs,
+                ObjectCount = 2,
+            };
+
+            byte[] multiTmBytes = LevelDataSystem.SerializeToUtf8(in multiTmLevel, indented: false);
+            string multiTmJson = Encoding.UTF8.GetString(multiTmBytes);
+            Assert.True(!multiTmJson.Contains("\"tilemapPath\"", StringComparison.Ordinal), "Empty legacy tilemapPath omitted from serialized level JSON");
+            Assert.True(LevelDataSystem.TryLoadFromBytes(multiTmBytes, ref levelArena, out LevelAssetData loadedMultiTm, out string multiTmErr), $"Multi-tilemap level loaded ({multiTmErr})");
+            AssertLevelsEqual(in multiTmLevel, in loadedMultiTm, "Multi-tilemap round-trip");
+
+            SceneId tmScene = SceneId.Create(14, 1);
+            SceneLighting tmLighting = SceneLighting.Default;
+            EntityId* tmEntities = stackalloc EntityId[2];
+            LevelInstanceSummary tmSummary = LevelDataSystem.InstantiateVisuals(
+                ref world,
+                in loadedMultiTm,
+                tmScene,
+                ref tmLighting,
+                ref alloc.Scratch,
+                tmEntities,
+                2);
+            Assert.Equal(2, tmSummary.SpawnedTilemaps, "InstantiateVisuals reported 2 SpawnedTilemaps");
+            AssertVec3Near(new Vec3(-4f, 0f, -2f), TransformSystem.GetWorldPosition(in world.Transforms, tmEntities[0]), 1e-3f, "Tilemap 0 world pos");
+            AssertVec3Near(new Vec3(12f, 2f, 0f), TransformSystem.GetWorldPosition(in world.Transforms, tmEntities[1]), 1e-3f, "Tilemap 1 world pos");
+            EngineWorldSystem.DestroySceneObjects(ref world, tmScene, ref alloc.Scratch);
+
+            Span<LevelObjectData> tmBuf = stackalloc LevelObjectData[4];
+            long tmGcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 16; iter++)
+            {
+                int tmCount = LevelDataSystem.CountObjectsByKind(in loadedMultiTm, LevelObjectKind.Tilemap);
+                int tmCopied = LevelDataSystem.CopyObjectsByKind(in loadedMultiTm, LevelObjectKind.Tilemap, tmBuf);
+                Assert.True(tmCount == 2 && tmCopied == 2, "0-GC CountObjectsByKind/CopyObjectsByKind found 2 Tilemaps");
+            }
+
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - tmGcBefore, "LevelDataSystem object-kind queries allocate 0 GC bytes");
+
+            nuint markBeforeBadTm = levelArena.Offset;
+            Assert.True(
+                !LevelDataSystem.TryLoadFromBytes("{\"schemaVersion\":1,\"objects\":[{\"name\":\"tm\",\"kind\":\"Tilemap\",\"tilemapPixelsPerUnit\":0}]}"u8, ref levelArena, out _, out string badPpuErr) &&
+                !string.IsNullOrEmpty(badPpuErr),
+                "Non-positive tilemapPixelsPerUnit rejected");
+            Assert.Equal(markBeforeBadTm, levelArena.Offset, "Bad tilemapPixelsPerUnit rolled back dstArena");
+
+            Assert.True(
+                !LevelDataSystem.TryLoadFromBytes("{\"schemaVersion\":1,\"objects\":[{\"name\":\"tm\",\"kind\":\"Tilemap\",\"tilemapPixelsPerUnit\":-4}]}"u8, ref levelArena, out _, out string negPpuErr) &&
+                !string.IsNullOrEmpty(negPpuErr),
+                "Negative tilemapPixelsPerUnit rejected");
+            Assert.Equal(markBeforeBadTm, levelArena.Offset, "Negative tilemapPixelsPerUnit rolled back dstArena");
+
+            Assert.True(
+                !LevelDataSystem.TryLoadFromBytes("{\"schemaVersion\":1,\"objects\":[{\"name\":\"tm\",\"kind\":\"Tilemap\",\"tilemapLevelIndex\":-1}]}"u8, ref levelArena, out _, out string badLvlErr) &&
+                !string.IsNullOrEmpty(badLvlErr),
+                "Negative tilemapLevelIndex rejected");
+            Assert.Equal(markBeforeBadTm, levelArena.Offset, "Bad tilemapLevelIndex rolled back dstArena");
+
+            Assert.True(
+                LevelDataSystem.TryLoadFromBytes("{\"schemaVersion\":1,\"objects\":[{\"name\":\"tm_num\",\"kind\":8,\"assetName\":\"assets/tilemaps/num.ldtk\"}]}"u8, ref levelArena, out LevelAssetData numTmLevel, out string numTmErr),
+                $"Numeric kind=8 parsed as LevelObjectKind.Tilemap: {numTmErr}");
+            Assert.Equal(1, numTmLevel.ObjectCount, "Numeric kind=8 object count");
+            Assert.True(numTmLevel.Objects[0].Kind == LevelObjectKind.Tilemap, "Numeric kind=8 maps to LevelObjectKind.Tilemap");
         }
         finally
         {
@@ -2471,6 +2563,80 @@ public static unsafe class AuthoringDataTests
             UiSystem.EndFrameAndLayout(ref ui, in input);
             Assert.True(UiLayoutSystem.WasChanged(in widgetState, idTxtBox), "TextInput WasChanged == true after UTF-8 input");
             Assert.True(UiLayoutSystem.TryGetTextInput(in widgetState, idTxtBox, out FixedString256 txtVal) && txtVal.ToString() == "Hi!", "TextInput appended '!'");
+
+            // WS7-02: Tail widget Clicked/Changed flags cleared when layout shrinks or becomes empty
+            ReadOnlySpan<byte> twoBtnJson = """
+            {
+              "schemaVersion": 1,
+              "name": "shrink_test",
+              "root": {
+                "id": "root",
+                "kind": "Container",
+                "style": { "layout": "Column", "width": "400px", "height": "200px" },
+                "children": [
+                  { "id": "btn_first", "kind": "Button", "text": "First", "font": "reg_ui_font", "style": { "width": "180px", "height": "48px" } },
+                  { "id": "btn_tail", "kind": "Button", "text": "Tail", "font": "reg_ui_font", "style": { "width": "180px", "height": "48px" } }
+                ]
+              }
+            }
+            """u8;
+            Assert.True(UiLayoutSystem.TryLoadFromBytes(twoBtnJson, ref layoutArena, out UiLayoutAsset twoBtnAsset, out string tbErr), $"Two-button layout loaded ({tbErr})");
+            UiLayoutState shrinkState = UiLayoutSystem.CreateState(ref alloc.Persistent, in twoBtnAsset);
+            StringId idTailBtn = StringId.Hash("btn_tail");
+
+            // Initial layout pass to establish rects
+            input.BeginFrame();
+            input.MouseButtonsDown = 0u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            Assert.True(UiSystem.TryGetNodeRect(in ui, idTailBtn, out Vec4 tailBtnRect), "Tail button rect resolved");
+
+            // Press & release on tail button -> WasClicked == true
+            input.BeginFrame();
+            input.MouseX = tailBtnRect.X + tailBtnRect.Z * 0.5f;
+            input.MouseY = 720f - (tailBtnRect.Y + tailBtnRect.W * 0.5f);
+            input.MouseButtonsDown = 1u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+
+            input.BeginFrame();
+            input.MouseButtonsDown = 0u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            Assert.True(UiLayoutSystem.WasClicked(in shrinkState, idTailBtn), "WS7-02: Tail button Clicked == true on release");
+
+            // Render shrunk layout (NodeCount < shrinkState.WidgetCount) -> tail Clicked cleared
+            UiLayoutAsset shrunkAsset = twoBtnAsset;
+            shrunkAsset.NodeCount = 2; // root + btn_first only (excludes btn_tail at index 2)
+            input.BeginFrame();
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in shrunkAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            Assert.True(!UiLayoutSystem.WasClicked(in shrinkState, idTailBtn), "WS7-02: Tail button WasClicked cleared after layout shrink");
+
+            // Click tail button again, then render empty layout (NodeCount == 0) -> tail Clicked cleared
+            input.BeginFrame();
+            input.MouseButtonsDown = 1u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+
+            input.BeginFrame();
+            input.MouseButtonsDown = 0u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            Assert.True(UiLayoutSystem.WasClicked(in shrinkState, idTailBtn), "WS7-02: Tail button Clicked == true before empty render");
+
+            UiLayoutAsset emptyAsset = default;
+            input.BeginFrame();
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in emptyAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            Assert.True(!UiLayoutSystem.WasClicked(in shrinkState, idTailBtn), "WS7-02: Tail button WasClicked cleared after empty layout render");
 
             // >1024-node native-buffer fallback path (0 GC & 0 native leaks)
             const int LargeNodeCount = 1100;
@@ -2706,6 +2872,56 @@ public static unsafe class AuthoringDataTests
                 !TiledImporter.TryLoadFromBytes("{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"compression\":\"zlib\",\"data\":[0,0,0,0]}]}"u8, ref arena, in opts, out _, out string compErr) &&
                 !string.IsNullOrEmpty(compErr),
                 "Tiled 'compression': 'zlib' rejected");
+            Assert.Equal(markTmjBad, arena.Offset, "Tiled 'compression': 'zlib' rolled back arena");
+
+            // WS7-01: Tiled infinite maps ("infinite": true and chunked tilelayers "chunks") rejected cleanly with arena rollback
+            ReadOnlySpan<byte> tiledInfiniteRoot = """
+            {
+              "width": 4,
+              "height": 4,
+              "tilewidth": 16,
+              "tileheight": 16,
+              "infinite": true,
+              "layers": [
+                {
+                  "type": "tilelayer",
+                  "name": "Ground",
+                  "chunks": [
+                    { "x": 0, "y": 0, "width": 2, "height": 2, "data": [1, 1, 1, 1] }
+                  ]
+                }
+              ]
+            }
+            """u8;
+            Assert.True(
+                !TiledImporter.TryLoadFromBytes(tiledInfiniteRoot, ref arena, in opts, out _, out string infErr) &&
+                infErr.Contains("infinite", StringComparison.OrdinalIgnoreCase),
+                $"WS7-01: Tiled 'infinite': true rejected cleanly (err='{infErr}')");
+            Assert.Equal(markTmjBad, arena.Offset, "WS7-01: Tiled 'infinite': true rolled back arena");
+
+            ReadOnlySpan<byte> tiledChunkedLayer = """
+            {
+              "width": 4,
+              "height": 4,
+              "tilewidth": 16,
+              "tileheight": 16,
+              "infinite": false,
+              "layers": [
+                {
+                  "type": "tilelayer",
+                  "name": "ChunkedGround",
+                  "chunks": [
+                    { "x": 0, "y": 0, "width": 2, "height": 2, "data": [1, 0, 0, 1] }
+                  ]
+                }
+              ]
+            }
+            """u8;
+            Assert.True(
+                !TiledImporter.TryLoadFromBytes(tiledChunkedLayer, ref arena, in opts, out _, out string chunkErr) &&
+                chunkErr.Contains("chunks", StringComparison.OrdinalIgnoreCase),
+                $"WS7-01: Tiled chunked tilelayer rejected cleanly (err='{chunkErr}')");
+            Assert.Equal(markTmjBad, arena.Offset, "WS7-01: Tiled chunked tilelayer rolled back arena");
             Assert.Equal(markTmjBad, arena.Offset, "Tiled 'compression' rolled back arena");
 
             // P1-10 & P1-15 & P1-21: Tiled tile object ("gid"), 90-degree rotated rectangle, nested "group" layer, and Float IntValue == 0
@@ -3285,6 +3501,27 @@ public static unsafe class AuthoringDataTests
             File.Delete(expectedBin);
             Assert.True(BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out string detectedFallbackExe), "TryDetectGameExecutable falls back to first runnable binary in dist/");
             Assert.Equal(Path.GetFullPath(unrelatedBin), detectedFallbackExe, "Fallback runnable binary matched");
+
+            // WS9-04: Fallback scan under bin/Release/net10.0/<current-os-rid>/publish (and skipping .exe on non-Windows)
+            string pubOnlyDir = Path.Combine(tempDir, "publish_fallback_proj");
+            Directory.CreateDirectory(pubOnlyDir);
+            string pubRidDir = Path.Combine(pubOnlyDir, "bin", "Release", "net10.0", ridSubdir, "publish");
+            string pubExpectedBin = Path.Combine(pubRidDir, $"StarRunner{exeExt}");
+            CreateDummyRunnableFile(pubExpectedBin);
+            if (!OperatingSystem.IsWindows())
+            {
+                // Foreign Windows .exe inside publish dir must be ignored on Linux/macOS
+                CreateDummyRunnableFile(Path.Combine(pubRidDir, "StarRunner.exe"));
+            }
+
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(pubOnlyDir, in detectData, out string detectedPublishExe), "WS9-04: TryDetectGameExecutable finds bin/Release/net10.0/<rid>/publish fallback");
+            Assert.Equal(Path.GetFullPath(pubExpectedBin), detectedPublishExe, "WS9-04: Exact OS-runnable publish binary selected");
+
+            // dist/ retains precedence over bin/Release/net10.0/<rid>/publish when both exist
+            string distPreferredBin = Path.Combine(pubOnlyDir, "dist", $"StarRunner{exeExt}");
+            CreateDummyRunnableFile(distPreferredBin);
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(pubOnlyDir, in detectData, out string detectedDistWin), "WS9-04: dist/ takes precedence over bin/Release/.../publish");
+            Assert.Equal(Path.GetFullPath(distPreferredBin), detectedDistWin, "WS9-04: dist/ binary won precedence");
 
             // TryDetectGameCsproj: explicit project_file first, then src/*.csproj & src/*/*.csproj skipping engine/tool projects
             string srcDir = Path.Combine(detectDir, "src");

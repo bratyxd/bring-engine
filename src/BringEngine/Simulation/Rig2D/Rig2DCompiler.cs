@@ -712,6 +712,11 @@ public static unsafe class Rig2DCompiler
                 {
                     throw new InvalidDataException($"Rig2D '{rigName}' IK '{pk.Name}' references unknown bone '{pk.BoneB}'.");
                 }
+
+                if (bB == bA)
+                {
+                    throw new InvalidDataException($"Rig2D '{rigName}' IK '{pk.Name}' boneB '{pk.BoneB}' must differ from boneA.");
+                }
             }
             if (!boneIndexByName.TryGetValue(pk.TargetBone, out int tB))
             {

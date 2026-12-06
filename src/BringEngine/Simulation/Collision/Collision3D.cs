@@ -177,53 +177,50 @@ public static class Collision3D
             return false;
         }
 
+        long ox = (long)Math.Min(a.Max.X.Raw, b.Max.X.Raw) - Math.Max(a.Min.X.Raw, b.Min.X.Raw);
+        if (ox < 0)
+        {
+            return false;
+        }
+
+        long oy = (long)Math.Min(a.Max.Y.Raw, b.Max.Y.Raw) - Math.Max(a.Min.Y.Raw, b.Min.Y.Raw);
+        if (oy < 0)
+        {
+            return false;
+        }
+
+        long oz = (long)Math.Min(a.Max.Z.Raw, b.Max.Z.Raw) - Math.Max(a.Min.Z.Raw, b.Min.Z.Raw);
+        if (oz < 0)
+        {
+            return false;
+        }
+
         FixVec3 ca = a.Center;
-        FixVec3 cb = b.Center;
-        FixVec3 ea = a.HalfExtents;
-        FixVec3 eb = b.HalfExtents;
-
-        Fix32 dx = ca.X - cb.X;
-        Fix32 px = (ea.X + eb.X) - Fix32.Abs(dx);
-        if (px < Fix32.Zero)
-        {
-            return false;
-        }
-
-        Fix32 dy = ca.Y - cb.Y;
-        Fix32 py = (ea.Y + eb.Y) - Fix32.Abs(dy);
-        if (py < Fix32.Zero)
-        {
-            return false;
-        }
-
-        Fix32 dz = ca.Z - cb.Z;
-        Fix32 pz = (ea.Z + eb.Z) - Fix32.Abs(dz);
-        if (pz < Fix32.Zero)
-        {
-            return false;
-        }
+        long dx2 = ((long)a.Min.X.Raw + a.Max.X.Raw) - ((long)b.Min.X.Raw + b.Max.X.Raw);
+        long dy2 = ((long)a.Min.Y.Raw + a.Max.Y.Raw) - ((long)b.Min.Y.Raw + b.Max.Y.Raw);
+        long dz2 = ((long)a.Min.Z.Raw + a.Max.Z.Raw) - ((long)b.Min.Z.Raw + b.Max.Z.Raw);
 
         contact.Hit = 1;
-        if (px <= py && px <= pz)
+        if (ox <= oy && ox <= oz)
         {
-            Fix32 s = dx < Fix32.Zero ? Fix32.NegOne : Fix32.One;
+            Fix32 s = dx2 < 0 ? Fix32.NegOne : Fix32.One;
             contact.Normal = new FixVec3(s, Fix32.Zero, Fix32.Zero);
-            contact.Penetration = px;
-            contact.Point = new FixVec3(cb.X + eb.X * s, Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y), Fix32.Clamp(ca.Z, b.Min.Z, b.Max.Z));
+            contact.Penetration = new Fix32((int)Math.Clamp(ox, 0L, int.MaxValue));
+            contact.Point = new FixVec3(dx2 < 0 ? b.Min.X : b.Max.X, Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y), Fix32.Clamp(ca.Z, b.Min.Z, b.Max.Z));
         }
-        else if (py <= pz)
+        else if (oy <= oz)
         {
-            Fix32 s = dy < Fix32.Zero ? Fix32.NegOne : Fix32.One;
+            Fix32 s = dy2 < 0 ? Fix32.NegOne : Fix32.One;
             contact.Normal = new FixVec3(Fix32.Zero, s, Fix32.Zero);
-            contact.Penetration = py;
-            contact.Point = new FixVec3(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), cb.Y + eb.Y * s, Fix32.Clamp(ca.Z, b.Min.Z, b.Max.Z));
+            contact.Penetration = new Fix32((int)Math.Clamp(oy, 0L, int.MaxValue));
+            contact.Point = new FixVec3(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), dy2 < 0 ? b.Min.Y : b.Max.Y, Fix32.Clamp(ca.Z, b.Min.Z, b.Max.Z));
         }
         else
         {
-            Fix32 s = dz < Fix32.Zero ? Fix32.NegOne : Fix32.One;
+            Fix32 s = dz2 < 0 ? Fix32.NegOne : Fix32.One;
             contact.Normal = new FixVec3(Fix32.Zero, Fix32.Zero, s);
-            contact.Penetration = pz;
-            contact.Point = new FixVec3(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y), cb.Z + eb.Z * s);
+            contact.Penetration = new Fix32((int)Math.Clamp(oz, 0L, int.MaxValue));
+            contact.Point = new FixVec3(Fix32.Clamp(ca.X, b.Min.X, b.Max.X), Fix32.Clamp(ca.Y, b.Min.Y, b.Max.Y), dz2 < 0 ? b.Min.Z : b.Max.Z);
         }
 
         return true;
@@ -505,16 +502,17 @@ public static class Collision3D
             return false;
         }
 
-        Fix32 signedDist = FixVec3.Dot(plane.Normal, sphere.Center) - plane.Distance;
-        if (signedDist > sphere.Radius)
+        Fix64 signedDist = Dot64(plane.Normal, sphere.Center) - Fix64.FromFix32(plane.Distance);
+        Fix64 radius64 = Fix64.FromFix32(sphere.Radius);
+        if (signedDist > radius64)
         {
             return false;
         }
 
         contact.Hit = 1;
         contact.Normal = plane.Normal;
-        contact.Penetration = sphere.Radius - signedDist;
-        contact.Point = sphere.Center - plane.Normal * signedDist;
+        contact.Penetration = (radius64 - signedDist).ToFix32();
+        contact.Point = sphere.Center - plane.Normal * signedDist.ToFix32();
         return true;
     }
 
@@ -523,8 +521,8 @@ public static class Collision3D
         contact = default;
         FixVec3 c = box.Center;
         FixVec3 e = box.HalfExtents;
-        Fix32 r = e.X * Fix32.Abs(plane.Normal.X) + e.Y * Fix32.Abs(plane.Normal.Y) + e.Z * Fix32.Abs(plane.Normal.Z);
-        Fix32 s = FixVec3.Dot(plane.Normal, c) - plane.Distance;
+        Fix64 r = Dot64(e, new FixVec3(Fix32.Abs(plane.Normal.X), Fix32.Abs(plane.Normal.Y), Fix32.Abs(plane.Normal.Z)));
+        Fix64 s = Dot64(plane.Normal, c) - Fix64.FromFix32(plane.Distance);
         if (s > r)
         {
             return false;
@@ -532,8 +530,8 @@ public static class Collision3D
 
         contact.Hit = 1;
         contact.Normal = plane.Normal;
-        contact.Penetration = r - s;
-        contact.Point = c - plane.Normal * s;
+        contact.Penetration = (r - s).ToFix32();
+        contact.Point = c - plane.Normal * s.ToFix32();
         return true;
     }
 
@@ -543,8 +541,6 @@ public static class Collision3D
     public static bool TestObbObb(in Obb3D a, in Obb3D b, out Contact3D contact)
     {
         contact = default;
-        FixVec3 d = a.Center - b.Center;
-
         FixVec3 a0 = a.AxisX;
         FixVec3 a1 = a.AxisY;
         FixVec3 a2 = a.AxisZ;
@@ -554,7 +550,26 @@ public static class Collision3D
         FixVec3 aExt = a.HalfExtents;
         FixVec3 bExt = b.HalfExtents;
 
-        Fix32 minOverlap = Fix32.MaxValue;
+        if (aExt.X.Raw < 0 || aExt.Y.Raw < 0 || aExt.Z.Raw < 0 ||
+            bExt.X.Raw < 0 || bExt.Y.Raw < 0 || bExt.Z.Raw < 0 ||
+            a0.LengthSq64().Raw == 0 || a1.LengthSq64().Raw == 0 || a2.LengthSq64().Raw == 0 ||
+            b0.LengthSq64().Raw == 0 || b1.LengthSq64().Raw == 0 || b2.LengthSq64().Raw == 0)
+        {
+            return false;
+        }
+
+        long dx = (long)a.Center.X.Raw - b.Center.X.Raw;
+        long dy = (long)a.Center.Y.Raw - b.Center.Y.Raw;
+        long dz = (long)a.Center.Z.Raw - b.Center.Z.Raw;
+
+        Fix64 aExtX = Fix64.FromFix32(aExt.X);
+        Fix64 aExtY = Fix64.FromFix32(aExt.Y);
+        Fix64 aExtZ = Fix64.FromFix32(aExt.Z);
+        Fix64 bExtX = Fix64.FromFix32(bExt.X);
+        Fix64 bExtY = Fix64.FromFix32(bExt.Y);
+        Fix64 bExtZ = Fix64.FromFix32(bExt.Z);
+
+        Fix64 minOverlap = Fix64.MaxValue;
         FixVec3 bestAxis = FixVec3.UnitY;
 
         bool TestAxis(FixVec3 rawAxis)
@@ -566,15 +581,15 @@ public static class Collision3D
             }
 
             FixVec3 axis = rawAxis.Normalized();
-            Fix32 ra = Fix32.Abs(FixVec3.Dot(a0, axis)) * aExt.X +
-                       Fix32.Abs(FixVec3.Dot(a1, axis)) * aExt.Y +
-                       Fix32.Abs(FixVec3.Dot(a2, axis)) * aExt.Z;
-            Fix32 rb = Fix32.Abs(FixVec3.Dot(b0, axis)) * bExt.X +
-                       Fix32.Abs(FixVec3.Dot(b1, axis)) * bExt.Y +
-                       Fix32.Abs(FixVec3.Dot(b2, axis)) * bExt.Z;
-            Fix32 dist = FixVec3.Dot(d, axis);
-            Fix32 overlap = (ra + rb) - Fix32.Abs(dist);
-            if (overlap < Fix32.Zero)
+            Fix64 ra = Fix64.Abs(Dot64(a0, axis)) * aExtX +
+                       Fix64.Abs(Dot64(a1, axis)) * aExtY +
+                       Fix64.Abs(Dot64(a2, axis)) * aExtZ;
+            Fix64 rb = Fix64.Abs(Dot64(b0, axis)) * bExtX +
+                       Fix64.Abs(Dot64(b1, axis)) * bExtY +
+                       Fix64.Abs(Dot64(b2, axis)) * bExtZ;
+            Fix64 dist = Dot64Delta(dx, dy, dz, axis);
+            Fix64 overlap = (ra + rb) - Fix64.Abs(dist);
+            if (overlap < Fix64.Zero)
             {
                 return false;
             }
@@ -582,7 +597,7 @@ public static class Collision3D
             if (overlap < minOverlap)
             {
                 minOverlap = overlap;
-                bestAxis = dist < Fix32.Zero ? -axis : axis;
+                bestAxis = dist < Fix64.Zero ? -axis : axis;
             }
 
             return true;
@@ -597,16 +612,16 @@ public static class Collision3D
             return false;
         }
 
-        Fix32 bxDot = FixVec3.Dot(bestAxis, b0);
-        Fix32 byDot = FixVec3.Dot(bestAxis, b1);
-        Fix32 bzDot = FixVec3.Dot(bestAxis, b2);
+        Fix64 bxDot = Dot64(bestAxis, b0);
+        Fix64 byDot = Dot64(bestAxis, b1);
+        Fix64 bzDot = Dot64(bestAxis, b2);
         Fix32 sx = bxDot.Raw > 0 ? bExt.X : (bxDot.Raw < 0 ? -bExt.X : Fix32.Zero);
         Fix32 sy = byDot.Raw > 0 ? bExt.Y : (byDot.Raw < 0 ? -bExt.Y : Fix32.Zero);
         Fix32 sz = bzDot.Raw > 0 ? bExt.Z : (bzDot.Raw < 0 ? -bExt.Z : Fix32.Zero);
 
         contact.Hit = 1;
         contact.Normal = bestAxis;
-        contact.Penetration = minOverlap;
+        contact.Penetration = minOverlap.ToFix32();
         contact.Point = b.Center + b0 * sx + b1 * sy + b2 * sz;
         return true;
     }
@@ -1214,6 +1229,23 @@ public static class Collision3D
     private static Fix64 Dot64(FixVec3 a, FixVec3 b)
     {
         Int128 sum = (Int128)a.X.Raw * b.X.Raw + (Int128)a.Y.Raw * b.Y.Raw + (Int128)a.Z.Raw * b.Z.Raw;
+        if (sum > long.MaxValue)
+        {
+            return Fix64.MaxValue;
+        }
+
+        if (sum < long.MinValue)
+        {
+            return Fix64.MinValue;
+        }
+
+        return new Fix64((long)sum);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Fix64 Dot64Delta(long dxRaw, long dyRaw, long dzRaw, FixVec3 axis)
+    {
+        Int128 sum = (Int128)dxRaw * axis.X.Raw + (Int128)dyRaw * axis.Y.Raw + (Int128)dzRaw * axis.Z.Raw;
         if (sum > long.MaxValue)
         {
             return Fix64.MaxValue;

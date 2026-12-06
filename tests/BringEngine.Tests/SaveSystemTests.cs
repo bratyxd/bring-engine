@@ -28,6 +28,7 @@ public static unsafe class SaveSystemTests
         Assert.Run("SaveSystem_AdversarialBsavLz4BrotliAndChunkBounds", &TestAdversarialBsavLz4BrotliAndChunkBounds);
         Assert.Run("SaveSystem_MaxPendingOpsAndMaxSaveBytesLimits", &TestMaxPendingOpsAndMaxSaveBytesLimits);
         Assert.Run("SaveSystem_CancelConcurrencyReservedNamesRawIoAndChunkInvalidId", &TestCancelConcurrencyReservedNamesRawIoAndChunkInvalidId);
+        Assert.Run("SaveSystem_SyncMaxSaveBytesAndRawFallbackFilenameParity", &TestSyncMaxSaveBytesAndRawFallbackParity);
     }
 
     private static string CreateTempSaveDir(string suffix)
@@ -952,5 +953,136 @@ public static unsafe class SaveSystemTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after CORE-08/09/10/11/15/16/17/18/21 SaveSystem tests");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after CORE-08/09/10/11/15/16/17/18/21 SaveSystem tests");
+    }
+
+    private static void TestSyncMaxSaveBytesAndRawFallbackParity()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempSaveDir("sync_limits_fallback");
+        var alloc = EngineAllocators.Create(2 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        SaveSystemState* saves = alloc.Persistent.Alloc<SaveSystemState>(1, 64);
+
+        try
+        {
+            const int MaxBytes = 4096;
+            SaveSystem.Start(saves, ref alloc.Persistent, appName: "SyncLimitsTest", directoryOverride: tempDir, maxSaveBytes: MaxBytes);
+            try
+            {
+                byte[] oversized = new byte[MaxBytes + 1];
+                oversized[0] = (byte)'{';
+                oversized[MaxBytes] = (byte)'}';
+
+                // 1. WS2-02: SaveSync rejects payload > MaxSaveBytes without touching existing save or .bak
+                byte[] bsavV1 = "{\"version\":1}"u8.ToArray();
+                byte[] bsavV2 = "{\"version\":2}"u8.ToArray();
+                SaveResult s1 = SaveSystem.SaveSync(saves, "guard.bsav", bsavV1, schemaVersion: 1);
+                SaveSystem.ReleaseResult(ref s1);
+                Assert.True(s1.IsSuccess, "Initial BSAV v1 SaveSync succeeded");
+
+                SaveResult s2 = SaveSystem.SaveSync(saves, "guard.bsav", bsavV2, schemaVersion: 2);
+                SaveSystem.ReleaseResult(ref s2);
+                Assert.True(s2.IsSuccess, "Second BSAV v2 SaveSync succeeded (creating .bak)");
+
+                string bsavPath = SaveSystem.GetSlotPath(saves, "guard.bsav");
+                string bsavBakPath = bsavPath + ".bak";
+                Assert.True(File.Exists(bsavPath) && File.Exists(bsavBakPath), "Both BSAV primary and .bak exist");
+                byte[] bakBytesBefore = File.ReadAllBytes(bsavBakPath);
+
+                SaveResult overBsav = SaveSystem.SaveSync(saves, "guard.bsav", oversized, schemaVersion: 3);
+                SaveSystem.ReleaseResult(ref overBsav);
+                Assert.Equal((byte)SaveStatus.IoError, (byte)overBsav.Status, "Oversized SaveSync returns IoError");
+
+                SaveResult loadBsav = SaveSystem.LoadSync(saves, "guard.bsav");
+                try
+                {
+                    Assert.True(loadBsav.IsSuccess, "Existing BSAV primary remains loadable after oversized SaveSync");
+                    Assert.Equal("{\"version\":2}", loadBsav.DataAsUtf8String(), "Existing BSAV primary content preserved");
+                }
+                finally
+                {
+                    SaveSystem.ReleaseResult(ref loadBsav);
+                }
+
+                Assert.True(File.ReadAllBytes(bsavBakPath).AsSpan().SequenceEqual(bakBytesBefore), "BSAV .bak untouched after oversized SaveSync");
+
+                // 2. WS2-02: SaveRawSync rejects payload > MaxSaveBytes without touching existing raw save or .bak
+                byte[] rawV1 = "{\"raw\":1}"u8.ToArray();
+                byte[] rawV2 = "{\"raw\":2}"u8.ToArray();
+                SaveResult r1 = SaveSystem.SaveRawSync(saves, "guard.json", rawV1);
+                SaveSystem.ReleaseResult(ref r1);
+                Assert.True(r1.IsSuccess, "Initial raw v1 SaveRawSync succeeded");
+
+                SaveResult r2 = SaveSystem.SaveRawSync(saves, "guard.json", rawV2);
+                SaveSystem.ReleaseResult(ref r2);
+                Assert.True(r2.IsSuccess, "Second raw v2 SaveRawSync succeeded (creating .bak)");
+
+                string rawPath = SaveSystem.GetSlotPath(saves, "guard.json");
+                string rawBakPath = rawPath + ".bak";
+                Assert.True(File.Exists(rawPath) && File.Exists(rawBakPath), "Both raw primary and .bak exist");
+
+                SaveResult overRaw = SaveSystem.SaveRawSync(saves, "guard.json", oversized);
+                SaveSystem.ReleaseResult(ref overRaw);
+                Assert.Equal((byte)SaveStatus.IoError, (byte)overRaw.Status, "Oversized SaveRawSync returns IoError");
+
+                SaveResult loadRaw = SaveSystem.LoadRawSync(saves, "guard.json");
+                try
+                {
+                    Assert.True(loadRaw.IsSuccess, "Existing raw primary remains loadable after oversized SaveRawSync");
+                    Assert.Equal("{\"raw\":2}", loadRaw.DataAsUtf8String(), "Existing raw primary content preserved");
+                }
+                finally
+                {
+                    SaveSystem.ReleaseResult(ref loadRaw);
+                }
+
+                Assert.Equal("{\"raw\":1}", File.ReadAllText(rawBakPath), "Raw .bak untouched after oversized SaveRawSync");
+
+                // 3. WS2-03: SaveRawSync + LoadRawSync fallback filename parity for "..." and "///" -> settings.json
+                byte[] dotsPayload = "{\"fallback\":\"dots\"}"u8.ToArray();
+                SaveResult saveDots = SaveSystem.SaveRawSync(saves, "...", dotsPayload);
+                SaveSystem.ReleaseResult(ref saveDots);
+                Assert.True(saveDots.IsSuccess, "SaveRawSync(\"...\") succeeded");
+                Assert.True(File.Exists(Path.Combine(tempDir, "settings.json")), "SaveRawSync(\"...\") wrote fallback settings.json");
+
+                SaveResult loadDots = SaveSystem.LoadRawSync(saves, "...");
+                try
+                {
+                    Assert.True(loadDots.IsSuccess, "LoadRawSync(\"...\") loaded fallback settings.json");
+                    Assert.Equal("{\"fallback\":\"dots\"}", loadDots.DataAsUtf8String(), "SaveRawSync/LoadRawSync(\"...\") round-trip matched");
+                }
+                finally
+                {
+                    SaveSystem.ReleaseResult(ref loadDots);
+                }
+
+                byte[] slashPayload = "{\"fallback\":\"slashes\"}"u8.ToArray();
+                SaveResult saveSlashes = SaveSystem.SaveRawSync(saves, "///", slashPayload);
+                SaveSystem.ReleaseResult(ref saveSlashes);
+                Assert.True(saveSlashes.IsSuccess, "SaveRawSync(\"///\") succeeded");
+
+                SaveResult loadSlashes = SaveSystem.LoadRawSync(saves, "///");
+                try
+                {
+                    Assert.True(loadSlashes.IsSuccess, "LoadRawSync(\"///\") loaded fallback settings.json");
+                    Assert.Equal("{\"fallback\":\"slashes\"}", loadSlashes.DataAsUtf8String(), "SaveRawSync/LoadRawSync(\"///\") round-trip matched");
+                }
+                finally
+                {
+                    SaveSystem.ReleaseResult(ref loadSlashes);
+                }
+            }
+            finally
+            {
+                SaveSystem.Stop(saves);
+            }
+        }
+        finally
+        {
+            alloc.Dispose();
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after SaveSync MaxSaveBytes and raw fallback parity test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after SaveSync MaxSaveBytes and raw fallback parity test");
     }
 }

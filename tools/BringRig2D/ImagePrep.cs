@@ -135,6 +135,10 @@ public static class ImagePrep
                 isGreenKey = kg > kr + 45 && kg > kb + 45;
                 isMagentaKey = kr > kg + 45 && kb > kg + 45 && Math.Abs(kr - kb) < 60;
             }
+            else
+            {
+                throw new ArgumentException($"Invalid chroma key mode '{opts.KeyMode}'. Expected auto|none|green|magenta|#RRGGBB.", nameof(opts));
+            }
         }
 
         if (doKey)
@@ -849,18 +853,38 @@ public static class ImagePrep
         }
     }
 
-    private static bool TryParseHexRgb(string s, out byte r, out byte g, out byte b)
+    internal static bool IsValidKeyMode(string? s)
     {
-        r = g = b = 0;
-        string hex = s.Trim().TrimStart('#');
-        if (hex.Length != 6)
+        if (string.IsNullOrWhiteSpace(s))
         {
             return false;
         }
 
-        return byte.TryParse(hex.AsSpan(0, 2), NumberStyles.HexNumber, null, out r)
-            && byte.TryParse(hex.AsSpan(2, 2), NumberStyles.HexNumber, null, out g)
-            && byte.TryParse(hex.AsSpan(4, 2), NumberStyles.HexNumber, null, out b);
+        string trimmed = s.Trim();
+        if (trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("green", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("magenta", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return TryParseHexRgb(trimmed, out _, out _, out _);
+    }
+
+    private static bool TryParseHexRgb(string s, out byte r, out byte g, out byte b)
+    {
+        r = g = b = 0;
+        string trimmed = s.Trim();
+        if (trimmed.Length != 7 || trimmed[0] != '#')
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> hex = trimmed.AsSpan(1, 6);
+        return byte.TryParse(hex.Slice(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out r)
+            && byte.TryParse(hex.Slice(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out g)
+            && byte.TryParse(hex.Slice(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out b);
     }
 
     public static void SavePng(string path, byte[] rgba, int w, int h)

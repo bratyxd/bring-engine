@@ -354,7 +354,26 @@ public static class AutoMesher
 
         if (keptTris.Count == 0 && rawTris.Count > 0)
         {
-            keptTris.AddRange(rawTris);
+            for (int i = 0; i < rawTris.Count; i++)
+            {
+                var (a, b, c) = rawTris[i];
+                Vec2 pa = cleanPts[a], pb = cleanPts[b], pc = cleanPts[c];
+                float area2 = (pb.X - pa.X) * (pc.Y - pa.Y) - (pb.Y - pa.Y) * (pc.X - pa.X);
+                if (MathF.Abs(area2) < 1e-2f)
+                {
+                    continue;
+                }
+
+                // Note: Y flips from image top-down to skeleton Y-up, so CW in image space == CCW in skeleton space
+                if (area2 > 0f)
+                {
+                    keptTris.Add((a, c, b));
+                }
+                else
+                {
+                    keptTris.Add((a, b, c));
+                }
+            }
         }
 
         // Compact only referenced vertices

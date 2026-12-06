@@ -13,6 +13,7 @@ using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Core.Threading;
 using BringEngine.Networking;
+using BringEngine.Simulation.Animation;
 using BringEngine.Simulation.Rig2D;
 using BringEngine.Simulation.World;
 using StbImageSharp;
@@ -1094,7 +1095,7 @@ public static unsafe class AssetPackLoader
             throw new InvalidDataException("Invalid or corrupt .bpack header/entry table.");
         }
 
-        int loaded = 0;
+        // Pass 1: validate all entry headers & CRCs before allocating or registering any entry
         for (int i = 0; i < entryCount; i++)
         {
             PackEntryHeader e = ReadEntryHeader(packBytes, version, tableOffset, entrySize, i, out bool hasCrc);
@@ -1102,56 +1103,251 @@ public static unsafe class AssetPackLoader
             {
                 throw new InvalidDataException($"Corrupt .bpack entry {i}.");
             }
+        }
 
-            ArenaMarker mark = scratchArena.SaveMarker();
-            try
+        ArenaMarker bundleMark = bundleArena.SaveMarker();
+
+        // Snapshot pre-existing live slots so rollback only removes entries created by this load call
+        ulong[] prevMeshes = CaptureAliveBits(world.Assets.MeshAlive, world.Assets.MaxMeshes);
+        ulong[] prevTextures = CaptureAliveBits(world.Assets.TextureAlive, world.Assets.MaxTextures);
+        ulong[] prevMaterials = CaptureAliveBits(world.Assets.MaterialAlive, world.Assets.MaxMaterials);
+        ulong[] prevFonts = CaptureAliveBits(world.Assets.FontAlive, world.Assets.MaxFonts);
+        ulong[] prevGltfs = CaptureAliveBits(world.Assets.GltfAlive, world.Assets.MaxGltfModels);
+        ulong[] prevRegions = CaptureSpriteRegionValidBits(world.Assets.SpriteRegions, world.Assets.MaxSpriteRegions);
+        ulong[] prevSkeletons = CaptureAliveBits(world.Animations.SkeletonAlive, world.Animations.MaxSkeletons);
+        ulong[] prevClips = CaptureAliveBits(world.Animations.ClipAlive, world.Animations.MaxClips);
+        ulong[] prevRigs = CaptureAliveBits(world.Rigs.AssetAlive, world.Rigs.MaxAssets);
+
+        int loaded = 0;
+        try
+        {
+            for (int i = 0; i < entryCount; i++)
             {
-                byte* rawPtr = scratchArena.AllocUninitialized<byte>(Math.Max(1, e.UncompressedBytes), 64);
-                var rawSpan = new Span<byte>(rawPtr, e.UncompressedBytes);
-                if (e.UncompressedBytes > 0)
+                PackEntryHeader e = ReadEntryHeader(packBytes, version, tableOffset, entrySize, i, out _);
+
+                ArenaMarker mark = scratchArena.SaveMarker();
+                try
                 {
-                    int written = PackCompressionSystem.Decompress(packBytes.Slice(e.DataOffset, e.CompressedBytes), e.Compression, rawSpan);
-                    if (written != e.UncompressedBytes)
+                    byte* rawPtr = scratchArena.AllocUninitialized<byte>(Math.Max(1, e.UncompressedBytes), 64);
+                    var rawSpan = new Span<byte>(rawPtr, e.UncompressedBytes);
+                    if (e.UncompressedBytes > 0)
                     {
-                        throw new InvalidDataException($"Corrupt .bpack entry {i}: decompressed size {written} != {e.UncompressedBytes}.");
+                        int written = PackCompressionSystem.Decompress(packBytes.Slice(e.DataOffset, e.CompressedBytes), e.Compression, rawSpan);
+                        if (written != e.UncompressedBytes)
+                        {
+                            throw new InvalidDataException($"Corrupt .bpack entry {i}: decompressed size {written} != {e.UncompressedBytes}.");
+                        }
+                    }
+
+                    StringId nameId = new StringId(e.NameHash);
+                    switch (e.Kind)
+                    {
+                        case PackEntryKind.CompressedAtlas:
+                            LoadAtlasEntry(rawSpan, nameId, ref bundleArena, ref world.Assets, bundle);
+                            loaded++;
+                            break;
+
+                        case PackEntryKind.GltfModel:
+                            GltfLoader.LoadFromMemory(rawSpan, null, ref bundleArena, ref scratchArena, ref world.Assets, ref world.Animations, bundle, nameId);
+                            loaded++;
+                            break;
+
+                        case PackEntryKind.SdfFont:
+                            LoadFontEntry(rawSpan, nameId, ref bundleArena, ref world.Assets, bundle);
+                            loaded++;
+                            break;
+
+                        case PackEntryKind.StandaloneTexture:
+                            TextureLoader.LoadBrtxFromMemory(rawSpan, ref bundleArena, ref world.Assets, bundle, nameId);
+                            loaded++;
+                            break;
+
+                        case PackEntryKind.Rig2D:
+                            Rig2DLoader.LoadFromMemory(rawSpan, ref bundleArena, ref world.Rigs, bundle, nameId);
+                            loaded++;
+                            break;
                     }
                 }
-
-                StringId nameId = new StringId(e.NameHash);
-                switch (e.Kind)
+                finally
                 {
-                    case PackEntryKind.CompressedAtlas:
-                        LoadAtlasEntry(rawSpan, nameId, ref bundleArena, ref world.Assets, bundle);
-                        loaded++;
-                        break;
-
-                    case PackEntryKind.GltfModel:
-                        GltfLoader.LoadFromMemory(rawSpan, null, ref bundleArena, ref scratchArena, ref world.Assets, ref world.Animations, bundle, nameId);
-                        loaded++;
-                        break;
-
-                    case PackEntryKind.SdfFont:
-                        LoadFontEntry(rawSpan, nameId, ref bundleArena, ref world.Assets, bundle);
-                        loaded++;
-                        break;
-
-                    case PackEntryKind.StandaloneTexture:
-                        TextureLoader.LoadBrtxFromMemory(rawSpan, ref bundleArena, ref world.Assets, bundle, nameId);
-                        loaded++;
-                        break;
-
-                    case PackEntryKind.Rig2D:
-                        Rig2DLoader.LoadFromMemory(rawSpan, ref bundleArena, ref world.Rigs, bundle, nameId);
-                        loaded++;
-                        break;
+                    scratchArena.Rollback(mark);
                 }
             }
-            finally
+
+            return loaded;
+        }
+        catch
+        {
+            RollbackNewlyRegistered(
+                ref world,
+                prevMeshes,
+                prevTextures,
+                prevMaterials,
+                prevFonts,
+                prevGltfs,
+                prevRegions,
+                prevSkeletons,
+                prevClips,
+                prevRigs);
+            bundleArena.Rollback(bundleMark);
+            throw;
+        }
+    }
+
+    private static ulong[] CaptureAliveBits(byte* alive, int count)
+    {
+        if (alive == null || count <= 0)
+        {
+            return Array.Empty<ulong>();
+        }
+
+        ulong[] bits = new ulong[(count + 63) >> 6];
+        for (int i = 0; i < count; i++)
+        {
+            if (alive[i] != 0)
             {
-                scratchArena.Rollback(mark);
+                bits[i >> 6] |= 1UL << (i & 63);
             }
         }
-        return loaded;
+
+        return bits;
+    }
+
+    private static ulong[] CaptureSpriteRegionValidBits(SpriteRegionData* regions, int count)
+    {
+        if (regions == null || count <= 0)
+        {
+            return Array.Empty<ulong>();
+        }
+
+        ulong[] bits = new ulong[(count + 63) >> 6];
+        for (int i = 0; i < count; i++)
+        {
+            if (regions[i].Valid != 0)
+            {
+                bits[i >> 6] |= 1UL << (i & 63);
+            }
+        }
+
+        return bits;
+    }
+
+    private static bool IsBitSet(ulong[] bits, int index)
+    {
+        int word = index >> 6;
+        return (uint)word < (uint)bits.Length && (bits[word] & (1UL << (index & 63))) != 0UL;
+    }
+
+    private static void RollbackNewlyRegistered(
+        ref EngineWorld world,
+        ulong[] prevMeshes,
+        ulong[] prevTextures,
+        ulong[] prevMaterials,
+        ulong[] prevFonts,
+        ulong[] prevGltfs,
+        ulong[] prevRegions,
+        ulong[] prevSkeletons,
+        ulong[] prevClips,
+        ulong[] prevRigs)
+    {
+        if (world.Assets.SpriteRegions != null)
+        {
+            for (int i = 0; i < world.Assets.MaxSpriteRegions; i++)
+            {
+                if (world.Assets.SpriteRegions[i].Valid != 0 && !IsBitSet(prevRegions, i))
+                {
+                    AssetSystem.UnregisterSpriteRegion(ref world.Assets, i);
+                }
+            }
+        }
+
+        if (world.Assets.GltfAlive != null)
+        {
+            for (int i = 0; i < world.Assets.MaxGltfModels; i++)
+            {
+                if (world.Assets.GltfAlive[i] != 0 && !IsBitSet(prevGltfs, i))
+                {
+                    AssetSystem.UnregisterGltf(ref world.Assets, world.Assets.GltfModels[i].Handle);
+                }
+            }
+        }
+
+        if (world.Assets.FontAlive != null)
+        {
+            for (int i = 0; i < world.Assets.MaxFonts; i++)
+            {
+                if (world.Assets.FontAlive[i] != 0 && !IsBitSet(prevFonts, i))
+                {
+                    AssetSystem.UnregisterFont(ref world.Assets, world.Assets.Fonts[i].Handle);
+                }
+            }
+        }
+
+        if (world.Assets.MeshAlive != null)
+        {
+            for (int i = 0; i < world.Assets.MaxMeshes; i++)
+            {
+                if (world.Assets.MeshAlive[i] != 0 && !IsBitSet(prevMeshes, i))
+                {
+                    AssetSystem.UnregisterMesh(ref world.Assets, world.Assets.Meshes[i].Handle);
+                }
+            }
+        }
+
+        if (world.Assets.MaterialAlive != null)
+        {
+            for (int i = 0; i < world.Assets.MaxMaterials; i++)
+            {
+                if (world.Assets.MaterialAlive[i] != 0 && !IsBitSet(prevMaterials, i))
+                {
+                    AssetSystem.UnregisterMaterial(ref world.Assets, world.Assets.Materials[i].Handle);
+                }
+            }
+        }
+
+        if (world.Assets.TextureAlive != null)
+        {
+            for (int i = 0; i < world.Assets.MaxTextures; i++)
+            {
+                if (world.Assets.TextureAlive[i] != 0 && !IsBitSet(prevTextures, i))
+                {
+                    AssetSystem.UnregisterTexture(ref world.Assets, world.Assets.Textures[i].Handle);
+                }
+            }
+        }
+
+        if (world.Animations.ClipAlive != null)
+        {
+            for (int i = 0; i < world.Animations.MaxClips; i++)
+            {
+                if (world.Animations.ClipAlive[i] != 0 && !IsBitSet(prevClips, i))
+                {
+                    AnimationSystem.UnregisterClip(ref world.Animations, world.Animations.Clips[i].Handle);
+                }
+            }
+        }
+
+        if (world.Animations.SkeletonAlive != null)
+        {
+            for (int i = 0; i < world.Animations.MaxSkeletons; i++)
+            {
+                if (world.Animations.SkeletonAlive[i] != 0 && !IsBitSet(prevSkeletons, i))
+                {
+                    AnimationSystem.UnregisterSkeleton(ref world.Animations, world.Animations.Skeletons[i].Handle);
+                }
+            }
+        }
+
+        if (world.Rigs.AssetAlive != null)
+        {
+            for (int i = 0; i < world.Rigs.MaxAssets; i++)
+            {
+                if (world.Rigs.AssetAlive[i] != 0 && !IsBitSet(prevRigs, i))
+                {
+                    Rig2DSystem.UnregisterAsset(ref world.Rigs, world.Rigs.Assets[i].Handle);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -1252,27 +1448,51 @@ public static unsafe class AssetPackLoader
 
         int texOff = (int)texOffL;
 
-        byte* texDst = bundleArena.AllocUninitialized<byte>(ah.TextureDataBytes, 64);
-        payload.Slice(texOff, ah.TextureDataBytes).CopyTo(new Span<byte>(texDst, ah.TextureDataBytes));
+        ArenaMarker bundleMark = bundleArena.SaveMarker();
+        TextureHandle atlasTex = TextureHandle.Invalid;
+        int[] registeredRegions = ah.RegionCount > 0 ? new int[ah.RegionCount] : Array.Empty<int>();
+        int registeredRegionCount = 0;
 
-        TextureHandle atlasTex = TextureLoader.RegisterCompressed(
-            texDst, ah.TextureDataBytes, ah.Width, ah.Height, ah.Format,
-            ref assets, bundle, atlasName,
-            srgb: ah.Srgb != 0, clampEdge: ah.ClampEdge != 0, nearest: ah.NearestFilter != 0);
-
-        for (int r = 0; r < ah.RegionCount; r++)
+        try
         {
-            PackedSpriteRegionRecord rec = MemoryMarshal.Read<PackedSpriteRegionRecord>(payload.Slice(hdrSize + r * recSize, recSize));
-            AssetSystem.RegisterSpriteRegion(ref assets, new SpriteRegionData
+            byte* texDst = bundleArena.AllocUninitialized<byte>(ah.TextureDataBytes, 64);
+            payload.Slice(texOff, ah.TextureDataBytes).CopyTo(new Span<byte>(texDst, ah.TextureDataBytes));
+
+            atlasTex = TextureLoader.RegisterCompressed(
+                texDst, ah.TextureDataBytes, ah.Width, ah.Height, ah.Format,
+                ref assets, bundle, atlasName,
+                srgb: ah.Srgb != 0, clampEdge: ah.ClampEdge != 0, nearest: ah.NearestFilter != 0);
+
+            for (int r = 0; r < ah.RegionCount; r++)
             {
-                Name = new StringId(rec.NameHash),
-                OwnerBundle = bundle,
-                AtlasTexture = atlasTex,
-                UvRect = rec.UvRect,
-                PixelSize = rec.PixelSize,
-                SliceBorders = rec.SliceBorders,
-                Pivot = rec.Pivot,
-            });
+                PackedSpriteRegionRecord rec = MemoryMarshal.Read<PackedSpriteRegionRecord>(payload.Slice(hdrSize + r * recSize, recSize));
+                registeredRegions[registeredRegionCount] = AssetSystem.RegisterSpriteRegion(ref assets, new SpriteRegionData
+                {
+                    Name = new StringId(rec.NameHash),
+                    OwnerBundle = bundle,
+                    AtlasTexture = atlasTex,
+                    UvRect = rec.UvRect,
+                    PixelSize = rec.PixelSize,
+                    SliceBorders = rec.SliceBorders,
+                    Pivot = rec.Pivot,
+                });
+                registeredRegionCount++;
+            }
+        }
+        catch
+        {
+            for (int r = registeredRegionCount - 1; r >= 0; r--)
+            {
+                AssetSystem.UnregisterSpriteRegion(ref assets, registeredRegions[r]);
+            }
+
+            if (atlasTex.IsValid)
+            {
+                AssetSystem.UnregisterTexture(ref assets, atlasTex);
+            }
+
+            bundleArena.Rollback(bundleMark);
+            throw;
         }
     }
 

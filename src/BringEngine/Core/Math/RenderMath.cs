@@ -516,7 +516,7 @@ public struct Vec3 : IEquatable<Vec3>
     public readonly Vec3 Normalized()
     {
         float lenSq = X * X + Y * Y + Z * Z;
-        if (lenSq < 1e-12f)
+        if (!(lenSq >= 1e-12f) || !float.IsFinite(lenSq))
         {
             return Zero;
         }
@@ -645,8 +645,13 @@ public struct Quat : IEquatable<Quat>
 
     public static Quat FromAxisAngle(Vec3 axis, float angleRad)
     {
+        if (!float.IsFinite(angleRad))
+        {
+            return Identity;
+        }
+
         Vec3 n = axis.Normalized();
-        if (n.LengthSq() < 1e-8f)
+        if (!(n.LengthSq() >= 1e-8f))
         {
             return Identity;
         }
@@ -668,18 +673,18 @@ public struct Quat : IEquatable<Quat>
     public static Quat LookRotation(Vec3 forward, Vec3 up)
     {
         Vec3 f = forward.Normalized();
-        if (f.LengthSq() < 1e-8f)
+        if (!(f.LengthSq() >= 1e-8f))
         {
             return Identity;
         }
 
         Vec3 r = Vec3.Cross(f, up).Normalized();
-        if (r.LengthSq() < 1e-8f)
+        if (!(r.LengthSq() >= 1e-8f))
         {
             r = Vec3.Cross(f, Vec3.UnitX).Normalized();
         }
 
-        if (r.LengthSq() < 1e-8f)
+        if (!(r.LengthSq() >= 1e-8f))
         {
             r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
         }
@@ -732,7 +737,7 @@ public struct Quat : IEquatable<Quat>
     public readonly Quat Normalized()
     {
         float lenSq = X * X + Y * Y + Z * Z + W * W;
-        if (lenSq < 1e-12f)
+        if (!(lenSq >= 1e-12f) || !float.IsFinite(lenSq))
         {
             return Identity;
         }
@@ -819,19 +824,24 @@ public struct Mat4
     /// </summary>
     public static Mat4 CreateLookAt(Vec3 eye, Vec3 target, Vec3 up)
     {
+        if (!float.IsFinite(eye.X) || !float.IsFinite(eye.Y) || !float.IsFinite(eye.Z))
+        {
+            eye = Vec3.Zero;
+        }
+
         Vec3 f = (target - eye).Normalized();
-        if (f.LengthSq() < 1e-8f)
+        if (!(f.LengthSq() >= 1e-8f))
         {
             f = Vec3.Forward;
         }
 
         Vec3 r = Vec3.Cross(f, up).Normalized();
-        if (r.LengthSq() < 1e-8f)
+        if (!(r.LengthSq() >= 1e-8f))
         {
             r = Vec3.Cross(f, Vec3.UnitX).Normalized();
         }
 
-        if (r.LengthSq() < 1e-8f)
+        if (!(r.LengthSq() >= 1e-8f))
         {
             r = Vec3.Cross(f, Vec3.UnitZ).Normalized();
         }

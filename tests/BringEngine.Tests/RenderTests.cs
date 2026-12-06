@@ -45,6 +45,7 @@ public static unsafe class RenderTests
         Assert.Run("BatchRenderer_StaleFrameJointPalette_FallbackToStaticZeroCopy", &TestStaleFrameJointPaletteGuard);
         Assert.Run("PlatformSystem_ScaleLogicalToPixel_RetinaMatchesScreenToWorldRay", &TestHiDpiMouseScalingAndRayCorners);
         Assert.Run("GpuSystem_NullPointersAndInvalidCapture_RejectedCleanly", &TestGpuSystemValidationHeadless);
+        Assert.Run("GpuSystem_TargetFailLogLatch_DeduplicatesAndResetsOnDimChangeOrSuccess", &TestGpuTargetFailLogLatch);
         Assert.Run("ShaderCross_SpirvAndMslTranspileSmoke_AllBuiltinShaders", &TestSpirvAndMslSmoke);
         Assert.Run("InputState_FocusLostClearsHeldKeysMouseAndGamepadsAndFiresRelease", &TestFocusLostInputRelease);
         if (!headlessOnly)
@@ -2329,5 +2330,47 @@ public static unsafe class RenderTests
             alloc.Dispose();
         }
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GPU atlas flipbook & cross-frame blend test");
+    }
+
+    private static void TestGpuTargetFailLogLatch()
+    {
+        // WS10-03: Pure headless verification of GpuSystem target failure log latch
+        uint mask = 0x1FFu; // Preserve BatchRenderer warning latch bits 0..8
+        ulong depthDim = 0UL;
+        ulong shadowDim = 0UL;
+        ulong sceneColorDim = 0UL;
+        ulong sceneHdrDim = 0UL;
+        ulong bloomDim = 0UL;
+
+        // First failure for (1280, 720) logs once; subsequent 10 identical failures are suppressed
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth, 1280u, 720u), "First depth failure logs");
+        for (int i = 0; i < 10; i++)
+        {
+            Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth, 1280u, 720u), $"Repeated depth failure #{i} suppressed");
+        }
+
+        // Dimension change re-arms the latch and logs once for the new dimensions
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth, 1920u, 1080u), "Dimension change logs once");
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth, 1920u, 1080u), "Repeated new dimension suppressed");
+
+        // Success clears the latch so a later failure at the same dimensions logs again
+        GpuSystem.ClearTargetFailLogLatch(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth);
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref depthDim, GpuSystem.TargetFailLatchDepth, 1920u, 1080u), "Post-success failure logs again");
+
+        // All 5 target latch bits are independent and leave BatchRenderer bits 0..8 untouched
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref shadowDim, GpuSystem.TargetFailLatchShadow, 2048u, 2048u), "Shadow latch fires");
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref sceneColorDim, GpuSystem.TargetFailLatchSceneColor, 1280u, 720u), "SceneColor latch fires");
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref sceneHdrDim, GpuSystem.TargetFailLatchSceneHdr, 1280u, 720u), "SceneHdr latch fires");
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref bloomDim, GpuSystem.TargetFailLatchBloom, 640u, 360u), "Bloom latch fires");
+
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref shadowDim, GpuSystem.TargetFailLatchShadow, 2048u, 2048u), "Shadow repeat suppressed");
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref sceneColorDim, GpuSystem.TargetFailLatchSceneColor, 1280u, 720u), "SceneColor repeat suppressed");
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref sceneHdrDim, GpuSystem.TargetFailLatchSceneHdr, 1280u, 720u), "SceneHdr repeat suppressed");
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref bloomDim, GpuSystem.TargetFailLatchBloom, 640u, 360u), "Bloom repeat suppressed");
+
+        GpuSystem.ClearTargetFailLogLatch(ref mask, ref shadowDim, GpuSystem.TargetFailLatchShadow);
+        Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref shadowDim, GpuSystem.TargetFailLatchShadow, 2048u, 2048u), "Cleared shadow latch re-fires");
+        Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref bloomDim, GpuSystem.TargetFailLatchBloom, 640u, 360u), "Clearing shadow did not clear bloom latch");
+        Assert.Equal(0x1FFu, mask & 0x1FFu, "BatchRenderer warning bits 0..8 remained intact");
     }
 }

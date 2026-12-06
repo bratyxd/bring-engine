@@ -772,6 +772,47 @@ public static unsafe class AssetSystem
         reg.FontGens[i] = HandlePacking.NextGeneration(reg.FontGens[i]);
     }
 
+    internal static void UnregisterGltf(ref AssetRegistry reg, GltfHandle h)
+    {
+        if (!h.IsValid || h.Index >= (uint)reg.MaxGltfModels)
+        {
+            return;
+        }
+
+        uint i = h.Index;
+        if (reg.GltfAlive[i] == 0 || reg.GltfGens[i] != h.Generation)
+        {
+            return;
+        }
+
+        if (reg.GltfModels[i].Name.IsValid && reg.GltfByName.TryGet(reg.GltfModels[i].Name.Value, out uint cur) && cur == h.Raw)
+        {
+            reg.GltfByName.Remove(reg.GltfModels[i].Name.Value);
+        }
+
+        reg.GltfAlive[i] = 0;
+        reg.LiveGltfCount--;
+        reg.GltfGens[i] = HandlePacking.NextGeneration(reg.GltfGens[i]);
+    }
+
+    internal static void UnregisterSpriteRegion(ref AssetRegistry reg, int slotIndex)
+    {
+        if ((uint)slotIndex >= (uint)reg.MaxSpriteRegions || reg.SpriteRegions[slotIndex].Valid == 0)
+        {
+            return;
+        }
+
+        if (reg.SpriteRegions[slotIndex].Name.IsValid &&
+            reg.SpriteRegionByName.TryGet(reg.SpriteRegions[slotIndex].Name.Value, out int curSlot) &&
+            curSlot == slotIndex)
+        {
+            reg.SpriteRegionByName.Remove(reg.SpriteRegions[slotIndex].Name.Value);
+        }
+
+        reg.SpriteRegions[slotIndex] = default;
+        reg.LiveSpriteRegionCount--;
+    }
+
     /// <summary>
     /// Releases all CPU metadata and GPU resources owned by a bundle.
     /// Called immediately before the bundle's LinearArena is disposed.

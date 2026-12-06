@@ -238,6 +238,7 @@ public static unsafe class WebSocketSystem
             throw new InvalidOperationException("Maximum concurrent WebSocketClientState instances exceeded.");
         }
 
+        ArenaMarker mark = persistentArena.SaveMarker();
         try
         {
             *state = default;
@@ -261,6 +262,8 @@ public static unsafe class WebSocketSystem
         }
         catch
         {
+            *state = default;
+            persistentArena.Rollback(mark);
             lock (s_poolLock)
             {
                 s_pools[poolSlot] = default;

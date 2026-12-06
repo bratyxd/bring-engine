@@ -4,25 +4,36 @@
 > For the full subsystem index see [`AGENTS.md`](../../AGENTS.md); for cross-OS publishing, packaging, macOS signing without a Mac, and shipped build sizes see [`docs/agents/14-publishing-and-distribution.md`](../../docs/agents/14-publishing-and-distribution.md).
 > **Modifying Bring Engine itself**: Whenever engine code is updated, every agent MUST follow the mandatory post-implementation PR review & fix workflow (**`Neon xhigh`** creates a review plan from scratch → **`Neon high`** applies that review plan in a fix phase), CI-only testing, and SDK release process in [`docs/agents/15-engine-ci-and-releasing.md`](../../docs/agents/15-engine-ci-and-releasing.md).
 
-## 1. Folder Structure (Strict Simulation vs. View Separation)
+## 1. Folder Structure (Authoring-First Assets + Strict Simulation vs. View Separation)
 ```text
-src/<YourGame>/
-├── <YourGame>.csproj           # Desktop CoreCLR (.NET 10) + ReadyToRun on publish, ProjectReference -> BringEngine
-├── Program.cs                  # Bootstraps allocators, EngineWorld, Bundles, Scenes, Headless & Windowed loops
-├── Simulation/                 # ZERO SDL/GPU references! Runs headlessly & deterministically.
-│   ├── GameAllocators.cs       # Persistent, Level, Frame LinearArenas created at startup
-│   ├── GameSimState.cs         # Unmanaged SoA structs (Fix32/FixVec3, DetRng, SimEventQueue)
-│   └── GameSimSystems.cs       # Static unsafe systems: ResetMatch, StepFixed, ComputeStateHash
-├── View/                       # Reads GameSimState & SimEventQueue; never mutates gameplay truth.
-│   ├── GameAssets.cs           # Asset bundle loader function pointers (.bpack, .glb, textures, SDF fonts)
-│   ├── GameContent.cs          # Immutable cold StringTable / ContentTable<T> definitions (0 GC reads, 0 unsafe)
-│   ├── GameViewState.cs        # Visual handles (EntityId, SpriteHandle, TextHandle, CameraHandle, UiContext)
-│   └── GameViewSystems.cs      # Scene hooks (OnLoad, OnUnload, OnViewSync) using handle-safe APIs & UiSystem
-├── Services/                   # (Optional) Quarantined background async/await layer for heavy live-ops/SDKs;
-│                               # NEVER touches Simulation/View/GPU directly — communicates via polled mailboxes.
-└── Assets/
-    ├── models/*.glb            # First-class glTF 2.0 binary models
-    └── Shaders/*.hlsl          # Custom game HLSL shaders (SDL_shadercross conventions)
+<YourGame>/
+├── <YourGame>.bproj              # Canonical project manifest (engine_version, project_file, game_exe, startup_scene)
+├── raw_assets/                   # REQUIRED source media root (.png/.jpg/.glb/.rig2d.json/.ttf + pack.json; NEVER shipped)
+│   └── <bundle>/                 # e.g. common/, level1/ — each subfolder packs to assets/bundles/<bundle>.bpack
+│       └── pack.json             # 9-slice borders ("slice": [L,B,R,T]), pivots, atlas & font settings (editable in BringEditor)
+├── assets/                       # REQUIRED runtime game content root (ZERO loose PNG/JPG textures!)
+│   ├── bundles/                  # Compiled compressed *.bpack bundles emitted by Pack / BringPacker
+│   ├── scenes/                   # *.blevel.json — every static/base game scene openable in BringEditor
+│   ├── ui/                       # *.ui.json — title, HUD frame, pause, settings, shop, victory/defeat UI screens
+│   ├── looks/                    # *.look.json — directional lighting, shadows, fog, HDR bloom & tone-mapping presets
+│   ├── vfx/                      # *.vfx.json — reusable particle emitter presets
+│   ├── shaders/                  # Custom game HLSL shaders (SDL_shadercross conventions)
+│   ├── audio/                    # *.ogg / *.wav clips & music streams
+│   └── tuning.json               # Gameplay balance numbers (never hardcoded in C#)
+└── src/
+    ├── <YourGame>.csproj         # Desktop CoreCLR (.NET 10) + ReadyToRun on publish, ProjectReference -> BringEngine
+    ├── Program.cs                # Bootstraps allocators, EngineWorld, Bundles, Scenes, Headless & Windowed loops
+    ├── Simulation/               # ZERO SDL/GPU references! Runs headlessly & deterministically.
+    │   ├── GameAllocators.cs     # Persistent, Level, Frame LinearArenas created at startup
+    │   ├── GameSimState.cs       # Unmanaged SoA structs (Fix32/FixVec3, DetRng, SimEventQueue)
+    │   └── GameSimSystems.cs     # Static unsafe systems: ResetMatch, StepFixed, ComputeStateHash
+    ├── View/                     # Reads GameSimState & SimEventQueue; never mutates gameplay truth.
+    │   ├── GameAssets.cs         # Asset bundle loader function pointers (.bpack, .glb, textures, SDF fonts)
+    │   ├── GameContent.cs        # Immutable cold StringTable / ContentTable<T> definitions (0 GC reads, 0 unsafe)
+    │   ├── GameViewState.cs      # Visual handles (EntityId, SpriteHandle, TextHandle, CameraHandle, UiContext)
+    │   └── GameViewSystems.cs    # Scene hooks (OnLoad, OnUnload, OnViewSync) loading .blevel/.ui/.look/.vfx + dynamic spawns
+    └── Services/                 # (Optional) Quarantined background async/await layer for heavy live-ops/SDKs;
+                                  # NEVER touches Simulation/View/GPU directly — communicates via polled mailboxes.
 ```
 
 ## 2. Golden Rules Checklist for Game Agents
@@ -37,11 +48,12 @@ src/<YourGame>/
    - **Smooth, Restrained Feel**: Dial back heavy "juice" — favor smooth easing (`EaseType.OutCubic` / `InOutSine` / `OutQuad`), smoothly damped camera motion (`FollowDamping`), modest particle bursts (`8–16` for routine events), and light, infrequent camera trauma (`0.15f–0.25f` on major impacts only) over aggressive screen shake, giant scale pops, or visual spam.
    - **Static Text by Default**: Leave `TextData.AnimFlags = TextAnimFlags.None` and skip text animations (`Wave`, `Rainbow`, `Bounce`, `Shake`, `ScalePop`, `GlowPulse`, typewriter/glow loops) unless explicitly requested; never animate general HUD, menu, or label text (`docs/agents/07-text-fonts-and-text-effects.md`).
 6. **Compressed Asset Bundles (`.bpack`), Default Atlasing, 9-Slice UI & Unity-Like Scenes**:
-   - Store raw source `.png`/`.jpg`/`.glb`/`.rig2d.json`/`.ttf` assets outside `dist/` (e.g., `raw_assets/<bundle>/`) and compile them with `BringPacker` (`tools/BringPacker`) or `BringRig2D pack` (`tools/BringRig2D`) into compressed `assets/<bundle>.bpack` bundles (BC1/BC3 GPU-compressed default atlases + 9-slice `SpriteRegionData` + binary `BRIG` 2D skeletal rigs + Brotli/LZ4-compressed `.glb` models with BC1/BC3 embedded textures). Load via `BundleSystem.RegisterPack`. For consistent hand-drawn HD 2D environments, seamless tiles, props, 9-slice UI, icons, and VFX, use the style-locked Art Bible & QA workflow in `docs/agents/21-2d-hd-art-pipeline.md`; for 2D animated characters, use `Rig2DSystem` (`docs/agents/20-2d-skeletal-rigging.md`) so entire rigged armies sharing an atlas batch into 1 GPU draw call with 0 GC!
+   - Store all raw source `.png`/`.jpg`/`.glb`/`.rig2d.json`/`.ttf` assets inside the **required `raw_assets/<bundle>/`** folder (never shipped in `dist/`) and compile each bundle with `BringEditor`'s **Pack** button, `BringPacker` (`tools/BringPacker`), or `BringRig2D pack` (`tools/BringRig2D`) into compressed **`assets/bundles/<bundle>.bpack`** bundles (BC1/BC3 GPU-compressed default atlases + 9-slice `SpriteRegionData` + binary `BRIG` 2D skeletal rigs + Brotli/LZ4-compressed `.glb` models with BC1/BC3 embedded textures). Load via `BundleSystem.RegisterPack`. For consistent hand-drawn HD 2D environments, seamless tiles, props, 9-slice UI, icons, and VFX, use the style-locked Art Bible & QA workflow in `docs/agents/21-2d-hd-art-pipeline.md`; for 2D animated characters, use `Rig2DSystem` (`docs/agents/20-2d-skeletal-rigging.md`) so entire rigged armies sharing an atlas batch into 1 GPU draw call with 0 GC!
    - **Ship ZERO loose PNG/JPG textures in final builds** — verify with `BringPacker --verify-no-loose-textures dist`. Use `RenderComponentSystem.SpriteFromRegion` / `DefaultUiSlicedPanel` for 9-sliced HUD panels that batch in a single draw call (`docs/agents/13-asset-compression-atlases-and-9slice.md`), `AnimationSystem.RegisterSpriteClipFromRegion` + `AddSpritePlayer(..., targetSprite: sprite)` for atlas-backed 2D sprite flipbooks (`docs/agents/08-tweening-and-animation.md`), and `ParticleSystem.SetFlipbookRegion` for atlas-backed cross-frame blended VFX particles (`docs/agents/09-particles-and-shaders.md`).
    - Put shared assets (font, glow texture, UI atlas) in a `common` bundle and scene-specific `.glb` models in scene-specific bundles (`title`, `arena`).
    - Switch main scenes with `SceneLoadMode.Single` (automatically frees old unshared bundles & RAM/VRAM!).
    - Overlay HUD/pause menus with `SceneLoadMode.Additive` + a secondary Orthographic camera (`DepthOrder = 100`, `LayerMask = 1u << 31`).
+   - **Authoring-First Scenes, UI, Looks & VFX (Openable in `BringEditor`)**: Author every base game stage/arena/title diorama in `assets/scenes/<name>.blevel.json` (static geometry, sprites, rigs, cameras, point lights, static colliders, and gameplay `LevelMarkerData` spawn/slot/trigger markers), every lighting & Post-FX mood in `assets/looks/<name>.look.json`, every reusable particle effect in `assets/vfx/<name>.vfx.json`, and every static/shell UI screen (Title, HUD frame, Pause, Settings, Shop, Victory/Defeat) in `assets/ui/<name>.ui.json`. Load them at scene startup via `LevelDataSystem.TryLoadFromFile` / `SpawnIntoWorld`, `LookDataSystem`, `VfxDataSystem`, and `UiLayoutSystem` (0 GC render), and set `startup_scene` in `<YourGame>.bproj` to the primary `.blevel.json` so opening the project in `BringEditor` immediately lets you visually inspect and edit the real game. Keep **only dynamic/procedural per-tick entities** (projectiles, spawned enemy waves, roguelite cards in hand, dynamic inventory rows, pooled popups) created in `Simulation/`/`View/` code — anchored to the serialized markers and UI containers. See [`docs/agents/29-authoring-data-and-bring-editor.md`](../../docs/agents/29-authoring-data-and-bring-editor.md).
 7. **Custom Shaders + Handle-Safe Tweens**:
    - Compile custom HLSL shaders via `ShaderSystem.CompileFromFile(...)` and attach via handle-safe `AssetSystem.SetMaterialCustomShader` / `SetMaterialAlphaMode` / `SetMaterialCustomParams` (or `SpriteData.CustomShader` / `TextData.CustomShader` / `ParticleEmitterData.CustomShader`).
    - Always prefer **handle-safe tweens** (`TweenSystem.TextTypewriter` / `TextGlowIntensity` / `TextColor` / `TextAlpha` / `TextFontScale`, `SpriteColor` / `SpriteSize` / `SpriteAlpha`, `MaterialBaseColor` / `MaterialEmissive` / `MaterialCustomParam` / `MaterialCustomParams`), which automatically cancel cleanly if a target entity or asset bundle unloads mid-tween — never pass `&textPtr->...`, `&spritePtr->...`, or unloadable `&mat->...` addresses to `Tween*Ptr`. See [`docs/agents/08-tweening-and-animation.md`](../../docs/agents/08-tweening-and-animation.md) and [`docs/agents/28-safe-handles-and-cold-content.md`](../../docs/agents/28-safe-handles-and-cold-content.md).

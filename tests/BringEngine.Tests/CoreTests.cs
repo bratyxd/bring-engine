@@ -25,6 +25,7 @@ public static unsafe class CoreTests
         Assert.Run("Math_Fix64LargeVectorsDetMathAcosPowExpBounds3", &TestMathComprehensiveEdgeCases);
         Assert.Run("FrameProfiler_MaxScopesDisabledZeroTicksAndReset", &TestFrameProfilerEdgeCases);
         Assert.Run("Core_AllocatorOomRollbackAlignmentAndMathEdgeCases", &TestAllocatorOomRollbackAlignmentAndMathEdgeCases);
+        Assert.Run("MathAndAssert_Fix32Saturation_RenderMathNaNInf_AndAssertNearNaN", &TestFix32SaturationRenderMathNaNAndAssertNear);
     }
 
     private static void TestLinearArena()
@@ -749,4 +750,124 @@ public static unsafe class CoreTests
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after core audit regression tests");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after core audit regression tests");
     }
+
+    private static void TestFix32SaturationRenderMathNaNAndAssertNear()
+    {
+        // WS10-01: Assert.Near must reject NaN in expected, actual, and eps
+        bool threwNearActualNaN = false;
+        try
+        {
+            Assert.Near(1f, float.NaN);
+        }
+        catch (Exception)
+        {
+            threwNearActualNaN = true;
+        }
+        Assert.True(threwNearActualNaN, "Assert.Near(1f, NaN) throws");
+
+        bool threwNearExpectedNaN = false;
+        try
+        {
+            Assert.Near(float.NaN, 1f);
+        }
+        catch (Exception)
+        {
+            threwNearExpectedNaN = true;
+        }
+        Assert.True(threwNearExpectedNaN, "Assert.Near(NaN, 1f) throws");
+
+        bool threwNearBothNaN = false;
+        try
+        {
+            Assert.Near(float.NaN, float.NaN);
+        }
+        catch (Exception)
+        {
+            threwNearBothNaN = true;
+        }
+        Assert.True(threwNearBothNaN, "Assert.Near(NaN, NaN) throws");
+
+        bool threwNearEpsNaN = false;
+        try
+        {
+            Assert.Near(1f, 1f, float.NaN);
+        }
+        catch (Exception)
+        {
+            threwNearEpsNaN = true;
+        }
+        Assert.True(threwNearEpsNaN, "Assert.Near(1f, 1f, NaN) throws");
+
+        Assert.Near(1f, 1.0005f, 1e-3f, "Assert.Near still passes finite values within eps");
+
+        // WS1-01: Fix32 unary minus, FromRatio, and division overflow/zero saturation
+        Assert.Equal(Fix32.MaxValue.Raw, (-Fix32.MinValue).Raw, "-Fix32.MinValue saturates to MaxValue");
+        Assert.Equal(Fix32.MaxValue.Raw, (Fix32.MinValue / -1).Raw, "Fix32.MinValue / -1 saturates to MaxValue");
+
+        Assert.Equal(Fix32.MaxValue.Raw, Fix32.FromRatio(1, 0).Raw, "FromRatio(+1, 0) saturates to MaxValue");
+        Assert.Equal(Fix32.MinValue.Raw, Fix32.FromRatio(-1, 0).Raw, "FromRatio(-1, 0) saturates to MinValue");
+        Assert.Equal(Fix32.Zero.Raw, Fix32.FromRatio(0, 0).Raw, "FromRatio(0, 0) returns Zero");
+        Assert.Equal(Fix32.MaxValue.Raw, Fix32.FromRatio(int.MaxValue, 1).Raw, "FromRatio(int.MaxValue, 1) saturates to MaxValue");
+        Assert.Equal(Fix32.MinValue.Raw, Fix32.FromRatio(int.MinValue, 1).Raw, "FromRatio(int.MinValue, 1) saturates to MinValue");
+        Assert.Equal(Fix32.MaxValue.Raw, Fix32.FromRatio(int.MinValue, -1).Raw, "FromRatio(int.MinValue, -1) saturates to MaxValue");
+
+        Assert.Equal(Fix32.MaxValue.Raw, (Fix32.One / Fix32.Zero).Raw, "Fix32.One / Fix32.Zero saturates to MaxValue");
+        Assert.Equal(Fix32.MinValue.Raw, (Fix32.NegOne / Fix32.Zero).Raw, "Fix32.NegOne / Fix32.Zero saturates to MinValue");
+        Assert.Equal(Fix32.Zero.Raw, (Fix32.Zero / Fix32.Zero).Raw, "Fix32.Zero / Fix32.Zero returns Zero");
+        Assert.Equal(Fix32.MaxValue.Raw, (Fix32.MaxValue / Fix32.Epsilon).Raw, "Fix32 positive quotient saturates to MaxValue");
+        Assert.Equal(Fix32.MinValue.Raw, (Fix32.MinValue / Fix32.Epsilon).Raw, "Fix32 negative quotient saturates to MinValue");
+        Assert.Equal(Fix32.MaxValue.Raw, (Fix32.MinValue / new Fix32(-1)).Raw, "Fix32.MinValue / -Epsilon saturates to MaxValue");
+
+        Assert.Equal(Fix32.MaxValue.Raw, (Fix32.One / 0).Raw, "Fix32.One / 0 saturates to MaxValue");
+        Assert.Equal(Fix32.MinValue.Raw, (Fix32.NegOne / 0).Raw, "Fix32.NegOne / 0 saturates to MinValue");
+        Assert.Equal(Fix32.Zero.Raw, (Fix32.Zero / 0).Raw, "Fix32.Zero / 0 returns Zero");
+
+        Assert.Near(2.5f, Fix32.FromRatio(5, 2).ToFloat(), 1e-4f, "FromRatio(5, 2) == 2.5");
+        Assert.Near(3.0f, (Fix32.FromInt(6) / Fix32.FromInt(2)).ToFloat(), 1e-4f, "Fix32 6 / 2 == 3");
+        Assert.Near(3.0f, (Fix32.FromInt(6) / 2).ToFloat(), 1e-4f, "Fix32 6 / 2i == 3");
+
+        // WS1-02: RenderMath NaN/Inf normalization & LookRotation / CreateLookAt guards
+        Vec3 nanVec = new Vec3(float.NaN, 1f, 0f);
+        Vec3 infVec = new Vec3(float.PositiveInfinity, 1f, 0f);
+        Vec3 hugeVec = new Vec3(1e30f, 1e30f, 1e30f);
+        Assert.True(nanVec.Normalized().Equals(Vec3.Zero), "Vec3(NaN).Normalized() == Zero");
+        Assert.True(infVec.Normalized().Equals(Vec3.Zero), "Vec3(+Inf).Normalized() == Zero");
+        Assert.True(hugeVec.Normalized().Equals(Vec3.Zero), "Vec3(1e30).Normalized() == Zero");
+
+        Quat nanQuat = new Quat(float.NaN, 0f, 0f, 1f);
+        Quat infQuat = new Quat(float.PositiveInfinity, 0f, 0f, 1f);
+        Assert.True(nanQuat.Normalized().Equals(Quat.Identity), "Quat(NaN).Normalized() == Identity");
+        Assert.True(infQuat.Normalized().Equals(Quat.Identity), "Quat(+Inf).Normalized() == Identity");
+
+        Assert.True(Quat.FromAxisAngle(nanVec, 1f).Equals(Quat.Identity), "Quat.FromAxisAngle(NaN axis) == Identity");
+        Assert.True(Quat.FromAxisAngle(infVec, 1f).Equals(Quat.Identity), "Quat.FromAxisAngle(+Inf axis) == Identity");
+        Assert.True(Quat.FromAxisAngle(Vec3.UnitY, float.NaN).Equals(Quat.Identity), "Quat.FromAxisAngle(NaN angle) == Identity");
+        Assert.True(Quat.FromAxisAngle(Vec3.UnitY, float.PositiveInfinity).Equals(Quat.Identity), "Quat.FromAxisAngle(+Inf angle) == Identity");
+
+        Assert.True(Quat.LookRotation(nanVec, Vec3.Up).Equals(Quat.Identity), "Quat.LookRotation(NaN forward) == Identity");
+        Assert.True(Quat.LookRotation(infVec, Vec3.Up).Equals(Quat.Identity), "Quat.LookRotation(+Inf forward) == Identity");
+
+        Quat lrNanUp = Quat.LookRotation(Vec3.Forward, nanVec);
+        Assert.True(IsFiniteQuat(lrNanUp), "Quat.LookRotation(valid forward, NaN up) is finite");
+        Assert.Near(1f, lrNanUp.X * lrNanUp.X + lrNanUp.Y * lrNanUp.Y + lrNanUp.Z * lrNanUp.Z + lrNanUp.W * lrNanUp.W, 1e-4f, "Quat.LookRotation(NaN up) unit length");
+
+        Quat lrInfUp = Quat.LookRotation(Vec3.Forward, infVec);
+        Assert.True(IsFiniteQuat(lrInfUp), "Quat.LookRotation(valid forward, +Inf up) is finite");
+        Assert.Near(1f, lrInfUp.X * lrInfUp.X + lrInfUp.Y * lrInfUp.Y + lrInfUp.Z * lrInfUp.Z + lrInfUp.W * lrInfUp.W, 1e-4f, "Quat.LookRotation(+Inf up) unit length");
+
+        Assert.True(IsFiniteMat4(Mat4.CreateLookAt(Vec3.Zero, nanVec, Vec3.Up)), "Mat4.CreateLookAt(NaN target) is finite");
+        Assert.True(IsFiniteMat4(Mat4.CreateLookAt(Vec3.Zero, infVec, Vec3.Up)), "Mat4.CreateLookAt(+Inf target) is finite");
+        Assert.True(IsFiniteMat4(Mat4.CreateLookAt(new Vec3(0f, 1f, 5f), Vec3.Zero, nanVec)), "Mat4.CreateLookAt(NaN up) is finite");
+        Assert.True(IsFiniteMat4(Mat4.CreateLookAt(new Vec3(0f, 1f, 5f), Vec3.Zero, infVec)), "Mat4.CreateLookAt(+Inf up) is finite");
+        Assert.True(IsFiniteMat4(Mat4.CreateLookAt(nanVec, Vec3.Zero, Vec3.Up)), "Mat4.CreateLookAt(NaN eye) is finite");
+    }
+
+    private static bool IsFiniteQuat(Quat q)
+        => float.IsFinite(q.X) && float.IsFinite(q.Y) && float.IsFinite(q.Z) && float.IsFinite(q.W);
+
+    private static bool IsFiniteVec4(Vec4 v)
+        => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W);
+
+    private static bool IsFiniteMat4(Mat4 m)
+        => IsFiniteVec4(m.C0) && IsFiniteVec4(m.C1) && IsFiniteVec4(m.C2) && IsFiniteVec4(m.C3);
 }

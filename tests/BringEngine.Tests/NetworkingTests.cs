@@ -32,6 +32,7 @@ public static class NetworkingTests
         Assert.Run("WebSocketSystem_LoopbackTextBinaryFragmentedCloseAndZeroGcHotLoop", &TestWebSocketSystem);
         Assert.Run("WebSocketSystem_EdgeCases_Timeouts_CloseDuringSend_QueueOverflow_AndStop", &TestWebSocketSystemEdgeCases);
         Assert.Run("WebSocketSystem_Regression_Concurrency_SlotReuse_CloseRace_AndRfc6455", &TestWebSocketSystemRegressions);
+        Assert.Run("Networking_HttpAndWebSocketStartOom_RollsBackPersistentArenaAndZeroLeak", &TestHttpAndWebSocketStartOomArenaRollback);
     }
 
     // =========================================================================
@@ -2248,5 +2249,68 @@ public static class NetworkingTests
                 }
             }, ct);
         }
+    }
+
+    private static unsafe void TestHttpAndWebSocketStartOomArenaRollback()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var stateArena = LinearArena.Create(4096);
+        var tightArena = LinearArena.Create(2048);
+
+        try
+        {
+            HttpClientState* http = stateArena.Alloc<HttpClientState>(1, 64);
+            WebSocketClientState* ws = stateArena.Alloc<WebSocketClientState>(1, 64);
+
+            _ = tightArena.Alloc<byte>(128, 64);
+            nuint offsetBefore = tightArena.Offset;
+            Assert.True(offsetBefore > 0, "Pre-existing arena allocation advanced offset");
+
+            // 1. HttpSystem.Start OOM after Slots allocation must roll back tightArena.Offset and reset *state
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                bool threwOom = false;
+                try
+                {
+                    HttpSystem.Start(http, ref tightArena, maxConcurrent: 16);
+                }
+                catch (OutOfMemoryException)
+                {
+                    threwOom = true;
+                }
+
+                Assert.True(threwOom, $"HttpSystem.Start OOM attempt {attempt} threw OutOfMemoryException");
+                Assert.Equal(offsetBefore, tightArena.Offset, $"HttpSystem.Start OOM attempt {attempt} rolled back persistentArena.Offset");
+                Assert.Equal((byte)0, http->Active, "HttpSystem.Start OOM left state inactive");
+                Assert.True(http->Slots == null, "HttpSystem.Start OOM cleared state->Slots");
+            }
+
+            // 2. WebSocketSystem.Start OOM after Connections allocation must roll back tightArena.Offset and reset *state
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                bool threwOom = false;
+                try
+                {
+                    WebSocketSystem.Start(ws, ref tightArena, maxConnections: 2, eventQueueCapacity: 256, outboundQueueCapacity: 16);
+                }
+                catch (OutOfMemoryException)
+                {
+                    threwOom = true;
+                }
+
+                Assert.True(threwOom, $"WebSocketSystem.Start OOM attempt {attempt} threw OutOfMemoryException");
+                Assert.Equal(offsetBefore, tightArena.Offset, $"WebSocketSystem.Start OOM attempt {attempt} rolled back persistentArena.Offset");
+                Assert.Equal((byte)0, ws->Active, "WebSocketSystem.Start OOM left state inactive");
+                Assert.True(ws->Connections == null, "WebSocketSystem.Start OOM cleared state->Connections");
+            }
+        }
+        finally
+        {
+            tightArena.Dispose();
+            stateArena.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after Http/WebSocket Start OOM rollback test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after Http/WebSocket Start OOM rollback test");
     }
 }

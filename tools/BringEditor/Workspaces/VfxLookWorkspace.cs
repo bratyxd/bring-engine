@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using BringEditor.Core;
+using BringEditor.UI;
 using BringEngine.Assets.Data;
 using BringEngine.Assets.Gltf;
 using BringEngine.Core.Handles;
@@ -317,19 +318,37 @@ public sealed unsafe class VfxLookWorkspace
         DrawPointLightGizmo(draw, in cam->ViewProjMatrix, vpMin, vpSize, LookDoc.Preset.Lighting.PointLightPos3, LookDoc.Preset.Lighting.PointLightColor3, "L3");
 
         ViewportGizmos.DrawAxisTriad(draw, in cam->ViewMatrix, vpMin, vpSize);
+
+        // Clean translucent floating HUD pills (never clip off the toolbar!)
+        EditorUi.DrawViewportHudPill(
+            draw,
+            new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
+            $"{EditorIcons.Sparkles}  {world.Particles.ParticleCount} particles   ·   RMB / Alt+LMB Orbit  ·  MMB Pan  ·  Wheel Zoom  ·  F Reset",
+            alignRight: false,
+            alignBottom: true,
+            accentDot: _playing ? EditorTheme.Success : EditorTheme.Warning);
+
         draw.PopClipRect();
     }
 
     public void DrawViewportToolbar(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets, EditorConsoleLog log)
     {
-        if (ImGui.SmallButton(_playing ? "Pause" : "Play"))
+        if (EditorUi.ToolbarButton(
+            "VfxPlayPause",
+            _playing ? EditorIcons.Pause : EditorIcons.Play,
+            _playing ? "Pause" : "Play",
+            _playing ? "Pause particle simulation" : "Resume particle simulation",
+            fill: _playing ? EditorTheme.BgButton : EditorTheme.SuccessFill,
+            hover: _playing ? EditorTheme.BgButtonHover : EditorTheme.SuccessHover,
+            active: _playing ? EditorTheme.BgButtonActive : EditorTheme.SuccessActive,
+            height: 24f))
         {
             _playing = !_playing;
             SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
         }
 
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Burst (+24)"))
+        ImGui.SameLine(0f, 5f);
+        if (EditorUi.ToolbarButton("VfxBurst", EditorIcons.Flame, "Burst +24", "Emit an immediate burst of 24 particles", height: 24f))
         {
             if (_emitter.IsValid)
             {
@@ -337,89 +356,96 @@ public sealed unsafe class VfxLookWorkspace
             }
         }
 
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Reset"))
+        ImGui.SameLine(0f, 5f);
+        if (EditorUi.ToolbarButton("VfxReset", EditorIcons.Restart, "Reset", "Respawn emitter from current preset", height: 24f))
         {
             SpawnActiveEmitter(ref world, stageAssets);
         }
 
-        ImGui.SameLine();
-        ImGui.Checkbox("Grid", ref _showGrid);
-        ImGui.SameLine();
-        ImGui.Checkbox("Shape", ref _showEmitterShape);
-        ImGui.SameLine();
-        ImGui.Checkbox("Floor", ref _showFloor);
-        ImGui.SameLine();
-        ImGui.Checkbox("Props", ref _showProps);
+        ImGui.SameLine(0f, 6f);
+        EditorUi.VerticalSeparator(16f, 2f);
+        ImGui.SameLine(0f, 6f);
 
-        ImGui.SameLine();
-        ImGuiFieldHelpers.TextDisabledUnformatted($"| Particles: {world.Particles.ParticleCount} | RMB/Alt+LMB Orbit, Wheel Zoom, F Reset");
+        EditorUi.IconTogglePill("VfxGrid", EditorIcons.Grid, "Grid", ref _showGrid, "Toggle reference ground grid", height: 24f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("VfxShape", EditorIcons.Shapes, "Shape", ref _showEmitterShape, "Toggle emitter shape wireframe", height: 24f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("VfxFloor", EditorIcons.Layers, "Floor", ref _showFloor, "Toggle preview stage floor", height: 24f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("VfxProps", EditorIcons.Cuboid, "Props", ref _showProps, "Toggle lighting reference props", height: 24f);
+
         _ = log;
     }
 
     public void DrawHierarchyPanel(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets, EditorConsoleLog log)
     {
-        if (!ImGui.Begin("Hierarchy"))
+        if (!ImGui.Begin(EditorPanels.Hierarchy))
         {
             ImGui.End();
             return;
         }
 
-        ImGui.TextColored(new Vector4(0.35f, 0.85f, 1f, 1f), "VFX & Look-Dev Stage");
-        ImGui.Separator();
+        // Active Stage summary card
+        string vfxStem = VfxDoc.DisplayName.Replace(".vfx.json", string.Empty, StringComparison.OrdinalIgnoreCase);
+        string lookStem = LookDoc.DisplayName.Replace(".look.json", string.Empty, StringComparison.OrdinalIgnoreCase);
+        EditorUi.DrawInspectorHeader(
+            EditorIcons.Sparkles,
+            EditorTheme.KindVfx,
+            "VFX & Look Stage",
+            $"{world.Particles.ParticleCount} Live",
+            _playing ? EditorTheme.Success : EditorTheme.Warning,
+            $"{vfxStem}{(VfxDoc.IsDirty ? "*" : "")}  ·  {lookStem}{(LookDoc.IsDirty ? "*" : "")}");
 
-        ImGui.TextUnformatted($"VFX: {VfxDoc.DisplayName}{(VfxDoc.IsDirty ? " *" : "")}");
-        ImGui.TextUnformatted($"Look: {LookDoc.DisplayName}{(LookDoc.IsDirty ? " *" : "")}");
-        ImGuiFieldHelpers.TextDisabledUnformatted($"Live Particles: {world.Particles.ParticleCount}");
-
-        ImGui.Spacing();
-        if (ImGui.CollapsingHeader("VFX Starter Presets", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginSection("VfxStarterPresets", EditorIcons.Flame, "VFX Starter Presets", defaultOpen: true))
         {
-            if (ImGui.Button("Golden Sparks", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("PresetSparks", EditorIcons.Sparkles, new Vector4(1.00f, 0.78f, 0.28f, 1f), "Golden Sparks", "Bright additive embers with gravity"))
             {
                 ApplyVfxTemplate("sparks", ref world, projectRoot, ref alloc, stageAssets);
                 log.Info("Applied VFX template: Golden Sparks");
             }
 
-            if (ImGui.Button("Campfire Plume", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("PresetFire", EditorIcons.Flame, new Vector4(1.00f, 0.45f, 0.22f, 1f), "Campfire Plume", "Rising warm flame & buoyant heat"))
             {
                 ApplyVfxTemplate("fire", ref world, projectRoot, ref alloc, stageAssets);
                 log.Info("Applied VFX template: Campfire Plume");
             }
 
-            if (ImGui.Button("Soft Smoke", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("PresetSmoke", EditorIcons.Cloud, new Vector4(0.64f, 0.70f, 0.78f, 1f), "Soft Smoke", "Alpha-blended expanding drift plume"))
             {
                 ApplyVfxTemplate("smoke", ref world, projectRoot, ref alloc, stageAssets);
                 log.Info("Applied VFX template: Soft Smoke");
             }
 
-            if (ImGui.Button("Arcane Nova", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("PresetNova", EditorIcons.Zap, new Vector4(0.45f, 0.65f, 1.00f, 1f), "Arcane Nova", "Radial energy burst with HDR glow"))
             {
                 ApplyVfxTemplate("nova", ref world, projectRoot, ref alloc, stageAssets);
                 log.Info("Applied VFX template: Arcane Nova");
             }
+
+            EditorUi.EndSection();
         }
 
-        ImGui.Spacing();
-        if (ImGui.CollapsingHeader("Look-Dev Presets", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginSection("LookDevPresets", EditorIcons.Sun, "Look-Dev Presets", defaultOpen: true))
         {
-            if (ImGui.Button("Studio Daylight", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("LookDaylight", EditorIcons.Sun, new Vector4(0.98f, 0.86f, 0.42f, 1f), "Studio Daylight", "Crisp directional sun & neutral shadows"))
             {
                 ApplyLookTemplate("daylight");
                 log.Info("Applied Look preset: Studio Daylight");
             }
 
-            if (ImGui.Button("Warm Sunset", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("LookSunset", EditorIcons.Palette, new Vector4(0.98f, 0.56f, 0.30f, 1f), "Warm Sunset", "Golden-hour grazing light & warm fog"))
             {
                 ApplyLookTemplate("sunset");
                 log.Info("Applied Look preset: Warm Sunset");
             }
 
-            if (ImGui.Button("Neon Bloom Night", new Vector2(-1f, 0f)))
+            if (EditorUi.PresetCardButton("LookNeon", EditorIcons.Moon, new Vector4(0.54f, 0.48f, 1.00f, 1f), "Neon Bloom Night", "Moody rim lighting & strong HDR bloom"))
             {
                 ApplyLookTemplate("neon");
                 log.Info("Applied Look preset: Neon Bloom Night");
             }
+
+            EditorUi.EndSection();
         }
 
         ImGui.End();
@@ -427,35 +453,37 @@ public sealed unsafe class VfxLookWorkspace
 
     public void DrawInspectorPanel(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
     {
-        if (!ImGui.Begin("Inspector"))
+        if (!ImGui.Begin(EditorPanels.Inspector))
         {
             ImGui.End();
             return;
         }
 
-        ImGui.PushItemWidth(-140f);
         if (ImGui.BeginTabBar("VfxLookInspectorTabs"))
         {
             ImGuiTabItemFlags vfxFlags = _pendingInspectorTab == 0 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem("VFX Emitter", vfxFlags))
+            if (ImGui.BeginTabItem(EditorIcons.Sparkles + " VFX###VfxTab", vfxFlags))
             {
                 _activeInspectorTab = 0;
+                ImGui.Dummy(new Vector2(0f, 3f));
                 DrawVfxInspector(ref world, projectRoot, ref alloc, stageAssets);
                 ImGui.EndTabItem();
             }
 
             ImGuiTabItemFlags lightFlags = _pendingInspectorTab == 1 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem("Lighting", lightFlags))
+            if (ImGui.BeginTabItem(EditorIcons.Sun + " Lighting###LightTab", lightFlags))
             {
                 _activeInspectorTab = 1;
+                ImGui.Dummy(new Vector2(0f, 3f));
                 DrawLightingInspector();
                 ImGui.EndTabItem();
             }
 
             ImGuiTabItemFlags postFlags = _pendingInspectorTab == 2 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem("Post-FX", postFlags))
+            if (ImGui.BeginTabItem(EditorIcons.WandSparkles + " Post-FX###PostFxTab", postFlags))
             {
                 _activeInspectorTab = 2;
+                ImGui.Dummy(new Vector2(0f, 3f));
                 DrawPostFxInspector();
                 ImGui.EndTabItem();
             }
@@ -464,7 +492,6 @@ public sealed unsafe class VfxLookWorkspace
             ImGui.EndTabBar();
         }
 
-        ImGui.PopItemWidth();
         ImGui.End();
     }
 
@@ -518,209 +545,244 @@ public sealed unsafe class VfxLookWorkspace
         bool changed = false;
         bool commit = false;
 
-        if (ImGuiFieldHelpers.InputFixed64("Name", ref p.Name))
+        string emitterTitle = p.Name.Length > 0 ? p.Name.ToString() : "Unnamed Emitter";
+        EditorUi.DrawInspectorHeader(EditorIcons.Sparkles, EditorTheme.KindVfx, emitterTitle, p.Shape.ToString(), EditorTheme.KindVfx);
+
+        if (EditorUi.BeginPropertyGrid("VfxBasicGrid"))
         {
-            changed = true;
-        }
+            changed |= EditorUi.PropertyText("Name", ref p.Name, out bool nameCommit);
+            commit |= nameCommit;
 
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-        int shapeIdx = (int)p.Shape;
-        if (ImGui.Combo("Shape", ref shapeIdx, s_shapeNames, s_shapeNames.Length))
-        {
-            p.Shape = (ParticleShape)shapeIdx;
-            changed = true;
-            commit = true;
-        }
-
-        int blendIdx = (int)p.BlendMode;
-        if (ImGui.Combo("Blend Mode", ref blendIdx, s_blendNames, s_blendNames.Length))
-        {
-            p.BlendMode = (ParticleBlendMode)blendIdx;
-            changed = true;
-            commit = true;
-        }
-
-        if (ImGuiFieldHelpers.CheckboxByte("Enabled", ref p.Enabled))
-        {
-            changed = true;
-            commit = true;
-        }
-
-        ImGui.SameLine();
-        if (ImGuiFieldHelpers.CheckboxByte("World Space", ref p.WorldSpace))
-        {
-            changed = true;
-            commit = true;
-        }
-
-        if (ImGuiFieldHelpers.CheckboxByte("Stretched Billboard", ref p.StretchedBillboard))
-        {
-            changed = true;
-            commit = true;
-        }
-
-        if (ImGui.CollapsingHeader("Emission & Shape", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= ImGui.DragFloat("Emit Rate (/s)", ref p.EmitRate, 0.5f, 0f, 5000f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragInt("Initial Burst", ref p.InitialBurst, 1f, 0, 2000);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.DragVec3("Shape Extents", ref p.ShapeExtents, 0.02f, 0f, 50f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.DragVec3("Base Direction", ref p.BaseDirection, 0.02f, -1f, 1f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            float spreadDeg = p.SpreadAngleRad * DetMath.Rad2Deg;
-            if (ImGui.SliderFloat("Spread (deg)", ref spreadDeg, 0f, 180f))
+            int shapeIdx = (int)p.Shape;
+            if (EditorUi.PropertyCombo("Shape", ref shapeIdx, s_shapeNames))
             {
-                p.SpreadAngleRad = spreadDeg * DetMath.Deg2Rad;
-                changed = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int seed = (int)p.Seed;
-            if (ImGui.InputInt("Seed", ref seed))
-            {
-                p.Seed = (uint)Math.Max(1, seed);
-                changed = true;
-                commit = true;
-            }
-        }
-
-        if (ImGui.CollapsingHeader("Lifetime, Speed & Size", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= ImGui.DragFloat("Lifetime Min", ref p.LifetimeMin, 0.02f, 0.02f, 30f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("Lifetime Max", ref p.LifetimeMax, 0.02f, 0.02f, 30f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (p.LifetimeMax < p.LifetimeMin)
-            {
-                p.LifetimeMax = p.LifetimeMin;
-            }
-
-            changed |= ImGui.DragFloat("Speed Min", ref p.SpeedMin, 0.05f, -50f, 100f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("Speed Max", ref p.SpeedMax, 0.05f, -50f, 100f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (p.SpeedMax < p.SpeedMin)
-            {
-                p.SpeedMax = p.SpeedMin;
-            }
-
-            changed |= ImGui.DragFloat("Start Size Min", ref p.StartSizeMin, 0.01f, 0.005f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("Start Size Max", ref p.StartSizeMax, 0.01f, 0.005f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (p.StartSizeMax < p.StartSizeMin)
-            {
-                p.StartSizeMax = p.StartSizeMin;
-            }
-
-            changed |= ImGui.DragFloat("End Size Min", ref p.EndSizeMin, 0.01f, 0f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("End Size Max", ref p.EndSizeMax, 0.01f, 0f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (p.EndSizeMax < p.EndSizeMin)
-            {
-                p.EndSizeMax = p.EndSizeMin;
-            }
-
-            changed |= ImGui.DragFloat("Angular Vel Min", ref p.AngularVelMin, 0.05f, -30f, 30f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            changed |= ImGui.DragFloat("Angular Vel Max", ref p.AngularVelMax, 0.05f, -30f, 30f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (p.AngularVelMax < p.AngularVelMin)
-            {
-                p.AngularVelMax = p.AngularVelMin;
-            }
-        }
-
-        if (ImGui.CollapsingHeader("Forces & Color", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= ImGuiFieldHelpers.DragVec3("Gravity", ref p.Gravity, 0.05f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragFloat("Drag", ref p.Drag, 0.02f, 0f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGui.DragFloat("Turbulence", ref p.Turbulence, 0.02f, 0f, 20f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.EditColor4("Start Color", ref p.StartColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            changed |= ImGuiFieldHelpers.EditColor4("End Color", ref p.EndColor);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-        }
-
-        if (ImGui.CollapsingHeader("Flipbook & Assets"))
-        {
-            int cols = Math.Max(1, (int)p.AtlasColumns);
-            if (ImGui.DragInt("Atlas Columns", ref cols, 1f, 1, 64))
-            {
-                p.AtlasColumns = (byte)Math.Clamp(cols, 1, 255);
-                changed = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int rows = Math.Max(1, (int)p.AtlasRows);
-            if (ImGui.DragInt("Atlas Rows", ref rows, 1f, 1, 64))
-            {
-                p.AtlasRows = (byte)Math.Clamp(rows, 1, 255);
-                changed = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int fbMode = (int)p.FlipbookMode;
-            if (ImGui.Combo("Flipbook Mode", ref fbMode, s_flipbookNames, s_flipbookNames.Length))
-            {
-                p.FlipbookMode = (ParticleFlipbookMode)fbMode;
+                p.Shape = (ParticleShape)shapeIdx;
                 changed = true;
                 commit = true;
             }
 
-            changed |= ImGui.DragFloat("Flipbook FPS", ref p.FlipbookFps, 0.25f, 0f, 120f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int fbCount = p.FlipbookFrameCount;
-            if (ImGui.DragInt("Frame Count (0=all)", ref fbCount, 1f, 0, 256))
+            int blendIdx = (int)p.BlendMode;
+            if (EditorUi.PropertyCombo("Blend Mode", ref blendIdx, s_blendNames))
             {
-                p.FlipbookFrameCount = (ushort)Math.Clamp(fbCount, 0, 65535);
+                p.BlendMode = (ParticleBlendMode)blendIdx;
                 changed = true;
+                commit = true;
             }
 
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.CheckboxByte("Random Start Frame", ref p.FlipbookRandomStart))
+            if (EditorUi.PropertyByteBool("Enabled", ref p.Enabled))
             {
                 changed = true;
                 commit = true;
             }
 
-            if (ImGuiFieldHelpers.CheckboxByte("Cross-Frame Blend", ref p.FlipbookBlend))
+            if (EditorUi.PropertyByteBool("World Space", ref p.WorldSpace))
             {
                 changed = true;
                 commit = true;
             }
 
-            changed |= ImGuiFieldHelpers.DragVec4("Base UV Rect", ref p.BaseUvRect, 0.01f, 0f, 1f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            if (EditorUi.PropertyByteBool("Stretched", ref p.StretchedBillboard, "Stretch billboard along velocity vector"))
+            {
+                changed = true;
+                commit = true;
+            }
 
-            changed |= ImGuiFieldHelpers.InputFixed256("Texture Name", ref p.TextureName);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndPropertyGrid();
+        }
 
-            changed |= ImGuiFieldHelpers.InputFixed256("Sprite Region", ref p.SpriteRegionName);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.Dummy(new Vector2(0f, 4f));
 
-            changed |= ImGuiFieldHelpers.InputFixed256("Custom Shader", ref p.CustomShaderName);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+        if (EditorUi.BeginSection("VfxEmission", EditorIcons.Flame, "Emission & Shape", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("VfxEmissionGrid", 98f))
+            {
+                changed |= EditorUi.PropertyFloat("Emit Rate (/s)", ref p.EmitRate, out bool c1, 0.5f, 0f, 5000f, "%.1f");
+                commit |= c1;
+
+                changed |= EditorUi.PropertyDragInt("Initial Burst", ref p.InitialBurst, out bool c2, 1f, 0, 2000);
+                commit |= c2;
+
+                changed |= EditorUi.PropertyVec3("Shape Extents", ref p.ShapeExtents, out bool c3, 0.02f, 0.3f, 0f, 50f);
+                commit |= c3;
+
+                changed |= EditorUi.PropertyVec3("Base Direction", ref p.BaseDirection, out bool c4, 0.02f, 0f, -1f, 1f);
+                commit |= c4;
+
+                float spreadDeg = p.SpreadAngleRad * DetMath.Rad2Deg;
+                if (EditorUi.PropertySliderFloat("Spread (deg)", ref spreadDeg, 0f, 180f, out bool c5, "%.1f°"))
+                {
+                    p.SpreadAngleRad = spreadDeg * DetMath.Deg2Rad;
+                    changed = true;
+                }
+
+                commit |= c5;
+
+                int seed = (int)p.Seed;
+                if (EditorUi.PropertyInt("Seed", ref seed, out bool c6))
+                {
+                    p.Seed = (uint)Math.Max(1, seed);
+                    changed = true;
+                    commit = true;
+                }
+
+                commit |= c6;
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("VfxLife", EditorIcons.Activity, "Lifetime, Speed & Size", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("VfxLifeGrid"))
+            {
+                changed |= EditorUi.PropertyFloat("Lifetime Min", ref p.LifetimeMin, out bool c1, 0.02f, 0.02f, 30f, "%.2f");
+                commit |= c1;
+                changed |= EditorUi.PropertyFloat("Lifetime Max", ref p.LifetimeMax, out bool c2, 0.02f, 0.02f, 30f, "%.2f");
+                commit |= c2;
+                if (p.LifetimeMax < p.LifetimeMin)
+                {
+                    p.LifetimeMax = p.LifetimeMin;
+                }
+
+                changed |= EditorUi.PropertyFloat("Speed Min", ref p.SpeedMin, out bool c3, 0.05f, -50f, 100f, "%.2f");
+                commit |= c3;
+                changed |= EditorUi.PropertyFloat("Speed Max", ref p.SpeedMax, out bool c4, 0.05f, -50f, 100f, "%.2f");
+                commit |= c4;
+                if (p.SpeedMax < p.SpeedMin)
+                {
+                    p.SpeedMax = p.SpeedMin;
+                }
+
+                changed |= EditorUi.PropertyFloat("Start Size Min", ref p.StartSizeMin, out bool c5, 0.01f, 0.005f, 20f, "%.3f");
+                commit |= c5;
+                changed |= EditorUi.PropertyFloat("Start Size Max", ref p.StartSizeMax, out bool c6, 0.01f, 0.005f, 20f, "%.3f");
+                commit |= c6;
+                if (p.StartSizeMax < p.StartSizeMin)
+                {
+                    p.StartSizeMax = p.StartSizeMin;
+                }
+
+                changed |= EditorUi.PropertyFloat("End Size Min", ref p.EndSizeMin, out bool c7, 0.01f, 0f, 20f, "%.3f");
+                commit |= c7;
+                changed |= EditorUi.PropertyFloat("End Size Max", ref p.EndSizeMax, out bool c8, 0.01f, 0f, 20f, "%.3f");
+                commit |= c8;
+                if (p.EndSizeMax < p.EndSizeMin)
+                {
+                    p.EndSizeMax = p.EndSizeMin;
+                }
+
+                changed |= EditorUi.PropertyFloat("Angular Min", ref p.AngularVelMin, out bool c9, 0.05f, -30f, 30f, "%.2f");
+                commit |= c9;
+                changed |= EditorUi.PropertyFloat("Angular Max", ref p.AngularVelMax, out bool c10, 0.05f, -30f, 30f, "%.2f");
+                commit |= c10;
+                if (p.AngularVelMax < p.AngularVelMin)
+                {
+                    p.AngularVelMax = p.AngularVelMin;
+                }
+
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("VfxForces", EditorIcons.Palette, "Forces & Color", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("VfxForcesGrid", 98f))
+            {
+                changed |= EditorUi.PropertyVec3("Gravity", ref p.Gravity, out bool c1, 0.05f, 0f);
+                commit |= c1;
+
+                changed |= EditorUi.PropertyFloat("Drag", ref p.Drag, out bool c2, 0.02f, 0f, 20f, "%.2f");
+                commit |= c2;
+
+                changed |= EditorUi.PropertyFloat("Turbulence", ref p.Turbulence, out bool c3, 0.02f, 0f, 20f, "%.2f");
+                commit |= c3;
+
+                changed |= EditorUi.PropertyColor4("Start Color", ref p.StartColor, out bool c4);
+                commit |= c4;
+
+                changed |= EditorUi.PropertyColor4("End Color", ref p.EndColor, out bool c5);
+                commit |= c5;
+
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("VfxFlipbook", EditorIcons.Image, "Flipbook & Assets", defaultOpen: false))
+        {
+            if (EditorUi.BeginPropertyGrid("VfxFlipbookGrid"))
+            {
+                int cols = Math.Max(1, (int)p.AtlasColumns);
+                if (EditorUi.PropertyDragInt("Atlas Columns", ref cols, out bool c1, 1f, 1, 64))
+                {
+                    p.AtlasColumns = (byte)Math.Clamp(cols, 1, 255);
+                    changed = true;
+                }
+
+                commit |= c1;
+
+                int rows = Math.Max(1, (int)p.AtlasRows);
+                if (EditorUi.PropertyDragInt("Atlas Rows", ref rows, out bool c2, 1f, 1, 64))
+                {
+                    p.AtlasRows = (byte)Math.Clamp(rows, 1, 255);
+                    changed = true;
+                }
+
+                commit |= c2;
+
+                int fbMode = (int)p.FlipbookMode;
+                if (EditorUi.PropertyCombo("Flipbook Mode", ref fbMode, s_flipbookNames))
+                {
+                    p.FlipbookMode = (ParticleFlipbookMode)fbMode;
+                    changed = true;
+                    commit = true;
+                }
+
+                changed |= EditorUi.PropertyFloat("Flipbook FPS", ref p.FlipbookFps, out bool c3, 0.25f, 0f, 120f, "%.2f");
+                commit |= c3;
+
+                int fbCount = p.FlipbookFrameCount;
+                if (EditorUi.PropertyDragInt("Frame Count", ref fbCount, out bool c4, 1f, 0, 256, "0 = use all atlas cells"))
+                {
+                    p.FlipbookFrameCount = (ushort)Math.Clamp(fbCount, 0, 65535);
+                    changed = true;
+                }
+
+                commit |= c4;
+
+                if (EditorUi.PropertyByteBool("Random Start", ref p.FlipbookRandomStart))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                if (EditorUi.PropertyByteBool("Cross-Blend", ref p.FlipbookBlend))
+                {
+                    changed = true;
+                    commit = true;
+                }
+
+                EditorUi.PropertyRow("Base UV Rect");
+                changed |= ImGuiFieldHelpers.DragVec4("##BaseUv", ref p.BaseUvRect, 0.01f, 0f, 1f);
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                changed |= EditorUi.PropertyText("Texture Name", ref p.TextureName, out bool c5);
+                commit |= c5;
+
+                changed |= EditorUi.PropertyText("Sprite Region", ref p.SpriteRegionName, out bool c6);
+                commit |= c6;
+
+                changed |= EditorUi.PropertyText("Custom Shader", ref p.CustomShaderName, out bool c7);
+                commit |= c7;
+
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
         }
 
         if (changed)
@@ -740,139 +802,163 @@ public sealed unsafe class VfxLookWorkspace
         ref SceneLighting l = ref LookDoc.Preset.Lighting;
         bool commit = false;
 
-        if (ImGuiFieldHelpers.InputFixed64("Preset Name", ref LookDoc.Preset.Name))
+        string presetTitle = LookDoc.Preset.Name.Length > 0 ? LookDoc.Preset.Name.ToString() : "Look Preset";
+        EditorUi.DrawInspectorHeader(EditorIcons.Sun, EditorTheme.KindLight, presetTitle, "Lighting", EditorTheme.KindLight);
+
+        if (EditorUi.BeginPropertyGrid("LookNameGrid"))
         {
-            LookDoc.IsDirty = true;
+            if (EditorUi.PropertyText("Preset Name", ref LookDoc.Preset.Name, out bool nc))
+            {
+                LookDoc.IsDirty = true;
+            }
+
+            commit |= nc;
+            EditorUi.EndPropertyGrid();
         }
 
-        commit |= ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.Dummy(new Vector2(0f, 4f));
 
-        if (ImGui.CollapsingHeader("Sun & Atmosphere", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginSection("LookSun", EditorIcons.Sun, "Sun & Atmosphere", defaultOpen: true))
         {
-            Vec3 sun = l.SunDirection.LengthSq() > 1e-6f ? l.SunDirection.Normalized() : new Vec3(0.45f, 0.85f, 0.35f).Normalized();
-            float elevationDeg = MathF.Asin(Math.Clamp(sun.Y, -1f, 1f)) * DetMath.Rad2Deg;
-            float azimuthDeg = MathF.Atan2(sun.X, sun.Z) * DetMath.Rad2Deg;
-
-            bool sunMoved = false;
-            sunMoved |= ImGui.SliderFloat("Sun Azimuth (deg)", ref azimuthDeg, -180f, 180f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            sunMoved |= ImGui.SliderFloat("Sun Elevation (deg)", ref elevationDeg, 4f, 89f);
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-            if (sunMoved)
+            if (EditorUi.BeginPropertyGrid("LookSunGrid"))
             {
-                float azRad = azimuthDeg * DetMath.Deg2Rad;
-                float elRad = elevationDeg * DetMath.Deg2Rad;
-                float cosEl = DetMath.Cos(elRad);
-                l.SunDirection = new Vec3(DetMath.Sin(azRad) * cosEl, DetMath.Sin(elRad), DetMath.Cos(azRad) * cosEl).Normalized();
-                LookDoc.IsDirty = true;
+                Vec3 sun = l.SunDirection.LengthSq() > 1e-6f ? l.SunDirection.Normalized() : new Vec3(0.45f, 0.85f, 0.35f).Normalized();
+                float elevationDeg = MathF.Asin(Math.Clamp(sun.Y, -1f, 1f)) * DetMath.Rad2Deg;
+                float azimuthDeg = MathF.Atan2(sun.X, sun.Z) * DetMath.Rad2Deg;
+
+                bool sunMoved = false;
+                sunMoved |= EditorUi.PropertySliderFloat("Sun Azimuth", ref azimuthDeg, -180f, 180f, out bool cAz, "%.1f°");
+                commit |= cAz;
+                sunMoved |= EditorUi.PropertySliderFloat("Sun Elevation", ref elevationDeg, 4f, 89f, out bool cEl, "%.1f°");
+                commit |= cEl;
+                if (sunMoved)
+                {
+                    float azRad = azimuthDeg * DetMath.Deg2Rad;
+                    float elRad = elevationDeg * DetMath.Deg2Rad;
+                    float cosEl = DetMath.Cos(elRad);
+                    l.SunDirection = new Vec3(DetMath.Sin(azRad) * cosEl, DetMath.Sin(elRad), DetMath.Cos(azRad) * cosEl).Normalized();
+                    LookDoc.IsDirty = true;
+                }
+
+                if (EditorUi.PropertySliderFloat("Sun Intensity", ref l.SunIntensity, 0f, 8f, out bool cSi, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSi;
+
+                if (EditorUi.PropertyColor3("Sun Color", ref l.SunColor, out bool cSc))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSc;
+
+                if (EditorUi.PropertyColor3("Ambient Sky", ref l.AmbientSky, out bool cAs))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cAs;
+
+                if (EditorUi.PropertyColor3("Ambient Ground", ref l.AmbientGround, out bool cAg))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cAg;
+
+                if (EditorUi.PropertyColor3("Fog Color", ref l.FogColor, out bool cFc))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cFc;
+
+                if (EditorUi.PropertySliderFloat("Fog Density", ref l.FogDensity, 0f, 0.15f, out bool cFd, "%.4f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cFd;
+
+                EditorUi.EndPropertyGrid();
             }
 
-            if (ImGui.SliderFloat("Sun Intensity", ref l.SunIntensity, 0f, 8f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.EditColor3("Sun Color", ref l.SunColor))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.EditColor3("Ambient Sky", ref l.AmbientSky))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.EditColor3("Ambient Ground", ref l.AmbientGround))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.EditColor3("Fog Color", ref l.FogColor))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Fog Density", ref l.FogDensity, 0f, 0.15f, "%.4f"))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndSection();
         }
 
-        if (ImGui.CollapsingHeader("Directional Shadows", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginSection("LookShadows", EditorIcons.Layers, "Directional Shadows", defaultOpen: true))
         {
-            if (ImGuiFieldHelpers.CheckboxByte("Shadows Enabled", ref l.ShadowsEnabled))
+            if (EditorUi.BeginPropertyGrid("LookShadowGrid"))
             {
-                LookDoc.IsDirty = true;
-                commit = true;
+                if (EditorUi.PropertyByteBool("Enabled", ref l.ShadowsEnabled))
+                {
+                    LookDoc.IsDirty = true;
+                    commit = true;
+                }
+
+                if (EditorUi.PropertyVec3("Shadow Center", ref l.ShadowCenter, out bool cSc, 0.1f, 0f))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSc;
+
+                if (EditorUi.PropertySliderFloat("Distance", ref l.ShadowDistance, 4f, 120f, out bool cSd, "%.1f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSd;
+
+                if (EditorUi.PropertySliderFloat("Shadow Bias", ref l.ShadowBias, 0f, 0.02f, out bool cSb, "%.5f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSb;
+
+                if (EditorUi.PropertySliderFloat("Normal Bias", ref l.ShadowNormalBias, 0f, 0.25f, out bool cNb, "%.4f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cNb;
+
+                if (EditorUi.PropertySliderFloat("Strength", ref l.ShadowStrength, 0f, 1f, out bool cSs, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cSs;
+
+                int sizeIdx = Array.IndexOf(s_shadowSizeValues, l.ShadowMapSize);
+                if (sizeIdx < 0)
+                {
+                    sizeIdx = 2;
+                }
+
+                if (EditorUi.PropertyCombo("Map Size", ref sizeIdx, s_shadowSizeLabels))
+                {
+                    l.ShadowMapSize = s_shadowSizeValues[sizeIdx];
+                    LookDoc.IsDirty = true;
+                    commit = true;
+                }
+
+                EditorUi.EndPropertyGrid();
             }
 
-            if (ImGuiFieldHelpers.DragVec3("Shadow Center", ref l.ShadowCenter, 0.1f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Shadow Distance", ref l.ShadowDistance, 4f, 120f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Shadow Bias", ref l.ShadowBias, 0f, 0.02f, "%.5f"))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Normal Bias", ref l.ShadowNormalBias, 0f, 0.25f, "%.4f"))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Shadow Strength", ref l.ShadowStrength, 0f, 1f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int sizeIdx = Array.IndexOf(s_shadowSizeValues, l.ShadowMapSize);
-            if (sizeIdx < 0)
-            {
-                sizeIdx = 2;
-            }
-
-            if (ImGui.Combo("Shadow Map Size", ref sizeIdx, s_shadowSizeLabels, s_shadowSizeLabels.Length))
-            {
-                l.ShadowMapSize = s_shadowSizeValues[sizeIdx];
-                LookDoc.IsDirty = true;
-                commit = true;
-            }
+            EditorUi.EndSection();
         }
 
-        if (ImGui.CollapsingHeader("Point Lights (0..3)"))
+        if (EditorUi.BeginSection("LookPointLights", EditorIcons.Lightbulb, "Point Lights (0..3)", defaultOpen: false))
         {
             commit |= DrawPointLightEditor(0, ref l.PointLightPos0, ref l.PointLightColor0);
             commit |= DrawPointLightEditor(1, ref l.PointLightPos1, ref l.PointLightColor1);
             commit |= DrawPointLightEditor(2, ref l.PointLightPos2, ref l.PointLightColor2);
             commit |= DrawPointLightEditor(3, ref l.PointLightPos3, ref l.PointLightColor3);
+            EditorUi.EndSection();
         }
 
         if (commit)
@@ -885,72 +971,78 @@ public sealed unsafe class VfxLookWorkspace
     {
         bool commit = false;
         ImGui.PushID(index);
-        if (ImGui.TreeNode($"Point Light {index}"))
+        if (ImGui.TreeNode($"{EditorIcons.Lightbulb}  Point Light {index}"))
         {
-            bool active = posRad.W > 0f && colInt.W > 0f;
-            if (ImGui.Checkbox("Active", ref active))
+            if (EditorUi.BeginPropertyGrid($"PLGrid_{index}", 96f))
             {
-                if (active)
+                bool active = posRad.W > 0f && colInt.W > 0f;
+                if (EditorUi.PropertyBool("Active", ref active))
                 {
-                    if (posRad.W <= 0f)
+                    if (active)
                     {
-                        posRad = new Vec4((index - 1.5f) * 2f, 2.0f, 1.5f, 8f);
+                        if (posRad.W <= 0f)
+                        {
+                            posRad = new Vec4((index - 1.5f) * 2f, 2.0f, 1.5f, 8f);
+                        }
+
+                        if (colInt.W <= 0f)
+                        {
+                            colInt = new Vec4(1f, 0.85f, 0.65f, 2f);
+                        }
+                    }
+                    else
+                    {
+                        posRad.W = 0f;
+                        colInt.W = 0f;
                     }
 
-                    if (colInt.W <= 0f)
-                    {
-                        colInt = new Vec4(1f, 0.85f, 0.65f, 2f);
-                    }
+                    LookDoc.IsDirty = true;
+                    commit = true;
                 }
-                else
+
+                Vec3 pos = new Vec3(posRad.X, posRad.Y, posRad.Z);
+                if (EditorUi.PropertyVec3("Position", ref pos, out bool cPos, 0.05f, 0f))
                 {
-                    posRad.W = 0f;
-                    colInt.W = 0f;
+                    posRad.X = pos.X;
+                    posRad.Y = pos.Y;
+                    posRad.Z = pos.Z;
+                    LookDoc.IsDirty = true;
                 }
 
-                LookDoc.IsDirty = true;
-                commit = true;
+                commit |= cPos;
+
+                float radius = posRad.W;
+                if (EditorUi.PropertyFloat("Radius", ref radius, out bool cRad, 0.1f, 0f, 100f, "%.2f"))
+                {
+                    posRad.W = radius;
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cRad;
+
+                ColorF col = new ColorF(colInt.X, colInt.Y, colInt.Z, 1f);
+                if (EditorUi.PropertyColor3("Color", ref col, out bool cCol))
+                {
+                    colInt.X = col.R;
+                    colInt.Y = col.G;
+                    colInt.Z = col.B;
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cCol;
+
+                float intensity = colInt.W;
+                if (EditorUi.PropertyFloat("Intensity", ref intensity, out bool cInt, 0.05f, 0f, 20f, "%.2f"))
+                {
+                    colInt.W = intensity;
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= cInt;
+
+                EditorUi.EndPropertyGrid();
             }
 
-            Vec3 pos = new Vec3(posRad.X, posRad.Y, posRad.Z);
-            if (ImGuiFieldHelpers.DragVec3("Position", ref pos, 0.05f))
-            {
-                posRad.X = pos.X;
-                posRad.Y = pos.Y;
-                posRad.Z = pos.Z;
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            float radius = posRad.W;
-            if (ImGui.DragFloat("Radius", ref radius, 0.1f, 0f, 100f))
-            {
-                posRad.W = radius;
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            ColorF col = new ColorF(colInt.X, colInt.Y, colInt.Z, 1f);
-            if (ImGuiFieldHelpers.EditColor3("Color", ref col))
-            {
-                colInt.X = col.R;
-                colInt.Y = col.G;
-                colInt.Z = col.B;
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            float intensity = colInt.W;
-            if (ImGui.DragFloat("Intensity", ref intensity, 0.05f, 0f, 20f))
-            {
-                colInt.W = intensity;
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
             ImGui.TreePop();
         }
 
@@ -963,126 +1055,164 @@ public sealed unsafe class VfxLookWorkspace
         ref PostFxSettings p = ref LookDoc.Preset.PostFx;
         bool commit = false;
 
-        if (ImGuiFieldHelpers.CheckboxByte("Post-FX Enabled", ref p.Enabled))
-        {
-            LookDoc.IsDirty = true;
-            commit = true;
-        }
+        EditorUi.DrawInspectorHeader(
+            EditorIcons.WandSparkles,
+            EditorTheme.AccentBright,
+            "Post-Processing Stack",
+            p.Enabled != 0 ? "Active" : "Bypassed",
+            p.Enabled != 0 ? EditorTheme.Success : EditorTheme.TextMuted);
 
-        if (ImGui.CollapsingHeader("HDR Bloom", ImGuiTreeNodeFlags.DefaultOpen))
+        if (EditorUi.BeginPropertyGrid("PostFxMasterGrid"))
         {
-            if (ImGuiFieldHelpers.CheckboxByte("Bloom Enabled", ref p.BloomEnabled))
+            if (EditorUi.PropertyByteBool("Post-FX Enabled", ref p.Enabled))
             {
                 LookDoc.IsDirty = true;
                 commit = true;
             }
 
-            if (ImGui.SliderFloat("Threshold", ref p.BloomThreshold, 0f, 4f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Soft Knee", ref p.BloomSoftKnee, 0f, 1f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Intensity", ref p.BloomIntensity, 0f, 2.5f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            int passes = Math.Clamp((int)p.BloomBlurPasses, 1, 6);
-            if (ImGui.SliderInt("Blur Passes", ref passes, 1, 6))
-            {
-                p.BloomBlurPasses = (byte)passes;
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndPropertyGrid();
         }
 
-        if (ImGui.CollapsingHeader("Tone Mapping & Color Grading", ImGuiTreeNodeFlags.DefaultOpen))
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        if (EditorUi.BeginSection("PostFxBloom", EditorIcons.Sparkles, "HDR Bloom", defaultOpen: true))
         {
-            int toneIdx = (int)p.ToneMap;
-            if (ImGui.Combo("Tone Map", ref toneIdx, s_toneMapNames, s_toneMapNames.Length))
+            if (EditorUi.BeginPropertyGrid("PostFxBloomGrid"))
             {
-                p.ToneMap = (ToneMapMode)toneIdx;
-                LookDoc.IsDirty = true;
-                commit = true;
+                if (EditorUi.PropertyByteBool("Bloom Enabled", ref p.BloomEnabled))
+                {
+                    LookDoc.IsDirty = true;
+                    commit = true;
+                }
+
+                if (EditorUi.PropertySliderFloat("Threshold", ref p.BloomThreshold, 0f, 4f, out bool c1, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c1;
+
+                if (EditorUi.PropertySliderFloat("Soft Knee", ref p.BloomSoftKnee, 0f, 1f, out bool c2, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c2;
+
+                if (EditorUi.PropertySliderFloat("Intensity", ref p.BloomIntensity, 0f, 2.5f, out bool c3, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c3;
+
+                int passes = Math.Clamp((int)p.BloomBlurPasses, 1, 6);
+                EditorUi.PropertyRow("Blur Passes");
+                if (ImGui.SliderInt("##BlurPasses", ref passes, 1, 6))
+                {
+                    p.BloomBlurPasses = (byte)passes;
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                EditorUi.EndPropertyGrid();
             }
 
-            if (ImGui.SliderFloat("Exposure", ref p.Exposure, 0.1f, 4f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Gamma", ref p.Gamma, 0.5f, 2.5f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Saturation", ref p.Saturation, 0f, 2.5f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Contrast", ref p.Contrast, 0.2f, 2.5f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Vignette Intensity", ref p.VignetteIntensity, 0f, 1f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGui.SliderFloat("Vignette Smoothness", ref p.VignetteSmoothness, 0.05f, 1f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndSection();
         }
 
-        if (ImGui.CollapsingHeader("Custom Post-FX Shader"))
+        if (EditorUi.BeginSection("PostFxTone", EditorIcons.Palette, "Tone Mapping & Color", defaultOpen: true))
         {
-            if (ImGuiFieldHelpers.InputFixed256("Custom Shader Name", ref LookDoc.Preset.CustomPostFxShaderName))
+            if (EditorUi.BeginPropertyGrid("PostFxToneGrid"))
             {
-                LookDoc.IsDirty = true;
+                int toneIdx = (int)p.ToneMap;
+                if (EditorUi.PropertyCombo("Tone Map", ref toneIdx, s_toneMapNames))
+                {
+                    p.ToneMap = (ToneMapMode)toneIdx;
+                    LookDoc.IsDirty = true;
+                    commit = true;
+                }
+
+                if (EditorUi.PropertySliderFloat("Exposure", ref p.Exposure, 0.1f, 4f, out bool c1, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c1;
+
+                if (EditorUi.PropertySliderFloat("Gamma", ref p.Gamma, 0.5f, 2.5f, out bool c2, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c2;
+
+                if (EditorUi.PropertySliderFloat("Saturation", ref p.Saturation, 0f, 2.5f, out bool c3, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c3;
+
+                if (EditorUi.PropertySliderFloat("Contrast", ref p.Contrast, 0.2f, 2.5f, out bool c4, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c4;
+
+                if (EditorUi.PropertySliderFloat("Vignette", ref p.VignetteIntensity, 0f, 1f, out bool c5, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c5;
+
+                if (EditorUi.PropertySliderFloat("Vignette Soft", ref p.VignetteSmoothness, 0.05f, 1f, out bool c6, "%.2f"))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c6;
+
+                EditorUi.EndPropertyGrid();
             }
 
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndSection();
+        }
 
-            if (ImGuiFieldHelpers.DragVec4("Custom Params 0", ref p.CustomParams0, 0.02f))
+        if (EditorUi.BeginSection("PostFxCustom", EditorIcons.FileCode, "Custom Post-FX Shader", defaultOpen: false))
+        {
+            if (EditorUi.BeginPropertyGrid("PostFxCustomGrid"))
             {
-                LookDoc.IsDirty = true;
+                if (EditorUi.PropertyText("Shader Name", ref LookDoc.Preset.CustomPostFxShaderName, out bool c1))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= c1;
+
+                EditorUi.PropertyRow("Params 0");
+                if (ImGuiFieldHelpers.DragVec4("##CustomP0", ref p.CustomParams0, 0.02f))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                EditorUi.PropertyRow("Params 1");
+                if (ImGuiFieldHelpers.DragVec4("##CustomP1", ref p.CustomParams1, 0.02f))
+                {
+                    LookDoc.IsDirty = true;
+                }
+
+                commit |= ImGui.IsItemDeactivatedAfterEdit();
+
+                EditorUi.EndPropertyGrid();
             }
 
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
-
-            if (ImGuiFieldHelpers.DragVec4("Custom Params 1", ref p.CustomParams1, 0.02f))
-            {
-                LookDoc.IsDirty = true;
-            }
-
-            commit |= ImGui.IsItemDeactivatedAfterEdit();
+            EditorUi.EndSection();
         }
 
         if (commit)

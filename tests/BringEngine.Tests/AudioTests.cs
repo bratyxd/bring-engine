@@ -25,6 +25,7 @@ public static unsafe class AudioTests
         Assert.Run("AudioSystem_ConcurrencyStress_ZeroCrashAndZeroLeak", &TestAudioConcurrencyStress);
         Assert.Run("AudioSystem_HighContentionPausePlayMix_MixClamp_DecodedGuard_AndWavHardening", &TestAudioAndWavRegressionFixes);
         Assert.Run("AudioSystem_HotPlaybackAndMixLoop_ZeroGc", &TestAudioHotLoopZeroGc);
+        Assert.Run("AudioSystem_StartOomMidAllocation_RollsBackPersistentArenaAndZeroLeak", &TestAudioStartOomArenaRollback);
     }
 
     private static void TestWavDecoder()
@@ -1165,5 +1166,46 @@ public static unsafe class AudioTests
 
             o += samples.Length * 4;
         }
+    }
+
+    private static void TestAudioStartOomArenaRollback()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        // Size tightArena so AudioState + Clips allocate successfully, then Voices allocation OOMs mid-Start!
+        var tightArena = LinearArena.Create(4096);
+        try
+        {
+            _ = tightArena.Alloc<byte>(128, 64);
+            nuint offsetBefore = tightArena.Offset;
+            Assert.True(offsetBefore > 0, "Pre-existing arena allocation advanced offset");
+
+            AudioConfig cfg = AudioConfig.Headless;
+            cfg.MaxClips = 8;
+            cfg.MaxVoices = 512;
+            cfg.MaxStreams = 8;
+
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                bool threwOom = false;
+                try
+                {
+                    _ = AudioSystem.Start(ref tightArena, in cfg);
+                }
+                catch (OutOfMemoryException)
+                {
+                    threwOom = true;
+                }
+
+                Assert.True(threwOom, $"AudioSystem.Start OOM attempt {attempt} threw OutOfMemoryException");
+                Assert.Equal(offsetBefore, tightArena.Offset, $"AudioSystem.Start OOM attempt {attempt} rolled back persistentArena.Offset cleanly");
+            }
+        }
+        finally
+        {
+            tightArena.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after AudioSystem.Start OOM rollback test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live blocks after AudioSystem.Start OOM rollback test");
     }
 }

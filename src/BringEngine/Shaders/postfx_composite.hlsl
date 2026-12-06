@@ -80,7 +80,7 @@ float4 PSMain(PSInput input) : SV_Target0
         float vigSmooth = max(ColorGradeVignette.w, 0.05);
         float2 centered = input.Uv * 2.0 - 1.0;
         float dist = length(centered);
-        float vig = smoothstep(1.35, 1.35 - vigSmooth, dist);
+        float vig = 1.0 - smoothstep(1.35 - vigSmooth, 1.35, dist);
         color *= lerp(1.0 - vigIntensity, 1.0, vig);
     }
 

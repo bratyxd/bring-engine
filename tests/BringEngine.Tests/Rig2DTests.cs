@@ -1361,6 +1361,195 @@ public static unsafe class Rig2DTests
             catch (InvalidDataException) { threwSameIk = true; }
             Assert.True(threwSameIk, "2-bone IK with BoneA == BoneB rejected by Rig2DLoader");
             Assert.Equal(offBefore, bundleArena.Offset, "BoneA == BoneB IK rolled back bundleArena");
+
+            // WS8-01: JSON IK BoneB == BoneA rejected directly by Rig2DCompiler
+            const string SameBoneIkJson = """
+            {
+              "name": "ik_same_bone",
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 },
+                { "name": "a", "parent": "root", "x": 0, "y": 0, "length": 40 },
+                { "name": "tgt", "parent": "root", "x": 50, "y": 20 }
+              ],
+              "slots": [],
+              "skins": { "default": {} },
+              "constraints": {
+                "ik": [
+                  { "name": "dup_ik", "order": 0, "bones": ["a", "a"], "target": "tgt", "mix": 1.0 }
+                ]
+              }
+            }
+            """;
+            bool threwCompileSameIk = false;
+            try
+            {
+                Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(SameBoneIkJson));
+            }
+            catch (InvalidDataException)
+            {
+                threwCompileSameIk = true;
+            }
+
+            Assert.True(threwCompileSameIk, "WS8-01: Rig2DCompiler rejects 2-bone IK where boneB == boneA");
+
+            // WS8-01: Signed 32-bit int.MaxValue start/pool offset wraparound checks across all BRIG tables
+            const string RichBrigJson = """
+            {
+              "name": "overflow_test",
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 },
+                { "name": "body", "parent": "root", "x": 0, "y": 20, "length": 40 }
+              ],
+              "slots": [
+                { "name": "s_mesh", "bone": "body", "attachment": "m0" },
+                { "name": "s_seq", "bone": "body", "attachment": "sq0" }
+              ],
+              "skins": {
+                "default": {
+                  "s_mesh": {
+                    "m0": {
+                      "type": "mesh",
+                      "image": "img_m",
+                      "vertices": [[-10, 10], [10, 10], [10, -10]],
+                      "uvs": [[0, 0], [1, 0], [1, 1]],
+                      "triangles": [0, 1, 2],
+                      "weights": [[["body", 1.0]], [["body", 1.0]], [["body", 1.0]]]
+                    }
+                  },
+                  "s_seq": {
+                    "sq0": {
+                      "type": "sequence",
+                      "frames": ["f0", "f1"],
+                      "width": 20,
+                      "height": 20
+                    }
+                  }
+                }
+              },
+              "events": {
+                "hit": { "int": 1 }
+              },
+              "animations": {
+                "act": {
+                  "duration": 1.0,
+                  "bones": {
+                    "body": { "rotate": [{ "time": 0.0, "value": 10 }] }
+                  },
+                  "drawOrder": [
+                    { "time": 0.0, "order": ["s_seq", "s_mesh"] }
+                  ],
+                  "deform": {
+                    "default": {
+                      "s_mesh": {
+                        "m0": [
+                          { "time": 0.0, "vertices": [[1, 0], [0, 1], [0, 0]] }
+                        ]
+                      }
+                    }
+                  },
+                  "events": [
+                    { "time": 0.25, "name": "hit" }
+                  ]
+                }
+              }
+            }
+            """;
+            byte[] richBrig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(RichBrigJson));
+            BrigHeader rh = MemoryMarshal.Read<BrigHeader>(richBrig);
+            Assert.True(rh.DrawOrderPoolCount > 0 && rh.DeformPoolCount > 0 && rh.EventKeyCount > 0 && rh.SequenceFrameNameCount > 0, "WS8-01: Rich BRIG fixture populated all pools");
+            int attOff = sizeof(BrigHeader)
+                + rh.BoneCount * sizeof(Rig2DBoneSetupData)
+                + rh.BoneCount * sizeof(Rig2DAffine2D)
+                + rh.SlotCount * sizeof(Rig2DSlotSetupData);
+            int skinOff = attOff
+                + rh.AttachmentCount * sizeof(Rig2DAttachmentData)
+                + rh.MeshVertexCount * sizeof(Rig2DMeshVertex)
+                + rh.MeshIndexCount * sizeof(uint)
+                + rh.SequenceFrameNameCount * sizeof(StringId);
+            int clipOff = skinOff
+                + rh.SkinCount * sizeof(Rig2DSkinData)
+                + rh.SkinEntryCount * sizeof(Rig2DSkinEntry)
+                + rh.IkConstraintCount * sizeof(Rig2DIkConstraintData)
+                + rh.TransformConstraintCount * sizeof(Rig2DTransformConstraintData)
+                + rh.SpringConstraintCount * sizeof(Rig2DSpringConstraintData)
+                + rh.ConstraintOrderCount * sizeof(Rig2DConstraintOrderItem);
+            int tlOff = clipOff + rh.ClipCount * sizeof(Rig2DAnimClipData);
+            int kfOff = tlOff + rh.TimelineCount * sizeof(Rig2DTimelineData);
+
+            // 9 distinct int.MaxValue overflow cases (VertexStart, IndexStart, SeqFrameStart, Skin EntryStart,
+            // Clip TimelineStart, Clip EventStart, Timeline KeyStart, DrawOrder IntVal, MeshDeform IntVal)
+            for (int testCase = 0; testCase < 9; testCase++)
+            {
+                byte[] bad = (byte[])richBrig.Clone();
+                fixed (byte* pBad = bad)
+                {
+                    switch (testCase)
+                    {
+                        case 0:
+                            ((Rig2DAttachmentData*)(pBad + attOff))[0].VertexStart = int.MaxValue;
+                            break;
+                        case 1:
+                            ((Rig2DAttachmentData*)(pBad + attOff))[0].IndexStart = int.MaxValue;
+                            break;
+                        case 2:
+                            ((Rig2DAttachmentData*)(pBad + attOff))[1].SeqFrameStart = int.MaxValue;
+                            break;
+                        case 3:
+                            ((Rig2DSkinData*)(pBad + skinOff))[0].EntryStart = int.MaxValue;
+                            break;
+                        case 4:
+                            ((Rig2DAnimClipData*)(pBad + clipOff))[0].TimelineStart = int.MaxValue;
+                            break;
+                        case 5:
+                            ((Rig2DAnimClipData*)(pBad + clipOff))[0].EventStart = int.MaxValue;
+                            break;
+                        case 6:
+                            ((Rig2DTimelineData*)(pBad + tlOff))[0].KeyStart = int.MaxValue;
+                            break;
+                        case 7:
+                        {
+                            Rig2DTimelineData* tls = (Rig2DTimelineData*)(pBad + tlOff);
+                            Rig2DKeyframeData* kfs = (Rig2DKeyframeData*)(pBad + kfOff);
+                            for (int t = 0; t < rh.TimelineCount; t++)
+                            {
+                                if (tls[t].Target == Rig2DTimelineTarget.DrawOrder)
+                                {
+                                    kfs[tls[t].KeyStart].IntVal = int.MaxValue;
+                                }
+                            }
+
+                            break;
+                        }
+                        case 8:
+                        {
+                            Rig2DTimelineData* tls = (Rig2DTimelineData*)(pBad + tlOff);
+                            Rig2DKeyframeData* kfs = (Rig2DKeyframeData*)(pBad + kfOff);
+                            for (int t = 0; t < rh.TimelineCount; t++)
+                            {
+                                if (tls[t].Target == Rig2DTimelineTarget.MeshDeform)
+                                {
+                                    kfs[tls[t].KeyStart].IntVal = int.MaxValue;
+                                }
+                            }
+
+                            break;
+                        }
+                    }
+                }
+
+                bool threwOverflow = false;
+                try
+                {
+                    Rig2DLoader.LoadFromMemory(bad, ref bundleArena, ref rigs, bId);
+                }
+                catch (InvalidDataException)
+                {
+                    threwOverflow = true;
+                }
+
+                Assert.True(threwOverflow, $"WS8-01: int.MaxValue start/pool offset case {testCase} rejected with InvalidDataException");
+                Assert.Equal(offBefore, bundleArena.Offset, $"WS8-01: int.MaxValue case {testCase} rolled back bundleArena");
+            }
         }
         finally
         {

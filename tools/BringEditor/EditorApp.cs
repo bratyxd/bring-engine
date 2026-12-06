@@ -3,10 +3,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using BringEditor.Core;
 using BringEditor.ImGuiBackend;
+using BringEditor.UI;
 using BringEditor.Workspaces;
 using BringEngine;
 using BringEngine.Assets;
@@ -70,6 +73,9 @@ public sealed unsafe class EditorApp
     private readonly UiWorkspace _uiWorkspace = new();
     private readonly ImGuiSdl3GpuRenderer _imguiRenderer = new();
     private readonly EditorPlayController _playController = new();
+    private readonly EditorPackController _packController = new();
+    private readonly EditorThumbnailCache _thumbnailCache = new();
+    private readonly SpriteSliceEditor _spriteSliceEditor = new();
 
     private EditorWorkspaceKind _activeWorkspace;
     private bool _dockLayoutBuilt;
@@ -84,19 +90,66 @@ public sealed unsafe class EditorApp
 
     // Hot-reload state
     private bool _hotReloadEnabled = true;
+    private AssetWatchHandle _assetsWatch = AssetWatchHandle.Invalid;
+    private AssetWatchHandle _rawAssetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _projectWatch = AssetWatchHandle.Invalid;
     private int _hotReloadEventCount;
     private readonly Dictionary<string, long> _recentInternalSaves = new(
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
+    internal enum PendingDestructiveActionKind : byte
+    {
+        None = 0,
+        NewVfx = 1,
+        NewLook = 2,
+        NewLevel = 3,
+        NewUi = 4,
+        UnloadScene = 5,
+        OpenDocument = 6,
+    }
+
+    private readonly struct PendingDestructiveAction
+    {
+        public readonly PendingDestructiveActionKind Kind;
+        public readonly string TargetPath;
+        public readonly LevelSceneSlot? SceneSlot;
+
+        public PendingDestructiveAction(
+            PendingDestructiveActionKind kind,
+            string targetPath = "",
+            LevelSceneSlot? sceneSlot = null)
+        {
+            Kind = kind;
+            TargetPath = targetPath;
+            SceneSlot = sceneSlot;
+        }
+    }
+
+    private readonly struct PendingSaveAsEntry
+    {
+        public readonly string Target;
+        public readonly LevelSceneSlot? SceneSlot;
+
+        public PendingSaveAsEntry(string target, LevelSceneSlot? sceneSlot = null)
+        {
+            Target = target;
+            SceneSlot = sceneSlot;
+        }
+    }
+
     // File modals
     private bool _openFileModal;
     private bool _openFileAdditiveMode;
     private bool _saveAsModal;
+    private bool _confirmQuitModal;
+    private bool _quitAfterSaveAll;
+    private bool _confirmActionModal;
+    private PendingDestructiveAction _pendingAction;
+    private bool _executePendingActionAfterSave;
     private string _modalFilePath = string.Empty;
     private string _saveAsTarget = "active"; // "active", "vfx", "look", "level", "level_slot", "ui"
     private LevelSceneSlot? _saveAsSceneSlot;
-    private readonly Queue<LevelSceneSlot> _pendingSaveAsQueue = new();
+    private readonly Queue<PendingSaveAsEntry> _pendingSaveAsQueue = new();
     private string _lastWindowTitle = string.Empty;
 
     // Project manifest (.bproj) state
@@ -104,6 +157,7 @@ public sealed unsafe class EditorApp
     private string? _projectFilePath;
     private bool _hasProjectData;
     private BringProjectData _projectData;
+    private float _smoothedDt = 1f / 60f;
 
     public EditorApp(EditorLaunchOptions options)
     {
@@ -188,12 +242,12 @@ public sealed unsafe class EditorApp
 
             ApplyStartupWorkspace(ref world);
 
-            // Start hot-reload watcher in interactive mode
+            // Start hot-reload watcher in interactive mode (prefer canonical assets/ and raw_assets/ roots)
             if (!captureMode && Directory.Exists(projectRoot))
             {
                 watchPtr = alloc.Persistent.Alloc<AssetWatchState>(1, 64);
                 AssetWatchSystem.Start(watchPtr, ref alloc.Persistent, maxWatches: 16, eventCapacity: 128, pollIntervalMs: 120, debounceMs: 80);
-                _projectWatch = AssetWatchSystem.WatchDirectory(watchPtr, projectRoot, ".json", recursive: true);
+                StartProjectWatches(watchPtr, projectRoot);
             }
 
             if (!string.IsNullOrWhiteSpace(_projectFilePath))
@@ -220,7 +274,7 @@ public sealed unsafe class EditorApp
                 Enabled = 1,
             };
 
-            while (win.Closed == 0 && !_quitRequested)
+            while (!_quitRequested)
             {
                 float dt = PlatformSystem.PollDeltaSeconds(ref win);
                 if (dt <= 0f)
@@ -236,7 +290,22 @@ public sealed unsafe class EditorApp
                 PlatformSystem.PollEvents(ref win, ref world.Input, &ImGuiSdl3Input.OnRawSdlEvent, &bridgeData);
                 if (win.Closed != 0)
                 {
-                    break;
+                    win.Closed = 0;
+                    world.Input.QuitRequested = 0;
+                    RequestQuit();
+                    if (_quitRequested)
+                    {
+                        break;
+                    }
+
+                    // If user closed from taskbar while minimized, restore & raise so the unsaved-changes dialog is visible
+                    if (win.Window != nint.Zero &&
+                        (win.Minimized != 0 || (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
+                    {
+                        SDL.RestoreWindow(win.Window);
+                        SDL.RaiseWindow(win.Window);
+                        win.Minimized = 0;
+                    }
                 }
 
                 if (win.Minimized != 0 || (win.Window != nint.Zero && (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
@@ -247,7 +316,7 @@ public sealed unsafe class EditorApp
 
                 if (watchPtr != null && _hotReloadEnabled)
                 {
-                    PollHotReloadEvents(watchPtr);
+                    PollHotReloadEvents(watchPtr, projectRoot);
                 }
 
                 ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, projectRoot, dt, captureToOffscreen: false);
@@ -259,25 +328,24 @@ public sealed unsafe class EditorApp
         finally
         {
             _playController.Dispose();
+            _packController.Dispose();
 
             if (watchPtr != null)
             {
-                if (_projectWatch.IsValid)
-                {
-                    AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
-                    _projectWatch = AssetWatchHandle.Invalid;
-                }
-
+                StopProjectWatches(watchPtr);
                 AssetWatchSystem.Stop(watchPtr);
             }
 
             _levelWorkspace.Dispose(ref world, ref alloc);
             _uiWorkspace.Dispose();
+            _thumbnailCache.Dispose(_imguiRenderer);
             _imguiRenderer.Dispose();
 
             if (imguiCreated)
             {
                 ImGui.DestroyContext(imguiCtx);
+                ImGuiSdl3Input.Shutdown();
+                EditorTheme.ResetFontRefs();
             }
 
             if (gpuPtr != null)
@@ -309,6 +377,7 @@ public sealed unsafe class EditorApp
         Directory.CreateDirectory(outDir);
 
         const int TotalFrames = 6;
+        _thumbnailCache.MaxUploadsPerFrame = 12;
         for (int f = 0; f < TotalFrames; f++)
         {
             bool finalFrame = f == TotalFrames - 1;
@@ -432,21 +501,41 @@ public sealed unsafe class EditorApp
             offscreenWidth: 1280,
             offscreenHeight: 720,
             extraWantTextInput: _uiWorkspace.WantsOsTextInput);
+        _thumbnailCache.BeginFrame(_imguiRenderer);
         ImGui.NewFrame();
 
         _playController.Poll(_console);
+        _packController.Poll(_console, out bool refreshAssetsAfterPack);
+        if (refreshAssetsAfterPack)
+        {
+            _assetBrowser.Refresh();
+        }
+        if (dt > 1e-5f && dt < 0.5f)
+        {
+            _smoothedDt = _smoothedDt * 0.90f + dt * 0.10f;
+        }
+
         HandleGlobalShortcuts(ref world, ref alloc, projectRoot);
         DrawDockSpaceAndMainMenuBar(ref world, ref alloc, projectRoot);
         DrawActiveWorkspacePanels(ref world, ref alloc, projectRoot, dt);
 
-        AssetBrowserAction browserAction = _assetBrowser.DrawPanel();
+        AssetBrowserAction browserAction = _assetBrowser.DrawPanel(_thumbnailCache, _imguiRenderer);
         if (browserAction.Kind != AssetBrowserActionKind.None)
         {
             HandleAssetBrowserAction(browserAction, ref world, ref alloc, projectRoot);
         }
 
         _console.DrawPanel();
+        DrawStudioStatusBar();
         DrawFileModals(ref world, ref alloc, projectRoot);
+        if (_spriteSliceEditor.DrawModal(_thumbnailCache, _imguiRenderer, _console))
+        {
+            RecordInternalSave(_spriteSliceEditor.PackJsonPath);
+            _assetBrowser.Refresh();
+        }
+
+        DrawConfirmUnsavedActionModal(ref world, ref alloc, projectRoot);
+        DrawConfirmQuitModal(projectRoot);
 
         ImGui.Render();
 
@@ -463,83 +552,66 @@ public sealed unsafe class EditorApp
     private void DrawDockSpaceAndMainMenuBar(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
-        uint dockspaceId = ImGui.DockSpaceOverViewport(0u, mainViewport, ImGuiDockNodeFlags.PassthruCentralNode);
 
-        if (!_dockLayoutBuilt && dockspaceId != 0u)
-        {
-            _dockLayoutBuilt = true;
-            BuildDefaultDockLayout(dockspaceId, mainViewport);
-        }
-
+        // 1. Slim top menu bar (menus + right-aligned project/version badge)
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(8f, 5f));
         if (ImGui.BeginMainMenuBar())
         {
             if (ImGui.BeginMenu("File"))
             {
-                if (ImGui.MenuItem("New VFX Preset"))
+                if (ImGui.MenuItem(EditorIcons.Sparkles + "  New VFX Preset"))
                 {
-                    _vfxWorkspace.VfxDoc.NewDefault();
-                    _vfxWorkspace.SpawnActiveEmitter(ref world, _stageAssets);
-                    _vfxWorkspace.SelectVfxTab();
-                    SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
-                    _console.Info("Created new VFX preset.");
+                    RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref world, ref alloc, projectRoot);
                 }
 
-                if (ImGui.MenuItem("New Look Preset"))
+                if (ImGui.MenuItem(EditorIcons.Sun + "  New Look Preset"))
                 {
-                    _vfxWorkspace.LookDoc.NewDefault();
-                    _vfxWorkspace.SelectLookTab();
-                    SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
-                    _console.Info("Created new Look preset.");
+                    RequestGuardedAction(PendingDestructiveActionKind.NewLook, ref world, ref alloc, projectRoot);
                 }
 
-                if (ImGui.MenuItem("New Level"))
+                if (ImGui.MenuItem(EditorIcons.Layers + "  New Level"))
                 {
-                    _levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
-                    SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                    _console.Info("Created new empty Level document.");
+                    RequestGuardedAction(PendingDestructiveActionKind.NewLevel, ref world, ref alloc, projectRoot);
                 }
 
-                if (ImGui.MenuItem("New Additive Scene"))
+                if (ImGui.MenuItem(EditorIcons.FolderPlus + "  New Additive Scene"))
                 {
                     int addedIdx = _levelWorkspace.AddNewAdditiveScene();
                     SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                     _console.Info($"Added new additive scene '{_levelWorkspace.Scenes[addedIdx].Doc.DisplayName}'.");
                 }
 
-                if (ImGui.MenuItem("New UI Layout"))
+                if (ImGui.MenuItem(EditorIcons.LayoutTemplate + "  New UI Layout"))
                 {
-                    _uiWorkspace.Doc.NewDefault();
-                    _uiWorkspace.MarkLayoutDirty();
-                    SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
-                    _console.Info("Created new UI Layout document.");
+                    RequestGuardedAction(PendingDestructiveActionKind.NewUi, ref world, ref alloc, projectRoot);
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Open File..."))
+                if (ImGui.MenuItem(EditorIcons.FolderOpen + "  Open File..."))
                 {
                     _openFileAdditiveMode = false;
                     _modalFilePath = projectRoot;
                     _openFileModal = true;
                 }
 
-                if (ImGui.MenuItem("Open Scene Additive..."))
+                if (ImGui.MenuItem(EditorIcons.Layers + "  Open Scene Additive..."))
                 {
                     _openFileAdditiveMode = true;
                     _modalFilePath = projectRoot;
                     _openFileModal = true;
                 }
 
-                if (ImGui.MenuItem("Save", "Ctrl+S"))
+                if (ImGui.MenuItem(EditorIcons.Save + "  Save", "Ctrl+S"))
                 {
                     SaveActiveDocument();
                 }
 
-                if (ImGui.MenuItem("Save All Scenes", "Ctrl+Shift+S", false, _activeWorkspace == EditorWorkspaceKind.Level))
+                if (ImGui.MenuItem(EditorIcons.Save + "  Save All Scenes", "Ctrl+Shift+S", false, _activeWorkspace == EditorWorkspaceKind.Level))
                 {
                     SaveAllLevelScenes();
                 }
 
-                if (ImGui.MenuItem("Save As..."))
+                if (ImGui.MenuItem(EditorIcons.FilePlus + "  Save As..."))
                 {
                     BeginSaveAs("active", projectRoot);
                 }
@@ -557,21 +629,21 @@ public sealed unsafe class EditorApp
                     }
                 }
 
-                if (ImGui.MenuItem("Reload From Disk"))
+                if (ImGui.MenuItem(EditorIcons.Refresh + "  Reload From Disk"))
                 {
                     ReloadActiveDocument(ref world, ref alloc, projectRoot);
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Save Project (.bproj)"))
+                if (ImGui.MenuItem(EditorIcons.Package + "  Save Project (.bproj)"))
                 {
                     SaveProjectManifest(projectRoot, out _, out _);
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Exit"))
+                if (ImGui.MenuItem(EditorIcons.Close + "  Exit"))
                 {
-                    _quitRequested = true;
+                    RequestQuit();
                 }
 
                 ImGui.EndMenu();
@@ -579,23 +651,23 @@ public sealed unsafe class EditorApp
 
             if (ImGui.BeginMenu("Edit"))
             {
-                if (ImGui.MenuItem("Undo", "Ctrl+Z"))
+                if (ImGui.MenuItem(EditorIcons.Undo + "  Undo", "Ctrl+Z", false, CanActiveWorkspaceUndo()))
                 {
                     PerformUndo(ref world, ref alloc, projectRoot);
                 }
 
-                if (ImGui.MenuItem("Redo", "Ctrl+Y"))
+                if (ImGui.MenuItem(EditorIcons.Redo + "  Redo", "Ctrl+Y", false, CanActiveWorkspaceRedo()))
                 {
                     PerformRedo(ref world, ref alloc, projectRoot);
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Duplicate", "Ctrl+D"))
+                if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
                 {
                     PerformDuplicate();
                 }
 
-                if (ImGui.MenuItem("Delete", "Del"))
+                if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
                 {
                     PerformDelete();
                 }
@@ -605,17 +677,17 @@ public sealed unsafe class EditorApp
 
             if (ImGui.BeginMenu("Workspace"))
             {
-                if (ImGui.MenuItem("1. VFX & Look-Dev", string.Empty, _activeWorkspace == EditorWorkspaceKind.VfxLook))
+                if (ImGui.MenuItem(EditorIcons.Sparkles + "  1. VFX & Look-Dev", string.Empty, _activeWorkspace == EditorWorkspaceKind.VfxLook))
                 {
                     SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 }
 
-                if (ImGui.MenuItem("2. Level Placement", string.Empty, _activeWorkspace == EditorWorkspaceKind.Level))
+                if (ImGui.MenuItem(EditorIcons.Layers + "  2. Level Placement", string.Empty, _activeWorkspace == EditorWorkspaceKind.Level))
                 {
                     SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 }
 
-                if (ImGui.MenuItem("3. UI Layout Designer", string.Empty, _activeWorkspace == EditorWorkspaceKind.Ui))
+                if (ImGui.MenuItem(EditorIcons.LayoutTemplate + "  3. UI Layout Designer", string.Empty, _activeWorkspace == EditorWorkspaceKind.Ui))
                 {
                     SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
                 }
@@ -626,49 +698,57 @@ public sealed unsafe class EditorApp
             if (ImGui.BeginMenu("Tools"))
             {
                 EditorPlayState playState = _playController.State;
-                string playMenuLabel = playState == EditorPlayState.Running ? "Restart Game" : "Play / Restart Game";
+                string playMenuLabel = playState == EditorPlayState.Running
+                    ? EditorIcons.Restart + "  Restart Game"
+                    : EditorIcons.Play + "  Play / Restart Game";
                 if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building))
                 {
                     StartOrRestartPlay(projectRoot);
                 }
 
-                if (ImGui.MenuItem("Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle))
+                if (ImGui.MenuItem(EditorIcons.Stop + "  Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle))
                 {
                     StopPlay();
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Build & Play (Source .csproj)", string.Empty, _playController.Source == EditorPlaySource.BuildAndPlay))
+                if (ImGui.MenuItem(EditorIcons.Hammer + "  Build & Play (Source .csproj)", string.Empty, _playController.Source == EditorPlaySource.BuildAndPlay))
                 {
                     _playController.Source = EditorPlaySource.BuildAndPlay;
                 }
 
-                if (ImGui.MenuItem("Launch Published Exe (dist/)", string.Empty, _playController.Source == EditorPlaySource.PublishedExe))
+                if (ImGui.MenuItem(EditorIcons.Package + "  Launch Published Exe (dist/)", string.Empty, _playController.Source == EditorPlaySource.PublishedExe))
                 {
                     _playController.Source = EditorPlaySource.PublishedExe;
                 }
 
                 bool launchWindowed = _playController.LaunchWindowed;
-                if (ImGui.MenuItem("Launch Windowed (--windowed)", string.Empty, ref launchWindowed))
+                if (ImGui.MenuItem(EditorIcons.AppWindow + "  Launch Windowed (--windowed)", string.Empty, ref launchWindowed))
                 {
                     _playController.LaunchWindowed = launchWindowed;
                 }
 
                 bool autoSaveOnPlay = _playController.AutoSaveOnPlay;
-                if (ImGui.MenuItem("Auto-Save Pathed Docs on Play", string.Empty, ref autoSaveOnPlay))
+                if (ImGui.MenuItem(EditorIcons.Save + "  Auto-Save Pathed Docs on Play", string.Empty, ref autoSaveOnPlay))
                 {
                     _playController.AutoSaveOnPlay = autoSaveOnPlay;
                 }
 
                 ImGui.Separator();
-                if (ImGui.MenuItem("Pack Assets (BringPacker)"))
+                bool isPacking = _packController.IsPacking;
+                if (ImGui.MenuItem(EditorIcons.Package + "  Pack Assets (raw_assets/ -> assets/bundles/)", string.Empty, false, !isPacking))
                 {
                     RunBringPacker(projectRoot);
                 }
 
+                if (isPacking && ImGui.MenuItem(EditorIcons.Stop + "  Cancel Asset Packing"))
+                {
+                    _packController.Cancel();
+                }
+
                 ImGui.Separator();
-                ImGui.MenuItem($"Hot-Reload Watcher ({(_hotReloadEnabled ? "ON" : "OFF")}, {_hotReloadEventCount} events)", string.Empty, ref _hotReloadEnabled);
-                if (ImGui.MenuItem("Reset Dock Layout"))
+                ImGui.MenuItem($"{EditorIcons.Radio}  Hot-Reload Watcher ({(_hotReloadEnabled ? "ON" : "OFF")}, {_hotReloadEventCount} events)", string.Empty, ref _hotReloadEnabled);
+                if (ImGui.MenuItem(EditorIcons.LayoutGrid + "  Reset Dock Layout"))
                 {
                     _dockLayoutBuilt = false;
                 }
@@ -676,137 +756,435 @@ public sealed unsafe class EditorApp
                 ImGui.EndMenu();
             }
 
-            // Quick workspace switcher pills on the menu bar
-            ImGui.Separator();
-            DrawWorkspacePill("VFX & Look", EditorWorkspaceKind.VfxLook, ref world);
-            DrawWorkspacePill("Level", EditorWorkspaceKind.Level, ref world);
-            DrawWorkspacePill("UI Layout", EditorWorkspaceKind.Ui, ref world);
+            // Right-aligned project name + Bring Engine version readout
+            string projectBadge = string.IsNullOrWhiteSpace(_projectName)
+                ? $"Bring Studio  ·  v{EngineInfo.Version}"
+                : $"{_projectName}  ·  Bring v{EngineInfo.Version}";
+            bool dirty = IsActiveDocumentDirty();
+            float rightW = ImGui.CalcTextSize(projectBadge).X + (dirty ? 72f : 12f);
+            float rightX = MathF.Max(ImGui.GetCursorPosX() + 12f, ImGui.GetWindowWidth() - rightW - 10f);
+            ImGui.SetCursorPosX(rightX);
+            if (dirty)
+            {
+                EditorUi.DrawPillBadge("Unsaved", new Vector4(0.45f, 0.30f, 0.08f, 0.90f), EditorTheme.Warning, padX: 6f, padY: 1f);
+                ImGui.SameLine(0f, 8f);
+            }
 
-            // Out-of-process Play / Stop controls
-            ImGui.Separator();
-            DrawPlayToolbarControls(projectRoot);
-
-            ImGui.Separator();
-            ImGuiFieldHelpers.TextDisabledUnformatted(GetActiveDocumentBanner());
-
+            ImGuiFieldHelpers.TextDisabledUnformatted(projectBadge);
             ImGui.EndMainMenuBar();
         }
+
+        ImGui.PopStyleVar();
+
+        // 2. Dedicated top studio toolbar (38px height) directly below main menu bar
+        float menuH = ImGui.GetFrameHeight() + 2f;
+        float topY = mainViewport.Pos.Y + menuH;
+        if (mainViewport.WorkPos.Y > topY)
+        {
+            topY = mainViewport.WorkPos.Y;
+        }
+
+        DrawStudioToolbar(mainViewport, topY, ref world, ref alloc, projectRoot);
+
+        // 3. Borderless central DockSpace host strictly between top toolbar and bottom status bar
+        float dockY = topY + EditorTheme.TopToolbarHeight;
+        float dockH = MathF.Max(120f, mainViewport.Pos.Y + mainViewport.Size.Y - dockY - EditorTheme.StatusBarHeight);
+        Vector2 dockPos = new(mainViewport.Pos.X, dockY);
+        Vector2 dockSize = new(mainViewport.Size.X, dockH);
+
+        ImGui.SetNextWindowPos(dockPos);
+        ImGui.SetNextWindowSize(dockSize);
+        ImGui.SetNextWindowViewport(mainViewport.ID);
+
+        ImGuiWindowFlags hostFlags = ImGuiWindowFlags.NoTitleBar |
+                                     ImGuiWindowFlags.NoCollapse |
+                                     ImGuiWindowFlags.NoResize |
+                                     ImGuiWindowFlags.NoMove |
+                                     ImGuiWindowFlags.NoBringToFrontOnFocus |
+                                     ImGuiWindowFlags.NoNavFocus |
+                                     ImGuiWindowFlags.NoDocking;
+
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgCanvas);
+        bool dockHostOpen = ImGui.Begin("##BringStudioDockHost", hostFlags);
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar(3);
+
+        if (dockHostOpen)
+        {
+            uint dockspaceId = ImGui.GetID("BringStudioDockSpace");
+            ImGui.DockSpace(dockspaceId, Vector2.Zero, ImGuiDockNodeFlags.PassthruCentralNode);
+
+            if (!_dockLayoutBuilt && dockspaceId != 0u)
+            {
+                _dockLayoutBuilt = true;
+                BuildDefaultDockLayout(dockspaceId, dockPos, dockSize);
+            }
+        }
+
+        ImGui.End();
     }
 
-    private void DrawPlayToolbarControls(string projectRoot)
+    private void DrawStudioToolbar(
+        ImGuiViewportPtr mainViewport,
+        float topY,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        string projectRoot)
+    {
+        ImGui.SetNextWindowPos(new Vector2(mainViewport.Pos.X, topY));
+        ImGui.SetNextWindowSize(new Vector2(mainViewport.Size.X, EditorTheme.TopToolbarHeight));
+        ImGui.SetNextWindowViewport(mainViewport.ID);
+
+        ImGuiWindowFlags barFlags = ImGuiWindowFlags.NoTitleBar |
+                                    ImGuiWindowFlags.NoResize |
+                                    ImGuiWindowFlags.NoMove |
+                                    ImGuiWindowFlags.NoScrollbar |
+                                    ImGuiWindowFlags.NoScrollWithMouse |
+                                    ImGuiWindowFlags.NoSavedSettings |
+                                    ImGuiWindowFlags.NoDocking |
+                                    ImGuiWindowFlags.NoNavFocus;
+
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 6f));
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgElevated);
+        if (ImGui.Begin("##BringStudioToolbar", barFlags))
+        {
+            // Crisp bottom hairline border
+            Vector2 barMin = ImGui.GetWindowPos();
+            Vector2 barMax = barMin + ImGui.GetWindowSize();
+            ImGui.GetWindowDrawList().AddLine(
+                new Vector2(barMin.X, barMax.Y - 1f),
+                new Vector2(barMax.X, barMax.Y - 1f),
+                EditorTheme.ColorU32(EditorTheme.BorderSubtle),
+                1f);
+
+            const float BtnH = 26f;
+
+            // Left: Quick document actions (Save, Undo, Redo) + Segmented Workspace Switcher
+            if (EditorUi.ToolbarButton("TbSave", EditorIcons.Save, null, "Save active document (Ctrl+S)", height: BtnH))
+            {
+                SaveActiveDocument();
+            }
+
+            ImGui.SameLine(0f, 4f);
+            if (EditorUi.ToolbarButton("TbUndo", EditorIcons.Undo, null, "Undo (Ctrl+Z)", enabled: CanActiveWorkspaceUndo(), height: BtnH))
+            {
+                PerformUndo(ref world, ref alloc, projectRoot);
+            }
+
+            ImGui.SameLine(0f, 4f);
+            if (EditorUi.ToolbarButton("TbRedo", EditorIcons.Redo, null, "Redo (Ctrl+Y)", enabled: CanActiveWorkspaceRedo(), height: BtnH))
+            {
+                PerformRedo(ref world, ref alloc, projectRoot);
+            }
+
+            ImGui.SameLine(0f, 6f);
+            EditorUi.VerticalSeparator(18f, 3f);
+            ImGui.SameLine(0f, 6f);
+
+            if (EditorUi.SegmentedButton("WsVfx", EditorIcons.Sparkles + "  VFX & Look", _activeWorkspace == EditorWorkspaceKind.VfxLook, first: true, last: false, minWidth: 108f, height: BtnH, tooltip: "VFX & Look-Dev Studio"))
+            {
+                SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+            }
+
+            if (EditorUi.SegmentedButton("WsLevel", EditorIcons.Layers + "  Level", _activeWorkspace == EditorWorkspaceKind.Level, first: false, last: false, minWidth: 84f, height: BtnH, tooltip: "Level & Multi-Scene Placement Studio"))
+            {
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            }
+
+            if (EditorUi.SegmentedButton("WsUi", EditorIcons.LayoutTemplate + "  UI Layout", _activeWorkspace == EditorWorkspaceKind.Ui, first: false, last: true, minWidth: 96f, height: BtnH, tooltip: "UI Layout Designer"))
+            {
+                SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+            }
+
+            // Center: Out-of-process Play Transport controls (centered cleanly on the studio bar)
+            float leftEndX = ImGui.GetItemRectMax().X - barMin.X;
+            float playGroupW = _playController.State == EditorPlayState.Running ? 215f : (_playController.State == EditorPlayState.Building ? 225f : 182f);
+            float targetCenterX = MathF.Max(leftEndX + 16f, (mainViewport.Size.X - playGroupW) * 0.5f);
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(targetCenterX);
+            DrawPlayToolbarControls(projectRoot, BtnH);
+
+            // Right: Hot-Reload status pill + Pack Assets button
+            string liveText = _hotReloadEnabled ? "Live Reload" : "Reload Off";
+            bool isPacking = _packController.IsPacking;
+            string packLabel = _packController.StatusLabel;
+            float liveW = ImGui.CalcTextSize(EditorIcons.Radio + " " + liveText).X + 20f;
+            float packW = ImGui.CalcTextSize(EditorIcons.Package + " " + packLabel).X + 20f;
+            float rightGroupW = liveW + 6f + packW;
+            float rightStartX = mainViewport.Size.X - rightGroupW - 12f;
+            if (rightStartX > ImGui.GetItemRectMax().X - barMin.X + 14f)
+            {
+                ImGui.SameLine();
+                ImGui.SetCursorPosX(rightStartX);
+                EditorUi.IconTogglePill(
+                    "TbHotReload",
+                    EditorIcons.Radio,
+                    liveText,
+                    ref _hotReloadEnabled,
+                    $"File hot-reload watcher ({_hotReloadEventCount} events detected)",
+                    activeBg: new Vector4(0.11f, 0.36f, 0.23f, 0.90f),
+                    height: BtnH);
+
+                ImGui.SameLine(0f, 6f);
+                string packTooltip = isPacking
+                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into assets/bundles/..."
+                    : "Pack all raw_assets/<bundle>/ folders into assets/bundles/<bundle>.bpack via BringPacker";
+                if (EditorUi.ToolbarButton(
+                        "TbPack",
+                        EditorIcons.Package,
+                        packLabel,
+                        packTooltip,
+                        enabled: !isPacking,
+                        fill: isPacking ? EditorTheme.AccentSoftBg : null,
+                        height: BtnH))
+                {
+                    RunBringPacker(projectRoot);
+                }
+            }
+        }
+
+        ImGui.End();
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar(3);
+    }
+
+    private void DrawPlayToolbarControls(string projectRoot, float btnHeight)
     {
         EditorPlayState playState = _playController.State;
         if (playState == EditorPlayState.Idle)
         {
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.56f, 0.28f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.22f, 0.66f, 0.34f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.12f, 0.44f, 0.22f, 1f));
-            if (ImGui.SmallButton("Play"))
+            string modeLabel = _playController.Source == EditorPlaySource.BuildAndPlay ? "Build & Play" : "Published Exe";
+            if (EditorUi.ToolbarButton(
+                "TbPlay",
+                EditorIcons.Play,
+                "Play",
+                $"Play game (F5) — {modeLabel}",
+                fill: EditorTheme.SuccessFill,
+                hover: EditorTheme.SuccessHover,
+                active: EditorTheme.SuccessActive,
+                height: btnHeight))
             {
                 StartOrRestartPlay(projectRoot);
-            }
-
-            ImGui.PopStyleColor(3);
-            if (ImGui.IsItemHovered())
-            {
-                string modeLabel = _playController.Source == EditorPlaySource.BuildAndPlay
-                    ? "Build & Play"
-                    : "Published Exe";
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted($"Play game (F5) — {modeLabel}");
-                ImGui.EndTooltip();
             }
         }
         else if (playState == EditorPlayState.Building)
         {
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.76f, 0.50f, 0.12f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.86f, 0.58f, 0.16f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.62f, 0.40f, 0.08f, 1f));
-            if (ImGui.SmallButton("Stop (Building...)"))
+            if (EditorUi.ToolbarButton(
+                "TbStopBuild",
+                EditorIcons.Stop,
+                "Building...",
+                "Cancel active build (Shift+F5)",
+                fill: EditorTheme.WarningFill,
+                hover: EditorTheme.WarningHover,
+                active: EditorTheme.WarningActive,
+                height: btnHeight))
             {
                 StopPlay();
-            }
-
-            ImGui.PopStyleColor(3);
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted("Cancel build (Shift+F5)");
-                ImGui.EndTooltip();
             }
         }
         else
         {
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.74f, 0.20f, 0.20f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.86f, 0.26f, 0.26f, 1f));
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.60f, 0.14f, 0.14f, 1f));
-            if (ImGui.SmallButton("Stop"))
+            if (EditorUi.ToolbarButton(
+                "TbStopRun",
+                EditorIcons.Stop,
+                "Stop",
+                "Stop running game (Shift+F5)",
+                fill: EditorTheme.DangerFill,
+                hover: EditorTheme.DangerHover,
+                active: EditorTheme.DangerActive,
+                height: btnHeight))
             {
                 StopPlay();
             }
 
-            ImGui.PopStyleColor(3);
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted("Stop running game (Shift+F5)");
-                ImGui.EndTooltip();
-            }
-
-            if (ImGui.SmallButton("Restart"))
+            ImGui.SameLine(0f, 4f);
+            if (EditorUi.ToolbarButton("TbRestart", EditorIcons.Restart, null, "Stop and relaunch game (F5)", height: btnHeight))
             {
                 StartOrRestartPlay(projectRoot);
             }
+        }
 
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted("Stop and relaunch game (F5)");
-                ImGui.EndTooltip();
-            }
+        // Quick Build & Play vs Published Exe mode chip
+        ImGui.SameLine(0f, 6f);
+        bool isBuildMode = _playController.Source == EditorPlaySource.BuildAndPlay;
+        string srcIcon = isBuildMode ? EditorIcons.Hammer : EditorIcons.Package;
+        string srcLabel = isBuildMode ? "Build" : "Exe";
+        if (EditorUi.ToolbarButton(
+            "TbPlayMode",
+            srcIcon,
+            srcLabel,
+            isBuildMode
+                ? "Play mode: Build & Play (compiles source .csproj). Click to switch to Published Exe."
+                : "Play mode: Published Exe (launches dist/). Click to switch to Build & Play.",
+            enabled: playState != EditorPlayState.Building,
+            height: btnHeight))
+        {
+            _playController.Source = isBuildMode ? EditorPlaySource.PublishedExe : EditorPlaySource.BuildAndPlay;
+        }
+
+        // Quick --windowed launch toggle pill
+        ImGui.SameLine(0f, 4f);
+        bool launchWin = _playController.LaunchWindowed;
+        if (EditorUi.IconTogglePill("TbWindowed", EditorIcons.AppWindow, null, ref launchWin, "Launch game in windowed mode (--windowed)", height: btnHeight))
+        {
+            _playController.LaunchWindowed = launchWin;
         }
     }
 
-    private void DrawWorkspacePill(string label, EditorWorkspaceKind kind, ref EngineWorld world)
+    private void DrawStudioStatusBar()
     {
-        bool active = _activeWorkspace == kind;
-        if (active)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.18f, 0.52f, 0.78f, 1f));
-        }
+        ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
+        float barY = mainViewport.Pos.Y + mainViewport.Size.Y - EditorTheme.StatusBarHeight;
+        ImGui.SetNextWindowPos(new Vector2(mainViewport.Pos.X, barY));
+        ImGui.SetNextWindowSize(new Vector2(mainViewport.Size.X, EditorTheme.StatusBarHeight));
+        ImGui.SetNextWindowViewport(mainViewport.ID);
 
-        if (ImGui.SmallButton(label) && !active)
-        {
-            SwitchWorkspace(kind, ref world);
-        }
+        ImGuiWindowFlags flags = ImGuiWindowFlags.NoTitleBar |
+                                 ImGuiWindowFlags.NoResize |
+                                 ImGuiWindowFlags.NoMove |
+                                 ImGuiWindowFlags.NoScrollbar |
+                                 ImGuiWindowFlags.NoScrollWithMouse |
+                                 ImGuiWindowFlags.NoSavedSettings |
+                                 ImGuiWindowFlags.NoDocking |
+                                 ImGuiWindowFlags.NoNavFocus;
 
-        if (active)
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 3f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, new Vector2(32f, EditorTheme.StatusBarHeight));
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0.067f, 0.075f, 0.092f, 1.00f));
+        if (ImGui.Begin("##BringStudioStatusBar", flags))
         {
+            Vector2 pos = ImGui.GetWindowPos();
+            ImGui.GetWindowDrawList().AddLine(pos, new Vector2(pos.X + ImGui.GetWindowSize().X, pos.Y), EditorTheme.ColorU32(EditorTheme.BorderSubtle), 1f);
+
+            bool smallFont = EditorUi.PushFontSize(12.5f);
+
+            // Left: Workspace icon + active document breadcrumb
+            string wsIcon = _activeWorkspace switch
+            {
+                EditorWorkspaceKind.VfxLook => EditorIcons.Sparkles,
+                EditorWorkspaceKind.Ui => EditorIcons.LayoutTemplate,
+                _ => EditorIcons.Layers,
+            };
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.AccentBright);
+            ImGui.TextUnformatted(wsIcon);
             ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 6f);
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+            ImGui.TextUnformatted(GetActiveDocumentBanner());
+            ImGui.PopStyleColor();
+
+            if (_playController.State != EditorPlayState.Idle)
+            {
+                ImGui.SameLine(0f, 12f);
+                bool building = _playController.State == EditorPlayState.Building;
+                ImGui.PushStyleColor(ImGuiCol.Text, building ? EditorTheme.Warning : EditorTheme.Success);
+                ImGui.TextUnformatted(building ? EditorIcons.Hammer + "  Building project..." : EditorIcons.Play + "  Game Running");
+                ImGui.PopStyleColor();
+            }
+
+            float leftEndX = ImGui.GetItemRectMax().X - pos.X;
+
+            // Right: Error/Warn summary + Viewport resolution + FPS/ms in monospace
+            bool mono = EditorUi.PushMono(12.0f);
+            uint vpW = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasWidth : _viewportRenderWidth;
+            uint vpH = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasHeight : _viewportRenderHeight;
+            float fps = _smoothedDt > 1e-5f ? 1f / _smoothedDt : 60f;
+            float ms = _smoothedDt * 1000f;
+            string perfStr = $"{vpW}x{vpH}  ·  {fps:F0} FPS ({ms:F1} ms)";
+            string errStr = $"{EditorIcons.CircleX} {_console.ErrorCount}";
+            string wrnStr = $"{EditorIcons.AlertTriangle} {_console.WarnCount}";
+
+            float totalRightW = ImGui.CalcTextSize(errStr).X + ImGui.CalcTextSize(wrnStr).X + ImGui.CalcTextSize(perfStr).X + 34f;
+            float rx = MathF.Max(leftEndX + 12f, mainViewport.Size.X - totalRightW - 10f);
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rx);
+
+            ImGui.PushStyleColor(ImGuiCol.Text, _console.ErrorCount > 0 ? EditorTheme.Danger : EditorTheme.TextMuted);
+            ImGui.TextUnformatted(errStr);
+            ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 8f);
+            ImGui.PushStyleColor(ImGuiCol.Text, _console.WarnCount > 0 ? EditorTheme.Warning : EditorTheme.TextMuted);
+            ImGui.TextUnformatted(wrnStr);
+            ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 14f);
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+            ImGui.TextUnformatted(perfStr);
+            ImGui.PopStyleColor();
+
+            EditorUi.PopFont(mono);
+            EditorUi.PopFont(smallFont);
         }
+
+        ImGui.End();
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar(4);
     }
 
-    private void BuildDefaultDockLayout(uint dockspaceId, ImGuiViewportPtr mainViewport)
+    private bool CanActiveWorkspaceUndo() => _activeWorkspace switch
+    {
+        EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanUndo : _vfxWorkspace.VfxDoc.Undo.CanUndo,
+        EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanUndo,
+        _ => _uiWorkspace.Doc.Undo.CanUndo,
+    };
+
+    private bool CanActiveWorkspaceRedo() => _activeWorkspace switch
+    {
+        EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanRedo : _vfxWorkspace.VfxDoc.Undo.CanRedo,
+        EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanRedo,
+        _ => _uiWorkspace.Doc.Undo.CanRedo,
+    };
+
+    private bool IsActiveDocumentDirty()
+    {
+        if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+        {
+            return _vfxWorkspace.VfxDoc.IsDirty || _vfxWorkspace.LookDoc.IsDirty;
+        }
+
+        if (_activeWorkspace == EditorWorkspaceKind.Level)
+        {
+            for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+            {
+                if (_levelWorkspace.Scenes[i].Doc.IsDirty)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return _uiWorkspace.Doc.IsDirty;
+    }
+
+    private void BuildDefaultDockLayout(uint dockspaceId, Vector2 dockPos, Vector2 dockSize)
     {
         ImGuiP.DockBuilderRemoveNode(dockspaceId);
         ImGuiP.DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags.None);
-        ImGuiP.DockBuilderSetNodePos(dockspaceId, mainViewport.WorkPos);
-        ImGuiP.DockBuilderSetNodeSize(dockspaceId, mainViewport.WorkSize);
+        ImGuiP.DockBuilderSetNodePos(dockspaceId, dockPos);
+        ImGuiP.DockBuilderSetNodeSize(dockspaceId, dockSize);
 
         uint dockMain = dockspaceId;
         uint dockLeft = 0u;
         uint dockRight = 0u;
         uint dockBottom = 0u;
 
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Left, 0.20f, &dockLeft, &dockMain);
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Right, 0.30f, &dockRight, &dockMain);
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Down, 0.25f, &dockBottom, &dockMain);
+        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Left, 0.21f, &dockLeft, &dockMain);
+        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Right, 0.29f, &dockRight, &dockMain);
+        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Down, 0.26f, &dockBottom, &dockMain);
 
-        ImGuiP.DockBuilderDockWindow("Hierarchy", dockLeft);
-        ImGuiP.DockBuilderDockWindow("Viewport", dockMain);
-        ImGuiP.DockBuilderDockWindow("Inspector", dockRight);
-        ImGuiP.DockBuilderDockWindow("Asset Browser", dockBottom);
-        ImGuiP.DockBuilderDockWindow("Console", dockBottom);
+        ImGuiP.DockBuilderDockWindow(EditorPanels.Hierarchy, dockLeft);
+        ImGuiP.DockBuilderDockWindow(EditorPanels.Viewport, dockMain);
+        ImGuiP.DockBuilderDockWindow(EditorPanels.Inspector, dockRight);
+        ImGuiP.DockBuilderDockWindow(EditorPanels.AssetBrowser, dockBottom);
+        ImGuiP.DockBuilderDockWindow(EditorPanels.Console, dockBottom);
         ImGuiP.DockBuilderFinish(dockspaceId);
     }
 
@@ -827,24 +1205,46 @@ public sealed unsafe class EditorApp
             _uiWorkspace.DrawHierarchyPanel(_console);
         }
 
-        // 2. Center Live Bring Engine Viewport
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 4f));
-        if (ImGui.Begin("Viewport"))
+        // 2. Center Live Bring Engine Viewport (edge-to-edge canvas with dedicated slim header bar)
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgCanvas);
+        if (ImGui.Begin(EditorPanels.Viewport))
         {
-            if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
+
+            // Dedicated slim viewport toolbar strip
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgElevated);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 5f));
+            if (ImGui.BeginChild("##ViewportHeaderBar", new Vector2(0f, 34f), ImGuiChildFlags.None, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
             {
-                _vfxWorkspace.DrawViewportToolbar(ref world, projectRoot, ref alloc, _stageAssets, _console);
-            }
-            else if (_activeWorkspace == EditorWorkspaceKind.Level)
-            {
-                _levelWorkspace.DrawViewportToolbar(_console, in world);
-            }
-            else
-            {
-                _uiWorkspace.DrawViewportToolbar();
+                ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(6f, 4f));
+                if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+                {
+                    _vfxWorkspace.DrawViewportToolbar(ref world, projectRoot, ref alloc, _stageAssets, _console);
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.DrawViewportToolbar(_console, in world);
+                }
+                else
+                {
+                    _uiWorkspace.DrawViewportToolbar();
+                }
+
+                ImGui.PopStyleVar();
+
+                Vector2 hbMin = ImGui.GetWindowPos();
+                Vector2 hbMax = hbMin + ImGui.GetWindowSize();
+                ImGui.GetWindowDrawList().AddLine(
+                    new Vector2(hbMin.X, hbMax.Y - 1f),
+                    new Vector2(hbMax.X, hbMax.Y - 1f),
+                    EditorTheme.ColorU32(EditorTheme.BorderSubtle),
+                    1f);
             }
 
-            ImGui.Separator();
+            ImGui.EndChild();
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor();
 
             Vector2 avail = ImGui.GetContentRegionAvail();
             float availW = Math.Max(64f, avail.X);
@@ -853,15 +1253,17 @@ public sealed unsafe class EditorApp
             Vector2 drawSize = new Vector2(availW, availH);
             if (_activeWorkspace == EditorWorkspaceKind.Ui)
             {
+                float padW = Math.Max(64f, availW - 24f);
+                float padH = Math.Max(64f, availH - 24f);
                 float targetAspect = (float)_uiWorkspace.CanvasWidth / Math.Max(1, _uiWorkspace.CanvasHeight);
-                float availAspect = availW / availH;
+                float availAspect = padW / padH;
                 if (availAspect > targetAspect)
                 {
-                    drawSize = new Vector2(availH * targetAspect, availH);
+                    drawSize = new Vector2(padH * targetAspect, padH);
                 }
                 else
                 {
-                    drawSize = new Vector2(availW, availW / targetAspect);
+                    drawSize = new Vector2(padW, padW / targetAspect);
                 }
 
                 Vector2 cursor = ImGui.GetCursorPos();
@@ -877,6 +1279,18 @@ public sealed unsafe class EditorApp
             Vector2 imgMin = ImGui.GetCursorScreenPos();
             ImGui.Image(ImGuiSdl3GpuRenderer.MakeTextureRef(ImGuiSdl3GpuRenderer.ViewportTextureId), drawSize);
             bool hovered = ImGui.IsItemHovered();
+            ImGui.PopStyleVar();
+
+            if (_activeWorkspace == EditorWorkspaceKind.Ui)
+            {
+                ImGui.GetWindowDrawList().AddRect(
+                    imgMin - new Vector2(1f, 1f),
+                    imgMin + drawSize + new Vector2(1f, 1f),
+                    EditorTheme.ColorU32(EditorTheme.BorderLight, 0.65f),
+                    0f,
+                    ImDrawFlags.None,
+                    1f);
+            }
 
             _lastViewportMin = imgMin;
             _lastViewportSize = drawSize;
@@ -898,6 +1312,7 @@ public sealed unsafe class EditorApp
         }
 
         ImGui.End();
+        ImGui.PopStyleColor();
         ImGui.PopStyleVar();
 
         // 3. Right Inspector panel
@@ -928,6 +1343,25 @@ public sealed unsafe class EditorApp
         _uiWorkspace.SetActive(ref world, target == EditorWorkspaceKind.Ui);
     }
 
+    internal static bool IsPrimaryShortcutModifierDown(bool isMacOs, bool keyCtrl, bool keySuper)
+    {
+        return isMacOs ? (keySuper || keyCtrl) : keyCtrl;
+    }
+
+    internal static bool ShouldSuppressUndoRedoShortcuts(bool wantTextInput, bool uiWantsOsTextInput)
+    {
+        return wantTextInput || uiWantsOsTextInput;
+    }
+
+    internal static bool ShouldSuppressDeleteDuplicateShortcuts(
+        bool wantTextInput,
+        bool uiWantsOsTextInput,
+        bool uiPreviewActive,
+        bool viewportHovered)
+    {
+        return wantTextInput || uiWantsOsTextInput || (uiPreviewActive && viewportHovered);
+    }
+
     private void HandleGlobalShortcuts(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         if (ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
@@ -936,43 +1370,46 @@ public sealed unsafe class EditorApp
         }
 
         ImGuiIOPtr io = ImGui.GetIO();
-        bool ctrl = io.KeyCtrl;
+        bool primaryMod = IsPrimaryShortcutModifierDown(OperatingSystem.IsMacOS(), io.KeyCtrl, io.KeySuper);
         bool uiPreviewActive = _activeWorkspace == EditorWorkspaceKind.Ui && _uiWorkspace.InteractivePreview;
-        bool suppressDeleteDuplicate = io.WantTextInput ||
-            _uiWorkspace.WantsOsTextInput ||
-            (uiPreviewActive && _lastViewportHovered);
+        bool suppressUndoRedo = ShouldSuppressUndoRedoShortcuts(io.WantTextInput, _uiWorkspace.WantsOsTextInput);
+        bool suppressDeleteDuplicate = ShouldSuppressDeleteDuplicateShortcuts(
+            io.WantTextInput,
+            _uiWorkspace.WantsOsTextInput,
+            uiPreviewActive,
+            _lastViewportHovered);
 
-        if (!ctrl && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
+        if (!primaryMod && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
         {
             if (_playController.IsActive)
             {
                 StopPlay();
             }
         }
-        else if (!ctrl && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
+        else if (!primaryMod && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
         {
             StartOrRestartPlay(projectRoot);
         }
-        else if (ctrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
+        else if (primaryMod && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
             if (_activeWorkspace == EditorWorkspaceKind.Level)
             {
                 SaveAllLevelScenes();
             }
         }
-        else if (ctrl && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
+        else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
             SaveActiveDocument();
         }
-        else if (ctrl && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z))
+        else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z) && !suppressUndoRedo)
         {
             PerformUndo(ref world, ref alloc, projectRoot);
         }
-        else if ((ctrl && ImGui.IsKeyPressed(ImGuiKey.Y)) || (ctrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z)))
+        else if (((primaryMod && ImGui.IsKeyPressed(ImGuiKey.Y)) || (primaryMod && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z))) && !suppressUndoRedo)
         {
             PerformRedo(ref world, ref alloc, projectRoot);
         }
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.D) && !suppressDeleteDuplicate)
+        else if (primaryMod && ImGui.IsKeyPressed(ImGuiKey.D) && !suppressDeleteDuplicate)
         {
             PerformDuplicate();
         }
@@ -1149,6 +1586,7 @@ public sealed unsafe class EditorApp
 
     private void SaveAllLevelScenes()
     {
+        _quitAfterSaveAll = false;
         _pendingSaveAsQueue.Clear();
         int savedCount = 0;
 
@@ -1162,7 +1600,7 @@ public sealed unsafe class EditorApp
 
             if (string.IsNullOrEmpty(slot.Doc.FilePath))
             {
-                _pendingSaveAsQueue.Enqueue(slot);
+                _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("level_slot", slot));
                 continue;
             }
 
@@ -1201,12 +1639,58 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void BeginSaveAs(string target, string projectRoot)
+    internal static string GetDefaultSaveAsPath(string projectRoot, string target, string displayName)
     {
-        _pendingSaveAsQueue.Clear();
+        string subDir = target switch
+        {
+            "vfx" => Path.Combine("assets", "vfx"),
+            "look" => Path.Combine("assets", "looks"),
+            "ui" => Path.Combine("assets", "ui"),
+            "level" or "level_slot" => Path.Combine("assets", "scenes"),
+            _ => "assets",
+        };
+        return Path.Combine(projectRoot, subDir, displayName);
+    }
+
+    internal static bool TryResolveSaveAsFilePath(string projectRoot, string path, out string fullPath, out string error)
+    {
+        fullPath = string.Empty;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            error = "Output file path cannot be empty.";
+            return false;
+        }
+
+        try
+        {
+            string trimmed = path.Trim();
+            string candidate = Path.IsPathRooted(trimmed)
+                ? trimmed
+                : Path.Combine(projectRoot, trimmed);
+            fullPath = Path.GetFullPath(candidate);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid file path '{path}': {ex.Message}";
+            return false;
+        }
+    }
+
+    private void BeginSaveAs(string target, string projectRoot, bool clearPendingQueue = true)
+    {
+        if (clearPendingQueue)
+        {
+            _quitAfterSaveAll = false;
+            _executePendingActionAfterSave = false;
+            _pendingAction = default;
+            _pendingSaveAsQueue.Clear();
+        }
+
         if (target == "level" || (target == "active" && _activeWorkspace == EditorWorkspaceKind.Level))
         {
-            BeginSaveAsLevelScene(_levelWorkspace.TargetSceneIndex, projectRoot);
+            BeginSaveAsLevelScene(_levelWorkspace.TargetSceneIndex, projectRoot, clearPendingQueue);
             return;
         }
 
@@ -1214,15 +1698,15 @@ public sealed unsafe class EditorApp
         _saveAsSceneSlot = null;
         string defaultFile = target switch
         {
-            "vfx" => _vfxWorkspace.VfxDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.VfxDoc.DisplayName),
-            "look" => _vfxWorkspace.LookDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.LookDoc.DisplayName),
-            "ui" => _uiWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _uiWorkspace.Doc.DisplayName),
+            "vfx" => _vfxWorkspace.VfxDoc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "vfx", _vfxWorkspace.VfxDoc.DisplayName),
+            "look" => _vfxWorkspace.LookDoc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "look", _vfxWorkspace.LookDoc.DisplayName),
+            "ui" => _uiWorkspace.Doc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "ui", _uiWorkspace.Doc.DisplayName),
             _ => _activeWorkspace switch
             {
                 EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive
-                    ? (_vfxWorkspace.LookDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.LookDoc.DisplayName))
-                    : (_vfxWorkspace.VfxDoc.FilePath ?? Path.Combine(projectRoot, _vfxWorkspace.VfxDoc.DisplayName)),
-                _ => _uiWorkspace.Doc.FilePath ?? Path.Combine(projectRoot, _uiWorkspace.Doc.DisplayName),
+                    ? (_vfxWorkspace.LookDoc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "look", _vfxWorkspace.LookDoc.DisplayName))
+                    : (_vfxWorkspace.VfxDoc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "vfx", _vfxWorkspace.VfxDoc.DisplayName)),
+                _ => _uiWorkspace.Doc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "ui", _uiWorkspace.Doc.DisplayName),
             },
         };
         _modalFilePath = defaultFile;
@@ -1233,6 +1717,9 @@ public sealed unsafe class EditorApp
     {
         if (clearPendingQueue)
         {
+            _quitAfterSaveAll = false;
+            _executePendingActionAfterSave = false;
+            _pendingAction = default;
             _pendingSaveAsQueue.Clear();
         }
 
@@ -1248,7 +1735,7 @@ public sealed unsafe class EditorApp
     {
         _saveAsTarget = "level_slot";
         _saveAsSceneSlot = slot;
-        _modalFilePath = slot.Doc.FilePath ?? Path.Combine(projectRoot, slot.Doc.DisplayName);
+        _modalFilePath = slot.Doc.FilePath ?? GetDefaultSaveAsPath(projectRoot, "level_slot", slot.Doc.DisplayName);
         _saveAsModal = true;
     }
 
@@ -1256,17 +1743,962 @@ public sealed unsafe class EditorApp
     {
         while (_pendingSaveAsQueue.Count > 0)
         {
-            LevelSceneSlot next = _pendingSaveAsQueue.Dequeue();
-            if (!_levelWorkspace.ContainsSceneSlot(next) || !next.Doc.IsDirty || !string.IsNullOrEmpty(next.Doc.FilePath))
+            PendingSaveAsEntry next = _pendingSaveAsQueue.Dequeue();
+            if (next.Target == "level_slot")
+            {
+                if (next.SceneSlot == null ||
+                    !_levelWorkspace.ContainsSceneSlot(next.SceneSlot) ||
+                    !next.SceneSlot.Doc.IsDirty ||
+                    !string.IsNullOrEmpty(next.SceneSlot.Doc.FilePath))
+                {
+                    continue;
+                }
+
+                BeginSaveAsLevelSceneSlot(next.SceneSlot, projectRoot);
+                return true;
+            }
+
+            if (next.Target == "vfx")
+            {
+                if (!_vfxWorkspace.VfxDoc.IsDirty || !string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath))
+                {
+                    continue;
+                }
+
+                BeginSaveAs("vfx", projectRoot, clearPendingQueue: false);
+                return true;
+            }
+
+            if (next.Target == "look")
+            {
+                if (!_vfxWorkspace.LookDoc.IsDirty || !string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath))
+                {
+                    continue;
+                }
+
+                BeginSaveAs("look", projectRoot, clearPendingQueue: false);
+                return true;
+            }
+
+            if (next.Target == "ui")
+            {
+                if (!_uiWorkspace.Doc.IsDirty || !string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath))
+                {
+                    continue;
+                }
+
+                BeginSaveAs("ui", projectRoot, clearPendingQueue: false);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal bool HasAnyUnsavedChanges()
+    {
+        if (_vfxWorkspace.VfxDoc.IsDirty || _vfxWorkspace.LookDoc.IsDirty || _uiWorkspace.Doc.IsDirty)
+        {
+            return true;
+        }
+
+        if (_spriteSliceEditor.HasUnsavedChanges)
+        {
+            return true;
+        }
+
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            if (_levelWorkspace.Scenes[i].Doc.IsDirty)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal List<string> GetUnsavedDocumentLabels()
+    {
+        var labels = new List<string>(8);
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            LevelDocument doc = _levelWorkspace.Scenes[i].Doc;
+            if (doc.IsDirty)
+            {
+                string suffix = string.IsNullOrEmpty(doc.FilePath) ? " (new file)" : string.Empty;
+                labels.Add($"Level: {doc.DisplayName}{suffix}");
+            }
+        }
+
+        if (_vfxWorkspace.VfxDoc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"VFX Preset: {_vfxWorkspace.VfxDoc.DisplayName}{suffix}");
+        }
+
+        if (_vfxWorkspace.LookDoc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"Look Preset: {_vfxWorkspace.LookDoc.DisplayName}{suffix}");
+        }
+
+        if (_uiWorkspace.Doc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"UI Layout: {_uiWorkspace.Doc.DisplayName}{suffix}");
+        }
+
+        if (_spriteSliceEditor.HasUnsavedChanges)
+        {
+            labels.Add(_spriteSliceEditor.DisplayTargetLabel);
+        }
+
+        return labels;
+    }
+
+    internal void RequestQuit()
+    {
+        _confirmActionModal = false;
+        _executePendingActionAfterSave = false;
+        _pendingAction = default;
+
+        if (!HasAnyUnsavedChanges())
+        {
+            _quitAfterSaveAll = false;
+            _confirmQuitModal = false;
+            _quitRequested = true;
+            return;
+        }
+
+        if (_spriteSliceEditor.IsOpen)
+        {
+            _spriteSliceEditor.SuspendForExternalModal();
+        }
+
+        _saveAsModal = false;
+        _confirmQuitModal = true;
+    }
+
+    internal void DiscardChangesAndQuit()
+    {
+        _confirmQuitModal = false;
+        _confirmActionModal = false;
+        _quitAfterSaveAll = false;
+        _executePendingActionAfterSave = false;
+        _pendingAction = default;
+        _pendingSaveAsQueue.Clear();
+        _saveAsSceneSlot = null;
+        _saveAsModal = false;
+        _spriteSliceEditor.CloseDiscard();
+        _quitRequested = true;
+    }
+
+    internal void CancelQuit()
+    {
+        _confirmQuitModal = false;
+        _quitAfterSaveAll = false;
+        _pendingSaveAsQueue.Clear();
+        _saveAsSceneSlot = null;
+        _saveAsModal = false;
+        _spriteSliceEditor.ResumeFromExternalModal();
+    }
+
+    internal bool BeginSaveAllAndQuit(string projectRoot)
+    {
+        _confirmQuitModal = false;
+        _confirmActionModal = false;
+        _executePendingActionAfterSave = false;
+        _pendingAction = default;
+        _pendingSaveAsQueue.Clear();
+        _quitAfterSaveAll = true;
+        int savedCount = 0;
+        bool anyFailed = false;
+
+        if (_spriteSliceEditor.HasUnsavedChanges)
+        {
+            if (_spriteSliceEditor.TrySaveCurrent(_console))
+            {
+                RecordInternalSave(_spriteSliceEditor.PackJsonPath);
+                savedCount++;
+            }
+            else
+            {
+                anyFailed = true;
+            }
+        }
+
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            LevelSceneSlot slot = _levelWorkspace.Scenes[i];
+            if (!slot.Doc.IsDirty)
             {
                 continue;
             }
 
-            BeginSaveAsLevelSceneSlot(next, projectRoot);
+            if (string.IsNullOrEmpty(slot.Doc.FilePath))
+            {
+                _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("level_slot", slot));
+                continue;
+            }
+
+            if (slot.Doc.Save(out string err))
+            {
+                RecordInternalSave(slot.Doc.FilePath);
+                savedCount++;
+                _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
+            }
+            else
+            {
+                anyFailed = true;
+                _console.Error($"Save Level failed for '{slot.Doc.DisplayName}': {err}");
+            }
+        }
+
+        if (_vfxWorkspace.VfxDoc.IsDirty)
+        {
+            if (string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath))
+            {
+                _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("vfx"));
+            }
+            else if (_vfxWorkspace.VfxDoc.Save(out string err))
+            {
+                RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
+                savedCount++;
+                _console.Info($"Saved VFX Preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+            }
+            else
+            {
+                anyFailed = true;
+                _console.Error($"Save VFX Preset failed: {err}");
+            }
+        }
+
+        if (_vfxWorkspace.LookDoc.IsDirty)
+        {
+            if (string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath))
+            {
+                _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("look"));
+            }
+            else if (_vfxWorkspace.LookDoc.Save(out string err))
+            {
+                RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
+                savedCount++;
+                _console.Info($"Saved Look Preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+            }
+            else
+            {
+                anyFailed = true;
+                _console.Error($"Save Look Preset failed: {err}");
+            }
+        }
+
+        if (_uiWorkspace.Doc.IsDirty)
+        {
+            if (string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath))
+            {
+                _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("ui"));
+            }
+            else if (_uiWorkspace.Doc.Save(out string err))
+            {
+                RecordInternalSave(_uiWorkspace.Doc.FilePath);
+                savedCount++;
+                _console.Info($"Saved UI Layout: '{_uiWorkspace.Doc.FilePath}'");
+            }
+            else
+            {
+                anyFailed = true;
+                _console.Error($"Save UI Layout failed: {err}");
+            }
+        }
+
+        if (savedCount > 0)
+        {
+            _assetBrowser.Refresh();
+        }
+
+        if (anyFailed)
+        {
+            _quitAfterSaveAll = false;
+            _pendingSaveAsQueue.Clear();
+            _saveAsSceneSlot = null;
+            _spriteSliceEditor.ResumeFromExternalModal();
+            _console.Warn("Quit aborted because one or more documents failed to save.");
+            return false;
+        }
+
+        if (_pendingSaveAsQueue.Count > 0)
+        {
+            if (TryPromptNextPendingSaveAs(projectRoot))
+            {
+                return true;
+            }
+        }
+
+        _quitAfterSaveAll = false;
+        if (!HasAnyUnsavedChanges())
+        {
+            _quitRequested = true;
             return true;
         }
 
         return false;
+    }
+
+    private void DrawConfirmQuitModal(string projectRoot)
+    {
+        const string PopupId = EditorIcons.AlertTriangle + "  Unsaved Changes###ConfirmQuitModal";
+        if (_confirmQuitModal)
+        {
+            if (!HasAnyUnsavedChanges())
+            {
+                _confirmQuitModal = false;
+                _quitRequested = true;
+                return;
+            }
+
+            ImGui.OpenPopup(PopupId);
+            _confirmQuitModal = false;
+        }
+
+        ImGuiViewportPtr vp = ImGui.GetMainViewport();
+        Vector2 center = vp.Pos + vp.Size * 0.5f;
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        ImGui.SetNextWindowSize(new Vector2(450f, 0f), ImGuiCond.Appearing);
+        if (ImGui.BeginPopupModal(PopupId, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            List<string> dirtyDocs = GetUnsavedDocumentLabels();
+
+            bool bold = EditorUi.PushSemiBold(14.0f);
+            ImGui.TextUnformatted("Save changes before closing Bring Editor?");
+            EditorUi.PopFont(bold);
+            ImGuiFieldHelpers.TextDisabledUnformatted("Your unsaved edits will be lost if you close without saving:");
+
+            ImGui.Spacing();
+            float listHeight = Math.Clamp(dirtyDocs.Count * 22f + 12f, 44f, 150f);
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 6f));
+            if (ImGui.BeginChild("UnsavedQuitList", new Vector2(420f, listHeight), ImGuiChildFlags.Borders))
+            {
+                for (int i = 0; i < dirtyDocs.Count; i++)
+                {
+                    ImGui.TextColored(EditorTheme.Warning, EditorIcons.CircleDot);
+                    ImGui.SameLine(0f, 8f);
+                    ImGui.TextUnformatted(dirtyDocs[i]);
+                }
+            }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor();
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            if (EditorUi.ToolbarButton(
+                "QuitSaveAll",
+                EditorIcons.Save,
+                "Save & Quit",
+                "Save all unsaved documents (prompting Save As for new files) and close Bring Editor",
+                fill: EditorTheme.SuccessFill,
+                hover: EditorTheme.SuccessHover,
+                active: EditorTheme.SuccessActive,
+                height: 28f))
+            {
+                BeginSaveAllAndQuit(projectRoot);
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f);
+            if (EditorUi.ToolbarButton(
+                "QuitDontSave",
+                EditorIcons.Trash,
+                "Don't Save",
+                "Discard all unsaved changes and close Bring Editor immediately",
+                fill: EditorTheme.DangerFill,
+                hover: EditorTheme.DangerHover,
+                active: EditorTheme.DangerActive,
+                height: 28f))
+            {
+                DiscardChangesAndQuit();
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f);
+            if (EditorUi.ToolbarButton("QuitCancel", EditorIcons.Close, "Cancel", "Return to Bring Editor without closing", height: 28f) ||
+                ImGui.IsKeyPressed(ImGuiKey.Escape))
+            {
+                CancelQuit();
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.EndPopup();
+        }
+    }
+
+    internal bool RequestGuardedAction(
+        PendingDestructiveActionKind kind,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        string projectRoot,
+        string? targetPath = null,
+        LevelSceneSlot? sceneSlot = null)
+    {
+        string resolvedPath = targetPath ?? string.Empty;
+        if (kind == PendingDestructiveActionKind.OpenDocument)
+        {
+            if (!TryResolveDocumentFilePath(projectRoot, resolvedPath, out string fullPath, out string pathErr))
+            {
+                _console.Error(pathErr);
+                return false;
+            }
+
+            resolvedPath = fullPath;
+            if (!IsSupportedAuthoringExtension(resolvedPath))
+            {
+                OpenDocumentFile(resolvedPath, ref world, ref alloc, projectRoot);
+                return false;
+            }
+        }
+        else if (kind == PendingDestructiveActionKind.UnloadScene)
+        {
+            if (sceneSlot == null || !_levelWorkspace.ContainsSceneSlot(sceneSlot))
+            {
+                return false;
+            }
+        }
+
+        var action = new PendingDestructiveAction(kind, resolvedPath, sceneSlot);
+        List<string> dirtyDocs = GetAffectedUnsavedDocumentLabels(in action);
+        if (dirtyDocs.Count == 0)
+        {
+            ExecuteDestructiveAction(in action, ref world, ref alloc, projectRoot);
+            return true;
+        }
+
+        _pendingAction = action;
+        _executePendingActionAfterSave = false;
+        _confirmActionModal = true;
+        if (_spriteSliceEditor.IsOpen)
+        {
+            _spriteSliceEditor.SuspendForExternalModal();
+        }
+
+        return false;
+    }
+
+    internal bool BeginSaveAndContinuePendingAction(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        _confirmActionModal = false;
+        _quitAfterSaveAll = false;
+        _pendingSaveAsQueue.Clear();
+        _saveAsSceneSlot = null;
+        _executePendingActionAfterSave = true;
+
+        if (_pendingAction.Kind == PendingDestructiveActionKind.None)
+        {
+            _executePendingActionAfterSave = false;
+            _spriteSliceEditor.ResumeFromExternalModal();
+            return true;
+        }
+
+        int savedCount = 0;
+        bool anyFailed = false;
+        CollectAndSaveAffectedDocuments(in _pendingAction, ref savedCount, ref anyFailed);
+
+        if (savedCount > 0)
+        {
+            _assetBrowser.Refresh();
+        }
+
+        if (anyFailed)
+        {
+            _executePendingActionAfterSave = false;
+            _pendingSaveAsQueue.Clear();
+            _saveAsSceneSlot = null;
+            _pendingAction = default;
+            _spriteSliceEditor.ResumeFromExternalModal();
+            _console.Warn("Action aborted because one or more documents failed to save.");
+            return false;
+        }
+
+        if (_pendingSaveAsQueue.Count > 0 && TryPromptNextPendingSaveAs(projectRoot))
+        {
+            return true;
+        }
+
+        _executePendingActionAfterSave = false;
+        PendingDestructiveAction toRun = _pendingAction;
+        _pendingAction = default;
+        ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
+        _spriteSliceEditor.ResumeFromExternalModal();
+        return true;
+    }
+
+    internal void DiscardAndContinuePendingAction(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        _confirmActionModal = false;
+        _executePendingActionAfterSave = false;
+        _pendingSaveAsQueue.Clear();
+        _saveAsSceneSlot = null;
+        _saveAsModal = false;
+        PendingDestructiveAction toRun = _pendingAction;
+        _pendingAction = default;
+        if (toRun.Kind != PendingDestructiveActionKind.None)
+        {
+            ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
+        }
+
+        _spriteSliceEditor.ResumeFromExternalModal();
+    }
+
+    internal void CancelPendingAction()
+    {
+        _confirmActionModal = false;
+        _executePendingActionAfterSave = false;
+        _pendingSaveAsQueue.Clear();
+        _saveAsSceneSlot = null;
+        _saveAsModal = false;
+        _pendingAction = default;
+        _spriteSliceEditor.ResumeFromExternalModal();
+    }
+
+    private static bool IsSupportedAuthoringExtension(string fullPath)
+    {
+        return fullPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) ||
+               fullPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase) ||
+               fullPath.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+               fullPath.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase) ||
+               fullPath.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private List<string> GetAffectedUnsavedDocumentLabels(in PendingDestructiveAction action)
+    {
+        var labels = new List<string>(4);
+        switch (action.Kind)
+        {
+            case PendingDestructiveActionKind.NewVfx:
+                AppendIfDirtyVfx(labels);
+                break;
+
+            case PendingDestructiveActionKind.NewLook:
+                AppendIfDirtyLook(labels);
+                break;
+
+            case PendingDestructiveActionKind.NewLevel:
+                AppendAllDirtyLevels(labels);
+                break;
+
+            case PendingDestructiveActionKind.NewUi:
+                AppendIfDirtyUi(labels);
+                break;
+
+            case PendingDestructiveActionKind.UnloadScene:
+                if (action.SceneSlot != null &&
+                    _levelWorkspace.ContainsSceneSlot(action.SceneSlot) &&
+                    action.SceneSlot.Doc.IsDirty)
+                {
+                    string suffix = string.IsNullOrEmpty(action.SceneSlot.Doc.FilePath) ? " (new file)" : string.Empty;
+                    labels.Add($"Level: {action.SceneSlot.Doc.DisplayName}{suffix}");
+                }
+
+                break;
+
+            case PendingDestructiveActionKind.OpenDocument:
+                if (action.TargetPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendIfDirtyVfx(labels);
+                }
+                else if (action.TargetPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendIfDirtyLook(labels);
+                }
+                else if (action.TargetPath.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+                         action.TargetPath.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendAllDirtyLevels(labels);
+                }
+                else if (action.TargetPath.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendIfDirtyUi(labels);
+                }
+
+                break;
+        }
+
+        return labels;
+    }
+
+    private void AppendIfDirtyVfx(List<string> labels)
+    {
+        if (_vfxWorkspace.VfxDoc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"VFX Preset: {_vfxWorkspace.VfxDoc.DisplayName}{suffix}");
+        }
+    }
+
+    private void AppendIfDirtyLook(List<string> labels)
+    {
+        if (_vfxWorkspace.LookDoc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"Look Preset: {_vfxWorkspace.LookDoc.DisplayName}{suffix}");
+        }
+    }
+
+    private void AppendIfDirtyUi(List<string> labels)
+    {
+        if (_uiWorkspace.Doc.IsDirty)
+        {
+            string suffix = string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath) ? " (new file)" : string.Empty;
+            labels.Add($"UI Layout: {_uiWorkspace.Doc.DisplayName}{suffix}");
+        }
+    }
+
+    private void AppendAllDirtyLevels(List<string> labels)
+    {
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            LevelDocument doc = _levelWorkspace.Scenes[i].Doc;
+            if (doc.IsDirty)
+            {
+                string suffix = string.IsNullOrEmpty(doc.FilePath) ? " (new file)" : string.Empty;
+                labels.Add($"Level: {doc.DisplayName}{suffix}");
+            }
+        }
+    }
+
+    private void CollectAndSaveAffectedDocuments(in PendingDestructiveAction action, ref int savedCount, ref bool anyFailed)
+    {
+        switch (action.Kind)
+        {
+            case PendingDestructiveActionKind.NewVfx:
+                SaveOrQueueVfx(ref savedCount, ref anyFailed);
+                break;
+
+            case PendingDestructiveActionKind.NewLook:
+                SaveOrQueueLook(ref savedCount, ref anyFailed);
+                break;
+
+            case PendingDestructiveActionKind.NewLevel:
+                SaveOrQueueAllLevels(ref savedCount, ref anyFailed);
+                break;
+
+            case PendingDestructiveActionKind.NewUi:
+                SaveOrQueueUi(ref savedCount, ref anyFailed);
+                break;
+
+            case PendingDestructiveActionKind.UnloadScene:
+                if (action.SceneSlot != null && _levelWorkspace.ContainsSceneSlot(action.SceneSlot))
+                {
+                    SaveOrQueueLevelSlot(action.SceneSlot, ref savedCount, ref anyFailed);
+                }
+
+                break;
+
+            case PendingDestructiveActionKind.OpenDocument:
+                if (action.TargetPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveOrQueueVfx(ref savedCount, ref anyFailed);
+                }
+                else if (action.TargetPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveOrQueueLook(ref savedCount, ref anyFailed);
+                }
+                else if (action.TargetPath.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+                         action.TargetPath.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveOrQueueAllLevels(ref savedCount, ref anyFailed);
+                }
+                else if (action.TargetPath.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveOrQueueUi(ref savedCount, ref anyFailed);
+                }
+
+                break;
+        }
+    }
+
+    private void SaveOrQueueVfx(ref int savedCount, ref bool anyFailed)
+    {
+        if (!_vfxWorkspace.VfxDoc.IsDirty)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath))
+        {
+            _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("vfx"));
+        }
+        else if (_vfxWorkspace.VfxDoc.Save(out string err))
+        {
+            RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
+            savedCount++;
+            _console.Info($"Saved VFX Preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+        }
+        else
+        {
+            anyFailed = true;
+            _console.Error($"Save VFX Preset failed: {err}");
+        }
+    }
+
+    private void SaveOrQueueLook(ref int savedCount, ref bool anyFailed)
+    {
+        if (!_vfxWorkspace.LookDoc.IsDirty)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath))
+        {
+            _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("look"));
+        }
+        else if (_vfxWorkspace.LookDoc.Save(out string err))
+        {
+            RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
+            savedCount++;
+            _console.Info($"Saved Look Preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+        }
+        else
+        {
+            anyFailed = true;
+            _console.Error($"Save Look Preset failed: {err}");
+        }
+    }
+
+    private void SaveOrQueueUi(ref int savedCount, ref bool anyFailed)
+    {
+        if (!_uiWorkspace.Doc.IsDirty)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath))
+        {
+            _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("ui"));
+        }
+        else if (_uiWorkspace.Doc.Save(out string err))
+        {
+            RecordInternalSave(_uiWorkspace.Doc.FilePath);
+            savedCount++;
+            _console.Info($"Saved UI Layout: '{_uiWorkspace.Doc.FilePath}'");
+        }
+        else
+        {
+            anyFailed = true;
+            _console.Error($"Save UI Layout failed: {err}");
+        }
+    }
+
+    private void SaveOrQueueAllLevels(ref int savedCount, ref bool anyFailed)
+    {
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            SaveOrQueueLevelSlot(_levelWorkspace.Scenes[i], ref savedCount, ref anyFailed);
+        }
+    }
+
+    private void SaveOrQueueLevelSlot(LevelSceneSlot slot, ref int savedCount, ref bool anyFailed)
+    {
+        if (!slot.Doc.IsDirty)
+        {
+            return;
+        }
+
+        if (string.IsNullOrEmpty(slot.Doc.FilePath))
+        {
+            _pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("level_slot", slot));
+        }
+        else if (slot.Doc.Save(out string err))
+        {
+            RecordInternalSave(slot.Doc.FilePath);
+            savedCount++;
+            _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
+        }
+        else
+        {
+            anyFailed = true;
+            _console.Error($"Save Level failed for '{slot.Doc.DisplayName}': {err}");
+        }
+    }
+
+    private void ExecuteDestructiveAction(
+        in PendingDestructiveAction action,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        string projectRoot)
+    {
+        switch (action.Kind)
+        {
+            case PendingDestructiveActionKind.NewVfx:
+                _vfxWorkspace.VfxDoc.NewDefault();
+                _vfxWorkspace.SpawnActiveEmitter(ref world, _stageAssets);
+                _vfxWorkspace.SelectVfxTab();
+                SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+                _console.Info("Created new VFX preset.");
+                break;
+
+            case PendingDestructiveActionKind.NewLook:
+                _vfxWorkspace.LookDoc.NewDefault();
+                _vfxWorkspace.SelectLookTab();
+                SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+                _console.Info("Created new Look preset.");
+                break;
+
+            case PendingDestructiveActionKind.NewLevel:
+                _levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                _console.Info("Created new empty Level document.");
+                break;
+
+            case PendingDestructiveActionKind.NewUi:
+                _uiWorkspace.Doc.NewDefault();
+                _uiWorkspace.MarkLayoutDirty();
+                SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+                _console.Info("Created new UI Layout document.");
+                break;
+
+            case PendingDestructiveActionKind.UnloadScene:
+                if (action.SceneSlot != null)
+                {
+                    int idx = -1;
+                    for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+                    {
+                        if (_levelWorkspace.Scenes[i] == action.SceneSlot)
+                        {
+                            idx = i;
+                            break;
+                        }
+                    }
+
+                    if (idx >= 0)
+                    {
+                        bool wasSingleScene = _levelWorkspace.Scenes.Count == 1;
+                        if (_levelWorkspace.UnloadScene(idx, ref world, ref alloc, out string unloadedName))
+                        {
+                            _console.Info(wasSingleScene
+                                ? $"Cleared scene '{unloadedName}'."
+                                : $"Unloaded scene '{unloadedName}'.");
+                        }
+                    }
+                }
+
+                break;
+
+            case PendingDestructiveActionKind.OpenDocument:
+                OpenDocumentFile(action.TargetPath, ref world, ref alloc, projectRoot);
+                break;
+        }
+    }
+
+    private static string GetDestructiveActionHeading(PendingDestructiveActionKind kind) => kind switch
+    {
+        PendingDestructiveActionKind.NewVfx => "Save changes before creating a new VFX preset?",
+        PendingDestructiveActionKind.NewLook => "Save changes before creating a new Look preset?",
+        PendingDestructiveActionKind.NewLevel => "Save changes before creating a new Level?",
+        PendingDestructiveActionKind.NewUi => "Save changes before creating a new UI Layout?",
+        PendingDestructiveActionKind.UnloadScene => "Save changes before unloading this scene?",
+        PendingDestructiveActionKind.OpenDocument => "Save changes before opening another document?",
+        _ => "Save changes before continuing?",
+    };
+
+    private void DrawConfirmUnsavedActionModal(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        const string PopupId = EditorIcons.AlertTriangle + "  Unsaved Changes###ConfirmUnsavedActionModal";
+        if (_confirmActionModal)
+        {
+            List<string> checkDirty = GetAffectedUnsavedDocumentLabels(in _pendingAction);
+            if (checkDirty.Count == 0)
+            {
+                _confirmActionModal = false;
+                PendingDestructiveAction toRun = _pendingAction;
+                _pendingAction = default;
+                ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
+                _spriteSliceEditor.ResumeFromExternalModal();
+                return;
+            }
+
+            ImGui.OpenPopup(PopupId);
+            _confirmActionModal = false;
+        }
+
+        ImGuiViewportPtr vp = ImGui.GetMainViewport();
+        Vector2 center = vp.Pos + vp.Size * 0.5f;
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        ImGui.SetNextWindowSize(new Vector2(450f, 0f), ImGuiCond.Appearing);
+        if (ImGui.BeginPopupModal(PopupId, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            List<string> dirtyDocs = GetAffectedUnsavedDocumentLabels(in _pendingAction);
+
+            bool bold = EditorUi.PushSemiBold(14.0f);
+            ImGui.TextUnformatted(GetDestructiveActionHeading(_pendingAction.Kind));
+            EditorUi.PopFont(bold);
+            ImGuiFieldHelpers.TextDisabledUnformatted("Your unsaved edits will be lost if you continue without saving:");
+
+            ImGui.Spacing();
+            float listHeight = Math.Clamp(dirtyDocs.Count * 22f + 12f, 44f, 150f);
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 6f));
+            if (ImGui.BeginChild("UnsavedActionList", new Vector2(420f, listHeight), ImGuiChildFlags.Borders))
+            {
+                for (int i = 0; i < dirtyDocs.Count; i++)
+                {
+                    ImGui.TextColored(EditorTheme.Warning, EditorIcons.CircleDot);
+                    ImGui.SameLine(0f, 8f);
+                    ImGui.TextUnformatted(dirtyDocs[i]);
+                }
+            }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar();
+            ImGui.PopStyleColor();
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            if (EditorUi.ToolbarButton(
+                "ActSaveContinue",
+                EditorIcons.Save,
+                "Save & Continue",
+                "Save affected documents (prompting Save As for new files) and continue",
+                fill: EditorTheme.SuccessFill,
+                hover: EditorTheme.SuccessHover,
+                active: EditorTheme.SuccessActive,
+                height: 28f))
+            {
+                BeginSaveAndContinuePendingAction(ref world, ref alloc, projectRoot);
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f);
+            if (EditorUi.ToolbarButton(
+                "ActDontSave",
+                EditorIcons.Trash,
+                "Don't Save",
+                "Discard unsaved edits on affected documents and continue",
+                fill: EditorTheme.DangerFill,
+                hover: EditorTheme.DangerHover,
+                active: EditorTheme.DangerActive,
+                height: 28f))
+            {
+                DiscardAndContinuePendingAction(ref world, ref alloc, projectRoot);
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.SameLine(0f, 8f);
+            if (EditorUi.ToolbarButton("ActCancel", EditorIcons.Close, "Cancel", "Cancel action and keep current documents", height: 28f) ||
+                ImGui.IsKeyPressed(ImGuiKey.Escape))
+            {
+                CancelPendingAction();
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.EndPopup();
+        }
     }
 
     private bool ReloadLevelScene(int sceneIndex)
@@ -1473,12 +2905,14 @@ public sealed unsafe class EditorApp
                 break;
 
             case LevelHierarchyActionKind.UnloadScene:
-                bool wasSingleScene = _levelWorkspace.Scenes.Count == 1;
-                if (_levelWorkspace.UnloadScene(action.SceneIndex, ref world, ref alloc, out string unloadedName))
+                if ((uint)action.SceneIndex < (uint)_levelWorkspace.Scenes.Count)
                 {
-                    _console.Info(wasSingleScene
-                        ? $"Cleared scene '{unloadedName}'."
-                        : $"Unloaded scene '{unloadedName}'.");
+                    RequestGuardedAction(
+                        PendingDestructiveActionKind.UnloadScene,
+                        ref world,
+                        ref alloc,
+                        projectRoot,
+                        sceneSlot: _levelWorkspace.Scenes[action.SceneIndex]);
                 }
 
                 break;
@@ -1496,7 +2930,12 @@ public sealed unsafe class EditorApp
         switch (action.Kind)
         {
             case AssetBrowserActionKind.OpenDocument:
-                OpenDocumentFile(action.Item.FullPath, ref world, ref alloc, projectRoot);
+                RequestGuardedAction(
+                    PendingDestructiveActionKind.OpenDocument,
+                    ref world,
+                    ref alloc,
+                    projectRoot,
+                    targetPath: action.Item.FullPath);
                 break;
 
             case AssetBrowserActionKind.OpenDocumentAdditive:
@@ -1509,7 +2948,7 @@ public sealed unsafe class EditorApp
                 break;
 
             case AssetBrowserActionKind.ImportTilemap:
-                if (_levelWorkspace.ImportTilemapFromFile(action.Item.FullPath, out string summary, out string err))
+                if (_levelWorkspace.ImportTilemapFromFile(action.Item.FullPath, out string summary, out string err, projectRoot))
                 {
                     SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                     _console.Info(summary);
@@ -1526,26 +2965,49 @@ public sealed unsafe class EditorApp
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info($"Assigned VFX texture '{action.Item.RelativePath}'.");
                 break;
+
+            case AssetBrowserActionKind.EditSpriteSlice:
+                _spriteSliceEditor.Open(action.Item.FullPath, projectRoot, _console);
+                break;
         }
     }
 
     private void DrawFileModals(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        ImGuiViewportPtr vp = ImGui.GetMainViewport();
+
         if (_openFileModal)
         {
-            ImGui.OpenPopup("Open Authoring File");
+            ImGui.OpenPopup(EditorIcons.FolderOpen + "  Open Authoring File###OpenAuthoringFile");
             _openFileModal = false;
         }
 
-        if (ImGui.BeginPopupModal("Open Authoring File", ImGuiWindowFlags.AlwaysAutoResize))
+        Vector2 center = vp.Pos + vp.Size * 0.5f;
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        if (ImGui.BeginPopupModal(EditorIcons.FolderOpen + "  Open Authoring File###OpenAuthoringFile", ImGuiWindowFlags.AlwaysAutoResize))
         {
-            ImGui.TextUnformatted(_openFileAdditiveMode
+            ImGuiFieldHelpers.TextDisabledUnformatted(_openFileAdditiveMode
                 ? "Level scene path (.blevel.json) to open additively:"
-                : "Path (.vfx.json, .look.json, .blevel.json, .ui.json):");
-            ImGui.SetNextItemWidth(440f);
+                : "Authoring file path (.vfx.json, .look.json, .blevel.json, .ui.json):");
+            ImGui.SetNextItemWidth(480f);
+            bool mono = EditorUi.PushMono();
             ImGui.InputText("##OpenPath", ref _modalFilePath, 260);
+            EditorUi.PopFont(mono);
+
+            ImGui.Spacing();
             ImGui.Checkbox("Open Additive (.blevel.json)", ref _openFileAdditiveMode);
-            if (ImGui.Button(_openFileAdditiveMode ? "Open Additive" : "Open"))
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            if (EditorUi.ToolbarButton(
+                "ModalOpenOk",
+                EditorIcons.FolderOpen,
+                _openFileAdditiveMode ? "Open Additive" : "Open File",
+                fill: EditorTheme.AccentSoftBg,
+                hover: EditorTheme.AccentSoftHover,
+                active: EditorTheme.AccentPrimary,
+                height: 28f))
             {
                 if (_openFileAdditiveMode)
                 {
@@ -1553,14 +3015,19 @@ public sealed unsafe class EditorApp
                 }
                 else
                 {
-                    OpenDocumentFile(_modalFilePath, ref world, ref alloc, projectRoot);
+                    RequestGuardedAction(
+                        PendingDestructiveActionKind.OpenDocument,
+                        ref world,
+                        ref alloc,
+                        projectRoot,
+                        targetPath: _modalFilePath);
                 }
 
                 ImGui.CloseCurrentPopup();
             }
 
             ImGui.SameLine();
-            if (ImGui.Button("Cancel"))
+            if (EditorUi.ToolbarButton("ModalOpenCancel", EditorIcons.Close, "Cancel", height: 28f))
             {
                 ImGui.CloseCurrentPopup();
             }
@@ -1570,30 +3037,52 @@ public sealed unsafe class EditorApp
 
         if (_saveAsModal)
         {
-            ImGui.OpenPopup("Save Document As");
+            ImGui.OpenPopup(EditorIcons.Save + "  Save Document As###SaveDocumentAs");
             _saveAsModal = false;
         }
 
-        if (ImGui.BeginPopupModal("Save Document As", ImGuiWindowFlags.AlwaysAutoResize))
+        ImGui.SetNextWindowPos(center, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        if (ImGui.BeginPopupModal(EditorIcons.Save + "  Save Document As###SaveDocumentAs", ImGuiWindowFlags.AlwaysAutoResize))
         {
             string effectiveTarget = ResolveEffectiveSaveAsTarget();
+            bool bold = EditorUi.PushSemiBold();
             ImGui.TextUnformatted(GetSaveAsTargetDisplayLabel(effectiveTarget));
-            ImGui.TextUnformatted("Output file path:");
-            ImGui.SetNextItemWidth(440f);
+            EditorUi.PopFont(bold);
+            ImGuiFieldHelpers.TextDisabledUnformatted("Output file path:");
+            ImGui.SetNextItemWidth(480f);
+            bool mono = EditorUi.PushMono();
             ImGui.InputText("##SavePath", ref _modalFilePath, 260);
-            if (ImGui.Button("Save"))
+            EditorUi.PopFont(mono);
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            if (EditorUi.ToolbarButton(
+                "ModalSaveOk",
+                EditorIcons.Save,
+                "Save Document",
+                fill: EditorTheme.SuccessFill,
+                hover: EditorTheme.SuccessHover,
+                active: EditorTheme.SuccessActive,
+                height: 28f))
             {
-                if (TryCommitSaveAs(projectRoot, out _))
+                if (TryCommitSaveAs(projectRoot, ref world, ref alloc, out _))
                 {
                     ImGui.CloseCurrentPopup();
                 }
             }
 
             ImGui.SameLine();
-            if (ImGui.Button("Cancel"))
+            if (EditorUi.ToolbarButton("ModalSaveCancel", EditorIcons.Close, "Cancel", height: 28f) ||
+                ImGui.IsKeyPressed(ImGuiKey.Escape))
             {
                 _saveAsSceneSlot = null;
                 _pendingSaveAsQueue.Clear();
+                _quitAfterSaveAll = false;
+                _executePendingActionAfterSave = false;
+                _pendingAction = default;
+                _spriteSliceEditor.ResumeFromExternalModal();
                 ImGui.CloseCurrentPopup();
             }
 
@@ -1633,19 +3122,44 @@ public sealed unsafe class EditorApp
 
     internal bool TryCommitSaveAs(string projectRoot, out string error)
     {
+        return TryCommitSaveAsCore(projectRoot, hasWorld: false, world: null, alloc: null, out error);
+    }
+
+    internal bool TryCommitSaveAs(string projectRoot, ref EngineWorld world, ref EngineAllocators alloc, out string error)
+    {
+        fixed (EngineWorld* wPtr = &world)
+        fixed (EngineAllocators* aPtr = &alloc)
+        {
+            return TryCommitSaveAsCore(projectRoot, hasWorld: true, world: wPtr, alloc: aPtr, out error);
+        }
+    }
+
+    private bool TryCommitSaveAsCore(
+        string projectRoot,
+        bool hasWorld,
+        EngineWorld* world,
+        EngineAllocators* alloc,
+        out string error)
+    {
         error = string.Empty;
+        if (!TryResolveSaveAsFilePath(projectRoot, _modalFilePath, out string resolvedPath, out error))
+        {
+            _console.Error($"Save failed: {error}");
+            return false;
+        }
+
         bool ok;
         string? savedPath = null;
         string target = ResolveEffectiveSaveAsTarget();
 
         if (target == "vfx")
         {
-            ok = _vfxWorkspace.VfxDoc.SaveAs(_modalFilePath, out error);
+            ok = _vfxWorkspace.VfxDoc.SaveAs(resolvedPath, out error);
             savedPath = _vfxWorkspace.VfxDoc.FilePath;
         }
         else if (target == "look")
         {
-            ok = _vfxWorkspace.LookDoc.SaveAs(_modalFilePath, out error);
+            ok = _vfxWorkspace.LookDoc.SaveAs(resolvedPath, out error);
             savedPath = _vfxWorkspace.LookDoc.FilePath;
         }
         else if (target == "level_slot")
@@ -1657,30 +3171,30 @@ public sealed unsafe class EditorApp
                 return false;
             }
 
-            if (!TryValidateLevelSaveAsPath(_modalFilePath, _saveAsSceneSlot, out error))
+            if (!TryValidateLevelSaveAsPath(projectRoot, resolvedPath, _saveAsSceneSlot, out error))
             {
                 _console.Error($"Save failed: {error}");
                 return false;
             }
 
-            ok = _saveAsSceneSlot.Doc.SaveAs(_modalFilePath, out error);
+            ok = _saveAsSceneSlot.Doc.SaveAs(resolvedPath, out error);
             savedPath = _saveAsSceneSlot.Doc.FilePath;
         }
         else if (target == "level")
         {
             LevelSceneSlot targetSlot = _levelWorkspace.TargetScene;
-            if (!TryValidateLevelSaveAsPath(_modalFilePath, targetSlot, out error))
+            if (!TryValidateLevelSaveAsPath(projectRoot, resolvedPath, targetSlot, out error))
             {
                 _console.Error($"Save failed: {error}");
                 return false;
             }
 
-            ok = targetSlot.Doc.SaveAs(_modalFilePath, out error);
+            ok = targetSlot.Doc.SaveAs(resolvedPath, out error);
             savedPath = targetSlot.Doc.FilePath;
         }
         else if (target == "ui")
         {
-            ok = _uiWorkspace.Doc.SaveAs(_modalFilePath, out error);
+            ok = _uiWorkspace.Doc.SaveAs(resolvedPath, out error);
             savedPath = _uiWorkspace.Doc.FilePath;
         }
         else
@@ -1692,11 +3206,38 @@ public sealed unsafe class EditorApp
 
         if (ok)
         {
-            RecordInternalSave(savedPath ?? _modalFilePath);
-            _console.Info($"Saved '{savedPath ?? _modalFilePath}'.");
+            RecordInternalSave(savedPath ?? resolvedPath);
+            _console.Info($"Saved '{savedPath ?? resolvedPath}'.");
             _assetBrowser.Refresh();
             _saveAsSceneSlot = null;
-            TryPromptNextPendingSaveAs(projectRoot);
+            if (!TryPromptNextPendingSaveAs(projectRoot))
+            {
+                if (_quitAfterSaveAll)
+                {
+                    _quitAfterSaveAll = false;
+                    if (!HasAnyUnsavedChanges())
+                    {
+                        _quitRequested = true;
+                    }
+                    else
+                    {
+                        _spriteSliceEditor.ResumeFromExternalModal();
+                    }
+                }
+                else if (_executePendingActionAfterSave)
+                {
+                    _executePendingActionAfterSave = false;
+                    PendingDestructiveAction toRun = _pendingAction;
+                    _pendingAction = default;
+                    if (hasWorld && world != null && alloc != null && toRun.Kind != PendingDestructiveActionKind.None)
+                    {
+                        ExecuteDestructiveAction(in toRun, ref *world, ref *alloc, projectRoot);
+                    }
+
+                    _spriteSliceEditor.ResumeFromExternalModal();
+                }
+            }
+
             return true;
         }
 
@@ -1704,23 +3245,10 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private bool TryValidateLevelSaveAsPath(string path, LevelSceneSlot targetSlot, out string error)
+    private bool TryValidateLevelSaveAsPath(string projectRoot, string path, LevelSceneSlot targetSlot, out string error)
     {
-        error = string.Empty;
-        if (string.IsNullOrWhiteSpace(path))
+        if (!TryResolveSaveAsFilePath(projectRoot, path, out string fullPath, out error))
         {
-            error = "Output file path cannot be empty.";
-            return false;
-        }
-
-        string fullPath;
-        try
-        {
-            fullPath = Path.GetFullPath(path);
-        }
-        catch (Exception ex)
-        {
-            error = $"Invalid file path '{path}': {ex.Message}";
             return false;
         }
 
@@ -1779,13 +3307,103 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private void PollHotReloadEvents(AssetWatchState* watchPtr)
+    private void StartProjectWatches(AssetWatchState* watchPtr, string projectRoot)
+    {
+        string assetsDir = Path.Combine(projectRoot, "assets");
+        string rawAssetsDir = Path.Combine(projectRoot, "raw_assets");
+        bool watchedCanonical = false;
+
+        if (Directory.Exists(assetsDir))
+        {
+            _assetsWatch = AssetWatchSystem.WatchDirectory(watchPtr, assetsDir, ".json", recursive: true);
+            watchedCanonical = true;
+        }
+
+        if (Directory.Exists(rawAssetsDir))
+        {
+            _rawAssetsWatch = AssetWatchSystem.WatchDirectory(watchPtr, rawAssetsDir, ".json", recursive: true);
+            watchedCanonical = true;
+        }
+
+        if (!watchedCanonical)
+        {
+            _projectWatch = AssetWatchSystem.WatchDirectory(watchPtr, projectRoot, ".json", recursive: true);
+        }
+    }
+
+    private void StopProjectWatches(AssetWatchState* watchPtr)
+    {
+        if (_assetsWatch.IsValid)
+        {
+            AssetWatchSystem.Unwatch(watchPtr, _assetsWatch);
+            _assetsWatch = AssetWatchHandle.Invalid;
+        }
+
+        if (_rawAssetsWatch.IsValid)
+        {
+            AssetWatchSystem.Unwatch(watchPtr, _rawAssetsWatch);
+            _rawAssetsWatch = AssetWatchHandle.Invalid;
+        }
+
+        if (_projectWatch.IsValid)
+        {
+            AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
+            _projectWatch = AssetWatchHandle.Invalid;
+        }
+    }
+
+    internal static bool IsIgnoredHotReloadPath(string fullPath, string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return false;
+        }
+
+        string candidate = fullPath;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(projectRoot))
+            {
+                string rel = Path.GetRelativePath(projectRoot, fullPath);
+                if (!Path.IsPathRooted(rel) && !rel.StartsWith("..", StringComparison.Ordinal))
+                {
+                    candidate = rel;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        string[] segments = candidate.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+        // Check directory segments (exclude the final file name segment)
+        int dirCount = segments.Length > 0 ? segments.Length - 1 : 0;
+        for (int i = 0; i < dirCount; i++)
+        {
+            string seg = segments[i];
+            if (seg.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals(".vs", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals(".idea", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("dist", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot)
     {
         bool changedAny = false;
         while (AssetWatchSystem.PollChanged(watchPtr, out AssetWatchEvent ev))
         {
             string full = ev.FullPath.Length > 0 ? ev.FullPath.ToString() : string.Empty;
-            if (!string.IsNullOrEmpty(full) && IsSuppressedInternalSave(full))
+            if (!string.IsNullOrEmpty(full) &&
+                (IsIgnoredHotReloadPath(full, projectRoot) || IsSuppressedInternalSave(full)))
             {
                 continue;
             }
@@ -2168,124 +3786,7 @@ public sealed unsafe class EditorApp
 
     private void RunBringPacker(string projectRoot)
     {
-        try
-        {
-            string? rawDir = ResolvePackerInputDirectory(projectRoot);
-            if (rawDir == null)
-            {
-                _console.Warn($"No raw_assets directory or pack.json found under '{projectRoot}'.");
-                return;
-            }
-
-            string outPack = Path.Combine(projectRoot, "assets", "content.bpack");
-            string? outDir = Path.GetDirectoryName(outPack);
-            if (!string.IsNullOrEmpty(outDir))
-            {
-                Directory.CreateDirectory(outDir);
-            }
-
-            string exeName = OperatingSystem.IsWindows() ? "BringPacker.exe" : "BringPacker";
-            string siblingPacker = Path.Combine(AppContext.BaseDirectory, exeName);
-            ProcessStartInfo psi;
-
-            if (File.Exists(siblingPacker))
-            {
-                psi = new ProcessStartInfo(siblingPacker)
-                {
-                    WorkingDirectory = projectRoot,
-                    UseShellExecute = false,
-                };
-            }
-            else
-            {
-                string? packerProj = FindBringPackerProject(projectRoot) ?? FindBringPackerProject(AppContext.BaseDirectory);
-                if (packerProj == null)
-                {
-                    _console.Warn($"BringPacker executable not found beside '{AppContext.BaseDirectory}' and BringPacker.csproj not found in ancestor directories of '{projectRoot}'.");
-                    return;
-                }
-
-                psi = new ProcessStartInfo("dotnet")
-                {
-                    WorkingDirectory = projectRoot,
-                    UseShellExecute = false,
-                };
-                psi.ArgumentList.Add("run");
-                psi.ArgumentList.Add("--project");
-                psi.ArgumentList.Add(packerProj);
-                psi.ArgumentList.Add("-c");
-                psi.ArgumentList.Add("Release");
-                psi.ArgumentList.Add("--");
-            }
-
-            psi.ArgumentList.Add("--input");
-            psi.ArgumentList.Add(rawDir);
-            psi.ArgumentList.Add("--output");
-            psi.ArgumentList.Add(outPack);
-
-            using Process? proc = Process.Start(psi);
-            if (proc == null)
-            {
-                _console.Error("Failed to start BringPacker process.");
-                return;
-            }
-
-            _console.Info($"Started BringPacker: '{rawDir}' -> '{outPack}'.");
-        }
-        catch (Exception ex)
-        {
-            _console.Error($"Failed to run BringPacker: {ex.Message}");
-        }
-    }
-
-    private static string? ResolvePackerInputDirectory(string projectRoot)
-    {
-        if (string.IsNullOrWhiteSpace(projectRoot))
-        {
-            return null;
-        }
-
-        string rawAssets = Path.Combine(projectRoot, "raw_assets");
-        if (Directory.Exists(rawAssets))
-        {
-            return rawAssets;
-        }
-
-        string rootPackJson = Path.Combine(projectRoot, "pack.json");
-        if (File.Exists(rootPackJson))
-        {
-            return projectRoot;
-        }
-
-        return null;
-    }
-
-    private static string? FindBringPackerProject(string startDir)
-    {
-        if (string.IsNullOrWhiteSpace(startDir))
-        {
-            return null;
-        }
-
-        try
-        {
-            DirectoryInfo? dir = new DirectoryInfo(Path.GetFullPath(startDir));
-            for (int depth = 0; depth < 8 && dir != null; depth++)
-            {
-                string candidate = Path.Combine(dir.FullName, "tools", "BringPacker", "BringPacker.csproj");
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-
-                dir = dir.Parent;
-            }
-        }
-        catch
-        {
-        }
-
-        return null;
+        _packController.StartPackAll(projectRoot, _console);
     }
 
     private string GetActiveDocumentBanner() => _activeWorkspace switch
@@ -2553,14 +4054,22 @@ public sealed unsafe class EditorApp
                     throw new InvalidOperationException($"Tiled import failed: {err}");
                 }
 
-                // P2-M3: Single-Undo on ImportTilemapFromFile + invalid/relative OpenDocumentFile safety
+                // P2-M3: Single-Undo on ImportTilemapFromFile + multi-tilemap LevelObjectKind.Tilemap + legacy header migration
                 string tmjFile = Path.Combine(tempDir, "single_undo_test.tmj");
                 File.WriteAllBytes(tmjFile, sampleTiled.ToArray());
                 int objsBeforeImport = levelWs.Doc.Objects.Count;
                 int undoCursorBeforeImport = levelWs.Doc.Undo.Cursor;
-                if (!levelWs.ImportTilemapFromFile(tmjFile, out _, out err))
+                if (!levelWs.ImportTilemapFromFile(tmjFile, out _, out err, tempDir))
                 {
                     throw new InvalidOperationException($"ImportTilemapFromFile failed: {err}");
+                }
+
+                if (levelWs.Doc.Objects.Count != objsBeforeImport + 1 ||
+                    levelWs.Doc.Objects[^1].Kind != LevelObjectKind.Tilemap ||
+                    !string.Equals(levelWs.Doc.Objects[^1].AssetName.ToString(), "single_undo_test.tmj", StringComparison.OrdinalIgnoreCase) ||
+                    !string.IsNullOrEmpty(levelWs.Doc.TilemapPath))
+                {
+                    throw new InvalidOperationException("ImportTilemapFromFile did not add a clean LevelObjectKind.Tilemap object without polluting legacy TilemapPath.");
                 }
 
                 if (levelWs.Doc.Undo.Cursor != undoCursorBeforeImport + 1)
@@ -2571,6 +4080,84 @@ public sealed unsafe class EditorApp
                 if (!levelWs.TryUndo() || levelWs.Doc.Objects.Count != objsBeforeImport)
                 {
                     throw new InvalidOperationException("Single Undo did not revert ImportTilemapFromFile cleanly.");
+                }
+
+                // Multi-tilemap support: project-relative 2-level .ldtk import (IntGrid + visual-only Tiles layer),
+                // live preview scaling (tilePixelSize / PixelsPerUnit), off-origin PickByRay, and Save/Reload round-trip
+                string tilemapDir = Path.Combine(tempDir, "assets", "tilemaps");
+                Directory.CreateDirectory(tilemapDir);
+                string multiStagePath = Path.Combine(tilemapDir, "multi_stage.ldtk");
+                ReadOnlySpan<byte> multiStageLdtk = "{\"defaultGridSize\":16,\"levels\":[{\"identifier\":\"Stage0\",\"pxWid\":80,\"pxHei\":32,\"layerInstances\":[{\"__type\":\"IntGrid\",\"__cWid\":5,\"__cHei\":2,\"__gridSize\":16,\"intGridCsv\":[0,0,0,0,0,1,1,0,0,1]}]},{\"identifier\":\"Stage1VisualOnly\",\"pxWid\":64,\"pxHei\":64,\"layerInstances\":[{\"__type\":\"Tiles\",\"__cWid\":4,\"__cHei\":4,\"__gridSize\":16,\"gridTiles\":[{\"px\":[32,16],\"t\":3,\"f\":0}]}]}]}"u8;
+                File.WriteAllBytes(multiStagePath, multiStageLdtk.ToArray());
+
+                if (!levelWs.ImportTilemapFromFile("assets/tilemaps/multi_stage.ldtk", out _, out err, tempDir))
+                {
+                    throw new InvalidOperationException($"Project-relative ImportTilemapFromFile failed: {err}");
+                }
+
+                int firstTmIdx = levelWs.Doc.Objects.Count - 1;
+                LevelObjectData firstTm = levelWs.Doc.Objects[firstTmIdx];
+                if (firstTm.Kind != LevelObjectKind.Tilemap ||
+                    firstTm.AssetName.ToString() != "assets/tilemaps/multi_stage.ldtk")
+                {
+                    throw new InvalidOperationException($"Project-relative ImportTilemapFromFile stored unexpected asset path: '{firstTm.AssetName}'.");
+                }
+
+                firstTm.Position = new Vec3(-20f, 4f, 0f);
+                levelWs.Doc.Objects[firstTmIdx] = firstTm;
+
+                if (!levelWs.ImportTilemapFromFile("assets/tilemaps/multi_stage.ldtk", out _, out err, tempDir))
+                {
+                    throw new InvalidOperationException($"Second multi-tilemap ImportTilemapFromFile failed: {err}");
+                }
+
+                int secondTmIdx = levelWs.Doc.Objects.Count - 1;
+                LevelObjectData secondTm = levelWs.Doc.Objects[secondTmIdx];
+                secondTm.Position = new Vec3(8f, 0f, -1f);
+                secondTm.TilemapPixelsPerUnit = 32f;
+                secondTm.TilemapLevelIndex = 1;
+                levelWs.Doc.Objects[secondTmIdx] = secondTm;
+                levelWs.RebuildScene(ref world, ref alloc, stageAssets, tempDir);
+
+                Vec3 secondTmWorld = levelWs.GetObjectWorldPosition(in world, secondTmIdx);
+                if (Vec3.Distance(secondTmWorld, new Vec3(8f, 0f, -1f)) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"Second Tilemap world position mismatch: {secondTmWorld}.");
+                }
+
+                if (!levelWs.TryGetObjectLocalBounds(secondTmIdx, out Vec3 tm2LocalMin, out Vec3 tm2LocalMax) ||
+                    Vec3.Distance(tm2LocalMin, new Vec3(1.01f, 1.01f, -0.125f)) > 1e-3f ||
+                    Vec3.Distance(tm2LocalMax, new Vec3(1.49f, 1.49f, 0.125f)) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"Visual-only LDtk Level 1 preview bounds did not respect TilePixelSize/PixelsPerUnit (16/32=0.5): min={tm2LocalMin}, max={tm2LocalMax}.");
+                }
+
+                // Off-origin ray pick against cell (4, 0) on firstTm (4.5 units away from firstTm.Position)
+                if (!levelWs.PickByRay(in world, new Vec3(-15.5f, 4.5f, 6f), new Vec3(0f, 0f, -1f)) ||
+                    levelWs.SelectionKind != LevelSelectionKind.Object ||
+                    levelWs.SelectionIndex != firstTmIdx)
+                {
+                    throw new InvalidOperationException($"PickByRay failed on off-origin Tilemap cell (4, 0): kind={levelWs.SelectionKind}, idx={levelWs.SelectionIndex}, expected={firstTmIdx}.");
+                }
+
+                // Off-origin ray pick against visual-only cell (2, 2) on secondTm (1.77 units away from secondTm.Position)
+                if (!levelWs.PickByRay(in world, new Vec3(9.25f, 1.25f, 4f), new Vec3(0f, 0f, -1f)) ||
+                    levelWs.SelectionKind != LevelSelectionKind.Object ||
+                    levelWs.SelectionIndex != secondTmIdx)
+                {
+                    throw new InvalidOperationException($"PickByRay failed on off-origin visual-only Tilemap cell (2, 2): kind={levelWs.SelectionKind}, idx={levelWs.SelectionIndex}, expected={secondTmIdx}.");
+                }
+
+                // Legacy header migration converts doc.TilemapPath into a normalized LevelObjectKind.Tilemap object and clears doc.TilemapPath
+                int beforeMigrateCount = levelWs.Doc.Objects.Count;
+                levelWs.Doc.TilemapPath = "./assets/tilemaps/legacy_room.ldtk";
+                levelWs.MigrateLegacyHeaderTilemap(levelWs.ActiveSceneIndex);
+                if (!string.IsNullOrEmpty(levelWs.Doc.TilemapPath) ||
+                    levelWs.Doc.Objects.Count != beforeMigrateCount + 1 ||
+                    levelWs.Doc.Objects[^1].Kind != LevelObjectKind.Tilemap ||
+                    levelWs.Doc.Objects[^1].AssetName.ToString() != "assets/tilemaps/legacy_room.ldtk")
+                {
+                    throw new InvalidOperationException($"MigrateLegacyHeaderTilemap failed to normalize legacy header path: '{levelWs.Doc.Objects[^1].AssetName}'.");
                 }
 
                 string subDir = Path.Combine(tempDir, "sub");
@@ -2635,6 +4222,15 @@ public sealed unsafe class EditorApp
                     levelReload.Markers.Count != levelWs.Doc.Markers.Count)
                 {
                     throw new InvalidOperationException($"Level reload round-trip mismatch: {err}");
+                }
+
+                LevelObjectData reloadedSecondTm = levelReload.Objects[secondTmIdx];
+                if (reloadedSecondTm.Kind != LevelObjectKind.Tilemap ||
+                    reloadedSecondTm.AssetName.ToString() != "assets/tilemaps/multi_stage.ldtk" ||
+                    MathF.Abs(reloadedSecondTm.TilemapPixelsPerUnit - 32f) > 1e-4f ||
+                    reloadedSecondTm.TilemapLevelIndex != 1)
+                {
+                    throw new InvalidOperationException($"Reloaded Tilemap fields mismatch: kind={reloadedSecondTm.Kind}, asset='{reloadedSecondTm.AssetName}', ppu={reloadedSecondTm.TilemapPixelsPerUnit}, lvl={reloadedSecondTm.TilemapLevelIndex}.");
                 }
 
                 // --- 2b. Unity-Style Multi-Scene (Additive Sub-Scene) Regression Suite ---
@@ -3305,7 +4901,7 @@ public sealed unsafe class EditorApp
                         multiApp._saveAsTarget != "level_slot" ||
                         !ReferenceEquals(multiApp._saveAsSceneSlot, unsavedSlot1) ||
                         multiApp._pendingSaveAsQueue.Count != 1 ||
-                        !ReferenceEquals(multiApp._pendingSaveAsQueue.Peek(), unsavedSlot2))
+                        !ReferenceEquals(multiApp._pendingSaveAsQueue.Peek().SceneSlot, unsavedSlot2))
                     {
                         throw new InvalidOperationException("SaveAllLevelScenes did not save pathed scene and queue both unsaved dirty scenes.");
                     }
@@ -4007,7 +5603,1107 @@ public sealed unsafe class EditorApp
                     livePlay.Dispose();
                 }
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save & PlayController verified.");
+                // 6. Studio UI theme, embedded fonts & Console severity counter verification
+                var counterConsole = new EditorConsoleLog();
+                counterConsole.Info("i1");
+                counterConsole.Warn("w1");
+                counterConsole.Error("e1");
+                if (counterConsole.InfoCount != 1 || counterConsole.WarnCount != 1 || counterConsole.ErrorCount != 1)
+                {
+                    throw new InvalidOperationException($"EditorConsoleLog initial counts mismatch ({counterConsole.InfoCount}/{counterConsole.WarnCount}/{counterConsole.ErrorCount}).");
+                }
+
+                for (int i = 0; i < EditorConsoleLog.MaxEntries; i++)
+                {
+                    counterConsole.Info($"fill_{i}");
+                }
+
+                if (counterConsole.Entries.Count != EditorConsoleLog.MaxEntries ||
+                    counterConsole.InfoCount != EditorConsoleLog.MaxEntries ||
+                    counterConsole.WarnCount != 0 ||
+                    counterConsole.ErrorCount != 0)
+                {
+                    throw new InvalidOperationException($"EditorConsoleLog ring eviction counts mismatch (total={counterConsole.Entries.Count}, inf={counterConsole.InfoCount}, wrn={counterConsole.WarnCount}, err={counterConsole.ErrorCount}).");
+                }
+
+                counterConsole.Clear();
+                if (counterConsole.Entries.Count != 0 || counterConsole.InfoCount != 0 || counterConsole.WarnCount != 0 || counterConsole.ErrorCount != 0)
+                {
+                    throw new InvalidOperationException("EditorConsoleLog.Clear did not reset severity counters.");
+                }
+
+                counterConsole.Info("Headless studio UI info entry");
+                counterConsole.Warn("Headless studio UI warning entry");
+                counterConsole.Error("Headless studio UI error entry");
+
+                var headlessBrowser = new AssetBrowserPanel();
+                headlessBrowser.SetProjectRoot(tempDir);
+
+                for (int iter = 0; iter < 2; iter++)
+                {
+                    ImGuiContextPtr themeTestCtx = ImGui.CreateContext();
+                    try
+                    {
+                        ImGui.SetCurrentContext(themeTestCtx);
+                        ImGuiSdl3Input.ConfigureContext();
+                        if (!EditorTheme.HasCustomFonts ||
+                            EditorTheme.FontRegular.Handle == null ||
+                            EditorTheme.FontSemiBold.Handle == null ||
+                            EditorTheme.FontMono.Handle == null)
+                        {
+                            throw new InvalidOperationException($"EditorTheme failed to load embedded Inter / JetBrains Mono / Lucide studio fonts on iteration {iter}.");
+                        }
+
+                        if (iter == 1)
+                        {
+                            ImGuiIOPtr io = ImGui.GetIO();
+                            Vec3 testVec3 = new(1f, 2f, 3f);
+                            UiEdges testEdges = new()
+                            {
+                                Left = 4f,
+                                Right = 6f,
+                                Top = 8f,
+                                Bottom = 10f,
+                            };
+                            Vector2 tooltipTarget = new(120f, 80f);
+
+                            // Run multiple 60 Hz headless frames so ImGuiHoveredFlags.DelayShort activates EditorUi.Tooltip and verifies zero ImGui stack imbalances
+                            for (int f = 0; f < 12; f++)
+                            {
+                                io.DisplaySize = new Vector2(1280f, 720f);
+                                io.DeltaTime = 1f / 60f;
+                                if (f > 0)
+                                {
+                                    io.AddMousePosEvent(tooltipTarget.X, tooltipTarget.Y);
+                                }
+
+                                ImGui.NewFrame();
+
+                                counterConsole.DrawPanel();
+                                _ = headlessBrowser.DrawPanel();
+
+                                ImGui.SetNextWindowPos(new Vector2(40f, 40f), ImGuiCond.Always);
+                                ImGui.SetNextWindowSize(new Vector2(420f, 320f), ImGuiCond.Always);
+                                if (ImGui.Begin("##HeadlessUiSelfTest"))
+                                {
+                                    if (EditorUi.BeginSection("HeadlessSec", EditorIcons.SlidersHorizontal, "Headless Properties", defaultOpen: true))
+                                    {
+                                        if (EditorUi.BeginPropertyGrid("HeadlessGrid"))
+                                        {
+                                            EditorUi.PropertyVec3("Position", ref testVec3, out _, tooltip: "Headless Vec3 tooltip");
+                                            EditorUi.PropertyEdges4("Padding", ref testEdges, out _, tooltip: "Headless Edges4 tooltip");
+                                            EditorUi.EndPropertyGrid();
+                                        }
+
+                                        EditorUi.ToolbarButton("HeadlessTipBtn", EditorIcons.Info, "Hover Target", "Headless tooltip verification");
+                                        if (f == 0)
+                                        {
+                                            Vector2 rMin = ImGui.GetItemRectMin();
+                                            Vector2 rMax = ImGui.GetItemRectMax();
+                                            tooltipTarget = (rMin + rMax) * 0.5f;
+                                        }
+
+                                        EditorUi.Tooltip("Explicit headless tooltip check");
+                                        EditorUi.EndSection();
+                                    }
+                                }
+
+                                ImGui.End();
+                                ImGui.Render();
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ImGui.DestroyContext(themeTestCtx);
+                        EditorTheme.ResetFontRefs();
+                    }
+
+                    if (EditorTheme.HasCustomFonts ||
+                        EditorTheme.FontRegular.Handle != null ||
+                        EditorTheme.FontSemiBold.Handle != null ||
+                        EditorTheme.FontMono.Handle != null)
+                    {
+                        throw new InvalidOperationException($"EditorTheme.ResetFontRefs did not clear font handles on iteration {iter}.");
+                    }
+                }
+
+                // 7. Asset Browser canonical scope (assets/ + raw_assets/ only, .bpack hidden), EditorPackController, Thumbnails, 9-Slice & UI Anchors
+                string treeProjDir = Path.Combine(tempDir, "tree_proj");
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "scenes"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "ui"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "bundles"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "raw_assets", "common", "ui"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "build"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "_art_workspace"));
+                File.WriteAllText(Path.Combine(treeProjDir, "assets", "scenes", "main.blevel.json"), "{}");
+                File.WriteAllText(Path.Combine(treeProjDir, "assets", "ui", "hud.ui.json"), "{}");
+                File.WriteAllBytes(Path.Combine(treeProjDir, "assets", "bundles", "common.bpack"), new byte[] { 1, 2, 3, 4 });
+                File.WriteAllBytes(Path.Combine(treeProjDir, "assets", "legacy.bpack"), new byte[] { 1, 2, 3, 4 });
+                File.WriteAllBytes(Path.Combine(treeProjDir, "build", "screenshot.png"), new byte[] { 137, 80, 78, 71 });
+                File.WriteAllBytes(Path.Combine(treeProjDir, "_art_workspace", "draft.png"), new byte[] { 137, 80, 78, 71 });
+                string testImgPath = Path.Combine(treeProjDir, "raw_assets", "common", "ui", "panel.png");
+                File.WriteAllBytes(testImgPath, new byte[] { 137, 80, 78, 71 });
+                string testPackJsonPath = Path.Combine(treeProjDir, "raw_assets", "common", "pack.json");
+                File.WriteAllText(testPackJsonPath, "{\"compression\":\"lz4\",\"sprites\":[{\"path\":\"other.png\",\"name\":\"other\"}]}\n");
+
+                if (AssetBrowserPanel.TryClassify("common.bpack", out _))
+                {
+                    throw new InvalidOperationException("AssetBrowserPanel.TryClassify should ignore compiled .bpack archives.");
+                }
+
+                var treeBrowser = new AssetBrowserPanel();
+                treeBrowser.SetProjectRoot(treeProjDir);
+                if (treeBrowser.Items.Count != 3 || treeBrowser.RootFolder.RecursiveAssetCount != 3 || treeBrowser.RootFolder.Children.Count != 2)
+                {
+                    throw new InvalidOperationException($"AssetBrowserPanel canonical scope mismatch (items={treeBrowser.Items.Count}, rootRec={treeBrowser.RootFolder.RecursiveAssetCount}, rootChildren={treeBrowser.RootFolder.Children.Count}).");
+                }
+
+                treeBrowser.SelectFolder("raw_assets/common");
+                treeBrowser.IncludeSubfolders = true;
+                if (treeBrowser.CountMatchingItems() != 1)
+                {
+                    throw new InvalidOperationException($"AssetBrowserPanel recursive folder filter expected 1, got {treeBrowser.CountMatchingItems()}.");
+                }
+
+                treeBrowser.IncludeSubfolders = false;
+                if (treeBrowser.CountMatchingItems() != 0)
+                {
+                    throw new InvalidOperationException($"AssetBrowserPanel direct folder filter expected 0, got {treeBrowser.CountMatchingItems()}.");
+                }
+
+                // EditorPackController canonical multi-bundle & required raw_assets/ resolution
+                string missingRawProj = Path.Combine(tempDir, "pack_missing_raw");
+                Directory.CreateDirectory(missingRawProj);
+                List<EditorPackJob> missingJobs = EditorPackController.ResolvePackJobs(missingRawProj, out _, out string missingErr);
+                if (missingJobs.Count != 0 || !missingErr.Contains("raw_assets", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"EditorPackController expected missing raw_assets error, got count={missingJobs.Count}, err='{missingErr}'.");
+                }
+
+                string multiBundleProj = Path.Combine(tempDir, "pack_multi");
+                Directory.CreateDirectory(Path.Combine(multiBundleProj, "raw_assets", "common", "ui"));
+                Directory.CreateDirectory(Path.Combine(multiBundleProj, "raw_assets", "level1"));
+                Directory.CreateDirectory(Path.Combine(multiBundleProj, "raw_assets", "empty_dir"));
+                File.WriteAllBytes(Path.Combine(multiBundleProj, "raw_assets", "common", "ui", "panel.png"), new byte[] { 137, 80, 78, 71 });
+                File.WriteAllBytes(Path.Combine(multiBundleProj, "raw_assets", "level1", "prop.png"), new byte[] { 137, 80, 78, 71 });
+                File.WriteAllBytes(Path.Combine(multiBundleProj, "raw_assets", "stray.png"), new byte[] { 137, 80, 78, 71 });
+                List<EditorPackJob> multiJobs = EditorPackController.ResolvePackJobs(multiBundleProj, out List<string> multiWarnings, out string multiErr);
+                if (!string.IsNullOrEmpty(multiErr) ||
+                    multiJobs.Count != 2 ||
+                    multiJobs[0].BundleName != "common" ||
+                    multiJobs[1].BundleName != "level1" ||
+                    !multiJobs[0].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/common.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    !multiJobs[1].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/level1.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    multiWarnings.Count != 1)
+                {
+                    throw new InvalidOperationException($"EditorPackController multi-bundle resolution mismatch (count={multiJobs.Count}, warnings={multiWarnings.Count}, err='{multiErr}').");
+                }
+
+                string singleRootPackProj = Path.Combine(tempDir, "pack_root_json");
+                Directory.CreateDirectory(Path.Combine(singleRootPackProj, "raw_assets"));
+                File.WriteAllText(Path.Combine(singleRootPackProj, "raw_assets", "pack.json"), "{}\n");
+                List<EditorPackJob> rootJobs = EditorPackController.ResolvePackJobs(singleRootPackProj, out _, out string rootErr);
+                if (!string.IsNullOrEmpty(rootErr) ||
+                    rootJobs.Count != 1 ||
+                    rootJobs[0].BundleName != "common" ||
+                    !rootJobs[0].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/common.bpack", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"EditorPackController root pack.json resolution mismatch (count={rootJobs.Count}, err='{rootErr}').");
+                }
+
+                string emptyRawProj = Path.Combine(tempDir, "pack_empty_raw");
+                Directory.CreateDirectory(Path.Combine(emptyRawProj, "raw_assets", "common"));
+                File.WriteAllText(Path.Combine(emptyRawProj, "raw_assets", "common", ".gitkeep"), string.Empty);
+                List<EditorPackJob> emptyJobs = EditorPackController.ResolvePackJobs(emptyRawProj, out _, out string emptyErr);
+                if (emptyJobs.Count != 0 || string.IsNullOrEmpty(emptyErr))
+                {
+                    throw new InvalidOperationException($"EditorPackController expected empty raw_assets error, got count={emptyJobs.Count}.");
+                }
+
+                // EditorPackController.ClassifyPackOutputLine regression checks
+                if (EditorPackController.ClassifyPackOutputLine("Foo.cs(10,5): error CS1002: ; expected", isErrorStream: false) != EditorLogLevel.Error ||
+                    EditorPackController.ClassifyPackOutputLine("[BringPacker] ERROR: Missing pack.json", isErrorStream: false) != EditorLogLevel.Error ||
+                    EditorPackController.ClassifyPackOutputLine("[BringPacker] FAIL: Loose texture detected", isErrorStream: false) != EditorLogLevel.Error ||
+                    EditorPackController.ClassifyPackOutputLine("Build FAILED.", isErrorStream: false) != EditorLogLevel.Error ||
+                    EditorPackController.ClassifyPackOutputLine("Foo.cs(12,5): warning CS0168: unused", isErrorStream: false) != EditorLogLevel.Warn ||
+                    EditorPackController.ClassifyPackOutputLine("[BringPacker] WARN: Oversized sprite", isErrorStream: false) != EditorLogLevel.Warn ||
+                    EditorPackController.ClassifyPackOutputLine("[BringPacker] Packed 12 sprites -> common.bpack", isErrorStream: false) != EditorLogLevel.Info ||
+                    EditorPackController.ClassifyPackOutputLine("Foo.cs(12,5): warning CS0168: unused", isErrorStream: true) != EditorLogLevel.Warn ||
+                    EditorPackController.ClassifyPackOutputLine("Fatal stderr failure", isErrorStream: true) != EditorLogLevel.Error)
+                {
+                    throw new InvalidOperationException("EditorPackController.ClassifyPackOutputLine classification mismatch.");
+                }
+
+                // EditorPackController bounded-queue oldest-drop / newest-preservation check
+                var packQueueCtrl = new EditorPackController();
+                var packQueueConsole = new EditorConsoleLog();
+                try
+                {
+                    const string PackSentinel = "[Pack] Finished: sentinel";
+                    int overflowTotal = EditorPackController.MaxQueuedLogLines + 25;
+                    for (int q = 0; q < overflowTotal - 1; q++)
+                    {
+                        packQueueCtrl.EnqueueLog(EditorLogLevel.Info, $"[Pack] Line {q}");
+                    }
+
+                    packQueueCtrl.EnqueueLog(EditorLogLevel.Info, PackSentinel);
+                    packQueueCtrl.Poll(packQueueConsole, out _);
+
+                    bool sawDroppedWarn = false;
+                    bool sawSentinel = false;
+                    for (int e = 0; e < packQueueConsole.Entries.Count; e++)
+                    {
+                        EditorLogEntry entry = packQueueConsole.Entries[e];
+                        if (entry.Level == EditorLogLevel.Warn && entry.Message.Contains("Dropped 25 queued log line(s)", StringComparison.Ordinal))
+                        {
+                            sawDroppedWarn = true;
+                        }
+
+                        if (entry.Message == PackSentinel)
+                        {
+                            sawSentinel = true;
+                        }
+                    }
+
+                    if (!sawDroppedWarn || !sawSentinel)
+                    {
+                        throw new InvalidOperationException($"EditorPackController queue overflow check failed (droppedWarn={sawDroppedWarn}, sentinel={sawSentinel}).");
+                    }
+                }
+                finally
+                {
+                    packQueueCtrl.Dispose();
+                }
+
+                // EditorPackController async lifecycle (Start -> Poll -> Cancel -> Dispose) & atomic .bpack.tmp preservation
+                string stageTestDir = Path.Combine(tempDir, "pack_stage_test");
+                string stageRawDir = Path.Combine(stageTestDir, "raw_assets", "common");
+                string stageBundlesDir = Path.Combine(stageTestDir, "assets", "bundles");
+                Directory.CreateDirectory(stageRawDir);
+                Directory.CreateDirectory(stageBundlesDir);
+                string stageBpackPath = Path.Combine(stageBundlesDir, "common.bpack");
+                string stageTmpPath = stageBpackPath + ".tmp";
+                File.WriteAllText(stageBpackPath, "VALID_BPACK_V1", new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                var stageJob = new EditorPackJob("common", stageRawDir, stageBpackPath);
+
+                var stagePackCtrl = new EditorPackController();
+                var stagePackConsole = new EditorConsoleLog();
+                try
+                {
+                    // 1) Failing staged write: writes garbage to .tmp and exits non-zero -> preserves VALID_BPACK_V1 and deletes .tmp
+                    ProcessStartInfo failStagePsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", stageBundlesDir, "/c", "echo GARBAGE>common.bpack.tmp & exit /b 1")
+                        : CreateShellCommandStartInfo("/bin/sh", stageBundlesDir, "-c", "printf 'GARBAGE' > common.bpack.tmp; exit 1");
+
+                    if (!stagePackCtrl.StartCustomStageForTest(stageJob, failStagePsi, stagePackConsole))
+                    {
+                        throw new InvalidOperationException("EditorPackController failed to start failing stage test.");
+                    }
+
+                    long stageDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
+                    bool failRefresh = false;
+                    while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < stageDeadline)
+                    {
+                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        failRefresh |= r;
+                        Thread.Sleep(15);
+                    }
+
+                    stagePackCtrl.Poll(stagePackConsole, out bool failFinalRefresh);
+                    failRefresh |= failFinalRefresh;
+                    if (stagePackCtrl.IsPacking ||
+                        failRefresh ||
+                        File.Exists(stageTmpPath) ||
+                        File.ReadAllText(stageBpackPath) != "VALID_BPACK_V1")
+                    {
+                        throw new InvalidOperationException($"EditorPackController failing stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={failRefresh}, tmpExists={File.Exists(stageTmpPath)}).");
+                    }
+
+                    // 2) Cancelled staged run: writes garbage to .tmp then sleeps; Cancel() terminates cleanly, preserves VALID_BPACK_V1, deletes .tmp
+                    ProcessStartInfo cancelStagePsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", stageBundlesDir, "/c", "echo PARTIAL>common.bpack.tmp & ping -n 15 127.0.0.1 >nul")
+                        : CreateShellCommandStartInfo("/bin/sh", stageBundlesDir, "-c", "printf 'PARTIAL' > common.bpack.tmp; sleep 15");
+
+                    if (!stagePackCtrl.StartCustomStageForTest(stageJob, cancelStagePsi, stagePackConsole))
+                    {
+                        throw new InvalidOperationException("EditorPackController failed to start cancel stage test.");
+                    }
+
+                    long waitTmpDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 3L);
+                    while (!File.Exists(stageTmpPath) && stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < waitTmpDeadline)
+                    {
+                        Thread.Sleep(15);
+                    }
+
+                    stagePackCtrl.Cancel();
+                    long cancelDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 10L);
+                    bool cancelRefresh = false;
+                    while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < cancelDeadline)
+                    {
+                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        cancelRefresh |= r;
+                        Thread.Sleep(15);
+                    }
+
+                    stagePackCtrl.Poll(stagePackConsole, out bool cancelFinalRefresh);
+                    cancelRefresh |= cancelFinalRefresh;
+                    if (stagePackCtrl.IsPacking ||
+                        cancelRefresh ||
+                        File.Exists(stageTmpPath) ||
+                        File.ReadAllText(stageBpackPath) != "VALID_BPACK_V1")
+                    {
+                        throw new InvalidOperationException($"EditorPackController cancelled stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={cancelRefresh}, tmpExists={File.Exists(stageTmpPath)}).");
+                    }
+
+                    // 3) Succeeding staged run: writes NEW_BPACK_V2 to .tmp and exits 0 -> atomically promotes to common.bpack, deletes .tmp, triggers refresh
+                    ProcessStartInfo okStagePsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", stageBundlesDir, "/c", "echo NEW_BPACK_V2>common.bpack.tmp")
+                        : CreateShellCommandStartInfo("/bin/sh", stageBundlesDir, "-c", "printf 'NEW_BPACK_V2' > common.bpack.tmp");
+
+                    if (!stagePackCtrl.StartCustomStageForTest(stageJob, okStagePsi, stagePackConsole))
+                    {
+                        throw new InvalidOperationException("EditorPackController failed to start succeeding stage test.");
+                    }
+
+                    long okDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
+                    bool okRefresh = false;
+                    while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < okDeadline)
+                    {
+                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        okRefresh |= r;
+                        Thread.Sleep(15);
+                    }
+
+                    stagePackCtrl.Poll(stagePackConsole, out bool okFinalRefresh);
+                    okRefresh |= okFinalRefresh;
+                    if (stagePackCtrl.IsPacking ||
+                        !okRefresh ||
+                        File.Exists(stageTmpPath) ||
+                        File.ReadAllText(stageBpackPath).Trim() != "NEW_BPACK_V2")
+                    {
+                        throw new InvalidOperationException($"EditorPackController succeeding stage failed atomic promotion (packing={stagePackCtrl.IsPacking}, refresh={okRefresh}, tmpExists={File.Exists(stageTmpPath)}, content='{File.ReadAllText(stageBpackPath)}').");
+                    }
+                }
+                finally
+                {
+                    stagePackCtrl.Dispose();
+                }
+
+                // Box-filter downscale (4x2 -> 2x1) & fit rect math
+                byte[] srcRgba = new byte[4 * 2 * 4];
+                for (int px = 0; px < 8; px++)
+                {
+                    srcRgba[px * 4 + 0] = 200;
+                    srcRgba[px * 4 + 1] = 100;
+                    srcRgba[px * 4 + 2] = 50;
+                    srcRgba[px * 4 + 3] = 255;
+                }
+
+                byte[] down = EditorThumbnailCache.DownscaleRgbaBox(srcRgba, 4, 2, 2, out int dw, out int dh);
+                if (dw != 2 || dh != 1 || down.Length != 8 || down[0] != 200 || down[1] != 100 || down[2] != 50 || down[3] != 255)
+                {
+                    throw new InvalidOperationException($"EditorThumbnailCache.DownscaleRgbaBox unexpected output ({dw}x{dh}, len={down.Length}).");
+                }
+
+                // Overflowing dimensions (30000x30000 on tiny span) & corrupt / oversized PNG headers fail gracefully with no exception
+                byte[] tinySpan = new byte[16];
+                byte[] overflowDown = EditorThumbnailCache.DownscaleRgbaBox(tinySpan, 30000, 30000, 96, out int odw, out int odh);
+                if (overflowDown.Length != 0 || odw != 0 || odh != 0)
+                {
+                    throw new InvalidOperationException($"EditorThumbnailCache.DownscaleRgbaBox did not reject overflowing dimensions ({odw}x{odh}, len={overflowDown.Length}).");
+                }
+
+                byte[] badPngBytes = { 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0 };
+                if (EditorThumbnailCache.TryValidateImageHeader(badPngBytes, out _, out _))
+                {
+                    throw new InvalidOperationException("EditorThumbnailCache.TryValidateImageHeader accepted truncated/corrupt PNG bytes.");
+                }
+
+                // Synthetic PNG IHDR declaring 20000x20000 (> 16384 limit) must be rejected before full decode
+                byte[] hugeIhdrPng =
+                {
+                    137, 80, 78, 71, 13, 10, 26, 10,
+                    0, 0, 0, 13, (byte)'I', (byte)'H', (byte)'D', (byte)'R',
+                    0x00, 0x00, 0x4E, 0x20, // width = 20000
+                    0x00, 0x00, 0x4E, 0x20, // height = 20000
+                    8, 6, 0, 0, 0,
+                    0, 0, 0, 0,
+                };
+                if (EditorThumbnailCache.TryValidateImageHeader(hugeIhdrPng, out _, out _))
+                {
+                    throw new InvalidOperationException("EditorThumbnailCache.TryValidateImageHeader accepted 20000x20000 PNG header.");
+                }
+
+                // SpriteSliceEditor pack.json round-trip (preserving unrelated keys & 0-slice removal)
+                string resolvedPack = SpriteSliceEditor.ResolveTargetPackJsonPath(testImgPath, treeProjDir);
+                if (!string.Equals(Path.GetFullPath(resolvedPack), Path.GetFullPath(testPackJsonPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor resolved wrong pack.json: '{resolvedPack}'.");
+                }
+
+                if (!SpriteSliceEditor.TrySaveSpriteMetaToPackJson(resolvedPack, "ui/panel.png", spriteName: null, new Vec4(12f, 16f, 14f, 18f), new Vec2(0.25f, 0.75f), savePivot: true, out string sliceErr))
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor save failed: {sliceErr}");
+                }
+
+                string packText = File.ReadAllText(resolvedPack);
+                if (!packText.Contains("\"compression\": \"lz4\"", StringComparison.Ordinal) || !packText.Contains("\"other.png\"", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("SpriteSliceEditor save did not preserve unrelated pack.json fields.");
+                }
+
+                if (!SpriteSliceEditor.TryLoadSpriteMetaFromPackJson(resolvedPack, "ui/panel.png", out Vec4 loadedSlice, out Vec2 loadedPivot, out bool loadedHasPivot) ||
+                    !loadedHasPivot ||
+                    MathF.Abs(loadedSlice.X - 12f) > 1e-3f || MathF.Abs(loadedSlice.Y - 16f) > 1e-3f ||
+                    MathF.Abs(loadedSlice.Z - 14f) > 1e-3f || MathF.Abs(loadedSlice.W - 18f) > 1e-3f ||
+                    MathF.Abs(loadedPivot.X - 0.25f) > 1e-3f || MathF.Abs(loadedPivot.Y - 0.75f) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor round-trip mismatch: slice={loadedSlice}, pivot={loadedPivot}, hasPivot={loadedHasPivot}.");
+                }
+
+                if (!SpriteSliceEditor.TrySaveSpriteMetaToPackJson(resolvedPack, "ui/panel.png", spriteName: null, Vec4.Zero, new Vec2(0.5f, 0.5f), savePivot: false, out sliceErr))
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor 0-slice reset failed: {sliceErr}");
+                }
+
+                if (!SpriteSliceEditor.TryLoadSpriteMetaFromPackJson(resolvedPack, "ui/panel.png", out Vec4 resetSlice, out _, out bool resetHasPivot) ||
+                    resetSlice.X != 0f || resetSlice.Y != 0f || resetSlice.Z != 0f || resetSlice.W != 0f || resetHasPivot)
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor 0-slice reset did not clear slice/pivot: {resetSlice}, hasPivot={resetHasPivot}.");
+                }
+
+                // SpriteSliceEditor cross-folder collision, JSON comments & trailing commas, and omitted "name" preservation
+                string collisionPack = Path.Combine(treeProjDir, "collision_pack.json");
+                File.WriteAllText(
+                    collisionPack,
+                    "{\n  // pack comment\n  \"sprites\": [\n    { \"path\": \"hud/panel.png\", \"name\": \"panel\", \"slice\": [4, 4, 4, 4], },\n  ],\n}\n");
+                if (!SpriteSliceEditor.TrySaveSpriteMetaToPackJson(collisionPack, "ui/panel.png", spriteName: null, new Vec4(10f, 12f, 14f, 16f), new Vec2(0.5f, 0.5f), savePivot: false, out sliceErr))
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor collision save failed: {sliceErr}");
+                }
+
+                JsonNode? colRoot = JsonNode.Parse(File.ReadAllText(collisionPack));
+                if (colRoot is not JsonObject colObj || colObj["sprites"] is not JsonArray colSprites || colSprites.Count != 2)
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor collision pack expected 2 sprite entries, got {(colRoot?["sprites"] as JsonArray)?.Count ?? -1}.");
+                }
+
+                JsonObject? hudEntry = colSprites[0] as JsonObject;
+                JsonObject? uiEntry = colSprites[1] as JsonObject;
+                if (hudEntry?["path"]?.GetValue<string>() != "hud/panel.png" ||
+                    hudEntry?["name"]?.GetValue<string>() != "panel" ||
+                    uiEntry?["path"]?.GetValue<string>() != "ui/panel.png" ||
+                    uiEntry?["name"] != null)
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor collision entries mismatch: hud={hudEntry?.ToJsonString()}, ui={uiEntry?.ToJsonString()}.");
+                }
+
+                // SpriteSliceEditor.ResolveTargetPackJsonPath falls back to bundle root <root>/raw_assets/<bundle>/pack.json when none exists
+                string noPackProj = Path.Combine(tempDir, "nopack_proj");
+                string noPackImg = Path.Combine(noPackProj, "raw_assets", "common", "ui", "panel.png");
+                Directory.CreateDirectory(Path.GetDirectoryName(noPackImg)!);
+                File.WriteAllBytes(noPackImg, badPngBytes);
+                string resolvedBundlePack = SpriteSliceEditor.ResolveTargetPackJsonPath(noPackImg, noPackProj);
+                string expectedBundlePack = Path.Combine(noPackProj, "raw_assets", "common", "pack.json");
+                if (!string.Equals(Path.GetFullPath(resolvedBundlePack), Path.GetFullPath(expectedBundlePack), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"ResolveTargetPackJsonPath expected bundle root '{expectedBundlePack}', got '{resolvedBundlePack}'.");
+                }
+
+                // SpriteSliceEditor !hasPreview must NOT clobber loaded borders > 128 px
+                if (!SpriteSliceEditor.TrySaveSpriteMetaToPackJson(expectedBundlePack, "ui/panel.png", spriteName: null, new Vec4(180f, 180f, 180f, 180f), new Vec2(0.5f, 0.5f), savePivot: false, out sliceErr))
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor >128 border fixture save failed: {sliceErr}");
+                }
+
+                var sliceEditorCheck = new SpriteSliceEditor();
+                sliceEditorCheck.Open(noPackImg, noPackProj, new EditorConsoleLog());
+                sliceEditorCheck.SyncBordersForPreview(hasPreview: false, srcW: 0, srcH: 0);
+                Vec4 preservedBorders = sliceEditorCheck.CurrentBorders;
+                if (MathF.Abs(preservedBorders.X - 180f) > 1e-3f ||
+                    MathF.Abs(preservedBorders.Y - 180f) > 1e-3f ||
+                    MathF.Abs(preservedBorders.Z - 180f) > 1e-3f ||
+                    MathF.Abs(preservedBorders.W - 180f) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"SpriteSliceEditor clobbered >128px borders when !hasPreview: {preservedBorders}.");
+                }
+
+                // UI Anchor screen-point mapping across corners & center
+                Vector2 aCenter = UiWorkspace.ComputeAnchorScreenPoint(UiAnchor.Center, new Vector2(100f, 50f), new Vector2(300f, 250f));
+                Vector2 aBr = UiWorkspace.ComputeAnchorScreenPoint(UiAnchor.BottomRight, new Vector2(100f, 50f), new Vector2(300f, 250f));
+                Vector2 aTl = UiWorkspace.ComputeAnchorScreenPoint(UiAnchor.TopLeft, new Vector2(100f, 50f), new Vector2(300f, 250f));
+                if (Vector2.Distance(aCenter, new Vector2(200f, 150f)) > 0.01f ||
+                    Vector2.Distance(aBr, new Vector2(300f, 250f)) > 0.01f ||
+                    Vector2.Distance(aTl, new Vector2(100f, 50f)) > 0.01f)
+                {
+                    throw new InvalidOperationException($"UiWorkspace.ComputeAnchorScreenPoint mismatch: center={aCenter}, br={aBr}, tl={aTl}.");
+                }
+
+                // UiWorkspace.ComputeParentInnerRect matches UiSystem padded container innerRect and TopLeft-anchored child position
+                LinearArena innerTestArena = LinearArena.Create(256 * 1024, StringId.Hash("UiInnerRectTest").Value);
+                try
+                {
+                    UiContext innerUi = UiContext.Create(
+                        ref innerTestArena,
+                        stageAssets.WhiteTexture,
+                        stageAssets.DefaultFont,
+                        maxNodes: 32,
+                        maxWidgets: 32,
+                        frameTextBytes: 2048);
+                    InputState emptyInput = default;
+                    UiSystem.BeginFrame(ref innerUi, in emptyInput, 1280, 720, 1f / 60f, 1280, 720);
+
+                    UiStyle paddedParentStyle = UiStyle.DefaultContainer();
+                    paddedParentStyle.Anchor = UiAnchor.BottomLeft;
+                    paddedParentStyle.AnchorOffset = new Vec2(50f, 40f);
+                    paddedParentStyle.Width = UiSize.Fixed(300f);
+                    paddedParentStyle.Height = UiSize.Fixed(200f);
+                    paddedParentStyle.Padding = new UiEdges
+                    {
+                        Left = 20f,
+                        Right = 10f,
+                        Top = 30f,
+                        Bottom = 15f,
+                    };
+
+                    int parentNodeIdx = UiSystem.BeginContainer(ref innerUi, StringId.Hash("padded_parent"), in paddedParentStyle);
+
+                    UiStyle anchoredChildStyle = UiStyle.DefaultContainer();
+                    anchoredChildStyle.Anchor = UiAnchor.TopLeft;
+                    anchoredChildStyle.AnchorOffset = Vec2.Zero;
+                    anchoredChildStyle.Width = UiSize.Fixed(80f);
+                    anchoredChildStyle.Height = UiSize.Fixed(40f);
+                    int childNodeIdx = UiSystem.Panel(ref innerUi, StringId.Hash("tl_child"), in anchoredChildStyle);
+
+                    UiSystem.EndContainer(ref innerUi);
+                    UiSystem.EndFrameAndLayout(ref innerUi, in emptyInput);
+
+                    Vector4 innerRect = UiWorkspace.ComputeParentInnerRect(in innerUi.Nodes[parentNodeIdx]);
+                    Vec4 childRect = innerUi.Nodes[childNodeIdx].ResolvedRect;
+                    if (MathF.Abs(innerRect.X - 70f) > 0.01f ||
+                        MathF.Abs(innerRect.Y - 55f) > 0.01f ||
+                        MathF.Abs(innerRect.Z - 270f) > 0.01f ||
+                        MathF.Abs(innerRect.W - 155f) > 0.01f ||
+                        MathF.Abs(childRect.X - innerRect.X) > 0.01f ||
+                        MathF.Abs((childRect.Y + childRect.W) - (innerRect.Y + innerRect.W)) > 0.01f)
+                    {
+                        throw new InvalidOperationException($"UiWorkspace.ComputeParentInnerRect mismatch: inner={innerRect}, child={childRect}.");
+                    }
+                }
+                finally
+                {
+                    innerTestArena.Dispose();
+                }
+
+                // Minimal starter main.blevel.json schema verification (mirrors template/assets/scenes/main.blevel.json)
+                const string StarterMainLevelJson = """
+                {
+                  "schemaVersion": 1,
+                  "name": "main",
+                  "lookPresetPath": "",
+                  "objects": [
+                    {
+                      "name": "Ground",
+                      "parentIndex": -1,
+                      "kind": "GltfModel",
+                      "position": [0, -0.25, 0],
+                      "rotationEulerDeg": [0, 0, 0],
+                      "scale": [12, 0.5, 12],
+                      "assetName": "__preview_box__",
+                      "color": [0.24, 0.28, 0.35, 1]
+                    },
+                    {
+                      "name": "KeyLight",
+                      "parentIndex": -1,
+                      "kind": "PointLight",
+                      "position": [-2.5, 3, 2.5],
+                      "lightRadius": 12,
+                      "lightIntensity": 2
+                    }
+                  ],
+                  "colliders": [
+                    {
+                      "name": "GroundCollider",
+                      "kind": "Box3D",
+                      "center": [0, -0.25, 0],
+                      "halfExtents": [6, 0.25, 6]
+                    }
+                  ],
+                  "markers": [
+                    {
+                      "name": "PlayerSpawn",
+                      "kind": "PlayerSpawn",
+                      "position": [0, 0, 0],
+                      "properties": []
+                    }
+                  ]
+                }
+                """;
+                string starterLevelFile = Path.Combine(tempDir, "starter_template_main.blevel.json");
+                File.WriteAllText(starterLevelFile, StarterMainLevelJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                var starterDoc = new LevelDocument();
+                if (!starterDoc.TryLoadFromFile(starterLevelFile, out string starterErr) ||
+                    starterDoc.Name != "main" ||
+                    starterDoc.Objects.Count != 2 ||
+                    starterDoc.Colliders.Count != 1 ||
+                    starterDoc.Markers.Count != 1)
+                {
+                    throw new InvalidOperationException($"Starter main.blevel.json load mismatch: err='{starterErr}', name='{starterDoc.Name}', objs={starterDoc.Objects.Count}, cols={starterDoc.Colliders.Count}, mkrs={starterDoc.Markers.Count}.");
+                }
+
+                // 8. Unsaved Changes Quit Confirmation (Unity-style Save & Quit / Don't Save / Cancel)
+                var quitApp = new EditorApp(new EditorLaunchOptions { ProjectDir = tempDir, Headless = true });
+                quitApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                quitApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, tempDir);
+                quitApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                try
+                {
+                    // Clean editor quits immediately without modal
+                    if (quitApp.HasAnyUnsavedChanges())
+                    {
+                        throw new InvalidOperationException("Freshly initialized EditorApp reported unexpected unsaved changes.");
+                    }
+
+                    quitApp.RequestQuit();
+                    if (!quitApp._quitRequested || quitApp._confirmQuitModal)
+                    {
+                        throw new InvalidOperationException("Clean RequestQuit did not quit immediately.");
+                    }
+
+                    // Reset quit flag, dirty pathed Level + unpathed VFX + unpathed UI -> prompts confirmation
+                    quitApp._quitRequested = false;
+                    string quitLevelPath = Path.Combine(tempDir, "quit_level.blevel.json");
+                    if (!quitApp._levelWorkspace.Doc.SaveAs(quitLevelPath, out err))
+                    {
+                        throw new InvalidOperationException($"Quit test level initial save failed: {err}");
+                    }
+
+                    quitApp._levelWorkspace.Doc.Name = "quit_level_edited";
+                    quitApp._levelWorkspace.Doc.IsDirty = true;
+                    quitApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 88f;
+                    quitApp._vfxWorkspace.VfxDoc.IsDirty = true;
+                    quitApp._uiWorkspace.Doc.Name = "quit_ui_edited";
+                    quitApp._uiWorkspace.Doc.IsDirty = true;
+
+                    quitApp.RequestQuit();
+                    List<string> unsavedLabels = quitApp.GetUnsavedDocumentLabels();
+                    if (quitApp._quitRequested || !quitApp._confirmQuitModal || unsavedLabels.Count != 3)
+                    {
+                        throw new InvalidOperationException($"Dirty RequestQuit expected confirm modal + 3 dirty docs, got quit={quitApp._quitRequested}, modal={quitApp._confirmQuitModal}, labels={unsavedLabels.Count}.");
+                    }
+
+                    // Cancel keeps editor open
+                    quitApp.CancelQuit();
+                    if (quitApp._quitRequested || quitApp._confirmQuitModal || quitApp._quitAfterSaveAll)
+                    {
+                        throw new InvalidOperationException("CancelQuit did not clear modal/quit flags.");
+                    }
+
+                    // Save & Quit saves pathed Level immediately and queues unpathed VFX -> UI -> sets _quitRequested once all saved
+                    if (!quitApp.BeginSaveAllAndQuit(tempDir) ||
+                        quitApp._levelWorkspace.Doc.IsDirty ||
+                        quitApp._quitRequested ||
+                        !quitApp._quitAfterSaveAll ||
+                        !quitApp._saveAsModal ||
+                        quitApp._saveAsTarget != "vfx" ||
+                        quitApp._pendingSaveAsQueue.Count != 1)
+                    {
+                        throw new InvalidOperationException("BeginSaveAllAndQuit did not save pathed Level and queue unpathed VFX -> UI.");
+                    }
+
+                    quitApp._modalFilePath = Path.Combine(tempDir, "quit_saved.vfx.json");
+                    quitApp._saveAsModal = false;
+                    if (!quitApp.TryCommitSaveAs(tempDir, out err) ||
+                        quitApp._vfxWorkspace.VfxDoc.IsDirty ||
+                        quitApp._quitRequested ||
+                        !quitApp._saveAsModal ||
+                        quitApp._saveAsTarget != "ui")
+                    {
+                        throw new InvalidOperationException($"BeginSaveAllAndQuit did not advance from VFX to UI: {err}");
+                    }
+
+                    quitApp._modalFilePath = Path.Combine(tempDir, "quit_saved.ui.json");
+                    quitApp._saveAsModal = false;
+                    if (!quitApp.TryCommitSaveAs(tempDir, out err) ||
+                        quitApp._uiWorkspace.Doc.IsDirty ||
+                        quitApp.HasAnyUnsavedChanges() ||
+                        !quitApp._quitRequested ||
+                        quitApp._quitAfterSaveAll)
+                    {
+                        throw new InvalidOperationException($"BeginSaveAllAndQuit did not quit after saving final queued UI document: {err}");
+                    }
+
+                    // Don't Save discards dirty edits and quits immediately
+                    quitApp._quitRequested = false;
+                    quitApp._uiWorkspace.Doc.IsDirty = true;
+                    quitApp.RequestQuit();
+                    if (!quitApp._confirmQuitModal || quitApp._quitRequested)
+                    {
+                        throw new InvalidOperationException("Dirty UI RequestQuit did not trigger confirmation modal.");
+                    }
+
+                    quitApp.DiscardChangesAndQuit();
+                    if (!quitApp._quitRequested || quitApp._confirmQuitModal || !quitApp._uiWorkspace.Doc.IsDirty)
+                    {
+                        throw new InvalidOperationException("DiscardChangesAndQuit did not request immediate quit without saving.");
+                    }
+
+                    // 9. PR Review Regression Suite (all 10 verified fixes)
+                    // 9a. [Fix 1] Dirty SpriteSliceEditor survives quit-prompt preemption, CancelQuit clears stale queues, Save & Quit writes pack.json
+                    quitApp._quitRequested = false;
+                    quitApp._uiWorkspace.Doc.IsDirty = false;
+                    string sliceProjDir = Path.Combine(tempDir, "slice_quit_proj");
+                    string sliceImgPath = Path.Combine(sliceProjDir, "raw_assets", "ui", "btn.png");
+                    Directory.CreateDirectory(Path.GetDirectoryName(sliceImgPath)!);
+                    File.WriteAllBytes(sliceImgPath, new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
+                    quitApp._spriteSliceEditor.Open(sliceImgPath, sliceProjDir, quitApp._console);
+                    quitApp._spriteSliceEditor.SetEditsForTest(new Vec4(10f, 12f, 14f, 16f), new Vec2(0.25f, 0.75f), hasCustomPivot: true, hasPreview: true);
+                    if (!quitApp._spriteSliceEditor.IsOpen || !quitApp._spriteSliceEditor.HasUnsavedChanges || !quitApp.HasAnyUnsavedChanges())
+                    {
+                        throw new InvalidOperationException("Dirty SpriteSliceEditor did not report HasUnsavedChanges.");
+                    }
+
+                    // Closing dirty SpriteSliceEditor must prompt instead of silently discarding
+                    if (quitApp._spriteSliceEditor.RequestClose() || !quitApp._spriteSliceEditor.IsConfirmClosePending || !quitApp._spriteSliceEditor.IsOpen || !quitApp._spriteSliceEditor.HasUnsavedChanges)
+                    {
+                        throw new InvalidOperationException("Dirty SpriteSliceEditor.RequestClose silently closed instead of prompting.");
+                    }
+
+                    quitApp._spriteSliceEditor.CancelCloseConfirm();
+                    if (quitApp._spriteSliceEditor.IsConfirmClosePending || !quitApp._spriteSliceEditor.OpenRequested || !quitApp._spriteSliceEditor.HasUnsavedChanges)
+                    {
+                        throw new InvalidOperationException("SpriteSliceEditor.CancelCloseConfirm did not restore dirty editor state.");
+                    }
+
+                    // RequestQuit suspends SpriteSliceEditor modal without clearing IsOpen/HasUnsavedChanges
+                    quitApp._pendingSaveAsQueue.Enqueue(new PendingSaveAsEntry("vfx"));
+                    quitApp._saveAsSceneSlot = quitApp._levelWorkspace.Scenes[0];
+                    quitApp.RequestQuit();
+                    List<string> sliceQuitLabels = quitApp.GetUnsavedDocumentLabels();
+                    if (!quitApp._confirmQuitModal ||
+                        !quitApp._spriteSliceEditor.IsSuspendedForExternalModal ||
+                        !quitApp._spriteSliceEditor.HasUnsavedChanges ||
+                        sliceQuitLabels.Count != 1)
+                    {
+                        throw new InvalidOperationException($"SpriteSliceEditor lost unsaved state on RequestQuit: modal={quitApp._confirmQuitModal}, suspended={quitApp._spriteSliceEditor.IsSuspendedForExternalModal}, dirty={quitApp._spriteSliceEditor.HasUnsavedChanges}, labels={sliceQuitLabels.Count}.");
+                    }
+
+                    // CancelQuit clears stale _pendingSaveAsQueue & _saveAsSceneSlot and resumes SpriteSliceEditor
+                    quitApp.CancelQuit();
+                    if (quitApp._pendingSaveAsQueue.Count != 0 ||
+                        quitApp._saveAsSceneSlot != null ||
+                        quitApp._spriteSliceEditor.IsSuspendedForExternalModal ||
+                        !quitApp._spriteSliceEditor.OpenRequested ||
+                        !quitApp._spriteSliceEditor.HasUnsavedChanges)
+                    {
+                        throw new InvalidOperationException("CancelQuit did not clear stale SaveAs queue/slot or resume SpriteSliceEditor.");
+                    }
+
+                    // Save & Quit persists pack.json and records internal save suppression
+                    quitApp.RequestQuit();
+                    if (!quitApp.BeginSaveAllAndQuit(sliceProjDir) ||
+                        !quitApp._quitRequested ||
+                        quitApp._spriteSliceEditor.HasUnsavedChanges ||
+                        !quitApp.IsSuppressedInternalSave(quitApp._spriteSliceEditor.PackJsonPath))
+                    {
+                        throw new InvalidOperationException("BeginSaveAllAndQuit failed to save dirty SpriteSliceEditor or suppress pack.json hot-reload.");
+                    }
+
+                    if (!SpriteSliceEditor.TryLoadSpriteMetaFromPackJson(
+                            quitApp._spriteSliceEditor.PackJsonPath,
+                            "btn.png",
+                            out Vec4 savedSlice,
+                            out Vec2 savedPivot,
+                            out bool savedHasPivot) ||
+                        MathF.Abs(savedSlice.X - 10f) > 0.01f ||
+                        MathF.Abs(savedSlice.Y - 12f) > 0.01f ||
+                        MathF.Abs(savedSlice.Z - 14f) > 0.01f ||
+                        MathF.Abs(savedSlice.W - 16f) > 0.01f ||
+                        !savedHasPivot ||
+                        MathF.Abs(savedPivot.X - 0.25f) > 0.01f ||
+                        MathF.Abs(savedPivot.Y - 0.75f) > 0.01f)
+                    {
+                        throw new InvalidOperationException($"SpriteSliceEditor Save & Quit pack.json mismatch: slice={savedSlice}, pivot={savedPivot}, hasPivot={savedHasPivot}.");
+                    }
+
+                    // !hasPreview blocks TrySaveCurrent while keeping dirty state intact
+                    quitApp._spriteSliceEditor.SetEditsForTest(new Vec4(4f, 4f, 4f, 4f), new Vec2(0.5f, 0.5f), hasCustomPivot: false, hasPreview: false);
+                    if (quitApp._spriteSliceEditor.TrySaveCurrent(quitApp._console) || !quitApp._spriteSliceEditor.HasUnsavedChanges)
+                    {
+                        throw new InvalidOperationException("SpriteSliceEditor allowed saving when preview was unavailable.");
+                    }
+
+                    quitApp._spriteSliceEditor.CloseDiscard();
+
+                    // 9b. [Fix 2 & Fix 7] Shortcut text-input suppression & macOS Cmd primary modifier
+                    if (!ShouldSuppressUndoRedoShortcuts(wantTextInput: true, uiWantsOsTextInput: false) ||
+                        !ShouldSuppressUndoRedoShortcuts(wantTextInput: false, uiWantsOsTextInput: true) ||
+                        ShouldSuppressUndoRedoShortcuts(wantTextInput: false, uiWantsOsTextInput: false) ||
+                        !ShouldSuppressDeleteDuplicateShortcuts(wantTextInput: true, uiWantsOsTextInput: false, uiPreviewActive: false, viewportHovered: false) ||
+                        !ShouldSuppressDeleteDuplicateShortcuts(wantTextInput: false, uiWantsOsTextInput: true, uiPreviewActive: false, viewportHovered: false) ||
+                        !ShouldSuppressDeleteDuplicateShortcuts(wantTextInput: false, uiWantsOsTextInput: false, uiPreviewActive: true, viewportHovered: true) ||
+                        ShouldSuppressDeleteDuplicateShortcuts(wantTextInput: false, uiWantsOsTextInput: false, uiPreviewActive: true, viewportHovered: false))
+                    {
+                        throw new InvalidOperationException("Global shortcut suppression helper failed text-input / UI preview assertions.");
+                    }
+
+                    if (IsPrimaryShortcutModifierDown(isMacOs: false, keyCtrl: false, keySuper: true) ||
+                        !IsPrimaryShortcutModifierDown(isMacOs: false, keyCtrl: true, keySuper: false) ||
+                        !IsPrimaryShortcutModifierDown(isMacOs: true, keyCtrl: false, keySuper: true) ||
+                        !IsPrimaryShortcutModifierDown(isMacOs: true, keyCtrl: true, keySuper: false) ||
+                        IsPrimaryShortcutModifierDown(isMacOs: true, keyCtrl: false, keySuper: false))
+                    {
+                        throw new InvalidOperationException("IsPrimaryShortcutModifierDown failed Windows/Linux/macOS assertions.");
+                    }
+
+                    // 9c. [Fix 3] Canonical Save As defaults under assets/{scenes,vfx,looks,ui}/ & projectRoot-relative Save As resolution + duplicate scene check
+                    string saveAsProj = Path.Combine(tempDir, "save_as_proj");
+                    Directory.CreateDirectory(saveAsProj);
+                    string defLevel = GetDefaultSaveAsPath(saveAsProj, "level_slot", "hero.blevel.json");
+                    string defVfx = GetDefaultSaveAsPath(saveAsProj, "vfx", "spark.vfx.json");
+                    string defLook = GetDefaultSaveAsPath(saveAsProj, "look", "noon.look.json");
+                    string defUi = GetDefaultSaveAsPath(saveAsProj, "ui", "hud.ui.json");
+                    if (!string.Equals(defLevel, Path.Combine(saveAsProj, "assets", "scenes", "hero.blevel.json"), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(defVfx, Path.Combine(saveAsProj, "assets", "vfx", "spark.vfx.json"), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(defLook, Path.Combine(saveAsProj, "assets", "looks", "noon.look.json"), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(defUi, Path.Combine(saveAsProj, "assets", "ui", "hud.ui.json"), StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"Canonical Save As defaults mismatch: level='{defLevel}', vfx='{defVfx}', look='{defLook}', ui='{defUi}'.");
+                    }
+
+                    quitApp._levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
+                    quitApp.BeginSaveAsLevelScene(0, saveAsProj);
+                    if (!quitApp._modalFilePath.StartsWith(Path.Combine(saveAsProj, "assets", "scenes"), StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"BeginSaveAsLevelScene did not default under assets/scenes/: '{quitApp._modalFilePath}'.");
+                    }
+
+                    // Relative path must resolve against saveAsProj (not process CWD)
+                    quitApp._modalFilePath = "assets/scenes/rel_saved.blevel.json";
+                    quitApp._saveAsModal = false;
+                    string expectedRelSaved = Path.GetFullPath(Path.Combine(saveAsProj, "assets", "scenes", "rel_saved.blevel.json"));
+                    if (!quitApp.TryCommitSaveAs(saveAsProj, out err) ||
+                        !File.Exists(expectedRelSaved) ||
+                        !string.Equals(quitApp._levelWorkspace.Scenes[0].Doc.FilePath, expectedRelSaved, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"Relative Save As failed to write inside projectRoot: err='{err}', expected='{expectedRelSaved}', actual='{quitApp._levelWorkspace.Scenes[0].Doc.FilePath}'.");
+                    }
+
+                    // Second open scene trying to Save As to the same relative path must fail duplicate collision check
+                    int dupSceneIdx = quitApp._levelWorkspace.AddNewAdditiveScene("dup_test");
+                    quitApp.BeginSaveAsLevelScene(dupSceneIdx, saveAsProj);
+                    quitApp._modalFilePath = "assets/scenes/rel_saved.blevel.json";
+                    quitApp._saveAsModal = false;
+                    if (quitApp.TryCommitSaveAs(saveAsProj, out _))
+                    {
+                        throw new InvalidOperationException("Relative Save As bypassed duplicate open-scene collision validation.");
+                    }
+
+                    quitApp._saveAsSceneSlot = null;
+
+                    // 9d. [Fix 4] Hot-reload path filtering ignores bin/obj/.git/dist/node_modules/.vs and allows assets/ + raw_assets/
+                    if (!IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bin", "Release", "net10.0", "App.deps.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "obj", "project.assets.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, ".git", "hooks.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "dist", "manifest.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "node_modules", "pkg", "package.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, ".vs", "settings.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "assets", "scenes", "main.blevel.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "raw_assets", "core", "pack.json"), saveAsProj))
+                    {
+                        throw new InvalidOperationException("IsIgnoredHotReloadPath failed directory exclusion checks.");
+                    }
+
+                    // 9e. [Fix 5] EditorPlayPlan.CreateBuildStartInfo passes --disable-build-servers and -nr:false
+                    var buildPlan = new EditorPlayPlan(
+                        EditorPlayPlanKind.BuildAndRunCsproj,
+                        Path.Combine(saveAsProj, "Game.csproj"),
+                        saveAsProj,
+                        "Game",
+                        launchWindowed: true,
+                        fallbackNote: string.Empty,
+                        error: string.Empty);
+                    ProcessStartInfo buildPsi = buildPlan.CreateBuildStartInfo();
+                    if (!buildPsi.ArgumentList.Contains("--disable-build-servers") ||
+                        !buildPsi.ArgumentList.Contains("-nr:false"))
+                    {
+                        throw new InvalidOperationException("EditorPlayPlan.CreateBuildStartInfo is missing --disable-build-servers or -nr:false.");
+                    }
+
+                    // 9f. [Fix 6] EditorUi.TooltipHoveredFlags includes AllowWhenDisabled
+                    if ((EditorUi.TooltipHoveredFlags & ImGuiHoveredFlags.AllowWhenDisabled) == 0 ||
+                        (EditorUi.TooltipHoveredFlags & ImGuiHoveredFlags.DelayShort) == 0)
+                    {
+                        throw new InvalidOperationException("EditorUi.TooltipHoveredFlags must include DelayShort | AllowWhenDisabled.");
+                    }
+
+                    // 9g. [Fix 7] Clipboard native buffer lifecycle (UTF-8 round-trip + 0 native leaks on shutdown)
+                    long clipBytesBefore = NativeMemoryTracker.LiveBytes;
+                    byte* clipPtr1 = ImGuiSdl3Input.StoreClipboardUtf8("assets/scenes/arena.blevel.json");
+                    string? clipRead1 = Marshal.PtrToStringUTF8((nint)clipPtr1);
+                    byte* clipPtr2 = ImGuiSdl3Input.StoreClipboardUtf8("日本語/path/clip.json");
+                    string? clipRead2 = Marshal.PtrToStringUTF8((nint)clipPtr2);
+                    ImGuiSdl3Input.Shutdown();
+                    long clipBytesAfter = NativeMemoryTracker.LiveBytes;
+                    if (clipRead1 != "assets/scenes/arena.blevel.json" ||
+                        clipRead2 != "日本語/path/clip.json" ||
+                        clipBytesAfter != clipBytesBefore)
+                    {
+                        throw new InvalidOperationException($"Clipboard native buffer test failed: read1='{clipRead1}', read2='{clipRead2}', leak={clipBytesAfter - clipBytesBefore}.");
+                    }
+
+                    // 9h. [Fix 8] Guarded destructive UI actions (New VFX/Look/Level/UI, UnloadScene, OpenDocument)
+                    quitApp._vfxWorkspace.VfxDoc.NewDefault();
+                    quitApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 123f;
+                    quitApp._vfxWorkspace.VfxDoc.IsDirty = true;
+                    if (quitApp.RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref world, ref alloc, saveAsProj) ||
+                        !quitApp._confirmActionModal ||
+                        MathF.Abs(quitApp._vfxWorkspace.VfxDoc.Preset.EmitRate - 123f) > 0.01f)
+                    {
+                        throw new InvalidOperationException("Guarded NewVfx did not pause on dirty VFX document.");
+                    }
+
+                    quitApp.CancelPendingAction();
+                    if (quitApp._confirmActionModal || MathF.Abs(quitApp._vfxWorkspace.VfxDoc.Preset.EmitRate - 123f) > 0.01f)
+                    {
+                        throw new InvalidOperationException("CancelPendingAction did not cancel without discarding dirty VFX.");
+                    }
+
+                    // Save & Continue on unpathed dirty VFX -> Save As -> executes NewVfx on commit
+                    quitApp.RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref world, ref alloc, saveAsProj);
+                    if (!quitApp.BeginSaveAndContinuePendingAction(ref world, ref alloc, saveAsProj) ||
+                        !quitApp._saveAsModal ||
+                        quitApp._saveAsTarget != "vfx" ||
+                        !quitApp._executePendingActionAfterSave)
+                    {
+                        throw new InvalidOperationException("BeginSaveAndContinuePendingAction did not queue Save As for unpathed VFX.");
+                    }
+
+                    quitApp._modalFilePath = "assets/vfx/guarded_saved.vfx.json";
+                    quitApp._saveAsModal = false;
+                    if (!quitApp.TryCommitSaveAs(saveAsProj, ref world, ref alloc, out err) ||
+                        !File.Exists(Path.Combine(saveAsProj, "assets", "vfx", "guarded_saved.vfx.json")) ||
+                        quitApp._vfxWorkspace.VfxDoc.IsDirty ||
+                        quitApp._vfxWorkspace.VfxDoc.FilePath != null)
+                    {
+                        throw new InvalidOperationException($"Guarded Save & Continue for unpathed NewVfx failed: {err}");
+                    }
+
+                    // Guarded UnloadScene on dirty scene -> Discard & Continue unloads additive scene
+                    LevelSceneSlot dirtyAdditive = quitApp._levelWorkspace.Scenes[1];
+                    dirtyAdditive.Doc.Name = "dirty_additive";
+                    dirtyAdditive.Doc.IsDirty = true;
+                    if (quitApp.RequestGuardedAction(PendingDestructiveActionKind.UnloadScene, ref world, ref alloc, saveAsProj, sceneSlot: dirtyAdditive) ||
+                        !quitApp._confirmActionModal ||
+                        quitApp._levelWorkspace.Scenes.Count != 2)
+                    {
+                        throw new InvalidOperationException("Guarded UnloadScene did not prompt on dirty scene.");
+                    }
+
+                    quitApp.DiscardAndContinuePendingAction(ref world, ref alloc, saveAsProj);
+                    if (quitApp._confirmActionModal || quitApp._levelWorkspace.Scenes.Count != 1)
+                    {
+                        throw new InvalidOperationException("DiscardAndContinuePendingAction did not unload dirty scene.");
+                    }
+
+                    // Guarded OpenDocument on dirty pathed Level -> Save & Continue saves dirty level then opens target
+                    quitApp._levelWorkspace.Scenes[0].Doc.Name = "before_open_guard";
+                    quitApp._levelWorkspace.Scenes[0].Doc.IsDirty = true;
+                    string secondLevelFile = Path.Combine(saveAsProj, "assets", "scenes", "target_open.blevel.json");
+                    var targetLevelDoc = new LevelDocument();
+                    targetLevelDoc.NewEmpty("target_open_loaded");
+                    if (!targetLevelDoc.SaveAs(secondLevelFile, out err))
+                    {
+                        throw new InvalidOperationException($"Failed to create target open level fixture: {err}");
+                    }
+
+                    if (quitApp.RequestGuardedAction(PendingDestructiveActionKind.OpenDocument, ref world, ref alloc, saveAsProj, targetPath: secondLevelFile) ||
+                        !quitApp._confirmActionModal ||
+                        quitApp._levelWorkspace.Scenes[0].Doc.Name != "before_open_guard")
+                    {
+                        throw new InvalidOperationException("Guarded OpenDocument did not prompt on dirty level.");
+                    }
+
+                    if (!quitApp.BeginSaveAndContinuePendingAction(ref world, ref alloc, saveAsProj) ||
+                        quitApp._levelWorkspace.Scenes[0].Doc.Name != "target_open_loaded" ||
+                        quitApp._levelWorkspace.Scenes[0].Doc.IsDirty)
+                    {
+                        throw new InvalidOperationException("Guarded OpenDocument Save & Continue did not save then open target level.");
+                    }
+
+                    // Verify previous dirty level was actually persisted to disk before opening target
+                    var checkSavedPrev = new LevelDocument();
+                    if (!checkSavedPrev.TryLoadFromFile(expectedRelSaved, out err) || checkSavedPrev.Name != "before_open_guard")
+                    {
+                        throw new InvalidOperationException($"Guarded OpenDocument Save & Continue did not persist previous dirty level: err='{err}', name='{checkSavedPrev.Name}'.");
+                    }
+
+                    // 9i. [Fix 9] ImGuiFieldHelpers.AppendId prevents trailing '#' from forming '###'
+                    string idBc = ImGuiFieldHelpers.AppendId("C#", "##BcRoot");
+                    string idUi = ImGuiFieldHelpers.AppendId("Slot#", "##unode");
+                    string idObj = ImGuiFieldHelpers.AppendId("Obj#", "###obj");
+                    string idDouble = ImGuiFieldHelpers.AppendId("A##B#", "##id");
+                    string idNormal = ImGuiFieldHelpers.AppendId("Normal", "##id");
+                    if (idBc != "C# ##BcRoot" || idBc.Contains("###", StringComparison.Ordinal) ||
+                        idUi != "Slot# ##unode" || idUi.Contains("###", StringComparison.Ordinal) ||
+                        idObj != "Obj# ###obj" ||
+                        idDouble != "A# #B# ##id" || idDouble.Contains("###", StringComparison.Ordinal) ||
+                        idNormal != "Normal##id")
+                    {
+                        throw new InvalidOperationException($"ImGuiFieldHelpers.AppendId mismatch: bc='{idBc}', ui='{idUi}', obj='{idObj}', dbl='{idDouble}', norm='{idNormal}'.");
+                    }
+
+                    // 9j. [Fix 10] Compact-file LinearArena sizing loads 1,500-object .blevel.json and 1,000-node .ui.json without OOM
+                    var compactLevelSb = new StringBuilder(8192);
+                    compactLevelSb.Append("{\"schemaVersion\":1,\"name\":\"compact_1500\",\"objects\":[");
+                    for (int ci = 0; ci < 1500; ci++)
+                    {
+                        if (ci > 0)
+                        {
+                            compactLevelSb.Append(',');
+                        }
+
+                        compactLevelSb.Append("{}");
+                    }
+
+                    compactLevelSb.Append("]}");
+                    byte[] compactLevelBytes = Encoding.UTF8.GetBytes(compactLevelSb.ToString());
+                    var compactLevelDoc = new LevelDocument();
+                    if (!compactLevelDoc.TryLoadFromBytes(compactLevelBytes, out err) || compactLevelDoc.Objects.Count != 1500)
+                    {
+                        throw new InvalidOperationException($"Compact 1,500-object LevelDocument load failed: err='{err}', count={compactLevelDoc.Objects.Count}.");
+                    }
+
+                    var compactUiSb = new StringBuilder(8192);
+                    compactUiSb.Append("{\"schemaVersion\":1,\"name\":\"compact_1000\",\"nodes\":[");
+                    for (int ci = 0; ci < 1000; ci++)
+                    {
+                        if (ci > 0)
+                        {
+                            compactUiSb.Append(',');
+                        }
+
+                        compactUiSb.Append("{}");
+                    }
+
+                    compactUiSb.Append("]}");
+                    byte[] compactUiBytes = Encoding.UTF8.GetBytes(compactUiSb.ToString());
+                    var compactUiDoc = new UiDocument();
+                    if (!compactUiDoc.TryLoadFromBytes(compactUiBytes, out err) || compactUiDoc.Nodes.Count != 1000)
+                    {
+                        throw new InvalidOperationException($"Compact 1,000-node UiDocument load failed: err='{err}', count={compactUiDoc.Nodes.Count}.");
+                    }
+                }
+                finally
+                {
+                    quitApp._levelWorkspace.Dispose(ref world, ref alloc);
+                    quitApp._uiWorkspace.Dispose();
+                    quitApp._playController.Dispose();
+                    quitApp._packController.Dispose();
+                }
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -4046,6 +6742,14 @@ public sealed unsafe class EditorApp
             {
             }
         }
+    }
+
+    private static ProcessStartInfo CreateShellCommandStartInfo(string shellExe, string workingDir, string flag, string command)
+    {
+        ProcessStartInfo psi = EditorPackController.CreateRedirectedStartInfo(shellExe, workingDir);
+        psi.ArgumentList.Add(flag);
+        psi.ArgumentList.Add(command);
+        return psi;
     }
 
     private static void CreateDummyRunnableFile(string path)

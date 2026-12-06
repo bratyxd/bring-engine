@@ -1,6 +1,10 @@
 using System;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using BringEditor.UI;
+using BringEngine.Core.Memory;
 using BringEngine.Rendering.Platform;
 using Hexa.NET.ImGui;
 using SDL3;
@@ -27,6 +31,9 @@ public struct ImGuiSdl3InputBridgeData
 /// </summary>
 public static unsafe class ImGuiSdl3Input
 {
+    private static byte* s_clipboardUtf8Buffer;
+    private static nuint s_clipboardUtf8ByteCount;
+
     public static void ConfigureContext()
     {
         ImGuiIOPtr io = ImGui.GetIO();
@@ -34,82 +41,75 @@ public static unsafe class ImGuiSdl3Input
         io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset | ImGuiBackendFlags.RendererHasTextures;
         io.IniFilename = null;
         io.Fonts.TexDesiredFormat = ImTextureFormat.Rgba32;
-        ApplyBringStudioTheme();
+
+        ImGuiPlatformIOPtr platformIo = ImGui.GetPlatformIO();
+        platformIo.PlatformGetClipboardTextFn = (void*)(delegate* unmanaged[Cdecl]<ImGuiContext*, byte*>)&GetClipboardTextCallback;
+        platformIo.PlatformSetClipboardTextFn = (void*)(delegate* unmanaged[Cdecl]<ImGuiContext*, byte*, void>)&SetClipboardTextCallback;
+
+        EditorTheme.InitializeFontsAndTheme();
     }
 
-    public static void ApplyBringStudioTheme()
+    public static void Shutdown()
     {
-        ImGui.StyleColorsDark();
-        ImGuiStylePtr style = ImGui.GetStyle();
+        FreeClipboardBuffer();
+    }
 
-        style.WindowPadding = new Vector2(8f, 8f);
-        style.FramePadding = new Vector2(6f, 4f);
-        style.ItemSpacing = new Vector2(8f, 5f);
-        style.ItemInnerSpacing = new Vector2(5f, 4f);
-        style.IndentSpacing = 16f;
-        style.ScrollbarSize = 12f;
-        style.GrabMinSize = 10f;
+    internal static byte* StoreClipboardUtf8(string? text)
+    {
+        FreeClipboardBuffer();
+        if (string.IsNullOrEmpty(text))
+        {
+            s_clipboardUtf8ByteCount = 1;
+            s_clipboardUtf8Buffer = (byte*)NativeMemoryTracker.AlignedAlloc(s_clipboardUtf8ByteCount, 64);
+            s_clipboardUtf8Buffer[0] = 0;
+            return s_clipboardUtf8Buffer;
+        }
 
-        style.WindowBorderSize = 1f;
-        style.ChildBorderSize = 1f;
-        style.PopupBorderSize = 1f;
-        style.FrameBorderSize = 1f;
-        style.TabBorderSize = 0f;
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
+        nuint allocBytes = (nuint)(maxBytes + 1);
+        byte* buf = (byte*)NativeMemoryTracker.AlignedAlloc(allocBytes, 64);
+        int written = Encoding.UTF8.GetBytes(text, new Span<byte>(buf, maxBytes));
+        buf[written] = 0;
+        s_clipboardUtf8Buffer = buf;
+        s_clipboardUtf8ByteCount = allocBytes;
+        return s_clipboardUtf8Buffer;
+    }
 
-        style.WindowRounding = 4f;
-        style.ChildRounding = 3f;
-        style.FrameRounding = 3f;
-        style.PopupRounding = 4f;
-        style.ScrollbarRounding = 6f;
-        style.GrabRounding = 3f;
-        style.TabRounding = 4f;
+    public static void FreeClipboardBuffer()
+    {
+        if (s_clipboardUtf8Buffer != null)
+        {
+            NativeMemoryTracker.AlignedFree(s_clipboardUtf8Buffer, s_clipboardUtf8ByteCount);
+            s_clipboardUtf8Buffer = null;
+            s_clipboardUtf8ByteCount = 0;
+        }
+    }
 
-        Span<Vector4> c = style.Colors;
-        c[(int)ImGuiCol.Text] = new Vector4(0.91f, 0.93f, 0.96f, 1.00f);
-        c[(int)ImGuiCol.TextDisabled] = new Vector4(0.50f, 0.54f, 0.62f, 1.00f);
-        c[(int)ImGuiCol.WindowBg] = new Vector4(0.09f, 0.10f, 0.13f, 1.00f);
-        c[(int)ImGuiCol.ChildBg] = new Vector4(0.08f, 0.09f, 0.12f, 1.00f);
-        c[(int)ImGuiCol.PopupBg] = new Vector4(0.11f, 0.12f, 0.16f, 0.98f);
-        c[(int)ImGuiCol.Border] = new Vector4(0.20f, 0.23f, 0.30f, 1.00f);
-        c[(int)ImGuiCol.BorderShadow] = new Vector4(0.00f, 0.00f, 0.00f, 0.00f);
-        c[(int)ImGuiCol.FrameBg] = new Vector4(0.14f, 0.16f, 0.21f, 1.00f);
-        c[(int)ImGuiCol.FrameBgHovered] = new Vector4(0.19f, 0.23f, 0.30f, 1.00f);
-        c[(int)ImGuiCol.FrameBgActive] = new Vector4(0.22f, 0.28f, 0.38f, 1.00f);
-        c[(int)ImGuiCol.TitleBg] = new Vector4(0.07f, 0.08f, 0.11f, 1.00f);
-        c[(int)ImGuiCol.TitleBgActive] = new Vector4(0.10f, 0.12f, 0.16f, 1.00f);
-        c[(int)ImGuiCol.TitleBgCollapsed] = new Vector4(0.06f, 0.07f, 0.09f, 0.80f);
-        c[(int)ImGuiCol.MenuBarBg] = new Vector4(0.08f, 0.09f, 0.12f, 1.00f);
-        c[(int)ImGuiCol.ScrollbarBg] = new Vector4(0.07f, 0.08f, 0.10f, 1.00f);
-        c[(int)ImGuiCol.ScrollbarGrab] = new Vector4(0.23f, 0.27f, 0.35f, 1.00f);
-        c[(int)ImGuiCol.ScrollbarGrabHovered] = new Vector4(0.30f, 0.36f, 0.46f, 1.00f);
-        c[(int)ImGuiCol.ScrollbarGrabActive] = new Vector4(0.20f, 0.62f, 0.85f, 1.00f);
-        c[(int)ImGuiCol.CheckMark] = new Vector4(0.26f, 0.78f, 0.98f, 1.00f);
-        c[(int)ImGuiCol.SliderGrab] = new Vector4(0.24f, 0.68f, 0.90f, 1.00f);
-        c[(int)ImGuiCol.SliderGrabActive] = new Vector4(0.32f, 0.80f, 1.00f, 1.00f);
-        c[(int)ImGuiCol.Button] = new Vector4(0.16f, 0.20f, 0.27f, 1.00f);
-        c[(int)ImGuiCol.ButtonHovered] = new Vector4(0.22f, 0.28f, 0.38f, 1.00f);
-        c[(int)ImGuiCol.ButtonActive] = new Vector4(0.18f, 0.56f, 0.78f, 1.00f);
-        c[(int)ImGuiCol.Header] = new Vector4(0.16f, 0.22f, 0.31f, 0.85f);
-        c[(int)ImGuiCol.HeaderHovered] = new Vector4(0.21f, 0.31f, 0.44f, 0.95f);
-        c[(int)ImGuiCol.HeaderActive] = new Vector4(0.20f, 0.55f, 0.78f, 1.00f);
-        c[(int)ImGuiCol.Separator] = new Vector4(0.20f, 0.23f, 0.30f, 1.00f);
-        c[(int)ImGuiCol.SeparatorHovered] = new Vector4(0.26f, 0.68f, 0.90f, 0.78f);
-        c[(int)ImGuiCol.SeparatorActive] = new Vector4(0.26f, 0.78f, 0.98f, 1.00f);
-        c[(int)ImGuiCol.ResizeGrip] = new Vector4(0.22f, 0.26f, 0.34f, 0.50f);
-        c[(int)ImGuiCol.ResizeGripHovered] = new Vector4(0.24f, 0.68f, 0.90f, 0.75f);
-        c[(int)ImGuiCol.ResizeGripActive] = new Vector4(0.32f, 0.80f, 1.00f, 0.95f);
-        c[(int)ImGuiCol.Tab] = new Vector4(0.11f, 0.13f, 0.18f, 1.00f);
-        c[(int)ImGuiCol.TabHovered] = new Vector4(0.20f, 0.34f, 0.48f, 1.00f);
-        c[(int)ImGuiCol.TabSelected] = new Vector4(0.16f, 0.26f, 0.38f, 1.00f);
-        c[(int)ImGuiCol.TabDimmed] = new Vector4(0.08f, 0.10f, 0.13f, 1.00f);
-        c[(int)ImGuiCol.TabDimmedSelected] = new Vector4(0.12f, 0.16f, 0.22f, 1.00f);
-        c[(int)ImGuiCol.DockingPreview] = new Vector4(0.24f, 0.72f, 0.96f, 0.55f);
-        c[(int)ImGuiCol.DockingEmptyBg] = new Vector4(0.06f, 0.07f, 0.09f, 1.00f);
-        c[(int)ImGuiCol.TableHeaderBg] = new Vector4(0.12f, 0.14f, 0.19f, 1.00f);
-        c[(int)ImGuiCol.TableBorderStrong] = new Vector4(0.22f, 0.25f, 0.32f, 1.00f);
-        c[(int)ImGuiCol.TableBorderLight] = new Vector4(0.16f, 0.18f, 0.24f, 1.00f);
-        c[(int)ImGuiCol.TableRowBg] = new Vector4(0.00f, 0.00f, 0.00f, 0.00f);
-        c[(int)ImGuiCol.TableRowBgAlt] = new Vector4(1.00f, 1.00f, 1.00f, 0.03f);
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static byte* GetClipboardTextCallback(ImGuiContext* ctx)
+    {
+        try
+        {
+            string text = SDL.GetClipboardText();
+            return StoreClipboardUtf8(text);
+        }
+        catch
+        {
+            return StoreClipboardUtf8(string.Empty);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void SetClipboardTextCallback(ImGuiContext* ctx, byte* text)
+    {
+        try
+        {
+            string managed = text != null ? (Marshal.PtrToStringUTF8((nint)text) ?? string.Empty) : string.Empty;
+            SDL.SetClipboardText(managed);
+        }
+        catch
+        {
+        }
     }
 
     public static void BeginFrame(

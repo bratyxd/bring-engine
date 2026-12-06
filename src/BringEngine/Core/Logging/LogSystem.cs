@@ -357,7 +357,7 @@ public static unsafe class LogSystem
         ReadOnlySpan<char> fileName,
         int maxLines = LogState.DefaultMaxLines)
     {
-        if (state == null || Volatile.Read(ref state->Active) == 0 || fileName.IsEmpty)
+        if (state == null || fileName.IsEmpty)
         {
             return LogFileHandle.Invalid;
         }
@@ -372,59 +372,72 @@ public static unsafe class LogSystem
             maxLines = MaxAllowedLines;
         }
 
-        string safeName = PlatformPaths.SanitizeFileName(fileName, "custom.log");
-        int poolSlot = state->PoolSlot;
-        string fullPath = Path.Combine(s_pools[poolSlot].BaseDirectory!, safeName);
-
-        int slotIdx = -1;
-        uint gen = 0;
-        AcquireSpinLock(ref state->FileSlotLock.Value);
-        for (int i = 1; i < state->MaxFiles; i++)
-        {
-            if (Volatile.Read(ref state->Files[i].State) == 0)
-            {
-                uint nextGen = HandlePacking.NextGeneration(state->Files[i].Generation);
-                state->Files[i].Generation = nextGen;
-                state->Files[i].State = 1;
-                gen = nextGen;
-                slotIdx = i;
-                break;
-            }
-        }
-        ReleaseSpinLock(ref state->FileSlotLock.Value);
-
-        if (slotIdx < 0)
-        {
-            return LogFileHandle.Invalid;
-        }
-
+        Interlocked.Increment(ref state->InFlightProducers.Value);
         try
         {
-            lock (s_pools[poolSlot].FileOpenLock!)
+            if (Volatile.Read(ref state->Active) == 0)
             {
-                ManagedFileWriter[]? files = s_pools[poolSlot].Files;
-                if (files != null)
+                return LogFileHandle.Invalid;
+            }
+
+            string safeName = PlatformPaths.SanitizeFileName(fileName, "custom.log");
+            int poolSlot = state->PoolSlot;
+            string fullPath = Path.Combine(s_pools[poolSlot].BaseDirectory!, safeName);
+
+            int slotIdx = -1;
+            uint gen = 0;
+            AcquireSpinLock(ref state->FileSlotLock.Value);
+            for (int i = 1; i < state->MaxFiles; i++)
+            {
+                if (Volatile.Read(ref state->Files[i].State) == 0)
                 {
-                    StringComparison cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-                    for (int i = 0; i < files.Length; i++)
+                    uint nextGen = HandlePacking.NextGeneration(state->Files[i].Generation);
+                    state->Files[i].Generation = nextGen;
+                    state->Files[i].State = 1;
+                    gen = nextGen;
+                    slotIdx = i;
+                    break;
+                }
+            }
+            ReleaseSpinLock(ref state->FileSlotLock.Value);
+
+            if (slotIdx < 0)
+            {
+                return LogFileHandle.Invalid;
+            }
+
+            try
+            {
+                lock (s_pools[poolSlot].FileOpenLock!)
+                {
+                    ManagedFileWriter[]? files = s_pools[poolSlot].Files;
+                    if (files != null)
                     {
-                        if (i != slotIdx && files[i].IsOpen && string.Equals(files[i].FullPath, fullPath, cmp))
+                        StringComparison cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                        for (int i = 0; i < files.Length; i++)
                         {
-                            Volatile.Write(ref state->Files[slotIdx].State, 0);
-                            return LogFileHandle.Invalid;
+                            if (i != slotIdx && files[i].IsOpen && string.Equals(files[i].FullPath, fullPath, cmp))
+                            {
+                                Volatile.Write(ref state->Files[slotIdx].State, 0);
+                                return LogFileHandle.Invalid;
+                            }
                         }
                     }
+                    OpenFileSlotInternal(state, slotIdx, safeName, maxLines);
                 }
-                OpenFileSlotInternal(state, slotIdx, safeName, maxLines);
             }
-        }
-        catch
-        {
-            Volatile.Write(ref state->Files[slotIdx].State, 0);
-            throw;
-        }
+            catch
+            {
+                Volatile.Write(ref state->Files[slotIdx].State, 0);
+                throw;
+            }
 
-        return LogFileHandle.Create((uint)slotIdx, gen);
+            return LogFileHandle.Create((uint)slotIdx, gen);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref state->InFlightProducers.Value);
+        }
     }
 
     /// <summary>

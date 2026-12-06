@@ -30,6 +30,7 @@ public static class Program
         AssetBundleSceneGltfTests.RunAll();
         AssetPackingAndNineSliceTests.RunAll(headlessOnly);
         Rig2DTests.RunAll(headlessOnly);
+        BringRig2DTests.RunAll();
         UnicodeRichTextTests.RunAll(headlessOnly);
         UiSystemTests.RunAll(headlessOnly);
         SafeHandlesAndContentTests.RunAll();

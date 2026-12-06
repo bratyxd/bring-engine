@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Text;
+using BringEditor.UI;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -43,8 +44,21 @@ public sealed class EditorConsoleLog
     private readonly List<EditorLogEntry> _entries = new(128);
     private bool _autoScroll = true;
     private bool _scrollToBottom;
+    private bool _showInfo = true;
+    private bool _showWarn = true;
+    private bool _showError = true;
+    private string _filterText = string.Empty;
+    private int _infoCount;
+    private int _warnCount;
+    private int _errorCount;
 
     public IReadOnlyList<EditorLogEntry> Entries => _entries;
+
+    public int InfoCount => _infoCount;
+
+    public int WarnCount => _warnCount;
+
+    public int ErrorCount => _errorCount;
 
     public void Info(string message) => Add(EditorLogLevel.Info, message);
 
@@ -56,10 +70,12 @@ public sealed class EditorConsoleLog
     {
         if (_entries.Count >= MaxEntries)
         {
+            DecrementCount(_entries[0].Level);
             _entries.RemoveAt(0);
         }
 
         _entries.Add(new EditorLogEntry(DateTime.Now, level, message));
+        IncrementCount(level);
         if (_autoScroll)
         {
             _scrollToBottom = true;
@@ -69,50 +85,125 @@ public sealed class EditorConsoleLog
     public void Clear()
     {
         _entries.Clear();
+        _infoCount = 0;
+        _warnCount = 0;
+        _errorCount = 0;
     }
 
     public void DrawPanel()
     {
-        if (!ImGui.Begin("Console"))
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
+        bool open = ImGui.Begin(EditorPanels.Console);
+        ImGui.PopStyleVar();
+        if (!open)
         {
             ImGui.End();
             return;
         }
 
-        if (ImGui.SmallButton("Clear"))
+        // Compact studio toolbar row
+        if (EditorUi.ToolbarButton("ConsoleClear", EditorIcons.Trash, "Clear", "Clear console entries", enabled: _entries.Count > 0, height: 22f))
         {
             Clear();
         }
 
         ImGui.SameLine();
-        ImGui.Checkbox("Auto-scroll", ref _autoScroll);
+        EditorUi.IconTogglePill("ConsoleAutoScroll", EditorIcons.ArrowDown, "Follow", ref _autoScroll, "Auto-scroll to latest entry", height: 22f);
+
         ImGui.SameLine();
-        ImGuiFieldHelpers.TextDisabledUnformatted($"({_entries.Count} entries)");
-        ImGui.Separator();
+        EditorUi.VerticalSeparator(16f, 3f);
+        ImGui.SameLine();
 
-        if (ImGui.BeginChild("ConsoleScrollRegion", Vector2.Zero, ImGuiChildFlags.None, ImGuiWindowFlags.HorizontalScrollbar))
+        // Severity filter pills with live counts
+        EditorUi.IconTogglePill("FilterInf", EditorIcons.Info, _infoCount.ToString(), ref _showInfo, "Toggle Info messages", new Vector4(0.16f, 0.27f, 0.42f, 0.92f), height: 22f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("FilterWrn", EditorIcons.AlertTriangle, _warnCount.ToString(), ref _showWarn, "Toggle Warnings", new Vector4(0.46f, 0.31f, 0.09f, 0.92f), height: 22f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("FilterErr", EditorIcons.CircleX, _errorCount.ToString(), ref _showError, "Toggle Errors", new Vector4(0.48f, 0.14f, 0.16f, 0.92f), height: 22f);
+
+        ImGui.SameLine();
+        float searchW = MathF.Min(260f, MathF.Max(110f, ImGui.GetContentRegionAvail().X));
+        EditorUi.SearchInput("ConsoleSearch", "Filter logs...", ref _filterText, searchW);
+
+        ImGui.Dummy(new Vector2(0f, 2f));
+
+        // Recessed monochrome log surface
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 4f));
+        if (ImGui.BeginChild("ConsoleScrollRegion", Vector2.Zero, ImGuiChildFlags.Borders, ImGuiWindowFlags.None))
         {
-            for (int i = 0; i < _entries.Count; i++)
+            bool mono = EditorUi.PushMono();
+            bool hasFilter = !string.IsNullOrWhiteSpace(_filterText);
+            int shown = 0;
+
+            if (ImGui.BeginTable("ConsoleLogTable", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
             {
-                EditorLogEntry e = _entries[i];
-                Vector4 col = e.Level switch
-                {
-                    EditorLogLevel.Error => new Vector4(1.00f, 0.38f, 0.36f, 1f),
-                    EditorLogLevel.Warn => new Vector4(1.00f, 0.80f, 0.32f, 1f),
-                    _ => new Vector4(0.84f, 0.88f, 0.94f, 1f),
-                };
+                ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 68f);
+                ImGui.TableSetupColumn("Level", ImGuiTableColumnFlags.WidthFixed, 44f);
+                ImGui.TableSetupColumn("Message", ImGuiTableColumnFlags.WidthStretch);
 
-                string tag = e.Level switch
+                for (int i = 0; i < _entries.Count; i++)
                 {
-                    EditorLogLevel.Error => "ERR",
-                    EditorLogLevel.Warn => "WRN",
-                    _ => "INF",
-                };
+                    EditorLogEntry e = _entries[i];
+                    if ((e.Level == EditorLogLevel.Info && !_showInfo) ||
+                        (e.Level == EditorLogLevel.Warn && !_showWarn) ||
+                        (e.Level == EditorLogLevel.Error && !_showError))
+                    {
+                        continue;
+                    }
 
-                ImGui.PushStyleColor(ImGuiCol.Text, col);
-                ImGui.TextUnformatted($"[{e.Timestamp:HH:mm:ss}] [{tag}] {e.Message}");
-                ImGui.PopStyleColor();
+                    if (hasFilter && !e.Message.Contains(_filterText, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    shown++;
+                    ImGui.TableNextRow();
+
+                    // Timestamp
+                    ImGui.TableSetColumnIndex(0);
+                    ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+                    ImGui.TextUnformatted($"{e.Timestamp:HH:mm:ss}");
+                    ImGui.PopStyleColor();
+
+                    // Severity badge pill
+                    ImGui.TableSetColumnIndex(1);
+                    (string tag, Vector4 badgeBg, Vector4 badgeText, Vector4 msgCol) = e.Level switch
+                    {
+                        EditorLogLevel.Error => ("ERR", new Vector4(0.45f, 0.13f, 0.15f, 0.90f), EditorTheme.Danger, new Vector4(1.00f, 0.62f, 0.62f, 1f)),
+                        EditorLogLevel.Warn => ("WRN", new Vector4(0.44f, 0.30f, 0.08f, 0.90f), EditorTheme.Warning, new Vector4(1.00f, 0.86f, 0.52f, 1f)),
+                        _ => ("INF", new Vector4(0.14f, 0.24f, 0.38f, 0.85f), EditorTheme.AccentBright, EditorTheme.TextPrimary),
+                    };
+
+                    Vector2 badgeMin = ImGui.GetCursorScreenPos();
+                    Vector2 tagSz = ImGui.CalcTextSize(tag);
+                    Vector2 badgeMax = new(badgeMin.X + tagSz.X + 10f, badgeMin.Y + tagSz.Y + 2f);
+                    ImDrawListPtr draw = ImGui.GetWindowDrawList();
+                    draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(badgeBg), 3f);
+                    draw.AddText(badgeMin + new Vector2(5f, 1f), EditorTheme.ColorU32(badgeText), tag);
+                    ImGui.Dummy(new Vector2(tagSz.X + 10f, tagSz.Y + 2f));
+
+                    // Wrapped message (no clipped text or ugly horizontal scrollbar!)
+                    ImGui.TableSetColumnIndex(2);
+                    ImGui.PushStyleColor(ImGuiCol.Text, msgCol);
+                    ImGui.PushTextWrapPos(0f);
+                    ImGui.TextUnformatted(e.Message);
+                    ImGui.PopTextWrapPos();
+                    ImGui.PopStyleColor();
+                }
+
+                ImGui.EndTable();
             }
+
+            if (shown == 0)
+            {
+                ImGui.Spacing();
+                ImGuiFieldHelpers.TextDisabledUnformatted(_entries.Count == 0
+                    ? "No console output yet."
+                    : "No log entries match the active filters.");
+            }
+
+            EditorUi.PopFont(mono);
 
             if (_scrollToBottom)
             {
@@ -122,7 +213,50 @@ public sealed class EditorConsoleLog
         }
 
         ImGui.EndChild();
+        ImGui.PopStyleVar();
+        ImGui.PopStyleColor();
         ImGui.End();
+    }
+
+    private void IncrementCount(EditorLogLevel level)
+    {
+        if (level == EditorLogLevel.Error)
+        {
+            _errorCount++;
+        }
+        else if (level == EditorLogLevel.Warn)
+        {
+            _warnCount++;
+        }
+        else
+        {
+            _infoCount++;
+        }
+    }
+
+    private void DecrementCount(EditorLogLevel level)
+    {
+        if (level == EditorLogLevel.Error)
+        {
+            if (_errorCount > 0)
+            {
+                _errorCount--;
+            }
+        }
+        else if (level == EditorLogLevel.Warn)
+        {
+            if (_warnCount > 0)
+            {
+                _warnCount--;
+            }
+        }
+        else
+        {
+            if (_infoCount > 0)
+            {
+                _infoCount--;
+            }
+        }
     }
 }
 
@@ -624,9 +758,27 @@ public sealed unsafe class LevelDocument
         }
     }
 
+    internal static nuint EstimateLoadArenaBytes(ReadOnlySpan<byte> utf8)
+    {
+        const ulong MinBytes = 256UL * 1024UL;
+        const ulong MaxBytes = 256UL * 1024UL * 1024UL;
+        const ulong HeaderMargin = 65536UL;
+
+        int braceCount = utf8.Count((byte)'{');
+        ulong maxElemBytes = (ulong)Math.Max(
+            Math.Max(sizeof(LevelObjectData), sizeof(LevelColliderData)),
+            Math.Max(sizeof(LevelMarkerData), sizeof(LevelPropertyData)));
+        ulong byBraceCount = braceCount > 0
+            ? Math.Min(MaxBytes, (ulong)braceCount * maxElemBytes + HeaderMargin)
+            : MinBytes;
+        ulong byUtf8Size = Math.Min(MaxBytes, (ulong)Math.Max(0, utf8.Length) * 8UL + HeaderMargin);
+        ulong needed = Math.Max(MinBytes, Math.Max(byBraceCount, byUtf8Size));
+        return (nuint)Math.Min(MaxBytes, needed);
+    }
+
     public bool TryLoadFromBytes(ReadOnlySpan<byte> utf8, out string error)
     {
-        nuint arenaCap = (nuint)Math.Max(256 * 1024, utf8.Length * 8 + 65536);
+        nuint arenaCap = EstimateLoadArenaBytes(utf8);
         LinearArena arena = LinearArena.Create(arenaCap, StringId.Hash("LevelDocLoad").Value);
         try
         {
@@ -1202,9 +1354,25 @@ public sealed unsafe class UiDocument
         }
     }
 
+    internal static nuint EstimateLoadArenaBytes(ReadOnlySpan<byte> utf8)
+    {
+        const ulong MinBytes = 256UL * 1024UL;
+        const ulong MaxBytes = 256UL * 1024UL * 1024UL;
+        const ulong HeaderMargin = 65536UL;
+
+        int braceCount = utf8.Count((byte)'{');
+        ulong elemBytes = (ulong)sizeof(UiLayoutNodeData);
+        ulong byBraceCount = braceCount > 0
+            ? Math.Min(MaxBytes, (ulong)braceCount * elemBytes + HeaderMargin)
+            : MinBytes;
+        ulong byUtf8Size = Math.Min(MaxBytes, (ulong)Math.Max(0, utf8.Length) * 12UL + HeaderMargin);
+        ulong needed = Math.Max(MinBytes, Math.Max(byBraceCount, byUtf8Size));
+        return (nuint)Math.Min(MaxBytes, needed);
+    }
+
     public bool TryLoadFromBytes(ReadOnlySpan<byte> utf8, out string error)
     {
-        nuint arenaCap = (nuint)Math.Max(256 * 1024, utf8.Length * 12 + 65536);
+        nuint arenaCap = EstimateLoadArenaBytes(utf8);
         LinearArena arena = LinearArena.Create(arenaCap, StringId.Hash("UiDocLoad").Value);
         try
         {
@@ -1619,6 +1787,20 @@ public static class ImGuiFieldHelpers
         }
 
         return sb.ToString();
+    }
+
+    public static string AppendId(string? label, string suffixId)
+    {
+        string clean = SanitizeImGuiLabel(label);
+        if (string.IsNullOrEmpty(suffixId))
+        {
+            return clean;
+        }
+
+        string suffix = suffixId.StartsWith("##", StringComparison.Ordinal)
+            ? suffixId
+            : $"##{suffixId}";
+        return clean.EndsWith('#') ? $"{clean} {suffix}" : $"{clean}{suffix}";
     }
 
     public static unsafe bool EditLayerMask(string label, ref uint mask, out bool committed)

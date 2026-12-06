@@ -39,8 +39,13 @@ public struct Aabb2D
     public static Aabb2D FromCenterHalfExtents(FixVec2 center, FixVec2 halfExtents)
         => new Aabb2D(center - halfExtents, center + halfExtents);
 
-    public readonly FixVec2 Center => new FixVec2((Min.X + Max.X) * Fix32.Half, (Min.Y + Max.Y) * Fix32.Half);
-    public readonly FixVec2 HalfExtents => new FixVec2((Max.X - Min.X) * Fix32.Half, (Max.Y - Min.Y) * Fix32.Half);
+    public readonly FixVec2 Center => new FixVec2(
+        new Fix32((int)(((long)Min.X.Raw + Max.X.Raw) >> 1)),
+        new Fix32((int)(((long)Min.Y.Raw + Max.Y.Raw) >> 1)));
+
+    public readonly FixVec2 HalfExtents => new FixVec2(
+        new Fix32((int)Math.Clamp(((long)Max.X.Raw - Min.X.Raw) >> 1, int.MinValue, int.MaxValue)),
+        new Fix32((int)Math.Clamp(((long)Max.Y.Raw - Min.Y.Raw) >> 1, int.MinValue, int.MaxValue)));
     public readonly FixVec2 Size => Max - Min;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -214,8 +219,15 @@ public struct Aabb3D
     public static Aabb3D FromCenterHalfExtents(FixVec3 center, FixVec3 halfExtents)
         => new Aabb3D(center - halfExtents, center + halfExtents);
 
-    public readonly FixVec3 Center => new FixVec3((Min.X + Max.X) * Fix32.Half, (Min.Y + Max.Y) * Fix32.Half, (Min.Z + Max.Z) * Fix32.Half);
-    public readonly FixVec3 HalfExtents => new FixVec3((Max.X - Min.X) * Fix32.Half, (Max.Y - Min.Y) * Fix32.Half, (Max.Z - Min.Z) * Fix32.Half);
+    public readonly FixVec3 Center => new FixVec3(
+        new Fix32((int)(((long)Min.X.Raw + Max.X.Raw) >> 1)),
+        new Fix32((int)(((long)Min.Y.Raw + Max.Y.Raw) >> 1)),
+        new Fix32((int)(((long)Min.Z.Raw + Max.Z.Raw) >> 1)));
+
+    public readonly FixVec3 HalfExtents => new FixVec3(
+        new Fix32((int)Math.Clamp(((long)Max.X.Raw - Min.X.Raw) >> 1, int.MinValue, int.MaxValue)),
+        new Fix32((int)Math.Clamp(((long)Max.Y.Raw - Min.Y.Raw) >> 1, int.MinValue, int.MaxValue)),
+        new Fix32((int)Math.Clamp(((long)Max.Z.Raw - Min.Z.Raw) >> 1, int.MinValue, int.MaxValue)));
     public readonly FixVec3 Size => Max - Min;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

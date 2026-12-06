@@ -17,6 +17,7 @@ public static unsafe class CollisionTests
         Assert.Run("RegressionCapsuleAabbLargeSegmentsAndEdgeCases", &TestRegressionCapsuleAabbLargeSegmentsAndEdgeCases);
         Assert.Run("RegressionSweep3DVoronoiAndTileMoveAndSlide", &TestRegressionSweep3DVoronoiAndTileMoveAndSlide);
         Assert.Run("RegressionBvhCapacityTightBoundsAndDirectQueries", &TestRegressionBvhCapacityTightBoundsAndDirectQueries);
+        Assert.Run("RegressionLargeCoordsOverflowAndDegenerateObb", &TestRegressionLargeCoordsOverflowAndDegenerateObb);
     }
 
     private static void TestPrimitives2DContactsRaycastsAndSweeps()
@@ -673,5 +674,75 @@ public static unsafe class CollisionTests
 
         arena.Dispose();
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "C3/C7 DynamicBvh regression zero native leaks");
+    }
+
+    private static void TestRegressionLargeCoordsOverflowAndDegenerateObb()
+    {
+        // WS8-02: Aabb2D & Aabb3D Center/HalfExtents and TestAabbAabb at >= 16384 and <= -16384
+        var posBox2A = new Aabb2D(FixVec2.FromFloat(16380f, 16380f), FixVec2.FromFloat(16390f, 16390f));
+        var posBox2B = new Aabb2D(FixVec2.FromFloat(16386f, 16380f), FixVec2.FromFloat(16396f, 16390f));
+        Assert.Near(16385f, posBox2A.Center.X.ToFloat(), 0.01f, "WS8-02: Aabb2D Center.X near +16385");
+        Assert.Near(5f, posBox2A.HalfExtents.X.ToFloat(), 0.01f, "WS8-02: Aabb2D HalfExtents.X == 5");
+        Assert.True(Collision2D.TestAabbAabb(in posBox2A, in posBox2B, out Contact2D hitPos2), "WS8-02: Aabb2D overlap straddling +16384 hits");
+        Assert.Near(4f, hitPos2.Penetration.ToFloat(), 0.02f, "WS8-02: Aabb2D +16384 overlap depth == 4");
+        Assert.Near(-1f, hitPos2.Normal.X.ToFloat(), 0.01f, "WS8-02: Aabb2D +16384 normal points B->A (-X)");
+
+        var negBox2A = new Aabb2D(FixVec2.FromFloat(-16396f, -16390f), FixVec2.FromFloat(-16386f, -16380f));
+        var negBox2B = new Aabb2D(FixVec2.FromFloat(-16390f, -16390f), FixVec2.FromFloat(-16380f, -16380f));
+        Assert.Near(-16391f, negBox2A.Center.X.ToFloat(), 0.01f, "WS8-02: Aabb2D Center.X near -16391");
+        Assert.True(Collision2D.TestAabbAabb(in negBox2A, in negBox2B, out Contact2D hitNeg2), "WS8-02: Aabb2D overlap straddling -16384 hits");
+        Assert.Near(4f, hitNeg2.Penetration.ToFloat(), 0.02f, "WS8-02: Aabb2D -16384 overlap depth == 4");
+
+        // Large-span box crossing origin [-20000..+20000] vs edge box [19995..20005]
+        var hugeBox2 = new Aabb2D(FixVec2.FromFloat(-20000f, -100f), FixVec2.FromFloat(20000f, 100f));
+        var edgeBox2 = new Aabb2D(FixVec2.FromFloat(19995f, -50f), FixVec2.FromFloat(20005f, 50f));
+        Assert.Near(20000f, hugeBox2.HalfExtents.X.ToFloat(), 0.05f, "WS8-02: Large-span Aabb2D HalfExtents.X == 20000");
+        Assert.True(Collision2D.TestAabbAabb(in hugeBox2, in edgeBox2, out Contact2D hitHuge2), "WS8-02: Large-span Aabb2D hits edge box");
+        Assert.Near(5f, hitHuge2.Penetration.ToFloat(), 0.02f, "WS8-02: Large-span Aabb2D overlap depth == 5");
+
+        var posBox3A = new Aabb3D(FixVec3.FromFloat(16380f, 16380f, 16380f), FixVec3.FromFloat(16390f, 16390f, 16390f));
+        var posBox3B = new Aabb3D(FixVec3.FromFloat(16386f, 16380f, 16380f), FixVec3.FromFloat(16396f, 16390f, 16390f));
+        Assert.Near(16385f, posBox3A.Center.X.ToFloat(), 0.01f, "WS8-02: Aabb3D Center.X near +16385");
+        Assert.True(Collision3D.TestAabbAabb(in posBox3A, in posBox3B, out Contact3D hitPos3), "WS8-02: Aabb3D overlap straddling +16384 hits");
+        Assert.Near(4f, hitPos3.Penetration.ToFloat(), 0.02f, "WS8-02: Aabb3D +16384 overlap depth == 4");
+
+        var negBox3A = new Aabb3D(FixVec3.FromFloat(-16396f, -16390f, -16390f), FixVec3.FromFloat(-16386f, -16380f, -16380f));
+        var negBox3B = new Aabb3D(FixVec3.FromFloat(-16390f, -16390f, -16390f), FixVec3.FromFloat(-16380f, -16380f, -16380f));
+        Assert.True(Collision3D.TestAabbAabb(in negBox3A, in negBox3B, out Contact3D hitNeg3), "WS8-02: Aabb3D overlap straddling -16384 hits");
+        Assert.Near(4f, hitNeg3.Penetration.ToFloat(), 0.02f, "WS8-02: Aabb3D -16384 overlap depth == 4");
+
+        var hugeBox3 = new Aabb3D(FixVec3.FromFloat(-20000f, -100f, -100f), FixVec3.FromFloat(20000f, 100f, 100f));
+        var edgeBox3 = new Aabb3D(FixVec3.FromFloat(19995f, -50f, -50f), FixVec3.FromFloat(20005f, 50f, 50f));
+        Assert.True(Collision3D.TestAabbAabb(in hugeBox3, in edgeBox3, out Contact3D hitHuge3), "WS8-02: Large-span Aabb3D hits edge box");
+        Assert.Near(5f, hitHuge3.Penetration.ToFloat(), 0.02f, "WS8-02: Large-span Aabb3D overlap depth == 5");
+
+        // WS8-03: 64-bit Dot in TestSpherePlane / TestAabbPlane prevents 32-bit wrap false hit on diagonal planes
+        FixVec3 diagNormal = FixVec3.One.Normalized();
+        var diagPlane = new Plane3D(diagNormal, Fix32.Zero);
+        var farSphere = new Sphere3D(FixVec3.FromFloat(20000f, 20000f, 20000f), Fix32.One);
+        Assert.True(!Collision3D.TestSpherePlane(in farSphere, in diagPlane, out _), "WS8-03: Sphere3D(20000,20000,20000) does NOT false-hit diagonal plane");
+
+        var farAabb = Aabb3D.FromCenterHalfExtents(FixVec3.FromFloat(20000f, 20000f, 20000f), FixVec3.One);
+        Assert.True(!Collision3D.TestAabbPlane(in farAabb, in diagPlane, out _), "WS8-03: Aabb3D(20000,20000,20000) does NOT false-hit diagonal plane");
+
+        // WS8-03: Large-separation 2D & 3D OBBs do NOT overflow 32-bit center delta or dot products
+        var farObb2A = Obb2D.FromAngle(FixVec2.FromFloat(-20000f, 0f), FixVec2.One, Fix32.Zero);
+        var farObb2B = Obb2D.FromAngle(FixVec2.FromFloat(20000f, 0f), FixVec2.One, Fix32.Zero);
+        Assert.True(!Collision2D.TestObbObb(in farObb2A, in farObb2B, out _), "WS8-03: Separated large-coord Obb2D returns false");
+
+        var farObb3A = Obb3D.FromYaw(FixVec3.FromFloat(-20000f, 0f, 0f), FixVec3.One, Fix32.Zero);
+        var farObb3B = Obb3D.FromYaw(FixVec3.FromFloat(20000f, 0f, 0f), FixVec3.One, Fix32.Zero);
+        Assert.True(!Collision3D.TestObbObb(in farObb3A, in farObb3B, out _), "WS8-03: Separated large-coord Obb3D returns false");
+
+        // WS8-03: Degenerate zero-axis default(Obb2D) / default(Obb3D) rejected instead of false hitting
+        Obb2D defObb2A = default;
+        Obb2D defObb2B = default;
+        defObb2B.Center = FixVec2.FromFloat(100f, 0f);
+        Assert.True(!Collision2D.TestObbObb(in defObb2A, in defObb2B, out _), "WS8-03: default(Obb2D) returns false");
+
+        Obb3D defObb3A = default;
+        Obb3D defObb3B = default;
+        defObb3B.Center = FixVec3.FromFloat(100f, 0f, 0f);
+        Assert.True(!Collision3D.TestObbObb(in defObb3A, in defObb3B, out _), "WS8-03: default(Obb3D) returns false");
     }
 }

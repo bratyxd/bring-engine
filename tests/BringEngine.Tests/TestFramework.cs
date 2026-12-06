@@ -25,7 +25,7 @@ public static class Assert
 
     public static void Near(float expected, float actual, float eps = 1e-3f, string message = "")
     {
-        if (MathF.Abs(expected - actual) > eps)
+        if (float.IsNaN(expected) || float.IsNaN(actual) || float.IsNaN(eps) || !(MathF.Abs(expected - actual) <= eps))
         {
             throw new Exception($"ASSERT NEAR FAILED ({message}): expected={expected}, actual={actual}, eps={eps}");
         }

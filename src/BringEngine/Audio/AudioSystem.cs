@@ -252,6 +252,7 @@ public static unsafe class AudioSystem
             throw new InvalidOperationException("Maximum concurrent AudioSystem instances exceeded.");
         }
 
+        ArenaMarker mark = persistentArena.SaveMarker();
         AudioState* state = null;
         Thread? thread = null;
         bool threadStarted = false;
@@ -379,6 +380,12 @@ public static unsafe class AudioSystem
                 s_sync[syncSlot].StopSignal?.Dispose();
                 s_sync[syncSlot] = default;
             }
+            if (state != null)
+            {
+                *state = default;
+            }
+
+            persistentArena.Rollback(mark);
             throw;
         }
 
