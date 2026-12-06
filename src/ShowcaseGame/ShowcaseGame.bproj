@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "name": "Bring Arena",
-  "engine_version": "0.18.1",
+  "engine_version": "0.19.0",
   "project_file": "ShowcaseGame.csproj",
-  "game_exe": "bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe",
+  "game_exe": "",
   "assets_dir": "Assets",
-  "raw_assets_dir": "Assets",
+  "raw_assets_dir": "raw_assets",
   "startup_scene": "",
   "default_workspace": "level"
 }
