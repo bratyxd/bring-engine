@@ -88,6 +88,11 @@ public sealed unsafe class EditorApp
     private Vector2 _lastViewportSize = new Vector2(960f, 540f);
     private bool _lastViewportHovered;
 
+    // Play / smart-pack state
+    private bool _autoPackStaleOnPlay = true;
+    private bool _pendingPlayAfterPack;
+    private bool _wasWindowFocused = true;
+
     // Hot-reload state
     private bool _hotReloadEnabled = true;
     private AssetWatchHandle _assetsWatch = AssetWatchHandle.Invalid;
@@ -215,6 +220,7 @@ public sealed unsafe class EditorApp
             _imguiRenderer.Initialize(in *gpuPtr);
 
             _assetBrowser.SetProjectRoot(projectRoot);
+            _packController.RefreshStaleStatus(projectRoot);
 
             _vfxWorkspace.Initialize(ref world, ref alloc, _stageAssets);
             _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
@@ -288,6 +294,14 @@ public sealed unsafe class EditorApp
                 bridgeData.PixelHeight = win.PixelHeight;
 
                 PlatformSystem.PollEvents(ref win, ref world.Input, &ImGuiSdl3Input.OnRawSdlEvent, &bridgeData);
+                bool isWindowFocused = world.Input.IsWindowFocused;
+                if (!_wasWindowFocused && isWindowFocused)
+                {
+                    _packController.RefreshStaleStatus(projectRoot);
+                }
+
+                _wasWindowFocused = isWindowFocused;
+
                 if (win.Closed != 0)
                 {
                     win.Closed = 0;
@@ -310,6 +324,13 @@ public sealed unsafe class EditorApp
 
                 if (win.Minimized != 0 || (win.Window != nint.Zero && (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
                 {
+                    _playController.Poll(_console);
+                    PollPackAndPendingPlay(projectRoot, out bool launchPlayWhileMinimized);
+                    if (launchPlayWhileMinimized)
+                    {
+                        LaunchPlayNow(projectRoot);
+                    }
+
                     SDL.Delay(16u);
                     continue;
                 }
@@ -505,11 +526,12 @@ public sealed unsafe class EditorApp
         ImGui.NewFrame();
 
         _playController.Poll(_console);
-        _packController.Poll(_console, out bool refreshAssetsAfterPack);
-        if (refreshAssetsAfterPack)
+        PollPackAndPendingPlay(projectRoot, out bool launchPlayNow);
+        if (launchPlayNow)
         {
-            _assetBrowser.Refresh();
+            LaunchPlayNow(projectRoot);
         }
+
         if (dt > 1e-5f && dt < 0.5f)
         {
             _smoothedDt = _smoothedDt * 0.90f + dt * 0.10f;
@@ -520,6 +542,11 @@ public sealed unsafe class EditorApp
         DrawActiveWorkspacePanels(ref world, ref alloc, projectRoot, dt);
 
         AssetBrowserAction browserAction = _assetBrowser.DrawPanel(_thumbnailCache, _imguiRenderer);
+        if (_assetBrowser.ConsumeManualRefreshSignal())
+        {
+            _packController.RefreshStaleStatus(projectRoot);
+        }
+
         if (browserAction.Kind != AssetBrowserActionKind.None)
         {
             HandleAssetBrowserAction(browserAction, ref world, ref alloc, projectRoot);
@@ -532,6 +559,7 @@ public sealed unsafe class EditorApp
         {
             RecordInternalSave(_spriteSliceEditor.PackJsonPath);
             _assetBrowser.Refresh();
+            _packController.RefreshStaleStatus(projectRoot);
         }
 
         DrawConfirmUnsavedActionModal(ref world, ref alloc, projectRoot);
@@ -698,15 +726,17 @@ public sealed unsafe class EditorApp
             if (ImGui.BeginMenu("Tools"))
             {
                 EditorPlayState playState = _playController.State;
+                bool isPacking = _packController.IsPacking;
+                bool pendingPackPlay = _pendingPlayAfterPack && isPacking;
                 string playMenuLabel = playState == EditorPlayState.Running
                     ? EditorIcons.Restart + "  Restart Game"
                     : EditorIcons.Play + "  Play / Restart Game";
-                if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building))
+                if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building && !pendingPackPlay))
                 {
                     StartOrRestartPlay(projectRoot);
                 }
 
-                if (ImGui.MenuItem(EditorIcons.Stop + "  Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle))
+                if (ImGui.MenuItem(EditorIcons.Stop + "  Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle || _pendingPlayAfterPack))
                 {
                     StopPlay();
                 }
@@ -734,8 +764,9 @@ public sealed unsafe class EditorApp
                     _playController.AutoSaveOnPlay = autoSaveOnPlay;
                 }
 
+                ImGui.MenuItem(EditorIcons.Package + "  Auto-Pack Stale Bundles on Play", string.Empty, ref _autoPackStaleOnPlay);
+
                 ImGui.Separator();
-                bool isPacking = _packController.IsPacking;
                 if (ImGui.MenuItem(EditorIcons.Package + "  Pack Assets (raw_assets/ -> assets/bundles/)", string.Empty, false, !isPacking))
                 {
                     RunBringPacker(projectRoot);
@@ -743,7 +774,7 @@ public sealed unsafe class EditorApp
 
                 if (isPacking && ImGui.MenuItem(EditorIcons.Stop + "  Cancel Asset Packing"))
                 {
-                    _packController.Cancel();
+                    CancelAssetPacking();
                 }
 
                 ImGui.Separator();
@@ -903,7 +934,11 @@ public sealed unsafe class EditorApp
 
             // Center: Out-of-process Play Transport controls (centered cleanly on the studio bar)
             float leftEndX = ImGui.GetItemRectMax().X - barMin.X;
-            float playGroupW = _playController.State == EditorPlayState.Running ? 215f : (_playController.State == EditorPlayState.Building ? 225f : 182f);
+            bool isPacking = _packController.IsPacking;
+            bool pendingPackPlay = _pendingPlayAfterPack && isPacking;
+            float playGroupW = _playController.State == EditorPlayState.Running
+                ? 215f
+                : (_playController.State == EditorPlayState.Building || pendingPackPlay ? 255f : 182f);
             float targetCenterX = MathF.Max(leftEndX + 16f, (mainViewport.Size.X - playGroupW) * 0.5f);
             ImGui.SameLine();
             ImGui.SetCursorPosX(targetCenterX);
@@ -911,8 +946,10 @@ public sealed unsafe class EditorApp
 
             // Right: Hot-Reload status pill + Pack Assets button
             string liveText = _hotReloadEnabled ? "Live Reload" : "Reload Off";
-            bool isPacking = _packController.IsPacking;
-            string packLabel = _packController.StatusLabel;
+            bool hasStaleBundles = !isPacking && _packController.HasStaleBundles;
+            string packLabel = isPacking
+                ? _packController.StatusLabel
+                : (hasStaleBundles ? "Pack *" : "Pack");
             float liveW = ImGui.CalcTextSize(EditorIcons.Radio + " " + liveText).X + 20f;
             float packW = ImGui.CalcTextSize(EditorIcons.Package + " " + packLabel).X + 20f;
             float rightGroupW = liveW + 6f + packW;
@@ -932,18 +969,30 @@ public sealed unsafe class EditorApp
 
                 ImGui.SameLine(0f, 6f);
                 string packTooltip = isPacking
-                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into assets/bundles/..."
-                    : "Pack all raw_assets/<bundle>/ folders into assets/bundles/<bundle>.bpack via BringPacker";
+                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into assets/bundles/...\nClick to cancel packing."
+                    : (hasStaleBundles
+                        ? $"{_packController.StaleBundleCount} stale bundle(s): {_packController.StaleBundlesSummary}\nClick to pack all bundles now, or press F5 to auto-pack stale bundles on Play."
+                        : "All asset bundles are up to date.\nClick to manually rebuild all raw_assets/<bundle>/ folders into assets/bundles/<bundle>.bpack via BringPacker.");
+                bool useAmberPack = isPacking || hasStaleBundles;
                 if (EditorUi.ToolbarButton(
                         "TbPack",
                         EditorIcons.Package,
                         packLabel,
                         packTooltip,
-                        enabled: !isPacking,
-                        fill: isPacking ? EditorTheme.AccentSoftBg : null,
+                        enabled: true,
+                        fill: useAmberPack ? EditorTheme.WarningFill : null,
+                        hover: useAmberPack ? EditorTheme.WarningHover : null,
+                        active: useAmberPack ? EditorTheme.WarningActive : null,
                         height: BtnH))
                 {
-                    RunBringPacker(projectRoot);
+                    if (isPacking)
+                    {
+                        CancelAssetPacking();
+                    }
+                    else
+                    {
+                        RunBringPacker(projectRoot);
+                    }
                 }
             }
         }
@@ -956,7 +1005,23 @@ public sealed unsafe class EditorApp
     private void DrawPlayToolbarControls(string projectRoot, float btnHeight)
     {
         EditorPlayState playState = _playController.State;
-        if (playState == EditorPlayState.Idle)
+        bool pendingPackPlay = _pendingPlayAfterPack && _packController.IsPacking;
+        if (pendingPackPlay)
+        {
+            if (EditorUi.ToolbarButton(
+                "TbStopPackPlay",
+                EditorIcons.Stop,
+                "Stop (Packing...)",
+                "Cancel stale asset packing and pending game launch (Shift+F5)",
+                fill: EditorTheme.WarningFill,
+                hover: EditorTheme.WarningHover,
+                active: EditorTheme.WarningActive,
+                height: btnHeight))
+            {
+                StopPlay();
+            }
+        }
+        else if (playState == EditorPlayState.Idle)
         {
             string modeLabel = _playController.Source == EditorPlaySource.BuildAndPlay ? "Build & Play" : "Published Exe";
             if (EditorUi.ToolbarButton(
@@ -1021,7 +1086,7 @@ public sealed unsafe class EditorApp
             isBuildMode
                 ? "Play mode: Build & Play (compiles source .csproj). Click to switch to Published Exe."
                 : "Play mode: Published Exe (launches dist/). Click to switch to Build & Play.",
-            enabled: playState != EditorPlayState.Building,
+            enabled: playState != EditorPlayState.Building && !pendingPackPlay,
             height: btnHeight))
         {
             _playController.Source = isBuildMode ? EditorPlaySource.PublishedExe : EditorPlaySource.BuildAndPlay;
@@ -1086,6 +1151,13 @@ public sealed unsafe class EditorApp
                 bool building = _playController.State == EditorPlayState.Building;
                 ImGui.PushStyleColor(ImGuiCol.Text, building ? EditorTheme.Warning : EditorTheme.Success);
                 ImGui.TextUnformatted(building ? EditorIcons.Hammer + "  Building project..." : EditorIcons.Play + "  Game Running");
+                ImGui.PopStyleColor();
+            }
+            else if (_pendingPlayAfterPack && _packController.IsPacking)
+            {
+                ImGui.SameLine(0f, 12f);
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                ImGui.TextUnformatted(EditorIcons.Package + "  Packing stale bundles...");
                 ImGui.PopStyleColor();
             }
 
@@ -1381,7 +1453,7 @@ public sealed unsafe class EditorApp
 
         if (!primaryMod && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
         {
-            if (_playController.IsActive)
+            if (_playController.IsActive || _pendingPlayAfterPack)
             {
                 StopPlay();
             }
@@ -1859,6 +1931,7 @@ public sealed unsafe class EditorApp
 
     internal void RequestQuit()
     {
+        _pendingPlayAfterPack = false;
         _confirmActionModal = false;
         _executePendingActionAfterSave = false;
         _pendingAction = default;
@@ -1882,6 +1955,7 @@ public sealed unsafe class EditorApp
 
     internal void DiscardChangesAndQuit()
     {
+        _pendingPlayAfterPack = false;
         _confirmQuitModal = false;
         _confirmActionModal = false;
         _quitAfterSaveAll = false;
@@ -1906,6 +1980,7 @@ public sealed unsafe class EditorApp
 
     internal bool BeginSaveAllAndQuit(string projectRoot)
     {
+        _pendingPlayAfterPack = false;
         _confirmQuitModal = false;
         _confirmActionModal = false;
         _executePendingActionAfterSave = false;
@@ -1920,6 +1995,7 @@ public sealed unsafe class EditorApp
             if (_spriteSliceEditor.TrySaveCurrent(_console))
             {
                 RecordInternalSave(_spriteSliceEditor.PackJsonPath);
+                _packController.RefreshStaleStatus(projectRoot);
                 savedCount++;
             }
             else
@@ -3439,15 +3515,16 @@ public sealed unsafe class EditorApp
         {
             _stageAssets.ClearFailedCache();
             _assetBrowser.Refresh();
+            _packController.RefreshStaleStatus(projectRoot);
         }
     }
 
-    private void StartOrRestartPlay(string projectRoot)
+    internal bool PreparePlayLaunch(string projectRoot)
     {
         if (_playController.State == EditorPlayState.Building)
         {
             _console.Info("[Build] Build already in progress (press Shift+F5 to cancel).");
-            return;
+            return false;
         }
 
         if (_playController.AutoSaveOnPlay)
@@ -3455,13 +3532,110 @@ public sealed unsafe class EditorApp
             AutoSavePathedDirtyDocuments();
         }
 
+        if (_packController.IsPacking)
+        {
+            if (_playController.State == EditorPlayState.Running)
+            {
+                _playController.Stop(_console);
+            }
+
+            _pendingPlayAfterPack = true;
+            _console.Info("[Play] Waiting for active asset pack to finish before launching...");
+            return false;
+        }
+
+        if (_autoPackStaleOnPlay)
+        {
+            if (_packController.StartPackStale(projectRoot, _console, out int staleCount, out string staleError))
+            {
+                if (_playController.State == EditorPlayState.Running)
+                {
+                    _playController.Stop(_console);
+                }
+
+                _pendingPlayAfterPack = true;
+                _console.Info($"[Play] Packing {staleCount} stale bundle(s) before launch...");
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(staleError))
+            {
+                _console.Error($"[Play] Launch aborted: {staleError}");
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void LaunchPlayNow(string projectRoot)
+    {
         BringProjectData projData = GetEffectiveProjectData(projectRoot);
         _playController.StartPlay(projectRoot, in projData, _options.GameExePath, _options.ExplicitGameExe, _console);
     }
 
-    private void StopPlay()
+    internal void PollPackAndPendingPlay(string projectRoot, out bool shouldLaunchPlayNow)
     {
+        shouldLaunchPlayNow = false;
+        _packController.Poll(_console, out bool refreshAssetsAfterPack, out EditorPackOutcome packOutcome);
+        if (packOutcome != EditorPackOutcome.None)
+        {
+            _packController.RefreshStaleStatus(projectRoot);
+        }
+
+        if (refreshAssetsAfterPack)
+        {
+            _assetBrowser.Refresh();
+        }
+
+        if (_pendingPlayAfterPack && packOutcome != EditorPackOutcome.None)
+        {
+            _pendingPlayAfterPack = false;
+            if (packOutcome == EditorPackOutcome.Succeeded)
+            {
+                shouldLaunchPlayNow = true;
+            }
+            else if (packOutcome == EditorPackOutcome.Cancelled)
+            {
+                _console.Warn("[Play] Launch aborted because asset packing was cancelled.");
+            }
+            else
+            {
+                _console.Error("[Play] Launch aborted because asset packing did not succeed.");
+            }
+        }
+    }
+
+    private void StartOrRestartPlay(string projectRoot)
+    {
+        if (PreparePlayLaunch(projectRoot))
+        {
+            LaunchPlayNow(projectRoot);
+        }
+    }
+
+    internal void StopPlay()
+    {
+        bool hadPendingPackPlay = _pendingPlayAfterPack;
+        _pendingPlayAfterPack = false;
+        if (hadPendingPackPlay && _packController.IsPacking)
+        {
+            _packController.Cancel();
+            _console.Warn("[Play] Cancelled pending launch while packing assets.");
+        }
+
         _playController.Stop(_console);
+    }
+
+    private void CancelAssetPacking()
+    {
+        if (_pendingPlayAfterPack)
+        {
+            _pendingPlayAfterPack = false;
+            _console.Warn("[Play] Cancelled pending launch while packing assets.");
+        }
+
+        _packController.Cancel();
     }
 
     internal int AutoSavePathedDirtyDocuments()
@@ -5903,21 +6077,33 @@ public sealed unsafe class EditorApp
 
                     long stageDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
                     bool failRefresh = false;
+                    EditorPackOutcome failOutcome = EditorPackOutcome.None;
                     while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < stageDeadline)
                     {
-                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        stagePackCtrl.Poll(stagePackConsole, out bool r, out EditorPackOutcome o);
                         failRefresh |= r;
+                        if (o != EditorPackOutcome.None)
+                        {
+                            failOutcome = o;
+                        }
+
                         Thread.Sleep(15);
                     }
 
-                    stagePackCtrl.Poll(stagePackConsole, out bool failFinalRefresh);
+                    stagePackCtrl.Poll(stagePackConsole, out bool failFinalRefresh, out EditorPackOutcome failFinalOutcome);
                     failRefresh |= failFinalRefresh;
+                    if (failFinalOutcome != EditorPackOutcome.None)
+                    {
+                        failOutcome = failFinalOutcome;
+                    }
+
                     if (stagePackCtrl.IsPacking ||
                         failRefresh ||
+                        failOutcome != EditorPackOutcome.Failed ||
                         File.Exists(stageTmpPath) ||
                         File.ReadAllText(stageBpackPath) != "VALID_BPACK_V1")
                     {
-                        throw new InvalidOperationException($"EditorPackController failing stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={failRefresh}, tmpExists={File.Exists(stageTmpPath)}).");
+                        throw new InvalidOperationException($"EditorPackController failing stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={failRefresh}, outcome={failOutcome}, tmpExists={File.Exists(stageTmpPath)}).");
                     }
 
                     // 2) Cancelled staged run: writes garbage to .tmp then sleeps; Cancel() terminates cleanly, preserves VALID_BPACK_V1, deletes .tmp
@@ -5939,21 +6125,33 @@ public sealed unsafe class EditorApp
                     stagePackCtrl.Cancel();
                     long cancelDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 10L);
                     bool cancelRefresh = false;
+                    EditorPackOutcome cancelOutcome = EditorPackOutcome.None;
                     while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < cancelDeadline)
                     {
-                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        stagePackCtrl.Poll(stagePackConsole, out bool r, out EditorPackOutcome o);
                         cancelRefresh |= r;
+                        if (o != EditorPackOutcome.None)
+                        {
+                            cancelOutcome = o;
+                        }
+
                         Thread.Sleep(15);
                     }
 
-                    stagePackCtrl.Poll(stagePackConsole, out bool cancelFinalRefresh);
+                    stagePackCtrl.Poll(stagePackConsole, out bool cancelFinalRefresh, out EditorPackOutcome cancelFinalOutcome);
                     cancelRefresh |= cancelFinalRefresh;
+                    if (cancelFinalOutcome != EditorPackOutcome.None)
+                    {
+                        cancelOutcome = cancelFinalOutcome;
+                    }
+
                     if (stagePackCtrl.IsPacking ||
                         cancelRefresh ||
+                        cancelOutcome != EditorPackOutcome.Cancelled ||
                         File.Exists(stageTmpPath) ||
                         File.ReadAllText(stageBpackPath) != "VALID_BPACK_V1")
                     {
-                        throw new InvalidOperationException($"EditorPackController cancelled stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={cancelRefresh}, tmpExists={File.Exists(stageTmpPath)}).");
+                        throw new InvalidOperationException($"EditorPackController cancelled stage corrupted output or leaked .tmp (packing={stagePackCtrl.IsPacking}, refresh={cancelRefresh}, outcome={cancelOutcome}, tmpExists={File.Exists(stageTmpPath)}).");
                     }
 
                     // 3) Succeeding staged run: writes NEW_BPACK_V2 to .tmp and exits 0 -> atomically promotes to common.bpack, deletes .tmp, triggers refresh
@@ -5968,21 +6166,33 @@ public sealed unsafe class EditorApp
 
                     long okDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
                     bool okRefresh = false;
+                    EditorPackOutcome okOutcome = EditorPackOutcome.None;
                     while (stagePackCtrl.IsPacking && Stopwatch.GetTimestamp() < okDeadline)
                     {
-                        stagePackCtrl.Poll(stagePackConsole, out bool r);
+                        stagePackCtrl.Poll(stagePackConsole, out bool r, out EditorPackOutcome o);
                         okRefresh |= r;
+                        if (o != EditorPackOutcome.None)
+                        {
+                            okOutcome = o;
+                        }
+
                         Thread.Sleep(15);
                     }
 
-                    stagePackCtrl.Poll(stagePackConsole, out bool okFinalRefresh);
+                    stagePackCtrl.Poll(stagePackConsole, out bool okFinalRefresh, out EditorPackOutcome okFinalOutcome);
                     okRefresh |= okFinalRefresh;
+                    if (okFinalOutcome != EditorPackOutcome.None)
+                    {
+                        okOutcome = okFinalOutcome;
+                    }
+
                     if (stagePackCtrl.IsPacking ||
                         !okRefresh ||
+                        okOutcome != EditorPackOutcome.Succeeded ||
                         File.Exists(stageTmpPath) ||
                         File.ReadAllText(stageBpackPath).Trim() != "NEW_BPACK_V2")
                     {
-                        throw new InvalidOperationException($"EditorPackController succeeding stage failed atomic promotion (packing={stagePackCtrl.IsPacking}, refresh={okRefresh}, tmpExists={File.Exists(stageTmpPath)}, content='{File.ReadAllText(stageBpackPath)}').");
+                        throw new InvalidOperationException($"EditorPackController succeeding stage failed atomic promotion (packing={stagePackCtrl.IsPacking}, refresh={okRefresh}, outcome={okOutcome}, tmpExists={File.Exists(stageTmpPath)}, content='{File.ReadAllText(stageBpackPath)}').");
                     }
                 }
                 finally
@@ -6693,6 +6903,385 @@ public sealed unsafe class EditorApp
                     if (!compactUiDoc.TryLoadFromBytes(compactUiBytes, out err) || compactUiDoc.Nodes.Count != 1000)
                     {
                         throw new InvalidOperationException($"Compact 1,000-node UiDocument load failed: err='{err}', count={compactUiDoc.Nodes.Count}.");
+                    }
+
+                    // 9k. Smart Packing: stale detection, RefreshStaleStatus summaries, and pending-play-after-pack transitions
+                    DateTime baseUtc = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+                    // (a) No raw_assets/ and empty scaffolded raw_assets/ return 0 stale with empty error
+                    List<EditorPackJob> noRawStale = EditorPackController.ResolveStalePackJobs(missingRawProj, out bool noRawExists, out _, out string noRawStaleErr);
+                    if (noRawExists || noRawStale.Count != 0 || !string.IsNullOrEmpty(noRawStaleErr))
+                    {
+                        throw new InvalidOperationException($"ResolveStalePackJobs missing raw_assets mismatch (exists={noRawExists}, count={noRawStale.Count}, err='{noRawStaleErr}').");
+                    }
+
+                    List<EditorPackJob> emptyRawStale = EditorPackController.ResolveStalePackJobs(emptyRawProj, out bool emptyRawExists, out _, out string emptyRawStaleErr);
+                    if (!emptyRawExists || emptyRawStale.Count != 0 || !string.IsNullOrEmpty(emptyRawStaleErr))
+                    {
+                        throw new InvalidOperationException($"ResolveStalePackJobs empty raw_assets mismatch (exists={emptyRawExists}, count={emptyRawStale.Count}, err='{emptyRawStaleErr}').");
+                    }
+
+                    // (b) & (c) Multi-bundle stale checks: missing, 0-byte, up-to-date, pack.json touch, and file deletion (dir mtime)
+                    string smartProj = Path.Combine(tempDir, "smart_pack_proj");
+                    string smartCommonDir = Path.Combine(smartProj, "raw_assets", "common");
+                    string smartLevelDir = Path.Combine(smartProj, "raw_assets", "level1");
+                    string smartBundlesDir = Path.Combine(smartProj, "assets", "bundles");
+                    Directory.CreateDirectory(smartCommonDir);
+                    Directory.CreateDirectory(smartLevelDir);
+                    Directory.CreateDirectory(smartBundlesDir);
+
+                    string smartCommonPackJson = Path.Combine(smartCommonDir, "pack.json");
+                    string smartCommonPng = Path.Combine(smartCommonDir, "panel.png");
+                    string smartLevelPngA = Path.Combine(smartLevelDir, "prop_a.png");
+                    string smartLevelPngB = Path.Combine(smartLevelDir, "prop_b.png");
+                    File.WriteAllText(smartCommonPackJson, "{}\n");
+                    File.WriteAllBytes(smartCommonPng, new byte[] { 137, 80, 78, 71 });
+                    File.WriteAllBytes(smartLevelPngA, new byte[] { 137, 80, 78, 71 });
+                    File.WriteAllBytes(smartLevelPngB, new byte[] { 137, 80, 78, 71 });
+
+                    File.SetLastWriteTimeUtc(smartCommonPackJson, baseUtc);
+                    File.SetLastWriteTimeUtc(smartCommonPng, baseUtc);
+                    File.SetLastWriteTimeUtc(smartLevelPngA, baseUtc);
+                    File.SetLastWriteTimeUtc(smartLevelPngB, baseUtc);
+                    Directory.SetLastWriteTimeUtc(smartCommonDir, baseUtc);
+                    Directory.SetLastWriteTimeUtc(smartLevelDir, baseUtc);
+
+                    // Missing .bpack -> both bundles stale
+                    List<EditorPackJob> missingBpackStale = EditorPackController.ResolveStalePackJobs(smartProj, out bool smartHasRaw, out _, out string smartErr);
+                    if (!smartHasRaw || !string.IsNullOrEmpty(smartErr) || missingBpackStale.Count != 2)
+                    {
+                        throw new InvalidOperationException($"Missing .bpack stale check expected 2, got count={missingBpackStale.Count}, err='{smartErr}'.");
+                    }
+
+                    // 0-byte .bpack -> still stale even with newer timestamp
+                    string commonBpack = Path.Combine(smartBundlesDir, "common.bpack");
+                    string levelBpack = Path.Combine(smartBundlesDir, "level1.bpack");
+                    File.WriteAllBytes(commonBpack, Array.Empty<byte>());
+                    File.WriteAllBytes(levelBpack, new byte[] { 1, 2, 3, 4 });
+                    File.SetLastWriteTimeUtc(commonBpack, baseUtc.AddSeconds(30));
+                    File.SetLastWriteTimeUtc(levelBpack, baseUtc.AddSeconds(30));
+                    List<EditorPackJob> zeroByteStale = EditorPackController.ResolveStalePackJobs(smartProj, out _, out _, out smartErr);
+                    if (!string.IsNullOrEmpty(smartErr) || zeroByteStale.Count != 1 || zeroByteStale[0].BundleName != "common")
+                    {
+                        throw new InvalidOperationException($"0-byte .bpack stale check expected only 'common', got count={zeroByteStale.Count}.");
+                    }
+
+                    // Both non-empty .bpack newer than all inputs -> 0 stale
+                    File.WriteAllBytes(commonBpack, new byte[] { 1, 2, 3, 4 });
+                    File.SetLastWriteTimeUtc(commonBpack, baseUtc.AddSeconds(30));
+                    File.SetLastWriteTimeUtc(levelBpack, baseUtc.AddSeconds(30));
+                    List<EditorPackJob> freshStale = EditorPackController.ResolveStalePackJobs(smartProj, out _, out _, out smartErr);
+                    if (!string.IsNullOrEmpty(smartErr) || freshStale.Count != 0)
+                    {
+                        throw new InvalidOperationException($"Up-to-date .bpack check expected 0 stale, got {freshStale.Count}.");
+                    }
+
+                    // Touching raw_assets/common/pack.json newer than common.bpack -> ONLY common stale
+                    File.SetLastWriteTimeUtc(smartCommonPackJson, baseUtc.AddSeconds(60));
+                    List<EditorPackJob> commonOnlyStale = EditorPackController.ResolveStalePackJobs(smartProj, out _, out _, out smartErr);
+                    if (!string.IsNullOrEmpty(smartErr) || commonOnlyStale.Count != 1 || commonOnlyStale[0].BundleName != "common")
+                    {
+                        throw new InvalidOperationException($"pack.json touch expected only 'common' stale, got count={commonOnlyStale.Count}.");
+                    }
+
+                    // Bring common up-to-date, then delete a file inside raw_assets/level1/ (dir mtime newer than level1.bpack) -> ONLY level1 stale
+                    File.SetLastWriteTimeUtc(commonBpack, baseUtc.AddSeconds(90));
+                    File.Delete(smartLevelPngB);
+                    Directory.SetLastWriteTimeUtc(smartLevelDir, baseUtc.AddSeconds(120));
+                    List<EditorPackJob> deletedFileStale = EditorPackController.ResolveStalePackJobs(smartProj, out _, out _, out smartErr);
+                    if (!string.IsNullOrEmpty(smartErr) || deletedFileStale.Count != 1 || deletedFileStale[0].BundleName != "level1")
+                    {
+                        throw new InvalidOperationException($"File deletion dir-mtime check expected only 'level1' stale, got count={deletedFileStale.Count}.");
+                    }
+
+                    // (d) RefreshStaleStatus updates StaleBundleCount, HasStaleBundles, StaleBundlesSummary (incl. >3 cap)
+                    quitApp._packController.RefreshStaleStatus(smartProj);
+                    if (!quitApp._packController.HasStaleBundles ||
+                        quitApp._packController.StaleBundleCount != 1 ||
+                        quitApp._packController.StaleBundlesSummary != "level1")
+                    {
+                        throw new InvalidOperationException($"RefreshStaleStatus single-stale mismatch: count={quitApp._packController.StaleBundleCount}, summary='{quitApp._packController.StaleBundlesSummary}'.");
+                    }
+
+                    File.SetLastWriteTimeUtc(levelBpack, baseUtc.AddSeconds(150));
+                    quitApp._packController.RefreshStaleStatus(smartProj);
+                    if (quitApp._packController.HasStaleBundles ||
+                        quitApp._packController.StaleBundleCount != 0 ||
+                        quitApp._packController.StaleBundlesSummary.Length != 0)
+                    {
+                        throw new InvalidOperationException($"RefreshStaleStatus clean mismatch: count={quitApp._packController.StaleBundleCount}, summary='{quitApp._packController.StaleBundlesSummary}'.");
+                    }
+
+                    string manyBundlesProj = Path.Combine(tempDir, "smart_pack_many");
+                    for (int mb = 1; mb <= 5; mb++)
+                    {
+                        string mbDir = Path.Combine(manyBundlesProj, "raw_assets", $"b{mb}");
+                        Directory.CreateDirectory(mbDir);
+                        File.WriteAllBytes(Path.Combine(mbDir, "a.png"), new byte[] { 137, 80, 78, 71 });
+                    }
+
+                    quitApp._packController.RefreshStaleStatus(manyBundlesProj);
+                    if (!quitApp._packController.HasStaleBundles ||
+                        quitApp._packController.StaleBundleCount != 5 ||
+                        quitApp._packController.StaleBundlesSummary != "b1, b2, b3 (+2 more)")
+                    {
+                        throw new InvalidOperationException($"RefreshStaleStatus summary cap mismatch: count={quitApp._packController.StaleBundleCount}, summary='{quitApp._packController.StaleBundlesSummary}'.");
+                    }
+
+                    // (d2) StartPackStale on an up-to-date project syncs cached stale status back to clean (0 stale)
+                    bool startedCleanStale = quitApp._packController.StartPackStale(smartProj, quitApp._console, out int syncedStaleCount, out string syncedStaleErr);
+                    if (startedCleanStale ||
+                        syncedStaleCount != 0 ||
+                        !string.IsNullOrEmpty(syncedStaleErr) ||
+                        quitApp._packController.HasStaleBundles ||
+                        quitApp._packController.StaleBundleCount != 0 ||
+                        quitApp._packController.StaleBundlesSummary.Length != 0)
+                    {
+                        throw new InvalidOperationException($"StartPackStale stale-cache sync mismatch (started={startedCleanStale}, count={syncedStaleCount}, err='{syncedStaleErr}', cached={quitApp._packController.StaleBundleCount}).");
+                    }
+
+                    // (d3) Single-bundle root mode (raw_assets/pack.json) & ignored loose files / ignored subdirs do not trigger false stale positives
+                    string rootSmartProj = Path.Combine(tempDir, "smart_pack_root_mode");
+                    string rootSmartRawDir = Path.Combine(rootSmartProj, "raw_assets");
+                    string rootSmartBundlesDir = Path.Combine(rootSmartProj, "assets", "bundles");
+                    Directory.CreateDirectory(rootSmartRawDir);
+                    Directory.CreateDirectory(rootSmartBundlesDir);
+                    string rootSmartPackJson = Path.Combine(rootSmartRawDir, "pack.json");
+                    string rootSmartBpack = Path.Combine(rootSmartBundlesDir, "common.bpack");
+                    File.WriteAllText(rootSmartPackJson, "{}\n");
+                    File.SetLastWriteTimeUtc(rootSmartPackJson, baseUtc);
+                    Directory.SetLastWriteTimeUtc(rootSmartRawDir, baseUtc);
+
+                    List<EditorPackJob> rootMissingStale = EditorPackController.ResolveStalePackJobs(rootSmartProj, out bool rootHasRaw, out _, out string rootStaleErr);
+                    if (!rootHasRaw || !string.IsNullOrEmpty(rootStaleErr) || rootMissingStale.Count != 1 || rootMissingStale[0].BundleName != "common")
+                    {
+                        throw new InvalidOperationException($"Single-bundle root missing .bpack stale check failed (hasRaw={rootHasRaw}, count={rootMissingStale.Count}, err='{rootStaleErr}').");
+                    }
+
+                    File.WriteAllBytes(rootSmartBpack, new byte[] { 1, 2, 3, 4 });
+                    File.SetLastWriteTimeUtc(rootSmartBpack, baseUtc.AddSeconds(30));
+                    List<EditorPackJob> rootFreshStale = EditorPackController.ResolveStalePackJobs(rootSmartProj, out _, out _, out rootStaleErr);
+                    if (!string.IsNullOrEmpty(rootStaleErr) || rootFreshStale.Count != 0)
+                    {
+                        throw new InvalidOperationException($"Single-bundle root up-to-date check expected 0 stale, got {rootFreshStale.Count}.");
+                    }
+
+                    File.SetLastWriteTimeUtc(rootSmartPackJson, baseUtc.AddSeconds(60));
+                    List<EditorPackJob> rootTouchedStale = EditorPackController.ResolveStalePackJobs(rootSmartProj, out _, out _, out rootStaleErr);
+                    if (!string.IsNullOrEmpty(rootStaleErr) || rootTouchedStale.Count != 1 || rootTouchedStale[0].BundleName != "common")
+                    {
+                        throw new InvalidOperationException($"Single-bundle root touch check expected 1 stale ('common'), got {rootTouchedStale.Count}.");
+                    }
+
+                    // Ignored loose files (.DS_Store, Thumbs.db) and ignored subdir (.git/HEAD) newer than .bpack must NOT cause false stale positives
+                    string ignoredDsStore = Path.Combine(smartCommonDir, ".DS_Store");
+                    string ignoredThumbs = Path.Combine(smartCommonDir, "Thumbs.db");
+                    string ignoredGitDir = Path.Combine(smartCommonDir, ".git");
+                    string ignoredGitHead = Path.Combine(ignoredGitDir, "HEAD");
+                    Directory.CreateDirectory(ignoredGitDir);
+                    File.WriteAllBytes(ignoredDsStore, new byte[] { 1, 2 });
+                    File.WriteAllBytes(ignoredThumbs, new byte[] { 3, 4 });
+                    File.WriteAllText(ignoredGitHead, "ref: refs/heads/main\n");
+                    File.SetLastWriteTimeUtc(ignoredDsStore, baseUtc.AddSeconds(200));
+                    File.SetLastWriteTimeUtc(ignoredThumbs, baseUtc.AddSeconds(200));
+                    File.SetLastWriteTimeUtc(ignoredGitHead, baseUtc.AddSeconds(200));
+                    Directory.SetLastWriteTimeUtc(ignoredGitDir, baseUtc.AddSeconds(200));
+                    // Pin parent dir mtime <= .bpack (commonBpack is at baseUtc + 90s)
+                    Directory.SetLastWriteTimeUtc(smartCommonDir, baseUtc);
+
+                    List<EditorPackJob> ignoredFilesStale = EditorPackController.ResolveStalePackJobs(smartProj, out _, out _, out smartErr);
+                    if (!string.IsNullOrEmpty(smartErr) || ignoredFilesStale.Count != 0)
+                    {
+                        throw new InvalidOperationException($"Ignored loose files / .git subdir falsely marked bundle stale (count={ignoredFilesStale.Count}, err='{smartErr}').");
+                    }
+
+                    // (d4) ResolveBringPackerTool: prefers sibling BringPacker[.exe] over csproj, falls back to csproj, errors when neither exists
+                    string toolTestRoot = Path.Combine(tempDir, "resolve_packer_tool");
+                    string fakeEngineRoot = Path.Combine(toolTestRoot, "engine");
+                    string fakeProjDir = Path.Combine(fakeEngineRoot, "games", "mygame");
+                    string fakeBaseWithSibling = Path.Combine(toolTestRoot, "editor_bin_with_sibling");
+                    string fakeBaseEmpty = Path.Combine(toolTestRoot, "editor_bin_empty");
+                    string isolatedProjDir = Path.Combine(toolTestRoot, "isolated_proj");
+                    string fakePackerCsproj = Path.Combine(fakeEngineRoot, "tools", "BringPacker", "BringPacker.csproj");
+                    string siblingPackerName = OperatingSystem.IsWindows() ? "BringPacker.exe" : "BringPacker";
+                    string fakeSiblingExe = Path.Combine(fakeBaseWithSibling, siblingPackerName);
+                    Directory.CreateDirectory(fakeProjDir);
+                    Directory.CreateDirectory(fakeBaseWithSibling);
+                    Directory.CreateDirectory(fakeBaseEmpty);
+                    Directory.CreateDirectory(isolatedProjDir);
+                    Directory.CreateDirectory(Path.GetDirectoryName(fakePackerCsproj)!);
+                    File.WriteAllText(fakePackerCsproj, "<Project />\n");
+                    File.WriteAllBytes(fakeSiblingExe, new byte[] { 0x4D, 0x5A });
+
+                    if (!EditorPackController.ResolveBringPackerTool(fakeProjDir, fakeBaseWithSibling, out string resolvedSibling, out bool siblingIsCsproj, out string siblingErr) ||
+                        siblingIsCsproj ||
+                        !string.Equals(resolvedSibling, fakeSiblingExe, StringComparison.OrdinalIgnoreCase) ||
+                        !string.IsNullOrEmpty(siblingErr))
+                    {
+                        throw new InvalidOperationException($"ResolveBringPackerTool did not prefer sibling executable (path='{resolvedSibling}', isCsproj={siblingIsCsproj}, err='{siblingErr}').");
+                    }
+
+                    if (!EditorPackController.ResolveBringPackerTool(fakeProjDir, fakeBaseEmpty, out string resolvedCsproj, out bool fallbackIsCsproj, out string fallbackErr) ||
+                        !fallbackIsCsproj ||
+                        !string.Equals(Path.GetFullPath(resolvedCsproj), Path.GetFullPath(fakePackerCsproj), StringComparison.OrdinalIgnoreCase) ||
+                        !string.IsNullOrEmpty(fallbackErr))
+                    {
+                        throw new InvalidOperationException($"ResolveBringPackerTool did not fall back to BringPacker.csproj (path='{resolvedCsproj}', isCsproj={fallbackIsCsproj}, err='{fallbackErr}').");
+                    }
+
+                    if (EditorPackController.ResolveBringPackerTool(isolatedProjDir, fakeBaseEmpty, out _, out _, out string missingToolErr) ||
+                        string.IsNullOrEmpty(missingToolErr))
+                    {
+                        throw new InvalidOperationException($"ResolveBringPackerTool expected failure with error when neither sibling nor csproj exists (err='{missingToolErr}').");
+                    }
+
+                    // (f) Pending-play-after-pack state machine on EditorApp
+                    quitApp._autoPackStaleOnPlay = true;
+                    quitApp._pendingPlayAfterPack = false;
+
+                    // Clean project (no raw_assets) -> PreparePlayLaunch returns true immediately
+                    if (!quitApp.PreparePlayLaunch(missingRawProj) || quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException("PreparePlayLaunch did not launch immediately for project without raw_assets.");
+                    }
+
+                    // Up-to-date project -> PreparePlayLaunch returns true immediately
+                    if (!quitApp.PreparePlayLaunch(smartProj) || quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException("PreparePlayLaunch did not launch immediately for up-to-date bundles.");
+                    }
+
+                    // Auto-pack disabled -> launches immediately even with stale bundles
+                    quitApp._autoPackStaleOnPlay = false;
+                    if (!quitApp.PreparePlayLaunch(manyBundlesProj) || quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException("PreparePlayLaunch did not bypass stale check when Auto-Pack is disabled.");
+                    }
+
+                    quitApp._autoPackStaleOnPlay = true;
+
+                    // Active pack succeeds -> PreparePlayLaunch queues _pendingPlayAfterPack and Poll triggers launch
+                    string pendingTestDir = Path.Combine(tempDir, "pending_play_stage");
+                    string pendingRawDir = Path.Combine(pendingTestDir, "raw_assets", "common");
+                    string pendingBundlesDir = Path.Combine(pendingTestDir, "assets", "bundles");
+                    Directory.CreateDirectory(pendingRawDir);
+                    Directory.CreateDirectory(pendingBundlesDir);
+                    string pendingBpackPath = Path.Combine(pendingBundlesDir, "common.bpack");
+                    var pendingJob = new EditorPackJob("common", pendingRawDir, pendingBpackPath);
+
+                    ProcessStartInfo pendingOkPsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", pendingBundlesDir, "/c", "echo OK_PLAY>common.bpack.tmp")
+                        : CreateShellCommandStartInfo("/bin/sh", pendingBundlesDir, "-c", "printf 'OK_PLAY' > common.bpack.tmp");
+                    using (var okGate = new ManualResetEventSlim(false))
+                    {
+                        try
+                        {
+                            if (!quitApp._packController.StartCustomStageForTest(pendingJob, pendingOkPsi, quitApp._console, okGate))
+                            {
+                                throw new InvalidOperationException("Failed to start pending-play success stage.");
+                            }
+
+                            if (quitApp.PreparePlayLaunch(pendingTestDir) || !quitApp._pendingPlayAfterPack)
+                            {
+                                throw new InvalidOperationException("PreparePlayLaunch did not defer launch while packing.");
+                            }
+                        }
+                        finally
+                        {
+                            okGate.Set();
+                        }
+
+                        bool triggeredLaunchOnOk = false;
+                        long pendingDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
+                        while ((quitApp._packController.IsPacking || quitApp._pendingPlayAfterPack) && Stopwatch.GetTimestamp() < pendingDeadline)
+                        {
+                            quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNow);
+                            triggeredLaunchOnOk |= launchNow;
+                            Thread.Sleep(15);
+                        }
+
+                        quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNowFinalOk);
+                        triggeredLaunchOnOk |= launchNowFinalOk;
+                        if (!triggeredLaunchOnOk || quitApp._pendingPlayAfterPack)
+                        {
+                            throw new InvalidOperationException($"Pending play failed to launch after succeeding pack (triggered={triggeredLaunchOnOk}, pending={quitApp._pendingPlayAfterPack}).");
+                        }
+                    }
+
+                    // Active pack fails -> PreparePlayLaunch queues _pendingPlayAfterPack and Poll aborts launch
+                    ProcessStartInfo pendingFailPsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", pendingBundlesDir, "/c", "exit /b 1")
+                        : CreateShellCommandStartInfo("/bin/sh", pendingBundlesDir, "-c", "exit 1");
+                    using (var failGate = new ManualResetEventSlim(false))
+                    {
+                        try
+                        {
+                            if (!quitApp._packController.StartCustomStageForTest(pendingJob, pendingFailPsi, quitApp._console, failGate))
+                            {
+                                throw new InvalidOperationException("Failed to start pending-play fail stage.");
+                            }
+
+                            if (quitApp.PreparePlayLaunch(pendingTestDir) || !quitApp._pendingPlayAfterPack)
+                            {
+                                throw new InvalidOperationException("PreparePlayLaunch did not defer launch on failing pack test.");
+                            }
+                        }
+                        finally
+                        {
+                            failGate.Set();
+                        }
+
+                        bool triggeredLaunchOnFail = false;
+                        long pendingDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
+                        while ((quitApp._packController.IsPacking || quitApp._pendingPlayAfterPack) && Stopwatch.GetTimestamp() < pendingDeadline)
+                        {
+                            quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNow);
+                            triggeredLaunchOnFail |= launchNow;
+                            Thread.Sleep(15);
+                        }
+
+                        quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNowFinalFail);
+                        triggeredLaunchOnFail |= launchNowFinalFail;
+                        if (triggeredLaunchOnFail || quitApp._pendingPlayAfterPack)
+                        {
+                            throw new InvalidOperationException($"Pending play erroneously launched after failed pack (triggered={triggeredLaunchOnFail}, pending={quitApp._pendingPlayAfterPack}).");
+                        }
+                    }
+
+                    // StopPlay during pending pack -> cancels pack and clears _pendingPlayAfterPack without launching
+                    ProcessStartInfo pendingCancelPsi = OperatingSystem.IsWindows()
+                        ? CreateShellCommandStartInfo("cmd.exe", pendingBundlesDir, "/c", "ping -n 15 127.0.0.1 >nul")
+                        : CreateShellCommandStartInfo("/bin/sh", pendingBundlesDir, "-c", "sleep 15");
+                    if (!quitApp._packController.StartCustomStageForTest(pendingJob, pendingCancelPsi, quitApp._console))
+                    {
+                        throw new InvalidOperationException("Failed to start pending-play cancel stage.");
+                    }
+
+                    if (quitApp.PreparePlayLaunch(pendingTestDir) || !quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException("PreparePlayLaunch did not defer launch on cancel pack test.");
+                    }
+
+                    quitApp.StopPlay();
+                    if (quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException("StopPlay did not immediately clear _pendingPlayAfterPack.");
+                    }
+
+                    bool triggeredLaunchOnCancel = false;
+                    long cancelPendingDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 10L);
+                    while (quitApp._packController.IsPacking && Stopwatch.GetTimestamp() < cancelPendingDeadline)
+                    {
+                        quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNow);
+                        triggeredLaunchOnCancel |= launchNow;
+                        Thread.Sleep(15);
+                    }
+
+                    quitApp.PollPackAndPendingPlay(pendingTestDir, out bool launchNowFinalCancel);
+                    triggeredLaunchOnCancel |= launchNowFinalCancel;
+                    if (triggeredLaunchOnCancel || quitApp._packController.IsPacking || quitApp._pendingPlayAfterPack)
+                    {
+                        throw new InvalidOperationException($"StopPlay failed to abort pending pack cleanly (triggered={triggeredLaunchOnCancel}, packing={quitApp._packController.IsPacking}, pending={quitApp._pendingPlayAfterPack}).");
                     }
                 }
                 finally

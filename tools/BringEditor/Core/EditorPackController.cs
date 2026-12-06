@@ -9,6 +9,14 @@ using System.Threading.Tasks;
 
 namespace BringEditor.Core;
 
+public enum EditorPackOutcome : byte
+{
+    None = 0,
+    Succeeded = 1,
+    Failed = 2,
+    Cancelled = 3,
+}
+
 public readonly struct EditorPackJob
 {
     public readonly string BundleName;
@@ -65,9 +73,12 @@ public sealed class EditorPackController
     private bool _disposed;
     private bool _completionPending;
     private bool _completedAnySuccess;
+    private EditorPackOutcome _completedOutcome;
     private int _completedBundles;
     private int _totalBundles;
     private string _currentBundle = string.Empty;
+    private int _staleBundleCount;
+    private string _staleBundlesSummary = string.Empty;
     private Process? _activeProcess;
     private Thread? _workerThread;
 
@@ -117,12 +128,154 @@ public sealed class EditorPackController
         }
     }
 
+    public int StaleBundleCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _staleBundleCount;
+            }
+        }
+    }
+
+    public bool HasStaleBundles => StaleBundleCount > 0;
+
+    public string StaleBundlesSummary
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _staleBundlesSummary;
+            }
+        }
+    }
+
+    public void RefreshStaleStatus(string projectRoot)
+    {
+        List<EditorPackJob> staleJobs = ResolveStalePackJobs(projectRoot, out _, out _, out string err);
+        int count = string.IsNullOrEmpty(err) ? staleJobs.Count : 0;
+        string summary = count > 0 ? FormatBundleSummary(staleJobs) : string.Empty;
+
+        lock (_stateLock)
+        {
+            _staleBundleCount = count;
+            _staleBundlesSummary = summary;
+        }
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if the target <c>.bpack</c> is missing, empty, unreadable, or older than
+    /// any non-ignored file or directory inside <see cref="EditorPackJob.InputDir"/>.
+    /// </summary>
+    public static bool IsJobStale(in EditorPackJob job)
+    {
+        if (string.IsNullOrWhiteSpace(job.OutputPackPath) || string.IsNullOrWhiteSpace(job.InputDir))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (!File.Exists(job.OutputPackPath))
+            {
+                return true;
+            }
+
+            var outInfo = new FileInfo(job.OutputPackPath);
+            if (outInfo.Length == 0)
+            {
+                return true;
+            }
+
+            if (!Directory.Exists(job.InputDir))
+            {
+                return true;
+            }
+
+            DateTime outWriteUtc = File.GetLastWriteTimeUtc(job.OutputPackPath);
+            if (Directory.GetLastWriteTimeUtc(job.InputDir) > outWriteUtc)
+            {
+                return true;
+            }
+
+            return HasNewerInputRecursive(job.InputDir, outWriteUtc, depth: 0);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Resolves only stale bundle pack jobs under <c>&lt;projectRoot&gt;/raw_assets/</c>.
+    /// Missing or empty scaffolded <c>raw_assets/</c> returns an empty list with empty <paramref name="error"/>.
+    /// </summary>
+    public static List<EditorPackJob> ResolveStalePackJobs(
+        string projectRoot,
+        out bool hasRawAssetsDir,
+        out List<string> warnings,
+        out string error)
+    {
+        warnings = new List<string>();
+        error = string.Empty;
+        hasRawAssetsDir = false;
+        var staleJobs = new List<EditorPackJob>();
+
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return staleJobs;
+        }
+
+        List<EditorPackJob> allJobs = ResolvePackJobsCore(
+            projectRoot,
+            out hasRawAssetsDir,
+            out bool emptyRawAssets,
+            out warnings,
+            out string resolveError);
+
+        if (!hasRawAssetsDir || emptyRawAssets)
+        {
+            return staleJobs;
+        }
+
+        if (!string.IsNullOrEmpty(resolveError))
+        {
+            error = resolveError;
+            return staleJobs;
+        }
+
+        for (int i = 0; i < allJobs.Count; i++)
+        {
+            EditorPackJob job = allJobs[i];
+            if (IsJobStale(in job))
+            {
+                staleJobs.Add(job);
+            }
+        }
+
+        return staleJobs;
+    }
+
     /// <summary>
     /// Resolves canonical bundle pack jobs strictly from <c>&lt;projectRoot&gt;/raw_assets/</c>
     /// into <c>&lt;projectRoot&gt;/assets/bundles/&lt;bundle&gt;.bpack</c>.
     /// </summary>
     public static List<EditorPackJob> ResolvePackJobs(string projectRoot, out List<string> warnings, out string error)
     {
+        return ResolvePackJobsCore(projectRoot, out _, out _, out warnings, out error);
+    }
+
+    private static List<EditorPackJob> ResolvePackJobsCore(
+        string projectRoot,
+        out bool hasRawAssetsDir,
+        out bool emptyRawAssets,
+        out List<string> warnings,
+        out string error)
+    {
+        hasRawAssetsDir = false;
+        emptyRawAssets = false;
         warnings = new List<string>();
         error = string.Empty;
         var jobs = new List<EditorPackJob>();
@@ -141,6 +294,7 @@ public sealed class EditorPackController
             return jobs;
         }
 
+        hasRawAssetsDir = true;
         string bundlesOutDir = Path.Combine(fullRoot, AssetsFolderName, BundlesSubfolderName);
 
         // Single-bundle root mode when raw_assets/pack.json exists directly at root.
@@ -211,6 +365,7 @@ public sealed class EditorPackController
             return jobs;
         }
 
+        emptyRawAssets = true;
         error = $"No packable files found under '{rawRoot}'. Place raw textures, models, fonts, or audio inside '{RawAssetsFolderName}/{DefaultBundleName}/'.";
         return jobs;
     }
@@ -273,9 +428,79 @@ public sealed class EditorPackController
             return false;
         }
 
+        return StartPackJobsCore(projectRoot, jobs, console, isStaleOnly: false, out _);
+    }
+
+    public bool StartPackStale(string projectRoot, EditorConsoleLog console, out int staleCount, out string error)
+    {
+        staleCount = 0;
+        error = string.Empty;
+
+        lock (_stateLock)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            if (_isPacking)
+            {
+                console.Warn("[Pack] Packing is already in progress.");
+                return false;
+            }
+        }
+
+        List<EditorPackJob> staleJobs = ResolveStalePackJobs(projectRoot, out _, out List<string> warnings, out string resolveError);
+        for (int i = 0; i < warnings.Count; i++)
+        {
+            console.Warn($"[Pack] {warnings[i]}");
+        }
+
+        if (!string.IsNullOrEmpty(resolveError))
+        {
+            error = resolveError;
+            console.Error($"[Pack] {error}");
+            return false;
+        }
+
+        string staleSummary = staleJobs.Count > 0 ? FormatBundleSummary(staleJobs) : string.Empty;
+        lock (_stateLock)
+        {
+            _staleBundleCount = staleJobs.Count;
+            _staleBundlesSummary = staleSummary;
+        }
+
+        if (staleJobs.Count == 0)
+        {
+            staleCount = 0;
+            return false;
+        }
+
+        staleCount = staleJobs.Count;
+        return StartPackJobsCore(projectRoot, staleJobs, console, isStaleOnly: true, out error);
+    }
+
+    private bool StartPackJobsCore(
+        string projectRoot,
+        List<EditorPackJob> jobs,
+        EditorConsoleLog console,
+        bool isStaleOnly,
+        out string error)
+    {
+        error = string.Empty;
+
         if (!ResolveBringPackerTool(projectRoot, AppContext.BaseDirectory, out string toolPath, out bool isCsproj, out string toolError))
         {
-            console.Warn($"[Pack] {toolError}");
+            error = toolError;
+            if (isStaleOnly)
+            {
+                console.Error($"[Pack] {toolError}");
+            }
+            else
+            {
+                console.Warn($"[Pack] {toolError}");
+            }
+
             return false;
         }
 
@@ -287,7 +512,8 @@ public sealed class EditorPackController
         }
         catch (Exception ex)
         {
-            console.Error($"[Pack] Failed to create '{bundlesOutDir}': {ex.Message}");
+            error = $"Failed to create '{bundlesOutDir}': {ex.Message}";
+            console.Error($"[Pack] {error}");
             return false;
         }
 
@@ -302,6 +528,7 @@ public sealed class EditorPackController
             _cancelRequested = false;
             _completionPending = false;
             _completedAnySuccess = false;
+            _completedOutcome = EditorPackOutcome.None;
             _completedBundles = 0;
             _totalBundles = jobs.Count;
             _currentBundle = jobs[0].BundleName;
@@ -312,13 +539,25 @@ public sealed class EditorPackController
                 IsBackground = true,
             };
             _workerThread = worker;
-            console.Info($"[Pack] Packing {jobs.Count} bundle(s) from '{RawAssetsFolderName}/' -> '{AssetsFolderName}/{BundlesSubfolderName}/'...");
+            if (isStaleOnly)
+            {
+                console.Info($"[Pack] Auto-packing {jobs.Count} stale bundle(s): {FormatBundleSummary(jobs)}...");
+            }
+            else
+            {
+                console.Info($"[Pack] Packing {jobs.Count} bundle(s) from '{RawAssetsFolderName}/' -> '{AssetsFolderName}/{BundlesSubfolderName}/'...");
+            }
+
             worker.Start();
             return true;
         }
     }
 
-    internal bool StartCustomStageForTest(EditorPackJob job, ProcessStartInfo psiForTmpPath, EditorConsoleLog console)
+    internal bool StartCustomStageForTest(
+        EditorPackJob job,
+        ProcessStartInfo psiForTmpPath,
+        EditorConsoleLog console,
+        ManualResetEventSlim? releaseGate = null)
     {
         lock (_stateLock)
         {
@@ -331,11 +570,12 @@ public sealed class EditorPackController
             _cancelRequested = false;
             _completionPending = false;
             _completedAnySuccess = false;
+            _completedOutcome = EditorPackOutcome.None;
             _completedBundles = 0;
             _totalBundles = 1;
             _currentBundle = job.BundleName;
 
-            var worker = new Thread(() => RunCustomStageWorkerForTest(job, psiForTmpPath))
+            var worker = new Thread(() => RunCustomStageWorkerForTest(job, psiForTmpPath, releaseGate))
             {
                 Name = "BringEditor.PackWorkerTest",
                 IsBackground = true,
@@ -349,7 +589,13 @@ public sealed class EditorPackController
 
     public void Poll(EditorConsoleLog console, out bool shouldRefreshAssets)
     {
+        Poll(console, out shouldRefreshAssets, out _);
+    }
+
+    public void Poll(EditorConsoleLog console, out bool shouldRefreshAssets, out EditorPackOutcome completedOutcome)
+    {
         shouldRefreshAssets = false;
+        completedOutcome = EditorPackOutcome.None;
 
         int dropped = Interlocked.Exchange(ref _droppedLogCount, 0);
 
@@ -370,7 +616,9 @@ public sealed class EditorPackController
             {
                 _completionPending = false;
                 shouldRefreshAssets = _completedAnySuccess;
+                completedOutcome = _completedOutcome;
                 _completedAnySuccess = false;
+                _completedOutcome = EditorPackOutcome.None;
             }
         }
     }
@@ -425,12 +673,34 @@ public sealed class EditorPackController
         }
     }
 
-    private void RunCustomStageWorkerForTest(EditorPackJob job, ProcessStartInfo psiForTmpPath)
+    private void RunCustomStageWorkerForTest(
+        EditorPackJob job,
+        ProcessStartInfo psiForTmpPath,
+        ManualResetEventSlim? releaseGate)
     {
         bool succeeded = false;
         bool cancelled = false;
         try
         {
+            if (releaseGate != null)
+            {
+                try
+                {
+                    while (!releaseGate.Wait(20) && !IsCancelledOrDisposed())
+                    {
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                if (IsCancelledOrDisposed())
+                {
+                    cancelled = true;
+                    return;
+                }
+            }
+
             string tmpOutputPath = job.OutputPackPath + ".tmp";
             succeeded = RunStagedBundleJob(in job, tmpOutputPath, psiForTmpPath, out int exitCode, out cancelled);
             if (!succeeded && !cancelled)
@@ -461,6 +731,9 @@ public sealed class EditorPackController
                 _workerThread = null;
                 _completionPending = true;
                 _completedAnySuccess = succeeded;
+                _completedOutcome = cancelled
+                    ? EditorPackOutcome.Cancelled
+                    : (succeeded ? EditorPackOutcome.Succeeded : EditorPackOutcome.Failed);
             }
         }
     }
@@ -568,6 +841,9 @@ public sealed class EditorPackController
                 _workerThread = null;
                 _completionPending = true;
                 _completedAnySuccess = succeeded > 0;
+                _completedOutcome = cancelled
+                    ? EditorPackOutcome.Cancelled
+                    : (failed == 0 && succeeded == jobs.Count ? EditorPackOutcome.Succeeded : EditorPackOutcome.Failed);
             }
         }
     }
@@ -913,6 +1189,81 @@ public sealed class EditorPackController
         catch
         {
         }
+    }
+
+    private static string FormatBundleSummary(List<EditorPackJob> jobs)
+    {
+        if (jobs.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        if (jobs.Count == 1)
+        {
+            return jobs[0].BundleName;
+        }
+
+        int shown = Math.Min(3, jobs.Count);
+        var sb = new StringBuilder(64);
+        for (int i = 0; i < shown; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            sb.Append(jobs[i].BundleName);
+        }
+
+        if (jobs.Count > shown)
+        {
+            sb.Append($" (+{jobs.Count - shown} more)");
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool HasNewerInputRecursive(string dir, DateTime outWriteUtc, int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(dir))
+        {
+            string name = Path.GetFileName(file);
+            if (IsIgnoredLooseFile(name))
+            {
+                continue;
+            }
+
+            if (File.GetLastWriteTimeUtc(file) > outWriteUtc)
+            {
+                return true;
+            }
+        }
+
+        foreach (string sub in Directory.EnumerateDirectories(dir))
+        {
+            string name = Path.GetFileName(sub);
+            if (IsIgnoredDirectoryName(name))
+            {
+                continue;
+            }
+
+            if (Directory.GetLastWriteTimeUtc(sub) > outWriteUtc)
+            {
+                return true;
+            }
+
+            if (HasNewerInputRecursive(sub, outWriteUtc, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsIgnoredDirectoryName(string dirName)

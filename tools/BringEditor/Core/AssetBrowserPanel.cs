@@ -119,6 +119,7 @@ public sealed class AssetBrowserPanel
     private bool _includeSubfolders = true;
     private bool _hasAssetsDir;
     private bool _hasRawAssetsDir;
+    private bool _manualRefreshTriggered;
 
     public string ProjectRoot => _projectRoot;
 
@@ -132,6 +133,13 @@ public sealed class AssetBrowserPanel
     {
         get => _includeSubfolders;
         set => _includeSubfolders = value;
+    }
+
+    public bool ConsumeManualRefreshSignal()
+    {
+        bool triggered = _manualRefreshTriggered;
+        _manualRefreshTriggered = false;
+        return triggered;
     }
 
     public void SelectFolder(string relativeFolder)
@@ -259,6 +267,7 @@ public sealed class AssetBrowserPanel
             {
                 Refresh();
                 thumbnails?.InvalidateAll();
+                _manualRefreshTriggered = true;
             }
 
             ImGui.SameLine(0f, 5f);

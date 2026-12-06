@@ -220,6 +220,16 @@ jobs:
           dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64 -p:BringEditorGui=true -p:DebugType=None -p:DebugSymbols=false -o $stage
           Get-ChildItem -Path $stage -Filter *.pdb -ErrorAction SilentlyContinue | Remove-Item -Force
 
+          $packerStage = Join-Path $env:RUNNER_TEMP "bring-packer-win-x64"
+          if (Test-Path $packerStage) { Remove-Item -Recurse -Force $packerStage }
+          New-Item -ItemType Directory -Force $packerStage | Out-Null
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r win-x64 -p:DebugType=None -p:DebugSymbols=false -o $packerStage
+          Copy-Item (Join-Path $packerStage "BringPacker.exe") (Join-Path $stage "BringPacker.exe") -Force
+
+          $packerExePath = Join-Path $stage "BringPacker.exe"
+          $pPack = Start-Process -FilePath $packerExePath -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($pPack.ExitCode -ne 0) { throw "BringPacker.exe --help exited with $($pPack.ExitCode)." }
+
           $exePath = Join-Path $stage "BringEditor.exe"
           $p1 = Start-Process -FilePath $exePath -ArgumentList "--headless" -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "BringEditor.exe --headless exited with $($p1.ExitCode)." }
@@ -237,6 +247,7 @@ jobs:
           try {
             $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
             if ($entries -notcontains "BringEditor.exe") { throw "Missing flat-root BringEditor.exe in $zipPath" }
+            if ($entries -notcontains "BringPacker.exe") { throw "Missing flat-root BringPacker.exe in $zipPath" }
             if ($entries -notcontains "editor-version.txt") { throw "Missing flat-root editor-version.txt in $zipPath" }
             if (-not ($entries | Where-Object { $_ -match '^[^/]+\.dll$' })) { throw "Missing flat-root native DLLs in $zipPath" }
             if (-not ($entries | Where-Object { $_ -match '^Shaders/.+\.hlsl$' })) { throw "Missing Shaders/*.hlsl in $zipPath" }
@@ -272,6 +283,14 @@ jobs:
           rm -f "${STAGE}"/*.pdb
           chmod +x "${STAGE}/BringEditor"
 
+          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-linux-x64"
+          rm -rf "${PACKER_STAGE}"
+          mkdir -p "${PACKER_STAGE}"
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
+          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
+          chmod +x "${STAGE}/BringPacker"
+
+          "${STAGE}/BringPacker" --help
           "${STAGE}/BringEditor" --help
           "${STAGE}/BringEditor" --headless
           "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
@@ -282,10 +301,12 @@ jobs:
           (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
 
           unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
           unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
           unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.so(\..+)?$'
           unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
           unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
+          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
           ls -lh "${ZIP_PATH}"
       - uses: actions/upload-artifact@v4
         with:
@@ -314,6 +335,14 @@ jobs:
           rm -f "${STAGE}"/*.pdb
           chmod +x "${STAGE}/BringEditor"
 
+          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-osx-arm64"
+          rm -rf "${PACKER_STAGE}"
+          mkdir -p "${PACKER_STAGE}"
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
+          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
+          chmod +x "${STAGE}/BringPacker"
+
+          "${STAGE}/BringPacker" --help
           "${STAGE}/BringEditor" --help
           "${STAGE}/BringEditor" --headless
           "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
@@ -324,10 +353,12 @@ jobs:
           (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
 
           unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
           unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
           unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.dylib$'
           unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
           unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
+          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
           ls -lh "${ZIP_PATH}"
       - uses: actions/upload-artifact@v4
         with:
