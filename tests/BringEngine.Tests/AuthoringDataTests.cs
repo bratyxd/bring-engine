@@ -46,6 +46,7 @@ public static unsafe class AuthoringDataTests
         Assert.Run("TilemapImporterRegressions", &TestTilemapImporterRegressions);
         Assert.Run("AssetWatchSystemHotReloadZeroGcAndShutdown", &TestAssetWatchSystemHotReloadZeroGcAndShutdown);
         Assert.Run("AssetWatchRegressions", &TestAssetWatchRegressions);
+        Assert.Run("BringProjectFileRoundTripDiscoveryAndRegressions", &TestBringProjectFile);
 
         if (!headlessOnly)
         {
@@ -3016,5 +3017,321 @@ public static unsafe class AuthoringDataTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "AssetWatch regression test zero native leaks");
+    }
+
+    // =========================================================================
+    // 7. Bring Project Manifest (.bproj) Round-Trip, Discovery & Regressions
+    // =========================================================================
+
+    private static void CreateDummyRunnableFile(string path)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllBytes(path, "#!/bin/sh\nexit 0\n"u8.ToArray());
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            File.SetUnixFileMode(
+                path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        }
+    }
+
+    private static void AssertProjectsEqual(in BringProjectData expected, in BringProjectData actual, string context)
+    {
+        Assert.Equal(expected.SchemaVersion, actual.SchemaVersion, $"{context}: SchemaVersion");
+        Assert.Equal(expected.Name.ToString(), actual.Name.ToString(), $"{context}: Name");
+        Assert.Equal(expected.EngineVersion.ToString(), actual.EngineVersion.ToString(), $"{context}: EngineVersion");
+        Assert.Equal(expected.ProjectFile.ToString(), actual.ProjectFile.ToString(), $"{context}: ProjectFile");
+        Assert.Equal(expected.GameExe.ToString(), actual.GameExe.ToString(), $"{context}: GameExe");
+        Assert.Equal(expected.AssetsDir.ToString(), actual.AssetsDir.ToString(), $"{context}: AssetsDir");
+        Assert.Equal(expected.RawAssetsDir.ToString(), actual.RawAssetsDir.ToString(), $"{context}: RawAssetsDir");
+        Assert.Equal(expected.StartupScene.ToString(), actual.StartupScene.ToString(), $"{context}: StartupScene");
+        Assert.Equal((byte)expected.DefaultWorkspace, (byte)actual.DefaultWorkspace, $"{context}: DefaultWorkspace");
+    }
+
+    private static void TestBringProjectFile()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempDir("bproj");
+
+        try
+        {
+            // 1. Default struct values & version normalization / tag formatting
+            BringProjectData defaults = BringProjectData.Default;
+            Assert.Equal(BringProjectData.CurrentSchemaVersion, defaults.SchemaVersion, "Default SchemaVersion == 1");
+            Assert.Equal("Untitled", defaults.Name.ToString(), "Default Name == Untitled");
+            Assert.Equal(BringProjectSystem.NormalizeEngineVersion(EngineInfo.Version.AsSpan()), defaults.EngineVersion.ToString(), "Default EngineVersion matches EngineInfo.Version");
+            Assert.Equal("assets", defaults.AssetsDir.ToString(), "Default AssetsDir == assets");
+            Assert.Equal("raw_assets", defaults.RawAssetsDir.ToString(), "Default RawAssetsDir == raw_assets");
+            Assert.Equal(string.Empty, defaults.ProjectFile.ToString(), "Default ProjectFile is empty");
+            Assert.Equal(string.Empty, defaults.GameExe.ToString(), "Default GameExe is empty");
+            Assert.Equal(string.Empty, defaults.StartupScene.ToString(), "Default StartupScene is empty");
+            Assert.Equal((byte)BringProjectWorkspace.Level, (byte)defaults.DefaultWorkspace, "Default Workspace == Level");
+
+            Assert.Equal("0.18.0", BringProjectSystem.NormalizeEngineVersion("v0.18.0".AsSpan()), "NormalizeEngineVersion strips lowercase v");
+            Assert.Equal("0.18.0", BringProjectSystem.NormalizeEngineVersion("0.18.0".AsSpan()), "NormalizeEngineVersion keeps bare semver");
+            Assert.Equal("1.2.3", BringProjectSystem.NormalizeEngineVersion(" V1.2.3 ".AsSpan()), "NormalizeEngineVersion trims & strips uppercase V");
+            Assert.Equal(string.Empty, BringProjectSystem.NormalizeEngineVersion("   ".AsSpan()), "NormalizeEngineVersion whitespace -> empty");
+            Assert.Equal(string.Empty, BringProjectSystem.NormalizeEngineVersion("v".AsSpan()), "NormalizeEngineVersion lone v -> empty");
+
+            Assert.Equal("v0.18.0", BringProjectSystem.FormatReleaseTag("v0.18.0".AsSpan()), "FormatReleaseTag normalizes v0.18.0");
+            Assert.Equal("v0.18.0", BringProjectSystem.FormatReleaseTag("0.18.0".AsSpan()), "FormatReleaseTag adds v to 0.18.0");
+            Assert.Equal("v1.2.3", BringProjectSystem.FormatReleaseTag(" V1.2.3 ".AsSpan()), "FormatReleaseTag normalizes ' V1.2.3 '");
+            Assert.Equal("v0.18.0-rc.1+build.4", BringProjectSystem.FormatReleaseTag("0.18.0-rc.1+build.4".AsSpan()), "FormatReleaseTag allows prerelease/build metadata");
+            Assert.Equal(string.Empty, BringProjectSystem.FormatReleaseTag("  ".AsSpan()), "FormatReleaseTag blank -> empty");
+
+            Assert.True(BringProjectSystem.IsValidEngineVersion("0.18.0".AsSpan()), "IsValidEngineVersion accepts 0.18.0");
+            Assert.True(BringProjectSystem.IsValidEngineVersion("0.18.0-rc.1+build_4".AsSpan()), "IsValidEngineVersion accepts [0-9A-Za-z._+-]");
+            string[] unsafeVersions = { "../0.18.0", "0.18.0/evil", "0.18 0", "..", ".hidden", "0.18..0", "0.18\\evil" };
+            for (int v = 0; v < unsafeVersions.Length; v++)
+            {
+                string badVer = unsafeVersions[v];
+                Assert.True(!BringProjectSystem.IsValidEngineVersion(badVer.AsSpan()), $"IsValidEngineVersion rejects '{badVer}'");
+                Assert.Equal(string.Empty, BringProjectSystem.FormatReleaseTag(badVer.AsSpan()), $"FormatReleaseTag returns empty for unsafe '{badVer}'");
+                string badJson = $"{{\"schema_version\":1,\"name\":\"BadVer\",\"engine_version\":\"{badVer.Replace("\\", "\\\\")}\"}}";
+                Assert.True(
+                    !BringProjectSystem.TryLoadFromBytes(Encoding.UTF8.GetBytes(badJson), out _, out string badVerErr) && !string.IsNullOrEmpty(badVerErr),
+                    $"TryLoadFromBytes rejects unsafe engine_version '{badVer}'");
+            }
+
+            // 2. JSON round-trip (serialize -> load -> compare every field)
+            BringProjectData expected = new BringProjectData
+            {
+                SchemaVersion = 1,
+                Name = FixedString64.From("Skyline Tactics"),
+                EngineVersion = FixedString64.From("0.18.0"),
+                ProjectFile = FixedString256.From("src/SkylineTactics.csproj"),
+                GameExe = FixedString256.From("dist/SkylineTactics.exe"),
+                AssetsDir = FixedString256.From("content/assets"),
+                RawAssetsDir = FixedString256.From("content/raw_assets"),
+                StartupScene = FixedString256.From("content/assets/levels/mission_01.blevel.json"),
+                DefaultWorkspace = BringProjectWorkspace.Ui,
+            };
+
+            byte[] serialized = BringProjectSystem.SerializeToUtf8(in expected);
+            Assert.True(serialized.Length > 0, "SerializeToUtf8 produced non-empty bytes");
+            Assert.True(!(serialized.Length >= 3 && serialized[0] == 0xEF && serialized[1] == 0xBB && serialized[2] == 0xBF), "SerializeToUtf8 writes UTF-8 without BOM");
+            Assert.True(BringProjectSystem.TryLoadFromBytes(serialized, out BringProjectData roundTripped, out string rtErr), $"TryLoadFromBytes round-trip succeeded ({rtErr})");
+            AssertProjectsEqual(in expected, in roundTripped, "Bytes round-trip");
+
+            // Also verify Vfx workspace round-trip & v-prefix normalization on serialize
+            BringProjectData vfxProj = expected;
+            vfxProj.EngineVersion = FixedString64.From("V2.4.1");
+            vfxProj.DefaultWorkspace = BringProjectWorkspace.Vfx;
+            byte[] vfxBytes = BringProjectSystem.SerializeToUtf8(in vfxProj);
+            Assert.True(BringProjectSystem.TryLoadFromBytes(vfxBytes, out BringProjectData vfxLoaded, out string vfxErr), $"VFX workspace round-trip succeeded ({vfxErr})");
+            Assert.Equal("2.4.1", vfxLoaded.EngineVersion.ToString(), "EngineVersion normalized on serialize/load");
+            Assert.Equal((byte)BringProjectWorkspace.Vfx, (byte)vfxLoaded.DefaultWorkspace, "Vfx workspace preserved");
+
+            // 3. UTF-8 BOM tolerance + comments + trailing commas + unknown future fields ignored
+            string richJson =
+                "{\n" +
+                "  // leading comment\n" +
+                "  \"schema_version\": 1,\n" +
+                "  \"name\": \"  Future Game  \",\n" +
+                "  /* block comment */\n" +
+                "  \"engine_version\": \" v0.18.5 \",\n" +
+                "  \"default_workspace\": \"VFX\",\n" +
+                "  \"future_nested\": { \"enabled\": true, \"weights\": [1, 2, 3] },\n" +
+                "  \"future_flag\": 42,\n" +
+                "}\n";
+            byte[] richBody = Encoding.UTF8.GetBytes(richJson);
+            byte[] richWithBom = new byte[3 + richBody.Length];
+            richWithBom[0] = 0xEF;
+            richWithBom[1] = 0xBB;
+            richWithBom[2] = 0xBF;
+            Buffer.BlockCopy(richBody, 0, richWithBom, 3, richBody.Length);
+
+            Assert.True(BringProjectSystem.TryLoadFromBytes(richWithBom, out BringProjectData richLoaded, out string richErr), $"BOM + comments + trailing comma + unknown fields parsed ({richErr})");
+            Assert.Equal("Future Game", richLoaded.Name.ToString(), "BOM JSON trimmed name");
+            Assert.Equal("0.18.5", richLoaded.EngineVersion.ToString(), "BOM JSON normalized engine_version");
+            Assert.Equal((byte)BringProjectWorkspace.Vfx, (byte)richLoaded.DefaultWorkspace, "BOM JSON case-insensitive workspace");
+            Assert.Equal("assets", richLoaded.AssetsDir.ToString(), "Omitted assets_dir falls back to default");
+            Assert.Equal("raw_assets", richLoaded.RawAssetsDir.ToString(), "Omitted raw_assets_dir falls back to default");
+
+            // 4. Error handling
+            Assert.True(!BringProjectSystem.TryLoadFromBytes(ReadOnlySpan<byte>.Empty, out _, out string errEmpty) && !string.IsNullOrEmpty(errEmpty), "Empty bytes rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{bad json"u8, out _, out string errBad) && !string.IsNullOrEmpty(errBad), "Malformed JSON rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("[1, 2, 3]"u8, out _, out string errArray) && !string.IsNullOrEmpty(errArray), "Non-object array JSON rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("\"hello\""u8, out _, out string errScalar) && !string.IsNullOrEmpty(errScalar), "Non-object string JSON rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"name\":\"Ok\"}{}"u8, out _, out string errTrail) && !string.IsNullOrEmpty(errTrail), "Trailing token rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":0,\"name\":\"ZeroVer\"}"u8, out _, out string errZeroVer) && !string.IsNullOrEmpty(errZeroVer), "schema_version == 0 rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":-3,\"name\":\"NegVer\"}"u8, out _, out string errNegVer) && !string.IsNullOrEmpty(errNegVer), "schema_version < 0 rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":1}"u8, out _, out string errMissingName) && !string.IsNullOrEmpty(errMissingName), "Missing name rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":1,\"name\":\"\"}"u8, out _, out string errEmptyName) && !string.IsNullOrEmpty(errEmptyName), "Empty name rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":1,\"name\":\"   \"}"u8, out _, out string errWsName) && !string.IsNullOrEmpty(errWsName), "Whitespace name rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":1,\"name\":null}"u8, out _, out string errNullName) && !string.IsNullOrEmpty(errNullName), "Null name rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromBytes("{\"schema_version\":1,\"name\":\"Ok\",\"default_workspace\":\"bogus\"}"u8, out _, out string errBadWs) && !string.IsNullOrEmpty(errBadWs), "Invalid default_workspace rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromFile(Path.Combine(tempDir, "does_not_exist.bproj"), out _, out string errMissingFile) && !string.IsNullOrEmpty(errMissingFile), "Nonexistent file rejected");
+            Assert.True(!BringProjectSystem.TryLoadFromFile(string.Empty, out _, out string errEmptyPath) && !string.IsNullOrEmpty(errEmptyPath), "Empty file path rejected");
+
+            // 5. TryFindInDirectory (none, single, multiple deterministic alphabetical pick)
+            string emptyDir = Path.Combine(tempDir, "empty_proj");
+            Directory.CreateDirectory(emptyDir);
+            Assert.True(!BringProjectSystem.TryFindInDirectory(emptyDir, out string nonePath, out _, out string noneErr), "TryFindInDirectory returns false when no .bproj exists");
+            Assert.Equal(string.Empty, nonePath, "TryFindInDirectory sets empty bprojPath when none found");
+            Assert.True(!string.IsNullOrEmpty(noneErr), "TryFindInDirectory sets clear error when none found");
+
+            string singleDir = Path.Combine(tempDir, "single_proj");
+            Directory.CreateDirectory(singleDir);
+            string singleFile = Path.Combine(singleDir, "Solo.bproj");
+            BringProjectData soloData = BringProjectData.Default;
+            soloData.Name = FixedString64.From("Solo Game");
+            BringProjectSystem.SaveToFile(singleFile, in soloData);
+            Assert.True(BringProjectSystem.TryFindInDirectory(singleDir, out string foundSoloPath, out BringProjectData foundSoloData, out string soloErr), $"TryFindInDirectory finds single .bproj ({soloErr})");
+            Assert.Equal(Path.GetFullPath(singleFile), foundSoloPath, "TryFindInDirectory returned exact single .bproj path");
+            Assert.Equal("Solo Game", foundSoloData.Name.ToString(), "TryFindInDirectory loaded single .bproj data");
+
+            string multiDir = Path.Combine(tempDir, "multi_proj");
+            Directory.CreateDirectory(multiDir);
+            BringProjectData zetaData = BringProjectData.Default;
+            zetaData.Name = FixedString64.From("Zeta");
+            BringProjectData alphaData = BringProjectData.Default;
+            alphaData.Name = FixedString64.From("Alpha");
+            BringProjectData betaData = BringProjectData.Default;
+            betaData.Name = FixedString64.From("Beta");
+            BringProjectSystem.SaveToFile(Path.Combine(multiDir, "zeta.bproj"), in zetaData);
+            BringProjectSystem.SaveToFile(Path.Combine(multiDir, "Alpha.bproj"), in alphaData);
+            BringProjectSystem.SaveToFile(Path.Combine(multiDir, "beta.bproj"), in betaData);
+            Assert.True(BringProjectSystem.TryFindInDirectory(multiDir, out string multiPath, out BringProjectData multiData, out string multiErr), $"TryFindInDirectory deterministic pick ({multiErr})");
+            Assert.Equal(Path.GetFullPath(Path.Combine(multiDir, "Alpha.bproj")), multiPath, "TryFindInDirectory picks Alpha.bproj deterministically");
+            Assert.Equal("Alpha", multiData.Name.ToString(), "TryFindInDirectory loaded Alpha.bproj");
+
+            string corruptDir = Path.Combine(tempDir, "corrupt_proj");
+            Directory.CreateDirectory(corruptDir);
+            string corruptFile = Path.Combine(corruptDir, "Broken.bproj");
+            File.WriteAllText(corruptFile, "{not valid json");
+            Assert.True(!BringProjectSystem.TryFindInDirectory(corruptDir, out string corruptPath, out _, out string corruptErr), "TryFindInDirectory returns false on corrupt .bproj");
+            Assert.Equal(Path.GetFullPath(corruptFile), corruptPath, "TryFindInDirectory reports discovered corrupt .bproj path");
+            Assert.True(!string.IsNullOrEmpty(corruptErr), "TryFindInDirectory reports non-empty error on corrupt .bproj");
+
+            // 6. TryResolveProjectPath, TryDetectGameExecutable & TryDetectGameCsproj
+            string detectDir = Path.Combine(tempDir, "detect_proj");
+            Directory.CreateDirectory(detectDir);
+            Assert.True(BringProjectSystem.TryResolveProjectPath(detectDir, "assets\\levels/a.blevel.json".AsSpan(), out string resolvedCross), "TryResolveProjectPath resolves cross-OS relative path");
+            Assert.Equal(Path.GetFullPath(Path.Combine(detectDir, "assets", "levels", "a.blevel.json")), resolvedCross, "TryResolveProjectPath normalized path matches");
+            Assert.True(!BringProjectSystem.TryResolveProjectPath(detectDir, ReadOnlySpan<char>.Empty, out _), "TryResolveProjectPath rejects empty path");
+            Assert.True(!BringProjectSystem.TryResolveProjectPath(detectDir, "bad\0path".AsSpan(), out _), "TryResolveProjectPath rejects NUL char");
+
+            string exeExt = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
+            string explicitExeRel = $"custom_bin/ExplicitGame{exeExt}";
+            string explicitExeFull = Path.Combine(detectDir, "custom_bin", $"ExplicitGame{exeExt}");
+            CreateDummyRunnableFile(explicitExeFull);
+
+            BringProjectData detectData = BringProjectData.Default;
+            detectData.Name = FixedString64.From("Star Runner");
+            detectData.ProjectFile = FixedString256.From("src/StarRunner.csproj");
+            detectData.GameExe = FixedString256.From(explicitExeRel);
+
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out string foundExplicitExe), "TryDetectGameExecutable returns explicit game_exe when present");
+            Assert.Equal(Path.GetFullPath(explicitExeFull), foundExplicitExe, "Explicit game_exe matched");
+            Assert.True(BringProjectSystem.IsPlatformRunnableFile(explicitExeFull), "IsPlatformRunnableFile accepts current-OS executable");
+
+            // Foreign-OS binary in explicit game_exe must be rejected by IsPlatformRunnableFile and skipped by TryDetectGameExecutable
+            string foreignExeExt = OperatingSystem.IsWindows() ? string.Empty : ".exe";
+            string foreignExplicitRel = $"custom_bin/ForeignGame{foreignExeExt}";
+            string foreignExplicitFull = Path.Combine(detectDir, "custom_bin", $"ForeignGame{foreignExeExt}");
+            CreateDummyRunnableFile(foreignExplicitFull);
+            Assert.True(!BringProjectSystem.IsPlatformRunnableFile(foreignExplicitFull), "IsPlatformRunnableFile rejects foreign-OS executable");
+            detectData.GameExe = FixedString256.From(foreignExplicitRel);
+            Assert.True(!BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out _), "TryDetectGameExecutable skips foreign-OS explicit game_exe when dist/ is absent");
+
+            // Clear explicit game_exe -> dist/ auto-detection skipping Bring tools and non-runnables
+            detectData.GameExe = default;
+            string distDir = Path.Combine(detectDir, "dist");
+            Directory.CreateDirectory(distDir);
+            CreateDummyRunnableFile(Path.Combine(distDir, $"BringEditor{exeExt}"));
+            CreateDummyRunnableFile(Path.Combine(distDir, $"BringPacker{exeExt}"));
+            CreateDummyRunnableFile(Path.Combine(distDir, $"BringRig2D{exeExt}"));
+            CreateDummyRunnableFile(Path.Combine(distDir, $"SimTests{exeExt}"));
+            CreateDummyRunnableFile(Path.Combine(distDir, $"createdump{exeExt}"));
+            File.WriteAllBytes(Path.Combine(distDir, "engine.dll"), new byte[] { 1, 2, 3 });
+            File.WriteAllBytes(Path.Combine(distDir, "notes.txt"), "hello"u8.ToArray());
+            if (!OperatingSystem.IsWindows())
+            {
+                // Non-executable file on Unix must be skipped
+                File.WriteAllBytes(Path.Combine(distDir, "NotExecutable"), new byte[] { 1, 2, 3 });
+            }
+
+            // Foreign-OS RID subdirectory must NOT be scanned by TryDetectGameExecutable
+            string foreignRidSubdir = OperatingSystem.IsWindows() ? "linux-x64" : (OperatingSystem.IsMacOS() ? "linux-x64" : "osx-arm64");
+            CreateDummyRunnableFile(Path.Combine(distDir, foreignRidSubdir, $"StarRunner{exeExt}"));
+
+            Assert.True(!BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out _), "Tool binaries, non-runnable files, and foreign-OS RID subdirs in dist/ are skipped");
+
+            // Foreign-OS explicit game_exe falls through cleanly to current-OS dist/ binary
+            string unrelatedBin = Path.Combine(distDir, $"AlphaOther{exeExt}");
+            CreateDummyRunnableFile(unrelatedBin);
+            detectData.GameExe = FixedString256.From(foreignExplicitRel);
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out string fellThroughExe), "Foreign-OS explicit game_exe falls through to dist/");
+            Assert.Equal(Path.GetFullPath(unrelatedBin), fellThroughExe, "Fallthrough selected runnable dist/ binary");
+            detectData.GameExe = default;
+
+            // Place expected binary in current-OS dist/<rid>/ -> expected stem wins over unrelated binary in dist/
+            string ridSubdir = OperatingSystem.IsWindows() ? "win-x64" : (OperatingSystem.IsMacOS() ? "osx-arm64" : "linux-x64");
+            string expectedBin = Path.Combine(distDir, ridSubdir, $"StarRunner{exeExt}");
+            CreateDummyRunnableFile(expectedBin);
+
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out string detectedMatchedExe), "TryDetectGameExecutable prefers expected stem in dist/<rid>");
+            Assert.Equal(Path.GetFullPath(expectedBin), detectedMatchedExe, "Expected StarRunner binary chosen over unrelated binary");
+
+            // Remove expected binary -> falls back to first runnable binary in dist/
+            File.Delete(expectedBin);
+            Assert.True(BringProjectSystem.TryDetectGameExecutable(detectDir, in detectData, out string detectedFallbackExe), "TryDetectGameExecutable falls back to first runnable binary in dist/");
+            Assert.Equal(Path.GetFullPath(unrelatedBin), detectedFallbackExe, "Fallback runnable binary matched");
+
+            // TryDetectGameCsproj: explicit project_file first, then src/*.csproj & src/*/*.csproj skipping engine/tool projects
+            string srcDir = Path.Combine(detectDir, "src");
+            Directory.CreateDirectory(srcDir);
+            File.WriteAllText(Path.Combine(srcDir, "BringEngine.csproj"), "<Project />");
+            File.WriteAllText(Path.Combine(srcDir, "SimTests.csproj"), "<Project />");
+            File.WriteAllText(Path.Combine(srcDir, "BringEditor.csproj"), "<Project />");
+            string explicitCsproj = Path.Combine(srcDir, "StarRunner.csproj");
+            File.WriteAllText(explicitCsproj, "<Project />");
+
+            Assert.True(BringProjectSystem.TryDetectGameCsproj(detectDir, in detectData, out string foundExplicitProj), "TryDetectGameCsproj returns explicit project_file");
+            Assert.Equal(Path.GetFullPath(explicitCsproj), foundExplicitProj, "Explicit project_file matched");
+
+            detectData.ProjectFile = default;
+            Assert.True(BringProjectSystem.TryDetectGameCsproj(detectDir, in detectData, out string foundScannedProj), "TryDetectGameCsproj scans src/*.csproj skipping BringEngine/SimTests/BringEditor");
+            Assert.Equal(Path.GetFullPath(explicitCsproj), foundScannedProj, "Scanned src/*.csproj matched");
+
+            File.Delete(explicitCsproj);
+            string nestedCsproj = Path.Combine(srcDir, "MyNestedGame", "MyNestedGame.csproj");
+            Directory.CreateDirectory(Path.GetDirectoryName(nestedCsproj)!);
+            File.WriteAllText(nestedCsproj, "<Project />");
+            Assert.True(BringProjectSystem.TryDetectGameCsproj(detectDir, in detectData, out string foundNestedProj), "TryDetectGameCsproj scans src/*/*.csproj");
+            Assert.Equal(Path.GetFullPath(nestedCsproj), foundNestedProj, "Scanned src/*/*.csproj matched");
+
+            // 7. Atomic SaveToFile overwrite leaves zero leftover .tmp files
+            string atomicDir = Path.Combine(tempDir, "atomic_save");
+            Directory.CreateDirectory(atomicDir);
+            string atomicPath = Path.Combine(atomicDir, "OverwriteTest.bproj");
+            BringProjectSystem.SaveToFile(atomicPath, in expected);
+
+            BringProjectData updated = expected;
+            updated.Name = FixedString64.From("Skyline Tactics v2");
+            updated.EngineVersion = FixedString64.From("0.19.0");
+            updated.DefaultWorkspace = BringProjectWorkspace.Level;
+            BringProjectSystem.SaveToFile(atomicPath, in updated);
+
+            Assert.True(BringProjectSystem.TryLoadFromFile(atomicPath, out BringProjectData reloadedUpdated, out string updErr), $"Atomic overwrite reload succeeded ({updErr})");
+            AssertProjectsEqual(in updated, in reloadedUpdated, "Atomic overwrite round-trip");
+
+            string[] leftoverTmps = Directory.GetFiles(atomicDir, "*.tmp", SearchOption.AllDirectories);
+            Assert.Equal(0, leftoverTmps.Length, "Atomic SaveToFile left 0 .tmp files behind");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "BringProjectFile test zero native leaks");
     }
 }

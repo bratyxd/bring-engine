@@ -7,6 +7,7 @@ using System.Text;
 using BringEditor.Core;
 using BringEditor.ImGuiBackend;
 using BringEditor.Workspaces;
+using BringEngine;
 using BringEngine.Assets;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Handles;
@@ -37,6 +38,10 @@ public enum EditorWorkspaceKind : byte
 public sealed class EditorLaunchOptions
 {
     public string ProjectDir = Directory.GetCurrentDirectory();
+    public string? ProjectName;
+    public string? ProjectFilePath;
+    public bool HasProjectData;
+    public BringProjectData ProjectData;
     public string? OpenFile;
     public readonly List<string> AdditiveScenes = new();
     public EditorWorkspaceKind InitialWorkspace = EditorWorkspaceKind.Level;
@@ -91,10 +96,20 @@ public sealed unsafe class EditorApp
     private readonly Queue<LevelSceneSlot> _pendingSaveAsQueue = new();
     private string _lastWindowTitle = string.Empty;
 
+    // Project manifest (.bproj) state
+    private string? _projectName;
+    private string? _projectFilePath;
+    private bool _hasProjectData;
+    private BringProjectData _projectData;
+
     public EditorApp(EditorLaunchOptions options)
     {
         _options = options;
         _activeWorkspace = options.InitialWorkspace;
+        _projectName = options.ProjectName;
+        _projectFilePath = options.ProjectFilePath;
+        _hasProjectData = options.HasProjectData;
+        _projectData = options.ProjectData;
     }
 
     public int RunInteractiveOrVerifyRender()
@@ -123,7 +138,7 @@ public sealed unsafe class EditorApp
             _stageAssets.Initialize(ref world, ref alloc);
 
             win = PlatformSystem.InitWindow(
-                title: "Bring Editor",
+                title: string.IsNullOrWhiteSpace(_projectName) ? "Bring Editor" : $"Bring Editor — {_projectName}",
                 width: captureMode ? 1280 : 1440,
                 height: captureMode ? 720 : 900,
                 hidden: captureMode,
@@ -175,7 +190,14 @@ public sealed unsafe class EditorApp
                 _projectWatch = AssetWatchSystem.WatchDirectory(watchPtr, projectRoot, ".json", recursive: true);
             }
 
-            _console.Info($"Bring Editor initialized. Project: '{projectRoot}'.");
+            if (!string.IsNullOrWhiteSpace(_projectFilePath))
+            {
+                _console.Info($"Bring Editor initialized. Project: '{_projectName}' ('{_projectFilePath}').");
+            }
+            else
+            {
+                _console.Info($"Bring Editor initialized. Project: '{projectRoot}'.");
+            }
 
             if (captureMode)
             {
@@ -529,6 +551,12 @@ public sealed unsafe class EditorApp
                 if (ImGui.MenuItem("Reload From Disk"))
                 {
                     ReloadActiveDocument(ref world, ref alloc, projectRoot);
+                }
+
+                ImGui.Separator();
+                if (ImGui.MenuItem("Save Project (.bproj)"))
+                {
+                    SaveProjectManifest(projectRoot, out _, out _);
                 }
 
                 ImGui.Separator();
@@ -1671,36 +1699,25 @@ public sealed unsafe class EditorApp
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(_options.GameExePath) && File.Exists(_options.GameExePath))
+            // 1. Explicit --game-exe override (or configured .bproj game_exe)
+            if (!string.IsNullOrWhiteSpace(_options.GameExePath) &&
+                BringProjectSystem.TryResolveProjectPath(projectRoot, _options.GameExePath.AsSpan(), out string explicitExe) &&
+                File.Exists(explicitExe))
             {
-                string fullExe = Path.GetFullPath(_options.GameExePath);
-                var exePsi = new ProcessStartInfo(fullExe)
-                {
-                    WorkingDirectory = Path.GetDirectoryName(fullExe) ?? projectRoot,
-                    UseShellExecute = false,
-                };
-                using Process? proc = Process.Start(exePsi);
-                if (proc == null)
-                {
-                    _console.Error($"Failed to launch game: '{fullExe}'.");
-                    return;
-                }
-
-                _console.Info($"Launched game: '{fullExe}'");
+                LaunchExecutableProcess(explicitExe, projectRoot);
                 return;
             }
 
-            string showcaseProj = Path.Combine(projectRoot, "src", "ShowcaseGame", "ShowcaseGame.csproj");
-            if (!File.Exists(showcaseProj))
+            // 2. Auto-detect game executable via BringProjectSystem (dist/ & RID subdirs)
+            BringProjectData projData = GetEffectiveProjectData(projectRoot);
+            if (BringProjectSystem.TryDetectGameExecutable(projectRoot, in projData, out string detectedExe))
             {
-                string directProj = Path.Combine(projectRoot, "ShowcaseGame.csproj");
-                if (File.Exists(directProj))
-                {
-                    showcaseProj = directProj;
-                }
+                LaunchExecutableProcess(detectedExe, projectRoot);
+                return;
             }
 
-            if (File.Exists(showcaseProj))
+            // 3. Fallback: auto-detect game .csproj and launch via dotnet run
+            if (BringProjectSystem.TryDetectGameCsproj(projectRoot, in projData, out string detectedCsproj))
             {
                 var psi = new ProcessStartInfo("dotnet")
                 {
@@ -1709,25 +1726,257 @@ public sealed unsafe class EditorApp
                 };
                 psi.ArgumentList.Add("run");
                 psi.ArgumentList.Add("--project");
-                psi.ArgumentList.Add(showcaseProj);
+                psi.ArgumentList.Add(detectedCsproj);
                 psi.ArgumentList.Add("-c");
                 psi.ArgumentList.Add("Release");
                 using Process? proc = Process.Start(psi);
                 if (proc == null)
                 {
-                    _console.Error($"Failed to launch ShowcaseGame via '{showcaseProj}'.");
+                    _console.Error($"Failed to launch game via '{detectedCsproj}'.");
                     return;
                 }
 
-                _console.Info($"Launched ShowcaseGame via '{showcaseProj}'.");
+                _console.Info($"Launched game via '{detectedCsproj}'.");
                 return;
             }
 
-            _console.Warn("No game executable found. Pass --game-exe <path> or open a workspace with ShowcaseGame.");
+            _console.Warn("No game executable or .csproj found. Pass --game-exe <path>, configure .bproj, or build the game into dist/.");
         }
         catch (Exception ex)
         {
             _console.Error($"Failed to launch game: {ex.Message}");
+        }
+    }
+
+    private void LaunchExecutableProcess(string fullExe, string projectRoot)
+    {
+        var exePsi = new ProcessStartInfo(fullExe)
+        {
+            WorkingDirectory = Path.GetDirectoryName(fullExe) ?? projectRoot,
+            UseShellExecute = false,
+        };
+        using Process? proc = Process.Start(exePsi);
+        if (proc == null)
+        {
+            _console.Error($"Failed to launch game: '{fullExe}'.");
+            return;
+        }
+
+        _console.Info($"Launched game: '{fullExe}'");
+    }
+
+    private BringProjectData GetEffectiveProjectData(string projectRoot)
+    {
+        if (_hasProjectData)
+        {
+            return _projectData;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_projectFilePath) &&
+            BringProjectSystem.TryLoadFromFile(_projectFilePath, out BringProjectData loaded, out _))
+        {
+            return loaded;
+        }
+
+        if (BringProjectSystem.TryFindInDirectory(projectRoot, out _, out BringProjectData discovered, out _))
+        {
+            return discovered;
+        }
+
+        return default;
+    }
+
+    internal bool SaveProjectManifest(string projectRoot, out string savedPath, out string error)
+    {
+        savedPath = string.Empty;
+        error = string.Empty;
+
+        try
+        {
+            string fullRoot = string.IsNullOrWhiteSpace(projectRoot)
+                ? Directory.GetCurrentDirectory()
+                : Path.GetFullPath(projectRoot);
+            Directory.CreateDirectory(fullRoot);
+
+            string targetPath;
+            if (!string.IsNullOrWhiteSpace(_projectFilePath))
+            {
+                targetPath = Path.GetFullPath(_projectFilePath);
+            }
+            else if (BringProjectSystem.TryFindInDirectory(fullRoot, out string existingBproj, out _, out _))
+            {
+                targetPath = existingBproj;
+            }
+            else
+            {
+                string defaultName = !string.IsNullOrWhiteSpace(_projectName)
+                    ? _projectName.Trim()
+                    : DeriveProjectNameFromDirectory(fullRoot);
+                string fileStem = SanitizeProjectFileStem(defaultName);
+                targetPath = Path.Combine(fullRoot, fileStem + ".bproj");
+            }
+
+            BringProjectData data;
+            if (File.Exists(targetPath) && BringProjectSystem.TryLoadFromFile(targetPath, out BringProjectData onDisk, out _))
+            {
+                data = onDisk;
+            }
+            else if (_hasProjectData)
+            {
+                data = _projectData;
+            }
+            else
+            {
+                data = BringProjectData.Default;
+                string derivedName = !string.IsNullOrWhiteSpace(_projectName)
+                    ? _projectName.Trim()
+                    : DeriveProjectNameFromDirectory(fullRoot);
+                data.Name = FixedString64.From(derivedName);
+                if (BringProjectSystem.TryDetectGameCsproj(fullRoot, in data, out string detectedCsproj) &&
+                    TryMakeRelativePathUnderRoot(fullRoot, detectedCsproj, out string relCsproj))
+                {
+                    data.ProjectFile = FixedString256.From(relCsproj);
+                }
+
+                if (!string.IsNullOrWhiteSpace(_options.GameExePath) &&
+                    BringProjectSystem.TryResolveProjectPath(fullRoot, _options.GameExePath.AsSpan(), out string explicitGameExe) &&
+                    File.Exists(explicitGameExe) &&
+                    BringProjectSystem.IsPlatformRunnableFile(explicitGameExe) &&
+                    TryMakeRelativePathUnderRoot(fullRoot, explicitGameExe, out string relExplicitExe))
+                {
+                    data.GameExe = FixedString256.From(relExplicitExe);
+                }
+                else if (BringProjectSystem.TryDetectGameExecutable(fullRoot, in data, out string detectedExe) &&
+                         TryMakeRelativePathUnderRoot(fullRoot, detectedExe, out string relDetectedExe))
+                {
+                    data.GameExe = FixedString256.From(relDetectedExe);
+                }
+            }
+
+            if (data.SchemaVersion < 1)
+            {
+                data.SchemaVersion = BringProjectData.CurrentSchemaVersion;
+            }
+
+            if (data.Name.Length <= 0)
+            {
+                string fallbackName = !string.IsNullOrWhiteSpace(_projectName)
+                    ? _projectName.Trim()
+                    : DeriveProjectNameFromDirectory(fullRoot);
+                data.Name = FixedString64.From(fallbackName);
+            }
+
+            // Update engine_version only if blank
+            if (data.EngineVersion.Length <= 0)
+            {
+                data.EngineVersion = FixedString64.From(BringProjectSystem.NormalizeEngineVersion(EngineInfo.Version.AsSpan()));
+            }
+
+            // Update default_workspace to match active workspace
+            data.DefaultWorkspace = _activeWorkspace switch
+            {
+                EditorWorkspaceKind.VfxLook => BringProjectWorkspace.Vfx,
+                EditorWorkspaceKind.Ui => BringProjectWorkspace.Ui,
+                _ => BringProjectWorkspace.Level,
+            };
+
+            // Update startup_scene when a primary level is open and resides inside projectRoot
+            if (_levelWorkspace.Scenes.Count > 0)
+            {
+                string? primaryLevelPath = _levelWorkspace.Scenes[0].Doc.FilePath;
+                if (!string.IsNullOrWhiteSpace(primaryLevelPath) &&
+                    TryMakeRelativePathUnderRoot(fullRoot, primaryLevelPath, out string relStartup))
+                {
+                    data.StartupScene = FixedString256.From(relStartup);
+                }
+            }
+
+            BringProjectSystem.SaveToFile(targetPath, in data);
+            RecordInternalSave(targetPath);
+
+            _projectFilePath = targetPath;
+            _projectName = data.Name.ToString();
+            _projectData = data;
+            _hasProjectData = true;
+            savedPath = targetPath;
+
+            _console.Info($"Saved project manifest: '{targetPath}'");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            _console.Error($"Failed to save project manifest (.bproj): {error}");
+            return false;
+        }
+    }
+
+    private static string DeriveProjectNameFromDirectory(string fullRoot)
+    {
+        string trimmed = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string leaf = Path.GetFileName(trimmed);
+        return string.IsNullOrWhiteSpace(leaf) ? "Untitled" : leaf;
+    }
+
+    private static string SanitizeProjectFileStem(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "Untitled";
+        }
+
+        char[] invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        string trimmed = name.Trim();
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            bool isInvalid = false;
+            for (int j = 0; j < invalid.Length; j++)
+            {
+                if (c == invalid[j])
+                {
+                    isInvalid = true;
+                    break;
+                }
+            }
+
+            sb.Append(isInvalid ? '_' : c);
+        }
+
+        string cleaned = sb.ToString().Trim().TrimEnd('.');
+        return string.IsNullOrWhiteSpace(cleaned) ? "Untitled" : cleaned;
+    }
+
+    private static bool TryMakeRelativePathUnderRoot(string rootDir, string filePath, out string relativePosix)
+    {
+        relativePosix = string.Empty;
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullFile = Path.GetFullPath(filePath);
+            string rel = Path.GetRelativePath(fullRoot, fullFile);
+            if (string.IsNullOrEmpty(rel) ||
+                Path.IsPathRooted(rel) ||
+                rel == "." ||
+                rel == ".." ||
+                rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                rel.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            relativePosix = rel.Replace('\\', '/');
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1890,9 +2139,20 @@ public sealed unsafe class EditorApp
             : $"Level: {activeName}{activeDirty} (+{additiveCount} additive)";
     }
 
+    internal string BuildWindowTitle()
+    {
+        string banner = GetActiveDocumentBanner();
+        if (!string.IsNullOrWhiteSpace(_projectName))
+        {
+            return $"Bring Editor — {_projectName} — {banner}";
+        }
+
+        return $"Bring Editor — {banner}";
+    }
+
     private void UpdateWindowTitle(ref PlatformWindow win)
     {
-        string title = $"Bring Editor — {GetActiveDocumentBanner()}";
+        string title = BuildWindowTitle();
         if (!string.Equals(title, _lastWindowTitle, StringComparison.Ordinal))
         {
             _lastWindowTitle = title;
@@ -3047,7 +3307,221 @@ public sealed unsafe class EditorApp
                     throw new InvalidOperationException("200-node UiDocument stress check count mismatch.");
                 }
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}).");
+                // --- 4. .bproj Project Manifest, CLI TryParseArgs & Save Project (.bproj) ---
+                string bprojProjectDir = Path.Combine(tempDir, "sample_bproj_game");
+                Directory.CreateDirectory(Path.Combine(bprojProjectDir, "levels"));
+                string startupLevelPath = Path.Combine(bprojProjectDir, "levels", "start.blevel.json");
+                File.Copy(levelPath, startupLevelPath, overwrite: true);
+
+                string exeExt = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
+                string sampleGameExeRel = $"dist/HeadlessArena{exeExt}";
+                string sampleGameExeFull = Path.Combine(bprojProjectDir, "dist", $"HeadlessArena{exeExt}");
+                CreateDummyRunnableFile(sampleGameExeFull);
+
+                BringProjectData initialProj = BringProjectData.Default;
+                initialProj.Name = FixedString64.From("Headless Arena");
+                initialProj.EngineVersion = FixedString64.From("v0.18.0");
+                initialProj.ProjectFile = FixedString256.From("src/HeadlessArena.csproj");
+                initialProj.GameExe = FixedString256.From(sampleGameExeRel);
+                initialProj.AssetsDir = FixedString256.From("assets");
+                initialProj.RawAssetsDir = FixedString256.From("raw_assets");
+                initialProj.StartupScene = FixedString256.From("levels/start.blevel.json");
+                initialProj.DefaultWorkspace = BringProjectWorkspace.Vfx;
+
+                string sampleBprojPath = Path.Combine(bprojProjectDir, "HeadlessArena.bproj");
+                BringProjectSystem.SaveToFile(sampleBprojPath, in initialProj);
+
+                // Positional .bproj load
+                if (!Program.TryParseArgs(new[] { sampleBprojPath }, out EditorLaunchOptions posOpts, out string parseErr))
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs positional .bproj failed: {parseErr}");
+                }
+
+                if (posOpts.ProjectName != "Headless Arena" ||
+                    !string.Equals(posOpts.ProjectFilePath, Path.GetFullPath(sampleBprojPath), StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(Path.GetFullPath(posOpts.ProjectDir), Path.GetFullPath(bprojProjectDir), StringComparison.OrdinalIgnoreCase) ||
+                    posOpts.InitialWorkspace != EditorWorkspaceKind.VfxLook ||
+                    posOpts.ExplicitWorkspace ||
+                    !string.Equals(posOpts.OpenFile, Path.GetFullPath(startupLevelPath), StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(posOpts.GameExePath, Path.GetFullPath(sampleGameExeFull), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Program.TryParseArgs positional .bproj populated unexpected defaults.");
+                }
+
+                // Foreign-OS game_exe in .bproj must NOT populate GameExePath
+                string foreignExt = OperatingSystem.IsWindows() ? string.Empty : ".exe";
+                string foreignExeFull = Path.Combine(bprojProjectDir, "dist", $"ForeignArena{foreignExt}");
+                CreateDummyRunnableFile(foreignExeFull);
+                BringProjectData foreignProj = initialProj;
+                foreignProj.GameExe = FixedString256.From($"dist/ForeignArena{foreignExt}");
+                string foreignBprojPath = Path.Combine(bprojProjectDir, "ForeignCheck.bproj");
+                BringProjectSystem.SaveToFile(foreignBprojPath, in foreignProj);
+                if (!Program.TryParseArgs(new[] { foreignBprojPath }, out EditorLaunchOptions foreignOpts, out parseErr) ||
+                    foreignOpts.GameExePath != null)
+                {
+                    throw new InvalidOperationException($"Foreign-OS game_exe should not populate GameExePath (got '{foreignOpts.GameExePath}', err='{parseErr}').");
+                }
+
+                File.Delete(foreignBprojPath);
+
+                // Bare no-arg launch inside a project folder auto-discovers CWD .bproj
+                string prevCwd = Directory.GetCurrentDirectory();
+                try
+                {
+                    Directory.SetCurrentDirectory(bprojProjectDir);
+                    if (!Program.TryParseArgs(Array.Empty<string>(), out EditorLaunchOptions cwdOpts, out parseErr) ||
+                        cwdOpts.ProjectName != "Headless Arena" ||
+                        cwdOpts.InitialWorkspace != EditorWorkspaceKind.VfxLook)
+                    {
+                        throw new InvalidOperationException($"Program.TryParseArgs CWD .bproj auto-discovery failed: {parseErr}");
+                    }
+                }
+                finally
+                {
+                    Directory.SetCurrentDirectory(prevCwd);
+                }
+
+                // Explicit CLI overrides must win both BEFORE and AFTER positional .bproj
+                string overrideExe = Path.Combine(bprojProjectDir, "custom.exe");
+                string[][] overrideOrders =
+                {
+                    new[] { sampleBprojPath, "--workspace", "ui", "--open", vfxPath, "--game-exe", overrideExe },
+                    new[] { "--workspace", "ui", "--open", vfxPath, "--game-exe", overrideExe, sampleBprojPath },
+                };
+                for (int o = 0; o < overrideOrders.Length; o++)
+                {
+                    if (!Program.TryParseArgs(overrideOrders[o], out EditorLaunchOptions ovOpts, out parseErr) ||
+                        ovOpts.InitialWorkspace != EditorWorkspaceKind.Ui ||
+                        !ovOpts.ExplicitWorkspace ||
+                        ovOpts.OpenFile != vfxPath ||
+                        ovOpts.GameExePath != overrideExe ||
+                        ovOpts.ProjectName != "Headless Arena")
+                    {
+                        throw new InvalidOperationException($"Program.TryParseArgs CLI override order[{o}] failed: {parseErr}");
+                    }
+                }
+
+                // --project <dir> and positional <dir> auto-discover *.bproj
+                if (!Program.TryParseArgs(new[] { "--project", bprojProjectDir }, out EditorLaunchOptions dirOpts, out parseErr) ||
+                    dirOpts.ProjectName != "Headless Arena" ||
+                    dirOpts.InitialWorkspace != EditorWorkspaceKind.VfxLook)
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs --project auto-discovery failed: {parseErr}");
+                }
+
+                if (!Program.TryParseArgs(new[] { bprojProjectDir }, out EditorLaunchOptions posDirOpts, out parseErr) ||
+                    posDirOpts.ProjectName != "Headless Arena")
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs positional directory failed: {parseErr}");
+                }
+
+                // Positional authoring file behaves like --open
+                if (!Program.TryParseArgs(new[] { vfxPath }, out EditorLaunchOptions posFileOpts, out parseErr) ||
+                    posFileOpts.OpenFile != vfxPath ||
+                    posFileOpts.InitialWorkspace != EditorWorkspaceKind.VfxLook)
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs positional authoring file failed: {parseErr}");
+                }
+
+                // Multiple positional args and missing .bproj fail cleanly
+                if (Program.TryParseArgs(new[] { sampleBprojPath, vfxPath }, out _, out _))
+                {
+                    throw new InvalidOperationException("Program.TryParseArgs accepted multiple positional arguments.");
+                }
+
+                if (Program.TryParseArgs(new[] { Path.Combine(bprojProjectDir, "missing.bproj") }, out _, out _))
+                {
+                    throw new InvalidOperationException("Program.TryParseArgs accepted missing .bproj file.");
+                }
+
+                // EditorApp window title & File -> Save Project (.bproj)
+                var projApp = new EditorApp(posOpts);
+                projApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                projApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, bprojProjectDir);
+                projApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                try
+                {
+                    string winTitle = projApp.BuildWindowTitle();
+                    if (!winTitle.StartsWith("Bring Editor — Headless Arena — ", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException($"Window title did not include project name: '{winTitle}'.");
+                    }
+
+                    // Open a level inside projectRoot and switch workspace to UI -> SaveProjectManifest updates startup_scene & default_workspace while preserving engine_version & project_file
+                    string secondLevel = Path.Combine(bprojProjectDir, "levels", "arena_two.blevel.json");
+                    File.Copy(levelPath, secondLevel, overwrite: true);
+                    if (!projApp.OpenDocumentFile(secondLevel, ref world, ref alloc, bprojProjectDir))
+                    {
+                        throw new InvalidOperationException("projApp.OpenDocumentFile(secondLevel) failed.");
+                    }
+
+                    projApp.SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+                    if (!projApp.SaveProjectManifest(bprojProjectDir, out string savedBprojPath, out string saveProjErr))
+                    {
+                        throw new InvalidOperationException($"SaveProjectManifest failed: {saveProjErr}");
+                    }
+
+                    if (!BringProjectSystem.TryLoadFromFile(savedBprojPath, out BringProjectData reloadedProj, out string reloadProjErr) ||
+                        reloadedProj.Name.ToString() != "Headless Arena" ||
+                        reloadedProj.EngineVersion.ToString() != "0.18.0" ||
+                        reloadedProj.ProjectFile.ToString() != "src/HeadlessArena.csproj" ||
+                        reloadedProj.StartupScene.ToString() != "levels/arena_two.blevel.json" ||
+                        reloadedProj.DefaultWorkspace != BringProjectWorkspace.Ui)
+                    {
+                        throw new InvalidOperationException($"SaveProjectManifest reload mismatch: {reloadProjErr}");
+                    }
+
+                    // Blank engine_version is populated with EngineInfo.Version on SaveProjectManifest; external level does not clobber startup_scene
+                    BringProjectData blankVerProj = reloadedProj;
+                    blankVerProj.EngineVersion = default;
+                    BringProjectSystem.SaveToFile(savedBprojPath, in blankVerProj);
+                    if (!projApp.OpenDocumentFile(levelPath, ref world, ref alloc, tempDir))
+                    {
+                        throw new InvalidOperationException("projApp.OpenDocumentFile(outside level) failed.");
+                    }
+
+                    if (!projApp.SaveProjectManifest(bprojProjectDir, out _, out saveProjErr) ||
+                        !BringProjectSystem.TryLoadFromFile(savedBprojPath, out BringProjectData filledVerProj, out reloadProjErr) ||
+                        filledVerProj.EngineVersion.ToString() != BringProjectSystem.NormalizeEngineVersion(EngineInfo.Version.AsSpan()) ||
+                        filledVerProj.StartupScene.ToString() != "levels/arena_two.blevel.json")
+                    {
+                        throw new InvalidOperationException($"SaveProjectManifest blank engine_version / outside-level guard failed: {saveProjErr} {reloadProjErr}");
+                    }
+                }
+                finally
+                {
+                    projApp._levelWorkspace.Dispose(ref world, ref alloc);
+                    projApp._uiWorkspace.Dispose();
+                }
+
+                // Fresh SaveProjectManifest (no pre-existing .bproj) auto-populates game_exe from dist/
+                string freshProjDir = Path.Combine(tempDir, "FreshGame");
+                string freshDistExe = Path.Combine(freshProjDir, "dist", $"FreshGame{exeExt}");
+                CreateDummyRunnableFile(freshDistExe);
+                var freshApp = new EditorApp(new EditorLaunchOptions { ProjectDir = freshProjDir, Headless = true });
+                freshApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                freshApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, freshProjDir);
+                freshApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                try
+                {
+                    if (!freshApp.SaveProjectManifest(freshProjDir, out string freshSavedPath, out string freshErr))
+                    {
+                        throw new InvalidOperationException($"Fresh SaveProjectManifest failed: {freshErr}");
+                    }
+
+                    if (!BringProjectSystem.TryLoadFromFile(freshSavedPath, out BringProjectData freshLoaded, out string freshReloadErr) ||
+                        freshLoaded.GameExe.ToString() != $"dist/FreshGame{exeExt}")
+                    {
+                        throw new InvalidOperationException($"Fresh SaveProjectManifest did not auto-populate game_exe (got '{freshLoaded.GameExe}', err='{freshReloadErr}').");
+                    }
+                }
+                finally
+                {
+                    freshApp._levelWorkspace.Dispose(ref world, ref alloc);
+                    freshApp._uiWorkspace.Dispose();
+                }
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -3085,6 +3559,25 @@ public sealed unsafe class EditorApp
             catch
             {
             }
+        }
+    }
+
+    private static void CreateDummyRunnableFile(string path)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllBytes(path, "#!/bin/sh\nexit 0\n"u8.ToArray());
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            File.SetUnixFileMode(
+                path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         }
     }
 

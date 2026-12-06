@@ -6,6 +6,11 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
+  <!-- Optional GUI subsystem on Windows (hides console window for prebuilt desktop releases) -->
+  <PropertyGroup Condition="'$(BringEditorGui)' == 'true' And ('$(RuntimeIdentifier)' == 'win-x64' Or '$(RuntimeIdentifier)' == 'win-arm64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows'))))">
+    <OutputType>WinExe</OutputType>
+  </PropertyGroup>
+
   <!-- Self-contained single-file ReadyToRun desktop build when publishing for a target RID -->
   <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
     <SelfContained>true</SelfContained>

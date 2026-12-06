@@ -1,6 +1,6 @@
 # Agent Guide 29 — Authoring Data Formats, External Tilemap Importers, Hot-Reload & `BringEditor`
 
-> **Scope**: Pure data-driven visual authoring formats (`.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`), 2D external map importers (**LDtk** `.ldtk` & **Tiled** `.tmj`), dev-only hot-reload (`AssetWatchSystem`), and the standalone cross-platform CoreCLR visual studio (`tools/BringEditor/`).
+> **Scope**: Pure data-driven visual authoring formats (`.bproj`, `.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`), 2D external map importers (**LDtk** `.ldtk` & **Tiled** `.tmj`), dev-only hot-reload (`AssetWatchSystem`), standalone cross-platform CoreCLR visual studio (`tools/BringEditor/`), and prebuilt `BringEditor` GitHub Release archives.
 
 ---
 
@@ -112,29 +112,72 @@ AssetWatchSystem.Stop(watcher);
 
 ---
 
-## 8. `BringEditor` — Cross-Platform CoreCLR Visual Studio (`tools/BringEditor/`)
+## 8. Project Manifests (`.bproj`) & `BringProjectSystem`
 
-Launch directly from the repository or extracted SDK:
+Namespace: `BringEngine.Assets.Data` ([`ProjectFileData.cs`](../../src/BringEngine/Assets/Data/ProjectFileData.cs)).
+
+Every Bring Engine game project can declare an Unreal-style root `<ProjectName>.bproj` UTF-8 JSON manifest (see sample [`src/ShowcaseGame/ShowcaseGame.bproj`](../../src/ShowcaseGame/ShowcaseGame.bproj)):
+
+```json
+{
+  "schema_version": 1,
+  "name": "Bring Arena",
+  "engine_version": "0.18.0",
+  "project_file": "ShowcaseGame.csproj",
+  "game_exe": "bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe",
+  "assets_dir": "Assets",
+  "raw_assets_dir": "Assets",
+  "startup_scene": "",
+  "default_workspace": "level"
+}
+```
+
+- **Unmanaged data struct (`BringProjectData`)**: `[StructLayout(LayoutKind.Sequential)]` struct (`SchemaVersion`, `Name`, normalized `EngineVersion` without leading `'v'`, `ProjectFile`, `GameExe`, `AssetsDir`, `RawAssetsDir`, `StartupScene`, `DefaultWorkspace` = `Level` | `Vfx` | `Ui`).
+- **Zero-reflection API (`BringProjectSystem`)**:
+  - `NormalizeEngineVersion(raw)` / `IsValidEngineVersion(normalized)` / `FormatReleaseTag(version)` — normalizes `"v0.18.0"` / `" V1.2.3 "` to bare semver (`"0.18.0"`) or release tag (`"v0.18.0"`), validating path-safe characters (`[0-9A-Za-z._+-]`, no leading `.` or `..`) so `engine_version` can never perform path traversal when mapped to SDK/editor cache folders.
+  - `TryLoadFromBytes` / `TryLoadFromFile` / `TryFindInDirectory` — parses UTF-8 JSON (tolerating optional BOM, comments, trailing commas, and unknown future fields; deterministic `StringComparer.OrdinalIgnoreCase` scan for root `*.bproj`; when a corrupt `.bproj` is found, `TryFindInDirectory` returns `false` with `bprojPath` populated for diagnostics).
+  - `SerializeToUtf8` / `SaveToFile` — writes indented UTF-8 JSON without BOM atomically via same-directory `.tmp` + move.
+  - `TryResolveProjectPath` — cross-OS project-relative/absolute path resolution.
+  - `IsPlatformRunnableFile` / `TryDetectGameExecutable` / `TryDetectGameCsproj` — verifies files are runnable on the current OS (`.exe` on Windows; non-library/non-data files with Unix `+x` on Linux/macOS/FreeBSD), resolves configured `game_exe` / `project_file` first (gracefully skipping foreign-OS binaries), then auto-scans `dist/` and current-OS RID subdirectories (`win-x64`/`win-arm64`, `linux-x64`/`linux-arm64`, or `osx-arm64`/`osx-x64`, skipping Bring tool binaries) or `src/*.csproj` / `src/*/*.csproj` (skipping engine/tool/test projects).
+- **`BringHub` Integration**: Standalone desktop launcher (`BringHub`) uses `.bproj` manifests to list local game projects, pin each project's `engine_version`, download/cache matching prebuilt `BringEditor` release archives, and open projects directly by passing `<path>.bproj` to `BringEditor`.
+
+---
+
+## 9. `BringEditor` — Cross-Platform CoreCLR Visual Studio (`tools/BringEditor/`)
+
+Launch directly from a `.bproj` file, project directory, or extracted SDK:
 
 ```bash
-# Open BringEditor against a game project directory
+# Open a game directly by its .bproj manifest (positional argument)
+BringEditor src/ShowcaseGame/ShowcaseGame.bproj
+
+# Open BringEditor against a game project directory (auto-detects root *.bproj; launching with no args inside a project folder also auto-detects cwd *.bproj)
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/ShowcaseGame
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --project src/ShowcaseGame
 
-# Open a specific file or workspace directly
-dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --workspace vfx --open assets/vfx/fire.vfx.json
+# Explicit CLI flags (--workspace, --open, --game-exe) always override .bproj defaults regardless of argument order
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/ShowcaseGame/ShowcaseGame.bproj --workspace vfx --open assets/vfx/fire.vfx.json
 
 # Open a primary level alongside one or more additive sub-scenes (Unity-style multi-scene editing)
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --open assets/levels/arena.blevel.json --add-scene assets/levels/arena_props.blevel.json --add-scene assets/levels/arena_lights.blevel.json
 
-# Self-contained ReadyToRun publish for Windows, Linux, or macOS
+# Self-contained ReadyToRun publish for Windows (CLI or GUI WinExe), Linux, or macOS
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64   -o dist/editor-win-x64
+dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64 -p:BringEditorGui=true -o dist/editor-win-x64-gui
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64 -o dist/editor-linux-x64
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r osx-arm64 -o dist/editor-osx-arm64
 
 # Headless deterministic self-test & offscreen GPU verification (used by CI)
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --headless
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/ShowcaseGame/ShowcaseGame.bproj --headless
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --verify-render --workspace level --out build/verify-editor
 ```
+
+### Prebuilt GitHub Release Archives (`bring-editor-<tag>-<rid>.zip`)
+Every tagged code release in `.github/workflows/release.yml` publishes prebuilt, self-contained ReadyToRun `BringEditor` archives alongside `bring-sdk-<tag>.zip`:
+- **`bring-editor-<tag>-win-x64.zip`**: Published with `-p:BringEditorGui=true` (`OutputType=WinExe` — no background console window on double-click), flat root containing `BringEditor.exe`, native DLLs (`SDL3.dll`, `SDL3_shadercross.dll`, `cimgui.dll`, etc.), `Shaders/`, and `editor-version.txt`.
+- **`bring-editor-<tag>-linux-x64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.so` libraries, `Shaders/`, and `editor-version.txt`.
+- **`bring-editor-<tag>-osx-arm64.zip`**: Flat root containing executable `BringEditor` (`+x`), native `.dylib` libraries, `Shaders/`, and `editor-version.txt`.
 
 ### Three Focused Visual Workspaces
 1. **VFX & Look-Dev (`--workspace vfx`)**: Live 3D PBR stage with orbit/pan/zoom camera, real-time `ParticleEmitterData` inspector (Play/Pause/Burst/Reset + starter presets), `SceneLighting` & `PostFxSettings` live sliders, saving `.vfx.json` and `.look.json`.
@@ -153,4 +196,5 @@ dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --verify
 - `Ctrl+Shift+S` — Save all dirty open level scenes (`File → Save All Scenes`), saving pathed scenes immediately and queuing `Save As` for unsaved dirty scenes.
 - `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps; targets the selected item's owning scene in Level workspace).
 - `W` / `E` / `R` — Translate / Rotate / Scale gizmo mode in Level workspace.
-- `Tools → Launch Game` (`--game-exe <path>`) — Launches the game as an external process alongside the editor for live hot-reload iteration.
+- `File → Save Project (.bproj)` — Creates or updates `<ProjectName>.bproj` atomically (preserves existing manifest fields, updates `default_workspace`, updates `startup_scene` if a primary level is open inside `projectRoot`, and fills `engine_version` only when blank).
+- `Tools → Launch Game` (`--game-exe <path>`) — Launches the target game as an external process alongside the editor for live hot-reload iteration (checks `--game-exe`, then `.bproj` `game_exe` / `dist/` auto-detection via `BringProjectSystem.TryDetectGameExecutable`, then `BringProjectSystem.TryDetectGameCsproj` via `dotnet run`).
