@@ -191,10 +191,21 @@ Every tagged code release in `.github/workflows/release.yml` publishes prebuilt,
 - **Cross-Scene Picking & Reparenting**: Viewport ray picking selects items across all visible scenes and edits dirty only the owning scene. When multiple scenes are open, selecting an Object reveals a **`Move to Scene`** dropdown in the Inspector that moves the selected object and its entire descendant subtree (preserving internal `ParentIndex` links and committing Undo on both source and destination scenes).
 - **Hot-Reload**: External edits to any loaded clean `.blevel.json` file automatically reload only that scene in-place without disturbing other open additive scenes.
 
+### Out-of-Process Play / Stop (`F5` / `Shift+F5`) & Live Console Streaming
+- **Strictly Out-of-Process (`EditorPlayController`)**: `BringEditor` never loads game C# assemblies in-process. Clicking **`Play`** on the top menu bar (or pressing **`F5`**) runs the target game as a managed child process with redirected UTF-8 stdout/stderr streamed live into the **Console** panel (`[Build]` / `[Game]` prefixes, automatic error/warning highlighting, bounded queue drained on the UI thread).
+- **Two Launch Modes (`Tools` menu)**:
+  - **`Build & Play (Source .csproj)`** *(default)*: Runs `dotnet build <game.csproj> -c Release` asynchronously (UI stays responsive; amber **`Stop (Building...)`** button cancels anytime), then automatically runs `dotnet run --no-build --project <game.csproj> -c Release` on success — preventing stale `dist/` binaries during active C# iteration. Falls back to a runnable executable if no `.csproj` is found.
+  - **`Launch Published Exe (dist/)`** *(auto-selected when `--game-exe <path>` is passed on CLI)*: Launches the configured/detected current-OS executable directly (checking `BringProjectSystem.IsPlatformRunnableFile`), falling back to `Build & Play` if no published executable exists.
+- **Side-by-Side Defaults & Auto-Save**:
+  - **`Launch Windowed (--windowed)`** *(default ON)*: Appends `--windowed` (`-- --windowed` for `dotnet run`) so the game opens beside `BringEditor` instead of covering it in borderless fullscreen.
+  - **`Auto-Save Pathed Docs on Play`** *(default ON)*: Saves all dirty authoring documents that already have a `FilePath` before launching without interrupting Play with Save-As modals.
+- **Clean Shutdown**: Clicking **`Stop`** / **`Restart`** or pressing **`Shift+F5`** (and closing `BringEditor`) terminates the entire child process tree cleanly so no orphaned build or game processes remain.
+
 ### Common Shortcuts & Workflows
+- `F5` — Play / Restart game (`EditorPlayController` — async `Build & Play` or `Published Exe`, with optional auto-save of pathed dirty documents and `--windowed` side-by-side launch).
+- `Shift+F5` — Stop running game or cancel active `dotnet build`.
 - `Ctrl+S` — Atomic save active document (in Level workspace, saves the selected item's owning scene or the Active Scene; triggers live hot-reload in any running game watching the directory via `AssetWatchSystem`).
 - `Ctrl+Shift+S` — Save all dirty open level scenes (`File → Save All Scenes`), saving pathed scenes immediately and queuing `Save As` for unsaved dirty scenes.
 - `Ctrl+Z` / `Ctrl+Y` — Snapshot Undo / Redo (up to 64 steps; targets the selected item's owning scene in Level workspace).
 - `W` / `E` / `R` — Translate / Rotate / Scale gizmo mode in Level workspace.
-- `File → Save Project (.bproj)` — Creates or updates `<ProjectName>.bproj` atomically (preserves existing manifest fields, updates `default_workspace`, updates `startup_scene` if a primary level is open inside `projectRoot`, and fills `engine_version` only when blank).
-- `Tools → Launch Game` (`--game-exe <path>`) — Launches the target game as an external process alongside the editor for live hot-reload iteration (checks `--game-exe`, then `.bproj` `game_exe` / `dist/` auto-detection via `BringProjectSystem.TryDetectGameExecutable`, then `BringProjectSystem.TryDetectGameCsproj` via `dotnet run`).
+- `File → Save Project (.bproj)` — Creates or updates `<ProjectName>.bproj` atomically (preserves existing manifest fields, updates `default_workspace`, updates `startup_scene` if a primary level is open inside `projectRoot`, fills `engine_version` only when blank, and auto-populates `project_file`/`game_exe` on initial creation).

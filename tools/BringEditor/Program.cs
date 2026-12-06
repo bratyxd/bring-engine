@@ -291,6 +291,7 @@ public static class Program
         if (explicitGameExe != null)
         {
             options.GameExePath = explicitGameExe;
+            options.ExplicitGameExe = true;
         }
 
         if (explicitWorkspace)
@@ -367,7 +368,7 @@ public static class Program
         Console.WriteLine("  --open <file>           Open .vfx.json, .look.json, .blevel.json, or .ui.json on startup");
         Console.WriteLine("  --add-scene <file>      Open an additional .blevel.json scene additively (repeatable)");
         Console.WriteLine("  --workspace <kind>      Initial workspace: level | vfx | ui (default: .bproj or level)");
-        Console.WriteLine("  --game-exe <path>       Optional target game executable for Tools -> Launch Game");
+        Console.WriteLine("  --game-exe <path>       Optional target game executable for Play (F5) (selects Published Exe mode)");
         Console.WriteLine("  --headless              Run deterministic non-GPU self-test across all 3 workspaces");
         Console.WriteLine("  --verify-render         Render studio UI + live viewport offscreen and verify pixels");
         Console.WriteLine("  --out <dir>             Output directory for --verify-render (writes editor_verify.png)");

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Text;
+using System.Threading;
 using BringEditor.Core;
 using BringEditor.ImGuiBackend;
 using BringEditor.Workspaces;
@@ -47,6 +48,7 @@ public sealed class EditorLaunchOptions
     public EditorWorkspaceKind InitialWorkspace = EditorWorkspaceKind.Level;
     public bool ExplicitWorkspace;
     public string? GameExePath;
+    public bool ExplicitGameExe;
     public bool Headless;
     public bool VerifyRender;
     public string? VerifyOutDir;
@@ -67,6 +69,7 @@ public sealed unsafe class EditorApp
     private readonly LevelWorkspace _levelWorkspace = new();
     private readonly UiWorkspace _uiWorkspace = new();
     private readonly ImGuiSdl3GpuRenderer _imguiRenderer = new();
+    private readonly EditorPlayController _playController = new();
 
     private EditorWorkspaceKind _activeWorkspace;
     private bool _dockLayoutBuilt;
@@ -110,6 +113,9 @@ public sealed unsafe class EditorApp
         _projectFilePath = options.ProjectFilePath;
         _hasProjectData = options.HasProjectData;
         _projectData = options.ProjectData;
+        _playController.Source = options.ExplicitGameExe
+            ? EditorPlaySource.PublishedExe
+            : EditorPlaySource.BuildAndPlay;
     }
 
     public int RunInteractiveOrVerifyRender()
@@ -252,6 +258,8 @@ public sealed unsafe class EditorApp
         }
         finally
         {
+            _playController.Dispose();
+
             if (watchPtr != null)
             {
                 if (_projectWatch.IsValid)
@@ -426,6 +434,7 @@ public sealed unsafe class EditorApp
             extraWantTextInput: _uiWorkspace.WantsOsTextInput);
         ImGui.NewFrame();
 
+        _playController.Poll(_console);
         HandleGlobalShortcuts(ref world, ref alloc, projectRoot);
         DrawDockSpaceAndMainMenuBar(ref world, ref alloc, projectRoot);
         DrawActiveWorkspacePanels(ref world, ref alloc, projectRoot, dt);
@@ -616,11 +625,42 @@ public sealed unsafe class EditorApp
 
             if (ImGui.BeginMenu("Tools"))
             {
-                if (ImGui.MenuItem("Launch Game"))
+                EditorPlayState playState = _playController.State;
+                string playMenuLabel = playState == EditorPlayState.Running ? "Restart Game" : "Play / Restart Game";
+                if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building))
                 {
-                    LaunchTargetGame(projectRoot);
+                    StartOrRestartPlay(projectRoot);
                 }
 
+                if (ImGui.MenuItem("Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle))
+                {
+                    StopPlay();
+                }
+
+                ImGui.Separator();
+                if (ImGui.MenuItem("Build & Play (Source .csproj)", string.Empty, _playController.Source == EditorPlaySource.BuildAndPlay))
+                {
+                    _playController.Source = EditorPlaySource.BuildAndPlay;
+                }
+
+                if (ImGui.MenuItem("Launch Published Exe (dist/)", string.Empty, _playController.Source == EditorPlaySource.PublishedExe))
+                {
+                    _playController.Source = EditorPlaySource.PublishedExe;
+                }
+
+                bool launchWindowed = _playController.LaunchWindowed;
+                if (ImGui.MenuItem("Launch Windowed (--windowed)", string.Empty, ref launchWindowed))
+                {
+                    _playController.LaunchWindowed = launchWindowed;
+                }
+
+                bool autoSaveOnPlay = _playController.AutoSaveOnPlay;
+                if (ImGui.MenuItem("Auto-Save Pathed Docs on Play", string.Empty, ref autoSaveOnPlay))
+                {
+                    _playController.AutoSaveOnPlay = autoSaveOnPlay;
+                }
+
+                ImGui.Separator();
                 if (ImGui.MenuItem("Pack Assets (BringPacker)"))
                 {
                     RunBringPacker(projectRoot);
@@ -642,10 +682,88 @@ public sealed unsafe class EditorApp
             DrawWorkspacePill("Level", EditorWorkspaceKind.Level, ref world);
             DrawWorkspacePill("UI Layout", EditorWorkspaceKind.Ui, ref world);
 
+            // Out-of-process Play / Stop controls
+            ImGui.Separator();
+            DrawPlayToolbarControls(projectRoot);
+
             ImGui.Separator();
             ImGuiFieldHelpers.TextDisabledUnformatted(GetActiveDocumentBanner());
 
             ImGui.EndMainMenuBar();
+        }
+    }
+
+    private void DrawPlayToolbarControls(string projectRoot)
+    {
+        EditorPlayState playState = _playController.State;
+        if (playState == EditorPlayState.Idle)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.56f, 0.28f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.22f, 0.66f, 0.34f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.12f, 0.44f, 0.22f, 1f));
+            if (ImGui.SmallButton("Play"))
+            {
+                StartOrRestartPlay(projectRoot);
+            }
+
+            ImGui.PopStyleColor(3);
+            if (ImGui.IsItemHovered())
+            {
+                string modeLabel = _playController.Source == EditorPlaySource.BuildAndPlay
+                    ? "Build & Play"
+                    : "Published Exe";
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted($"Play game (F5) — {modeLabel}");
+                ImGui.EndTooltip();
+            }
+        }
+        else if (playState == EditorPlayState.Building)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.76f, 0.50f, 0.12f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.86f, 0.58f, 0.16f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.62f, 0.40f, 0.08f, 1f));
+            if (ImGui.SmallButton("Stop (Building...)"))
+            {
+                StopPlay();
+            }
+
+            ImGui.PopStyleColor(3);
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted("Cancel build (Shift+F5)");
+                ImGui.EndTooltip();
+            }
+        }
+        else
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.74f, 0.20f, 0.20f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.86f, 0.26f, 0.26f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.60f, 0.14f, 0.14f, 1f));
+            if (ImGui.SmallButton("Stop"))
+            {
+                StopPlay();
+            }
+
+            ImGui.PopStyleColor(3);
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted("Stop running game (Shift+F5)");
+                ImGui.EndTooltip();
+            }
+
+            if (ImGui.SmallButton("Restart"))
+            {
+                StartOrRestartPlay(projectRoot);
+            }
+
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted("Stop and relaunch game (F5)");
+                ImGui.EndTooltip();
+            }
         }
     }
 
@@ -824,7 +942,18 @@ public sealed unsafe class EditorApp
             _uiWorkspace.WantsOsTextInput ||
             (uiPreviewActive && _lastViewportHovered);
 
-        if (ctrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
+        if (!ctrl && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
+        {
+            if (_playController.IsActive)
+            {
+                StopPlay();
+            }
+        }
+        else if (!ctrl && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
+        {
+            StartOrRestartPlay(projectRoot);
+        }
+        else if (ctrl && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
             if (_activeWorkspace == EditorWorkspaceKind.Level)
             {
@@ -1695,74 +1824,131 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void LaunchTargetGame(string projectRoot)
+    private void StartOrRestartPlay(string projectRoot)
     {
-        try
+        if (_playController.State == EditorPlayState.Building)
         {
-            // 1. Explicit --game-exe override (or configured .bproj game_exe)
-            if (!string.IsNullOrWhiteSpace(_options.GameExePath) &&
-                BringProjectSystem.TryResolveProjectPath(projectRoot, _options.GameExePath.AsSpan(), out string explicitExe) &&
-                File.Exists(explicitExe))
-            {
-                LaunchExecutableProcess(explicitExe, projectRoot);
-                return;
-            }
-
-            // 2. Auto-detect game executable via BringProjectSystem (dist/ & RID subdirs)
-            BringProjectData projData = GetEffectiveProjectData(projectRoot);
-            if (BringProjectSystem.TryDetectGameExecutable(projectRoot, in projData, out string detectedExe))
-            {
-                LaunchExecutableProcess(detectedExe, projectRoot);
-                return;
-            }
-
-            // 3. Fallback: auto-detect game .csproj and launch via dotnet run
-            if (BringProjectSystem.TryDetectGameCsproj(projectRoot, in projData, out string detectedCsproj))
-            {
-                var psi = new ProcessStartInfo("dotnet")
-                {
-                    WorkingDirectory = projectRoot,
-                    UseShellExecute = false,
-                };
-                psi.ArgumentList.Add("run");
-                psi.ArgumentList.Add("--project");
-                psi.ArgumentList.Add(detectedCsproj);
-                psi.ArgumentList.Add("-c");
-                psi.ArgumentList.Add("Release");
-                using Process? proc = Process.Start(psi);
-                if (proc == null)
-                {
-                    _console.Error($"Failed to launch game via '{detectedCsproj}'.");
-                    return;
-                }
-
-                _console.Info($"Launched game via '{detectedCsproj}'.");
-                return;
-            }
-
-            _console.Warn("No game executable or .csproj found. Pass --game-exe <path>, configure .bproj, or build the game into dist/.");
-        }
-        catch (Exception ex)
-        {
-            _console.Error($"Failed to launch game: {ex.Message}");
-        }
-    }
-
-    private void LaunchExecutableProcess(string fullExe, string projectRoot)
-    {
-        var exePsi = new ProcessStartInfo(fullExe)
-        {
-            WorkingDirectory = Path.GetDirectoryName(fullExe) ?? projectRoot,
-            UseShellExecute = false,
-        };
-        using Process? proc = Process.Start(exePsi);
-        if (proc == null)
-        {
-            _console.Error($"Failed to launch game: '{fullExe}'.");
+            _console.Info("[Build] Build already in progress (press Shift+F5 to cancel).");
             return;
         }
 
-        _console.Info($"Launched game: '{fullExe}'");
+        if (_playController.AutoSaveOnPlay)
+        {
+            AutoSavePathedDirtyDocuments();
+        }
+
+        BringProjectData projData = GetEffectiveProjectData(projectRoot);
+        _playController.StartPlay(projectRoot, in projData, _options.GameExePath, _options.ExplicitGameExe, _console);
+    }
+
+    private void StopPlay()
+    {
+        _playController.Stop(_console);
+    }
+
+    internal int AutoSavePathedDirtyDocuments()
+    {
+        int savedCount = 0;
+        int unpathedCount = 0;
+
+        if (_vfxWorkspace.VfxDoc.IsDirty)
+        {
+            if (!string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath))
+            {
+                if (_vfxWorkspace.VfxDoc.Save(out string err))
+                {
+                    RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
+                    savedCount++;
+                }
+                else
+                {
+                    _console.Error($"[Play] Auto-save VFX failed: {err}");
+                }
+            }
+            else
+            {
+                unpathedCount++;
+            }
+        }
+
+        if (_vfxWorkspace.LookDoc.IsDirty)
+        {
+            if (!string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath))
+            {
+                if (_vfxWorkspace.LookDoc.Save(out string err))
+                {
+                    RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
+                    savedCount++;
+                }
+                else
+                {
+                    _console.Error($"[Play] Auto-save Look failed: {err}");
+                }
+            }
+            else
+            {
+                unpathedCount++;
+            }
+        }
+
+        for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
+        {
+            LevelSceneSlot slot = _levelWorkspace.Scenes[i];
+            if (!slot.Doc.IsDirty)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(slot.Doc.FilePath))
+            {
+                if (slot.Doc.Save(out string err))
+                {
+                    RecordInternalSave(slot.Doc.FilePath);
+                    savedCount++;
+                }
+                else
+                {
+                    _console.Error($"[Play] Auto-save Level failed for '{slot.Doc.DisplayName}': {err}");
+                }
+            }
+            else
+            {
+                unpathedCount++;
+            }
+        }
+
+        if (_uiWorkspace.Doc.IsDirty)
+        {
+            if (!string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath))
+            {
+                if (_uiWorkspace.Doc.Save(out string err))
+                {
+                    RecordInternalSave(_uiWorkspace.Doc.FilePath);
+                    savedCount++;
+                }
+                else
+                {
+                    _console.Error($"[Play] Auto-save UI Layout failed: {err}");
+                }
+            }
+            else
+            {
+                unpathedCount++;
+            }
+        }
+
+        if (savedCount > 0)
+        {
+            _console.Info($"[Play] Auto-saved {savedCount} dirty document(s) before Play.");
+            _assetBrowser.Refresh();
+        }
+
+        if (unpathedCount > 0)
+        {
+            _console.Warn($"[Play] {unpathedCount} unsaved document(s) have no file path yet (use Save As to persist); continuing Play.");
+        }
+
+        return savedCount;
     }
 
     private BringProjectData GetEffectiveProjectData(string projectRoot)
@@ -3521,7 +3707,307 @@ public sealed unsafe class EditorApp
                     freshApp._uiWorkspace.Dispose();
                 }
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save verified.");
+                // --- 5. EditorPlayController Plan Resolution, ExplicitGameExe, Auto-Save & Live Process Streaming ---
+                if (posOpts.ExplicitGameExe)
+                {
+                    throw new InvalidOperationException("Program.TryParseArgs set ExplicitGameExe=true for .bproj-populated game_exe.");
+                }
+
+                if (!Program.TryParseArgs(new[] { sampleBprojPath, "--game-exe", sampleGameExeFull }, out EditorLaunchOptions expGameOpts, out parseErr) ||
+                    !expGameOpts.ExplicitGameExe)
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs did not set ExplicitGameExe=true for --game-exe: {parseErr}");
+                }
+
+                var defaultSourceApp = new EditorApp(posOpts);
+                var explicitSourceApp = new EditorApp(expGameOpts);
+                if (defaultSourceApp._playController.Source != EditorPlaySource.BuildAndPlay ||
+                    explicitSourceApp._playController.Source != EditorPlaySource.PublishedExe)
+                {
+                    throw new InvalidOperationException("EditorApp did not initialize EditorPlayController.Source from ExplicitGameExe.");
+                }
+
+                // ResolvePlayPlan: both .csproj and dist/Game[.exe] present
+                string playBothDir = Path.Combine(tempDir, "play_both");
+                string playCsproj = Path.Combine(playBothDir, "src", "PlayGame.csproj");
+                Directory.CreateDirectory(Path.GetDirectoryName(playCsproj)!);
+                File.WriteAllText(playCsproj, "<Project />");
+                string playDistExe = Path.Combine(playBothDir, "dist", $"PlayGame{exeExt}");
+                CreateDummyRunnableFile(playDistExe);
+
+                BringProjectData playBothData = BringProjectData.Default;
+                playBothData.Name = FixedString64.From("PlayGame");
+                playBothData.ProjectFile = FixedString256.From("src/PlayGame.csproj");
+                playBothData.GameExe = FixedString256.From($"dist/PlayGame{exeExt}");
+
+                EditorPlayPlan buildPlanWin = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, playDistExe, explicitGameExe: false, EditorPlaySource.BuildAndPlay, launchWindowed: true);
+                if (buildPlanWin.Kind != EditorPlayPlanKind.BuildAndRunCsproj ||
+                    !string.Equals(buildPlanWin.TargetPath, Path.GetFullPath(playCsproj), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"BuildAndPlay with both .csproj and dist exe did not pick BuildAndRunCsproj (got {buildPlanWin.Kind}).");
+                }
+
+                ProcessStartInfo buildRunWinPsi = buildPlanWin.CreateRunStartInfo();
+                if (buildRunWinPsi.ArgumentList.Count < 2 ||
+                    buildRunWinPsi.ArgumentList[^2] != "--" ||
+                    buildRunWinPsi.ArgumentList[^1] != "--windowed")
+                {
+                    throw new InvalidOperationException("BuildAndRunCsproj LaunchWindowed=true did not append '-- --windowed'.");
+                }
+
+                EditorPlayPlan buildPlanFull = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, playDistExe, explicitGameExe: false, EditorPlaySource.BuildAndPlay, launchWindowed: false);
+                ProcessStartInfo buildRunFullPsi = buildPlanFull.CreateRunStartInfo();
+                if (buildRunFullPsi.ArgumentList.Contains("--windowed"))
+                {
+                    throw new InvalidOperationException("BuildAndRunCsproj LaunchWindowed=false unexpectedly appended '--windowed'.");
+                }
+
+                EditorPlayPlan pubPlanWin = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, playDistExe, explicitGameExe: false, EditorPlaySource.PublishedExe, launchWindowed: true);
+                if (pubPlanWin.Kind != EditorPlayPlanKind.RunExecutable ||
+                    !string.Equals(pubPlanWin.TargetPath, Path.GetFullPath(playDistExe), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"PublishedExe with both .csproj and dist exe did not pick RunExecutable (got {pubPlanWin.Kind}).");
+                }
+
+                ProcessStartInfo pubRunWinPsi = pubPlanWin.CreateRunStartInfo();
+                if (pubRunWinPsi.ArgumentList.Count != 1 || pubRunWinPsi.ArgumentList[0] != "--windowed")
+                {
+                    throw new InvalidOperationException("RunExecutable LaunchWindowed=true did not append '--windowed'.");
+                }
+
+                EditorPlayPlan pubPlanFull = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, playDistExe, explicitGameExe: false, EditorPlaySource.PublishedExe, launchWindowed: false);
+                if (pubPlanFull.CreateRunStartInfo().ArgumentList.Count != 0)
+                {
+                    throw new InvalidOperationException("RunExecutable LaunchWindowed=false unexpectedly appended arguments.");
+                }
+
+                // Fallback: BuildAndPlay with ONLY dist exe (no .csproj) -> RunExecutable
+                string playExeOnlyDir = Path.Combine(tempDir, "play_exe_only");
+                string exeOnlyBin = Path.Combine(playExeOnlyDir, "dist", $"OnlyBin{exeExt}");
+                CreateDummyRunnableFile(exeOnlyBin);
+                BringProjectData exeOnlyData = BringProjectData.Default;
+                exeOnlyData.Name = FixedString64.From("OnlyBin");
+                EditorPlayPlan fallbackToExe = EditorPlayController.ResolvePlayPlan(
+                    playExeOnlyDir, in exeOnlyData, null, explicitGameExe: false, EditorPlaySource.BuildAndPlay, launchWindowed: true);
+                if (fallbackToExe.Kind != EditorPlayPlanKind.RunExecutable ||
+                    !string.Equals(fallbackToExe.TargetPath, Path.GetFullPath(exeOnlyBin), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"BuildAndPlay without .csproj did not fall back to RunExecutable (got {fallbackToExe.Kind}).");
+                }
+
+                // Fallback: PublishedExe with ONLY .csproj (no dist exe) -> BuildAndRunCsproj
+                string playCsprojOnlyDir = Path.Combine(tempDir, "play_csproj_only");
+                string csprojOnlyPath = Path.Combine(playCsprojOnlyDir, "src", "OnlySrc.csproj");
+                Directory.CreateDirectory(Path.GetDirectoryName(csprojOnlyPath)!);
+                File.WriteAllText(csprojOnlyPath, "<Project />");
+                BringProjectData csprojOnlyData = BringProjectData.Default;
+                csprojOnlyData.Name = FixedString64.From("OnlySrc");
+                EditorPlayPlan fallbackToBuild = EditorPlayController.ResolvePlayPlan(
+                    playCsprojOnlyDir, in csprojOnlyData, null, explicitGameExe: false, EditorPlaySource.PublishedExe, launchWindowed: true);
+                if (fallbackToBuild.Kind != EditorPlayPlanKind.BuildAndRunCsproj ||
+                    !string.Equals(fallbackToBuild.TargetPath, Path.GetFullPath(csprojOnlyPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"PublishedExe without dist exe did not fall back to BuildAndRunCsproj (got {fallbackToBuild.Kind}).");
+                }
+
+                // Foreign-OS game_exe (no fallback .csproj or runnable dist exe) rejected cleanly
+                string playForeignDir = Path.Combine(tempDir, "play_foreign_only");
+                string foreignOnlyExe = Path.Combine(playForeignDir, "dist", $"ForeignOnly{foreignExt}");
+                CreateDummyRunnableFile(foreignOnlyExe);
+                BringProjectData foreignOnlyData = BringProjectData.Default;
+                foreignOnlyData.GameExe = FixedString256.From($"dist/ForeignOnly{foreignExt}");
+                EditorPlayPlan rejectedForeign = EditorPlayController.ResolvePlayPlan(
+                    playForeignDir, in foreignOnlyData, foreignOnlyExe, explicitGameExe: true, EditorPlaySource.PublishedExe, launchWindowed: true);
+                if (rejectedForeign.Kind != EditorPlayPlanKind.None || string.IsNullOrEmpty(rejectedForeign.Error))
+                {
+                    throw new InvalidOperationException($"Foreign-OS game_exe was not rejected cleanly (got {rejectedForeign.Kind}).");
+                }
+
+                // Explicit CLI --game-exe missing or foreign-OS in PublishedExe mode must NOT fall back to another dist/ exe or .csproj
+                string missingExplicitExe = Path.Combine(playBothDir, "dist", $"MissingOverride{exeExt}");
+                EditorPlayPlan rejectedMissingExplicit = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, missingExplicitExe, explicitGameExe: true, EditorPlaySource.PublishedExe, launchWindowed: true);
+                if (rejectedMissingExplicit.Kind != EditorPlayPlanKind.None || string.IsNullOrEmpty(rejectedMissingExplicit.Error))
+                {
+                    throw new InvalidOperationException($"Explicit missing --game-exe fell back unexpectedly (got {rejectedMissingExplicit.Kind}).");
+                }
+
+                string foreignExplicitInBoth = Path.Combine(playBothDir, "dist", $"ForeignOverride{foreignExt}");
+                CreateDummyRunnableFile(foreignExplicitInBoth);
+                EditorPlayPlan rejectedForeignExplicit = EditorPlayController.ResolvePlayPlan(
+                    playBothDir, in playBothData, foreignExplicitInBoth, explicitGameExe: true, EditorPlaySource.PublishedExe, launchWindowed: true);
+                if (rejectedForeignExplicit.Kind != EditorPlayPlanKind.None || string.IsNullOrEmpty(rejectedForeignExplicit.Error))
+                {
+                    throw new InvalidOperationException($"Explicit foreign-OS --game-exe fell back unexpectedly (got {rejectedForeignExplicit.Kind}).");
+                }
+
+                // ClassifyOutputLine regression checks (MSBuild errors/warnings, game log prefixes, stderr)
+                if (EditorPlayController.ClassifyOutputLine("Foo.cs(10,5): error CS1002: ; expected", isErrorStream: false, isBuild: true) != EditorLogLevel.Error ||
+                    EditorPlayController.ClassifyOutputLine("Build FAILED.", isErrorStream: false, isBuild: true) != EditorLogLevel.Error ||
+                    EditorPlayController.ClassifyOutputLine("Foo.cs(12,5): warning CS0168: unused", isErrorStream: false, isBuild: true) != EditorLogLevel.Warn ||
+                    EditorPlayController.ClassifyOutputLine("  BringEngine -> bin/BringEngine.dll", isErrorStream: false, isBuild: true) != EditorLogLevel.Info ||
+                    EditorPlayController.ClassifyOutputLine("Foo.cs(12,5): warning CS0168: unused", isErrorStream: true, isBuild: true) != EditorLogLevel.Warn ||
+                    EditorPlayController.ClassifyOutputLine("Unhandled MSBuild exception", isErrorStream: true, isBuild: true) != EditorLogLevel.Error ||
+                    EditorPlayController.ClassifyOutputLine("[ERROR] Shader compile failed", isErrorStream: false, isBuild: false) != EditorLogLevel.Error ||
+                    EditorPlayController.ClassifyOutputLine("[FATAL] GPU device lost", isErrorStream: false, isBuild: false) != EditorLogLevel.Error ||
+                    EditorPlayController.ClassifyOutputLine("[WARN] Missing optional texture", isErrorStream: false, isBuild: false) != EditorLogLevel.Warn ||
+                    EditorPlayController.ClassifyOutputLine("[INFO] Arena started", isErrorStream: false, isBuild: false) != EditorLogLevel.Info ||
+                    EditorPlayController.ClassifyOutputLine("Native stderr diagnostic", isErrorStream: true, isBuild: false) != EditorLogLevel.Error)
+                {
+                    throw new InvalidOperationException("EditorPlayController.ClassifyOutputLine classification mismatch.");
+                }
+
+                // AutoSavePathedDirtyDocuments saves pathed dirty docs without opening modals and leaves unpathed dirty docs untouched
+                var autoSaveApp = new EditorApp(new EditorLaunchOptions { ProjectDir = tempDir, Headless = true });
+                autoSaveApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                autoSaveApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, tempDir);
+                autoSaveApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+                try
+                {
+                    autoSaveApp._vfxWorkspace.VfxDoc.TryLoadFromFile(vfxPath, out _);
+                    autoSaveApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 333f;
+                    autoSaveApp._vfxWorkspace.VfxDoc.CommitUndo();
+
+                    // Unpathed dirty Look doc should not block auto-save
+                    autoSaveApp._vfxWorkspace.LookDoc.NewDefault();
+                    autoSaveApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 3.1f;
+                    autoSaveApp._vfxWorkspace.LookDoc.CommitUndo();
+
+                    int autoSavedCount = autoSaveApp.AutoSavePathedDirtyDocuments();
+                    if (autoSavedCount != 1 || autoSaveApp._vfxWorkspace.VfxDoc.IsDirty || !autoSaveApp._vfxWorkspace.LookDoc.IsDirty || autoSaveApp._saveAsModal)
+                    {
+                        throw new InvalidOperationException($"AutoSavePathedDirtyDocuments unexpected result (saved={autoSavedCount}, vfxDirty={autoSaveApp._vfxWorkspace.VfxDoc.IsDirty}, lookDirty={autoSaveApp._vfxWorkspace.LookDoc.IsDirty}, modal={autoSaveApp._saveAsModal}).");
+                    }
+                }
+                finally
+                {
+                    autoSaveApp._levelWorkspace.Dispose(ref world, ref alloc);
+                    autoSaveApp._uiWorkspace.Dispose();
+                    autoSaveApp._playController.Dispose();
+                }
+
+                // Live process lifecycle, stdout console streaming via Poll(), LastExitCode == 0, Stop() & Dispose()
+                var livePlay = new EditorPlayController();
+                var liveConsole = new EditorConsoleLog();
+                try
+                {
+                    ProcessStartInfo verPsi = EditorPlayPlan.CreateRedirectedStartInfo("dotnet", tempDir);
+                    verPsi.ArgumentList.Add("--version");
+                    if (!livePlay.StartCustomCommandForTest(verPsi, "dotnet --version", liveConsole))
+                    {
+                        throw new InvalidOperationException("EditorPlayController failed to start 'dotnet --version'.");
+                    }
+
+                    long playDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 15L);
+                    while (livePlay.State != EditorPlayState.Idle && Stopwatch.GetTimestamp() < playDeadline)
+                    {
+                        livePlay.Poll(liveConsole);
+                        Thread.Sleep(15);
+                    }
+
+                    livePlay.Poll(liveConsole);
+                    if (livePlay.State != EditorPlayState.Idle || livePlay.LastExitCode != 0)
+                    {
+                        throw new InvalidOperationException($"EditorPlayController live run did not exit cleanly (state={livePlay.State}, exitCode={livePlay.LastExitCode}).");
+                    }
+
+                    bool sawGameStdout = false;
+                    bool sawExitLine = false;
+                    for (int e = 0; e < liveConsole.Entries.Count; e++)
+                    {
+                        string msg = liveConsole.Entries[e].Message;
+                        if (msg.StartsWith("[Game] ", StringComparison.Ordinal))
+                        {
+                            sawGameStdout = true;
+                        }
+
+                        if (msg.Contains("Game exited (code 0)", StringComparison.Ordinal))
+                        {
+                            sawExitLine = true;
+                        }
+                    }
+
+                    if (!sawGameStdout || !sawExitLine)
+                    {
+                        throw new InvalidOperationException($"EditorPlayController live streaming missed expected output (stdout={sawGameStdout}, exit={sawExitLine}).");
+                    }
+
+                    // Safe no-op Stop() when Idle
+                    livePlay.Stop(liveConsole);
+                    if (livePlay.State != EditorPlayState.Idle)
+                    {
+                        throw new InvalidOperationException("EditorPlayController.Stop on Idle did not stay Idle.");
+                    }
+
+                    // Active Stop() on a running child process + StartPlay with invalid plan must NOT stop active process
+                    ProcessStartInfo longRunningPsi;
+                    if (OperatingSystem.IsWindows())
+                    {
+                        longRunningPsi = EditorPlayPlan.CreateRedirectedStartInfo("cmd.exe", tempDir);
+                        longRunningPsi.ArgumentList.Add("/c");
+                        longRunningPsi.ArgumentList.Add("ping -n 15 127.0.0.1 >nul");
+                    }
+                    else
+                    {
+                        longRunningPsi = EditorPlayPlan.CreateRedirectedStartInfo("sleep", tempDir);
+                        longRunningPsi.ArgumentList.Add("15");
+                    }
+
+                    if (!livePlay.StartCustomCommandForTest(longRunningPsi, "long_running_test", liveConsole) ||
+                        livePlay.State != EditorPlayState.Running)
+                    {
+                        throw new InvalidOperationException($"EditorPlayController failed to enter Running state for stop test (state={livePlay.State}).");
+                    }
+
+                    // Invalid StartPlay while running must leave active process Running
+                    string emptyPlayDir = Path.Combine(tempDir, "empty_play_dir");
+                    Directory.CreateDirectory(emptyPlayDir);
+                    BringProjectData emptyPlayData = BringProjectData.Default;
+                    if (livePlay.StartPlay(emptyPlayDir, in emptyPlayData, null, explicitGameExe: false, liveConsole) ||
+                        livePlay.State != EditorPlayState.Running)
+                    {
+                        throw new InvalidOperationException($"StartPlay with invalid plan stopped active process (state={livePlay.State}).");
+                    }
+
+                    liveConsole.Clear();
+                    livePlay.Stop(liveConsole);
+                    if (livePlay.State != EditorPlayState.Idle)
+                    {
+                        throw new InvalidOperationException($"Stop() on active running process did not transition immediately to Idle (state={livePlay.State}).");
+                    }
+
+                    Thread.Sleep(120);
+                    livePlay.Poll(liveConsole);
+                    bool sawStoppedMsg = false;
+                    for (int e = 0; e < liveConsole.Entries.Count; e++)
+                    {
+                        string msg = liveConsole.Entries[e].Message;
+                        if (msg.Contains("Stopped 'long_running_test'", StringComparison.Ordinal))
+                        {
+                            sawStoppedMsg = true;
+                        }
+
+                        if (msg.Contains("Game exited", StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException($"Cancelled session emitted stale exit log: '{msg}'.");
+                        }
+                    }
+
+                    if (!sawStoppedMsg)
+                    {
+                        throw new InvalidOperationException("Stop() on running process did not emit '[Play] Stopped ...' log.");
+                    }
+                }
+                finally
+                {
+                    livePlay.Dispose();
+                }
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save & PlayController verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
