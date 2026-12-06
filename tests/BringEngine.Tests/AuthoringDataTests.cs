@@ -2618,7 +2618,16 @@ public static unsafe class AuthoringDataTests
             Assert.True(!UiLayoutSystem.WasClicked(in shrinkState, idTailBtn), "WS7-02: Tail button WasClicked cleared after layout shrink");
 
             // Click tail button again, then render empty layout (NodeCount == 0) -> tail Clicked cleared
+            // Warm-up layout frame so btn_tail is present in previous-frame hit-test state after shrunk render
             input.BeginFrame();
+            input.MouseButtonsDown = 0u;
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+
+            input.BeginFrame();
+            input.MouseX = tailBtnRect.X + tailBtnRect.Z * 0.5f;
+            input.MouseY = 720f - (tailBtnRect.Y + tailBtnRect.W * 0.5f);
             input.MouseButtonsDown = 1u;
             UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
             UiLayoutSystem.Render(ref ui, in twoBtnAsset, ref shrinkState, in input, in world.Assets);
