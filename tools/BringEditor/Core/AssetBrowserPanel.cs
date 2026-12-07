@@ -65,6 +65,7 @@ public enum AssetBrowserActionKind : byte
     AssignToVfx = 4,
     OpenDocumentAdditive = 5,
     EditSpriteSlice = 6,
+    AssignLookToLevel = 7,
 }
 
 public readonly struct AssetBrowserAction
@@ -109,12 +110,14 @@ public sealed class AssetBrowserPanel
     };
 
     private readonly List<ProjectAssetItem> _items = new(128);
+    private readonly List<ProjectAssetItem> _lookAssets = new(16);
     private AssetFolderNode _rootFolder = new("Project", string.Empty);
     private string _projectRoot = string.Empty;
     private string _selectedFolderRel = string.Empty;
     private string _searchFilter = string.Empty;
     private AssetCategory _selectedCategory = AssetCategory.All;
     private int _selectedIndex = -1;
+    private int _revision;
     private bool _gridView = true;
     private bool _includeSubfolders = true;
     private bool _hasAssetsDir;
@@ -124,6 +127,10 @@ public sealed class AssetBrowserPanel
     public string ProjectRoot => _projectRoot;
 
     public IReadOnlyList<ProjectAssetItem> Items => _items;
+
+    public IReadOnlyList<ProjectAssetItem> LookAssets => _lookAssets;
+
+    public int Revision => _revision;
 
     public AssetFolderNode RootFolder => _rootFolder;
 
@@ -161,6 +168,8 @@ public sealed class AssetBrowserPanel
             : null;
 
         _items.Clear();
+        _lookAssets.Clear();
+        _revision++;
         _selectedIndex = -1;
         _hasAssetsDir = false;
         _hasRawAssetsDir = false;
@@ -196,6 +205,14 @@ public sealed class AssetBrowserPanel
             int cmp = string.Compare(a.RelativePath, b.RelativePath, StringComparison.OrdinalIgnoreCase);
             return cmp != 0 ? cmp : s_pathComparer.Compare(a.RelativePath, b.RelativePath);
         });
+        for (int i = 0; i < _items.Count; i++)
+        {
+            if (_items[i].Category == AssetCategory.Look)
+            {
+                _lookAssets.Add(_items[i]);
+            }
+        }
+
         RebuildFolderTree();
 
         if (!string.IsNullOrEmpty(_selectedFolderRel) && FindFolderNode(_rootFolder, _selectedFolderRel) == null)
@@ -214,6 +231,67 @@ public sealed class AssetBrowserPanel
                 }
             }
         }
+    }
+
+    public bool ContainsLookPath(string? fullOrRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(fullOrRelativePath) || _lookAssets.Count == 0)
+        {
+            return false;
+        }
+
+        string trimmed = fullOrRelativePath.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        string normalizedRel = trimmed.Replace('\\', '/');
+        while (normalizedRel.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalizedRel = normalizedRel.Substring(2);
+        }
+
+        string? normalizedFull = null;
+        try
+        {
+            string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+                ? trimmed.Replace('\\', '/')
+                : trimmed;
+
+            if (Path.IsPathRooted(osPath))
+            {
+                if (Path.IsPathFullyQualified(osPath))
+                {
+                    normalizedFull = Path.GetFullPath(osPath);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(_projectRoot))
+            {
+                normalizedFull = Path.GetFullPath(Path.Combine(_projectRoot, osPath));
+            }
+        }
+        catch
+        {
+            normalizedFull = null;
+        }
+
+        for (int i = 0; i < _lookAssets.Count; i++)
+        {
+            ProjectAssetItem item = _lookAssets[i];
+            if (string.Equals(item.RelativePath, normalizedRel, s_pathComparison))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(normalizedFull) &&
+                string.Equals(item.FullPath, normalizedFull, s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public int CountMatchingItems()
@@ -707,6 +785,14 @@ public sealed class AssetBrowserPanel
                             pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
                         }
                     }
+                    else if (item.Category == AssetCategory.Look)
+                    {
+                        ImGui.SameLine();
+                        if (ImGui.SmallButton("Set Look"))
+                        {
+                            pending = new AssetBrowserAction(AssetBrowserActionKind.AssignLookToLevel, item);
+                        }
+                    }
                 }
                 else if (item.Category == AssetCategory.Tilemaps)
                 {
@@ -807,6 +893,11 @@ public sealed class AssetBrowserPanel
             if (item.Category == AssetCategory.Vfx && ImGui.MenuItem(EditorIcons.Plus + " Insert Emitter into Level"))
             {
                 act = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
+            }
+
+            if (item.Category == AssetCategory.Look && ImGui.MenuItem(EditorIcons.Sun + " Apply Look to Active Level"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.AssignLookToLevel, item);
             }
         }
         else if (item.Category == AssetCategory.Tilemaps)

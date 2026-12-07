@@ -297,7 +297,7 @@ public sealed unsafe class EditorApp
                 bool isWindowFocused = world.Input.IsWindowFocused;
                 if (!_wasWindowFocused && isWindowFocused)
                 {
-                    _packController.RefreshStaleStatus(projectRoot);
+                    HandleWindowFocusRegained(projectRoot, in world);
                 }
 
                 _wasWindowFocused = isWindowFocused;
@@ -337,7 +337,7 @@ public sealed unsafe class EditorApp
 
                 if (watchPtr != null && _hotReloadEnabled)
                 {
-                    PollHotReloadEvents(watchPtr, projectRoot);
+                    PollHotReloadEvents(watchPtr, projectRoot, in world);
                 }
 
                 ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, projectRoot, dt, captureToOffscreen: false);
@@ -478,7 +478,7 @@ public sealed unsafe class EditorApp
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
             _levelWorkspace.EnsureSynced(ref world, ref alloc, _stageAssets, projectRoot);
-            _levelWorkspace.GetActiveLightingAndPostFx(out lighting, out postFx);
+            _levelWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
         }
         else
         {
@@ -563,7 +563,7 @@ public sealed unsafe class EditorApp
         }
 
         DrawConfirmUnsavedActionModal(ref world, ref alloc, projectRoot);
-        DrawConfirmQuitModal(projectRoot);
+        DrawConfirmQuitModal(projectRoot, in world);
 
         ImGui.Render();
 
@@ -631,7 +631,7 @@ public sealed unsafe class EditorApp
 
                 if (ImGui.MenuItem(EditorIcons.Save + "  Save", "Ctrl+S"))
                 {
-                    SaveActiveDocument();
+                    SaveActiveDocument(in world, projectRoot);
                 }
 
                 if (ImGui.MenuItem(EditorIcons.Save + "  Save All Scenes", "Ctrl+Shift+S", false, _activeWorkspace == EditorWorkspaceKind.Level))
@@ -733,7 +733,7 @@ public sealed unsafe class EditorApp
                     : EditorIcons.Play + "  Play / Restart Game";
                 if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building && !pendingPackPlay))
                 {
-                    StartOrRestartPlay(projectRoot);
+                    StartOrRestartPlay(projectRoot, in world);
                 }
 
                 if (ImGui.MenuItem(EditorIcons.Stop + "  Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle || _pendingPlayAfterPack))
@@ -898,7 +898,7 @@ public sealed unsafe class EditorApp
             // Left: Quick document actions (Save, Undo, Redo) + Segmented Workspace Switcher
             if (EditorUi.ToolbarButton("TbSave", EditorIcons.Save, null, "Save active document (Ctrl+S)", height: BtnH))
             {
-                SaveActiveDocument();
+                SaveActiveDocument(in world, projectRoot);
             }
 
             ImGui.SameLine(0f, 4f);
@@ -942,7 +942,7 @@ public sealed unsafe class EditorApp
             float targetCenterX = MathF.Max(leftEndX + 16f, (mainViewport.Size.X - playGroupW) * 0.5f);
             ImGui.SameLine();
             ImGui.SetCursorPosX(targetCenterX);
-            DrawPlayToolbarControls(projectRoot, BtnH);
+            DrawPlayToolbarControls(projectRoot, in world, BtnH);
 
             // Right: Hot-Reload status pill + Pack Assets button
             string liveText = _hotReloadEnabled ? "Live Reload" : "Reload Off";
@@ -1002,7 +1002,7 @@ public sealed unsafe class EditorApp
         ImGui.PopStyleVar(3);
     }
 
-    private void DrawPlayToolbarControls(string projectRoot, float btnHeight)
+    private void DrawPlayToolbarControls(string projectRoot, in EngineWorld world, float btnHeight)
     {
         EditorPlayState playState = _playController.State;
         bool pendingPackPlay = _pendingPlayAfterPack && _packController.IsPacking;
@@ -1034,7 +1034,7 @@ public sealed unsafe class EditorApp
                 active: EditorTheme.SuccessActive,
                 height: btnHeight))
             {
-                StartOrRestartPlay(projectRoot);
+                StartOrRestartPlay(projectRoot, in world);
             }
         }
         else if (playState == EditorPlayState.Building)
@@ -1070,7 +1070,7 @@ public sealed unsafe class EditorApp
             ImGui.SameLine(0f, 4f);
             if (EditorUi.ToolbarButton("TbRestart", EditorIcons.Restart, null, "Stop and relaunch game (F5)", height: btnHeight))
             {
-                StartOrRestartPlay(projectRoot);
+                StartOrRestartPlay(projectRoot, in world);
             }
         }
 
@@ -1394,7 +1394,12 @@ public sealed unsafe class EditorApp
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
-            _levelWorkspace.DrawInspectorPanel(ref world, _console);
+            LevelInspectorAction inspAction = _levelWorkspace.DrawInspectorPanel(
+                ref world,
+                _console,
+                _assetBrowser.LookAssets,
+                _assetBrowser.Revision);
+            HandleLevelInspectorAction(inspAction, ref world, ref alloc, projectRoot);
         }
         else
         {
@@ -1460,7 +1465,7 @@ public sealed unsafe class EditorApp
         }
         else if (!primaryMod && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
         {
-            StartOrRestartPlay(projectRoot);
+            StartOrRestartPlay(projectRoot, in world);
         }
         else if (primaryMod && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
@@ -1471,7 +1476,7 @@ public sealed unsafe class EditorApp
         }
         else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.S))
         {
-            SaveActiveDocument();
+            SaveActiveDocument(in world, projectRoot);
         }
         else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z) && !suppressUndoRedo)
         {
@@ -1545,8 +1550,9 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void SaveActiveDocument()
+    internal void SaveActiveDocument(in EngineWorld world, string? projectRoot = null)
     {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _assetBrowser.ProjectRoot;
         string err;
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
@@ -1567,12 +1573,13 @@ public sealed unsafe class EditorApp
 
                 if (string.IsNullOrEmpty(_vfxWorkspace.LookDoc.FilePath))
                 {
-                    BeginSaveAs("look", _assetBrowser.ProjectRoot);
+                    BeginSaveAs("look", effectiveRoot);
                 }
                 else if (_vfxWorkspace.LookDoc.Save(out err))
                 {
                     RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
                     _console.Info($"Saved Look preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+                    OnLookPresetSaved(_vfxWorkspace.LookDoc.FilePath, effectiveRoot, in world);
                 }
                 else
                 {
@@ -1587,6 +1594,7 @@ public sealed unsafe class EditorApp
                     {
                         RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
                         _console.Info($"Saved Look preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+                        OnLookPresetSaved(_vfxWorkspace.LookDoc.FilePath, effectiveRoot, in world);
                     }
                     else
                     {
@@ -1596,7 +1604,7 @@ public sealed unsafe class EditorApp
 
                 if (string.IsNullOrEmpty(_vfxWorkspace.VfxDoc.FilePath))
                 {
-                    BeginSaveAs("vfx", _assetBrowser.ProjectRoot);
+                    BeginSaveAs("vfx", effectiveRoot);
                 }
                 else if (_vfxWorkspace.VfxDoc.Save(out err))
                 {
@@ -1617,7 +1625,7 @@ public sealed unsafe class EditorApp
         {
             if (string.IsNullOrEmpty(_uiWorkspace.Doc.FilePath))
             {
-                BeginSaveAs("ui", _assetBrowser.ProjectRoot);
+                BeginSaveAs("ui", effectiveRoot);
             }
             else if (_uiWorkspace.Doc.Save(out err))
             {
@@ -1980,6 +1988,12 @@ public sealed unsafe class EditorApp
 
     internal bool BeginSaveAllAndQuit(string projectRoot)
     {
+        EngineWorld emptyWorld = default;
+        return BeginSaveAllAndQuit(projectRoot, in emptyWorld);
+    }
+
+    internal bool BeginSaveAllAndQuit(string projectRoot, in EngineWorld world)
+    {
         _pendingPlayAfterPack = false;
         _confirmQuitModal = false;
         _confirmActionModal = false;
@@ -2061,6 +2075,7 @@ public sealed unsafe class EditorApp
                 RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
                 savedCount++;
                 _console.Info($"Saved Look Preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+                OnLookPresetSaved(_vfxWorkspace.LookDoc.FilePath, projectRoot, in world, allowBrowserRefresh: false);
             }
             else
             {
@@ -2121,7 +2136,7 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private void DrawConfirmQuitModal(string projectRoot)
+    private void DrawConfirmQuitModal(string projectRoot, in EngineWorld world)
     {
         const string PopupId = EditorIcons.AlertTriangle + "  Unsaved Changes###ConfirmQuitModal";
         if (_confirmQuitModal)
@@ -2182,7 +2197,7 @@ public sealed unsafe class EditorApp
                 active: EditorTheme.SuccessActive,
                 height: 28f))
             {
-                BeginSaveAllAndQuit(projectRoot);
+                BeginSaveAllAndQuit(projectRoot, in world);
                 ImGui.CloseCurrentPopup();
             }
 
@@ -2249,8 +2264,7 @@ public sealed unsafe class EditorApp
         List<string> dirtyDocs = GetAffectedUnsavedDocumentLabels(in action);
         if (dirtyDocs.Count == 0)
         {
-            ExecuteDestructiveAction(in action, ref world, ref alloc, projectRoot);
-            return true;
+            return ExecuteDestructiveAction(in action, ref world, ref alloc, projectRoot);
         }
 
         _pendingAction = action;
@@ -2281,7 +2295,7 @@ public sealed unsafe class EditorApp
 
         int savedCount = 0;
         bool anyFailed = false;
-        CollectAndSaveAffectedDocuments(in _pendingAction, ref savedCount, ref anyFailed);
+        CollectAndSaveAffectedDocuments(in _pendingAction, projectRoot, in world, ref savedCount, ref anyFailed);
 
         if (savedCount > 0)
         {
@@ -2307,9 +2321,9 @@ public sealed unsafe class EditorApp
         _executePendingActionAfterSave = false;
         PendingDestructiveAction toRun = _pendingAction;
         _pendingAction = default;
-        ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
+        bool executed = ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
         _spriteSliceEditor.ResumeFromExternalModal();
-        return true;
+        return executed;
     }
 
     internal void DiscardAndContinuePendingAction(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
@@ -2323,7 +2337,7 @@ public sealed unsafe class EditorApp
         _pendingAction = default;
         if (toRun.Kind != PendingDestructiveActionKind.None)
         {
-            ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
+            _ = ExecuteDestructiveAction(in toRun, ref world, ref alloc, projectRoot);
         }
 
         _spriteSliceEditor.ResumeFromExternalModal();
@@ -2446,7 +2460,12 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void CollectAndSaveAffectedDocuments(in PendingDestructiveAction action, ref int savedCount, ref bool anyFailed)
+    private void CollectAndSaveAffectedDocuments(
+        in PendingDestructiveAction action,
+        string projectRoot,
+        in EngineWorld world,
+        ref int savedCount,
+        ref bool anyFailed)
     {
         switch (action.Kind)
         {
@@ -2455,7 +2474,7 @@ public sealed unsafe class EditorApp
                 break;
 
             case PendingDestructiveActionKind.NewLook:
-                SaveOrQueueLook(ref savedCount, ref anyFailed);
+                SaveOrQueueLook(projectRoot, in world, ref savedCount, ref anyFailed);
                 break;
 
             case PendingDestructiveActionKind.NewLevel:
@@ -2481,7 +2500,7 @@ public sealed unsafe class EditorApp
                 }
                 else if (action.TargetPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
                 {
-                    SaveOrQueueLook(ref savedCount, ref anyFailed);
+                    SaveOrQueueLook(projectRoot, in world, ref savedCount, ref anyFailed);
                 }
                 else if (action.TargetPath.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
                          action.TargetPath.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
@@ -2521,7 +2540,7 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void SaveOrQueueLook(ref int savedCount, ref bool anyFailed)
+    private void SaveOrQueueLook(string projectRoot, in EngineWorld world, ref int savedCount, ref bool anyFailed)
     {
         if (!_vfxWorkspace.LookDoc.IsDirty)
         {
@@ -2537,6 +2556,7 @@ public sealed unsafe class EditorApp
             RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
             savedCount++;
             _console.Info($"Saved Look Preset: '{_vfxWorkspace.LookDoc.FilePath}'");
+            OnLookPresetSaved(_vfxWorkspace.LookDoc.FilePath, projectRoot, in world, allowBrowserRefresh: false);
         }
         else
         {
@@ -2601,7 +2621,7 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void ExecuteDestructiveAction(
+    private bool ExecuteDestructiveAction(
         in PendingDestructiveAction action,
         ref EngineWorld world,
         ref EngineAllocators alloc,
@@ -2615,27 +2635,27 @@ public sealed unsafe class EditorApp
                 _vfxWorkspace.SelectVfxTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info("Created new VFX preset.");
-                break;
+                return true;
 
             case PendingDestructiveActionKind.NewLook:
                 _vfxWorkspace.LookDoc.NewDefault();
                 _vfxWorkspace.SelectLookTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info("Created new Look preset.");
-                break;
+                return true;
 
             case PendingDestructiveActionKind.NewLevel:
                 _levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 _console.Info("Created new empty Level document.");
-                break;
+                return true;
 
             case PendingDestructiveActionKind.NewUi:
                 _uiWorkspace.Doc.NewDefault();
                 _uiWorkspace.MarkLayoutDirty();
                 SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
                 _console.Info("Created new UI Layout document.");
-                break;
+                return true;
 
             case PendingDestructiveActionKind.UnloadScene:
                 if (action.SceneSlot != null)
@@ -2662,11 +2682,13 @@ public sealed unsafe class EditorApp
                     }
                 }
 
-                break;
+                return true;
 
             case PendingDestructiveActionKind.OpenDocument:
-                OpenDocumentFile(action.TargetPath, ref world, ref alloc, projectRoot);
-                break;
+                return OpenDocumentFile(action.TargetPath, ref world, ref alloc, projectRoot);
+
+            default:
+                return true;
         }
     }
 
@@ -2838,11 +2860,44 @@ public sealed unsafe class EditorApp
             return false;
         }
 
+        string trimmed = path.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            error = $"Invalid file path '{path}': contains null character.";
+            return false;
+        }
+
         try
         {
-            string? resolved = PreviewStageAssets.ResolveAssetFilePath(projectRoot, path);
-            string candidate = resolved ?? (Path.IsPathRooted(path) ? path : Path.Combine(projectRoot, path));
-            fullPath = Path.GetFullPath(candidate);
+            string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+                ? trimmed.Replace('\\', '/')
+                : trimmed;
+
+            if (Path.IsPathRooted(osPath))
+            {
+                if (!Path.IsPathFullyQualified(osPath))
+                {
+                    error = $"Invalid partially-rooted file path '{path}'.";
+                    return false;
+                }
+
+                fullPath = Path.GetFullPath(osPath);
+            }
+            else if (!string.IsNullOrWhiteSpace(projectRoot))
+            {
+                if (projectRoot.IndexOf('\0') >= 0)
+                {
+                    error = "Invalid project root path.";
+                    return false;
+                }
+
+                fullPath = Path.GetFullPath(Path.Combine(projectRoot, osPath));
+            }
+            else
+            {
+                fullPath = Path.GetFullPath(osPath);
+            }
+
             if (!File.Exists(fullPath))
             {
                 error = $"File not found: '{fullPath}'.";
@@ -3001,6 +3056,98 @@ public sealed unsafe class EditorApp
         }
     }
 
+    private void HandleLevelInspectorAction(LevelInspectorAction action, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        if (action.Kind == LevelInspectorActionKind.OpenLookPreset)
+        {
+            OpenLookPresetInLookDev(action.TargetPath, ref world, ref alloc, projectRoot);
+        }
+    }
+
+    internal bool OpenLookPresetInLookDev(string? path, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        if (!LevelWorkspace.TryResolveLookFilePath(projectRoot, path, out string fullPath, out string pathErr))
+        {
+            _console.Error(pathErr);
+            return false;
+        }
+
+        if (_vfxWorkspace.LookDoc.IsDirty && AreSameFilePath(_vfxWorkspace.LookDoc.FilePath, fullPath))
+        {
+            _vfxWorkspace.SelectLookTab();
+            SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+            _console.Info($"Focused open Look preset in VFX & Look-Dev: '{fullPath}'");
+            return true;
+        }
+
+        return RequestGuardedAction(
+            PendingDestructiveActionKind.OpenDocument,
+            ref world,
+            ref alloc,
+            projectRoot,
+            targetPath: fullPath);
+    }
+
+    internal void HandleWindowFocusRegained(string projectRoot, in EngineWorld world)
+    {
+        _packController.RefreshStaleStatus(projectRoot);
+        _assetBrowser.Refresh();
+        _levelWorkspace.RefreshActiveSceneLookIfMissing(projectRoot, in world);
+    }
+
+    internal void OnLookPresetSaved(string? savedPath, string projectRoot, in EngineWorld world, bool allowBrowserRefresh = true)
+    {
+        if (string.IsNullOrWhiteSpace(savedPath))
+        {
+            return;
+        }
+
+        if (allowBrowserRefresh && !_assetBrowser.ContainsLookPath(savedPath))
+        {
+            _assetBrowser.Refresh();
+        }
+
+        if (_levelWorkspace.TryReloadReferencedLook(savedPath, projectRoot, in world, out bool matchedActive, out string reloadErr))
+        {
+            if (matchedActive)
+            {
+                _console.Info($"Refreshed active level lighting from saved Look preset '{Path.GetFileName(savedPath)}'.");
+            }
+        }
+        else if (matchedActive && !string.IsNullOrEmpty(reloadErr))
+        {
+            _console.Error($"Failed to refresh active level Look preset: {reloadErr}");
+        }
+    }
+
+    internal void OnLookPresetSaved(string? savedPath, string projectRoot, bool allowBrowserRefresh = true)
+    {
+        EngineWorld emptyWorld = default;
+        OnLookPresetSaved(savedPath, projectRoot, in emptyWorld, allowBrowserRefresh);
+    }
+
+    private static bool AreSameFilePath(string? pathA, string? pathB)
+    {
+        if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB))
+        {
+            return false;
+        }
+
+        try
+        {
+            string normA = !OperatingSystem.IsWindows() && pathA.IndexOf('\\') >= 0 ? pathA.Replace('\\', '/') : pathA;
+            string normB = !OperatingSystem.IsWindows() && pathB.IndexOf('\\') >= 0 ? pathB.Replace('\\', '/') : pathB;
+            StringComparison cmp = OperatingSystem.IsLinux()
+                ? StringComparison.Ordinal
+                : StringComparison.OrdinalIgnoreCase;
+            return string.Equals(Path.GetFullPath(normA), Path.GetFullPath(normB), cmp);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void HandleAssetBrowserAction(AssetBrowserAction action, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         switch (action.Kind)
@@ -3044,6 +3191,12 @@ public sealed unsafe class EditorApp
 
             case AssetBrowserActionKind.EditSpriteSlice:
                 _spriteSliceEditor.Open(action.Item.FullPath, projectRoot, _console);
+                break;
+
+            case AssetBrowserActionKind.AssignLookToLevel:
+                _levelWorkspace.SetSceneLookPreset(_levelWorkspace.ActiveSceneIndex, action.Item.RelativePath, ref world, _console);
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                _console.Info($"Assigned Look preset '{action.Item.RelativePath}' to '{_levelWorkspace.ActiveScene.Doc.DisplayName}'.");
                 break;
         }
     }
@@ -3282,9 +3435,22 @@ public sealed unsafe class EditorApp
 
         if (ok)
         {
-            RecordInternalSave(savedPath ?? resolvedPath);
-            _console.Info($"Saved '{savedPath ?? resolvedPath}'.");
+            string effectiveSavedPath = savedPath ?? resolvedPath;
+            RecordInternalSave(effectiveSavedPath);
+            _console.Info($"Saved '{effectiveSavedPath}'.");
             _assetBrowser.Refresh();
+            if (target == "look")
+            {
+                if (hasWorld && world != null)
+                {
+                    OnLookPresetSaved(effectiveSavedPath, projectRoot, in *world, allowBrowserRefresh: false);
+                }
+                else
+                {
+                    OnLookPresetSaved(effectiveSavedPath, projectRoot, allowBrowserRefresh: false);
+                }
+            }
+
             _saveAsSceneSlot = null;
             if (!TryPromptNextPendingSaveAs(projectRoot))
             {
@@ -3307,7 +3473,7 @@ public sealed unsafe class EditorApp
                     _pendingAction = default;
                     if (hasWorld && world != null && alloc != null && toRun.Kind != PendingDestructiveActionKind.None)
                     {
-                        ExecuteDestructiveAction(in toRun, ref *world, ref *alloc, projectRoot);
+                        _ = ExecuteDestructiveAction(in toRun, ref *world, ref *alloc, projectRoot);
                     }
 
                     _spriteSliceEditor.ResumeFromExternalModal();
@@ -3472,7 +3638,7 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot)
+    private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot, in EngineWorld world)
     {
         bool changedAny = false;
         while (AssetWatchSystem.PollChanged(watchPtr, out AssetWatchEvent ev))
@@ -3491,23 +3657,7 @@ public sealed unsafe class EditorApp
 
             if (!string.IsNullOrEmpty(full))
             {
-                int sceneIdx = _levelWorkspace.FindSceneIndexByFilePath(full);
-                if (sceneIdx >= 0)
-                {
-                    LevelSceneSlot slot = _levelWorkspace.Scenes[sceneIdx];
-                    if (slot.Doc.IsDirty)
-                    {
-                        _console.Warn($"[Hot-Reload] Skipping auto-reload of '{slot.Doc.DisplayName}' due to unsaved local edits.");
-                    }
-                    else if (_levelWorkspace.ReloadSceneAt(sceneIdx, out string reloadErr))
-                    {
-                        _console.Info($"[Hot-Reload] Reloaded level scene '{slot.Doc.DisplayName}'.");
-                    }
-                    else
-                    {
-                        _console.Error($"[Hot-Reload] Failed to reload '{slot.Doc.DisplayName}': {reloadErr}");
-                    }
-                }
+                HandleHotReloadFileChanged(full, projectRoot, in world);
             }
         }
 
@@ -3519,7 +3669,73 @@ public sealed unsafe class EditorApp
         }
     }
 
+    internal void HandleHotReloadFileChanged(string fullPath, string projectRoot, in EngineWorld world)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return;
+        }
+
+        int sceneIdx = _levelWorkspace.FindSceneIndexByFilePath(fullPath);
+        if (sceneIdx >= 0)
+        {
+            LevelSceneSlot slot = _levelWorkspace.Scenes[sceneIdx];
+            if (slot.Doc.IsDirty)
+            {
+                _console.Warn($"[Hot-Reload] Skipping auto-reload of '{slot.Doc.DisplayName}' due to unsaved local edits.");
+            }
+            else if (_levelWorkspace.ReloadSceneAt(sceneIdx, out string reloadErr))
+            {
+                _console.Info($"[Hot-Reload] Reloaded level scene '{slot.Doc.DisplayName}'.");
+            }
+            else
+            {
+                _console.Error($"[Hot-Reload] Failed to reload '{slot.Doc.DisplayName}': {reloadErr}");
+            }
+        }
+
+        if (fullPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+        {
+            if (AreSameFilePath(_vfxWorkspace.LookDoc.FilePath, fullPath))
+            {
+                if (_vfxWorkspace.LookDoc.IsDirty)
+                {
+                    _console.Warn($"[Hot-Reload] Skipping auto-reload of Look preset '{_vfxWorkspace.LookDoc.DisplayName}' due to unsaved local edits.");
+                }
+                else if (File.Exists(fullPath))
+                {
+                    if (_vfxWorkspace.LookDoc.TryLoadFromFile(fullPath, out string lookErr))
+                    {
+                        _console.Info($"[Hot-Reload] Reloaded Look preset '{_vfxWorkspace.LookDoc.DisplayName}'.");
+                    }
+                    else
+                    {
+                        _console.Error($"[Hot-Reload] Failed to reload Look preset '{_vfxWorkspace.LookDoc.DisplayName}': {lookErr}");
+                    }
+                }
+            }
+
+            if (_levelWorkspace.TryReloadReferencedLook(fullPath, projectRoot, in world, out bool matchedActive, out string levelLookErr))
+            {
+                if (matchedActive)
+                {
+                    _console.Info($"[Hot-Reload] Refreshed active level lighting from Look preset '{Path.GetFileName(fullPath)}'.");
+                }
+            }
+            else if (matchedActive && !string.IsNullOrEmpty(levelLookErr))
+            {
+                _console.Error($"[Hot-Reload] Failed to refresh active level Look preset: {levelLookErr}");
+            }
+        }
+    }
+
     internal bool PreparePlayLaunch(string projectRoot)
+    {
+        EngineWorld emptyWorld = default;
+        return PreparePlayLaunch(projectRoot, in emptyWorld);
+    }
+
+    internal bool PreparePlayLaunch(string projectRoot, in EngineWorld world)
     {
         if (_playController.State == EditorPlayState.Building)
         {
@@ -3529,7 +3745,7 @@ public sealed unsafe class EditorApp
 
         if (_playController.AutoSaveOnPlay)
         {
-            AutoSavePathedDirtyDocuments();
+            AutoSavePathedDirtyDocuments(projectRoot, in world);
         }
 
         if (_packController.IsPacking)
@@ -3606,9 +3822,9 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void StartOrRestartPlay(string projectRoot)
+    private void StartOrRestartPlay(string projectRoot, in EngineWorld world)
     {
-        if (PreparePlayLaunch(projectRoot))
+        if (PreparePlayLaunch(projectRoot, in world))
         {
             LaunchPlayNow(projectRoot);
         }
@@ -3638,8 +3854,15 @@ public sealed unsafe class EditorApp
         _packController.Cancel();
     }
 
-    internal int AutoSavePathedDirtyDocuments()
+    internal int AutoSavePathedDirtyDocuments(string? projectRoot = null)
     {
+        EngineWorld emptyWorld = default;
+        return AutoSavePathedDirtyDocuments(projectRoot, in emptyWorld);
+    }
+
+    internal int AutoSavePathedDirtyDocuments(string? projectRoot, in EngineWorld world)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _assetBrowser.ProjectRoot;
         int savedCount = 0;
         int unpathedCount = 0;
 
@@ -3671,6 +3894,7 @@ public sealed unsafe class EditorApp
                 {
                     RecordInternalSave(_vfxWorkspace.LookDoc.FilePath);
                     savedCount++;
+                    OnLookPresetSaved(_vfxWorkspace.LookDoc.FilePath, effectiveRoot, in world, allowBrowserRefresh: false);
                 }
                 else
                 {
@@ -7292,7 +7516,10 @@ public sealed unsafe class EditorApp
                     quitApp._packController.Dispose();
                 }
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard verified.");
+                // 10. Level Look Preset Picker, Open-in-Look-Dev Guard & Live Look Sync Self-Test
+                RunLookPresetPickerSelfTest(tempDir, ref world, ref alloc, stageAssets);
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -7330,6 +7557,1007 @@ public sealed unsafe class EditorApp
             catch
             {
             }
+        }
+    }
+
+    private static void RunLookPresetPickerSelfTest(
+        string tempDir,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        string lookProj = Path.Combine(tempDir, "look_picker_proj");
+        string looksDir = Path.Combine(lookProj, "assets", "looks");
+        string scenesDir = Path.Combine(lookProj, "assets", "scenes");
+        string uiDir = Path.Combine(lookProj, "assets", "ui");
+        string extLooksDir = Path.Combine(lookProj, "external_looks");
+        Directory.CreateDirectory(looksDir);
+        Directory.CreateDirectory(scenesDir);
+        Directory.CreateDirectory(uiDir);
+        Directory.CreateDirectory(extLooksDir);
+
+        string dayPath = Path.Combine(looksDir, "day.look.json");
+        string nightPath = Path.Combine(looksDir, "night.look.json");
+        string legacyPath = Path.Combine(extLooksDir, "legacy.look.json");
+        string scenePath = Path.Combine(scenesDir, "arena.blevel.json");
+        string uiPath = Path.Combine(uiDir, "hud.ui.json");
+
+        LookPresetData dayPreset = LookPresetData.Default;
+        dayPreset.Name = FixedString64.From("day");
+        dayPreset.Lighting.SunIntensity = 2.40f;
+        dayPreset.PostFx.BloomIntensity = 0.25f;
+        LookDataSystem.SaveToFile(dayPath, in dayPreset, indented: true);
+
+        LookPresetData nightPreset = LookPresetData.Default;
+        nightPreset.Name = FixedString64.From("night");
+        nightPreset.Lighting.SunIntensity = 0.45f;
+        nightPreset.PostFx.BloomIntensity = 0.92f;
+        LookDataSystem.SaveToFile(nightPath, in nightPreset, indented: true);
+
+        LookPresetData legacyPreset = LookPresetData.Default;
+        legacyPreset.Name = FixedString64.From("legacy");
+        legacyPreset.Lighting.SunIntensity = 1.65f;
+        legacyPreset.PostFx.BloomIntensity = 0.55f;
+        LookDataSystem.SaveToFile(legacyPath, in legacyPreset, indented: true);
+
+        File.WriteAllText(uiPath, "{\"schemaVersion\":1,\"name\":\"hud\",\"nodes\":[]}\n");
+
+        var arenaDoc = new LevelDocument();
+        arenaDoc.NewEmpty("arena");
+        LevelObjectData arenaLight = LevelObjectData.Default;
+        arenaLight.Id = StringId.Hash("arena_pt_light");
+        arenaLight.Name = FixedString64.From("ArenaPointLight");
+        arenaLight.Kind = LevelObjectKind.PointLight;
+        arenaLight.Position = new Vec3(2f, 3f, -1f);
+        arenaLight.Color = new ColorF(1f, 0.75f, 0.4f, 1f);
+        arenaLight.LightRadius = 11f;
+        arenaLight.LightIntensity = 2.2f;
+        arenaDoc.Objects.Add(arenaLight);
+        if (!arenaDoc.SaveAs(scenePath, out string err))
+        {
+            throw new InvalidOperationException($"Look picker test scene save failed: {err}");
+        }
+
+        var lookApp = new EditorApp(new EditorLaunchOptions { ProjectDir = lookProj, Headless = true });
+        lookApp._assetBrowser.SetProjectRoot(lookProj);
+        lookApp._vfxWorkspace.Initialize(ref world, ref alloc, stageAssets);
+        lookApp._levelWorkspace.Initialize(ref world, ref alloc, stageAssets, lookProj);
+        lookApp._uiWorkspace.Initialize(ref world, ref alloc, stageAssets);
+        try
+        {
+            // 1. Event-driven AssetBrowserPanel LookAssets discovery (sorted normalized relative paths)
+            if (lookApp._assetBrowser.LookAssets.Count != 2 ||
+                lookApp._assetBrowser.LookAssets[0].RelativePath != "assets/looks/day.look.json" ||
+                lookApp._assetBrowser.LookAssets[1].RelativePath != "assets/looks/night.look.json" ||
+                lookApp._assetBrowser.Revision <= 0)
+            {
+                throw new InvalidOperationException($"AssetBrowserPanel.LookAssets discovery mismatch (count={lookApp._assetBrowser.LookAssets.Count}, rev={lookApp._assetBrowser.Revision}).");
+            }
+
+            if (!lookApp._assetBrowser.ContainsLookPath("assets/looks/day.look.json") ||
+                !lookApp._assetBrowser.ContainsLookPath("./assets\\looks\\night.look.json") ||
+                !lookApp._assetBrowser.ContainsLookPath(dayPath) ||
+                lookApp._assetBrowser.ContainsLookPath("external_looks/legacy.look.json") ||
+                lookApp._assetBrowser.ContainsLookPath("assets/looks/missing.look.json"))
+            {
+                throw new InvalidOperationException("AssetBrowserPanel.ContainsLookPath matching failed.");
+            }
+
+            // 2. LookPreset resolution states & zero per-frame disk I/O cache behavior
+            LevelWorkspace lv = lookApp._levelWorkspace;
+            IReadOnlyList<ProjectAssetItem> looks = lookApp._assetBrowser.LookAssets;
+            int rev = lookApp._assetBrowser.Revision;
+
+            LookPresetResolution resNone = lv.ResolveLookPreset(string.Empty, looks, rev);
+            if (resNone.Kind != LookPresetResolutionKind.None || resNone.CanOpenInLookDev || resNone.IsUnresolved)
+            {
+                throw new InvalidOperationException("ResolveLookPreset empty path did not resolve to None.");
+            }
+
+            LookPresetResolution resDay = lv.ResolveLookPreset("assets/looks/day.look.json", looks, rev);
+            if (resDay.Kind != LookPresetResolutionKind.ProjectAsset ||
+                resDay.MatchedAssetIndex != 0 ||
+                !resDay.CanOpenInLookDev ||
+                resDay.IsUnresolved)
+            {
+                throw new InvalidOperationException($"ResolveLookPreset project asset mismatch: kind={resDay.Kind}, idx={resDay.MatchedAssetIndex}.");
+            }
+
+            LookPresetResolution resUnnormNight = lv.ResolveLookPreset("./assets\\looks\\night.look.json", looks, rev);
+            if (resUnnormNight.Kind != LookPresetResolutionKind.ProjectAsset ||
+                resUnnormNight.MatchedAssetIndex != 1 ||
+                !resUnnormNight.CanOpenInLookDev)
+            {
+                throw new InvalidOperationException($"ResolveLookPreset unnormalized relative path failed: kind={resUnnormNight.Kind}, idx={resUnnormNight.MatchedAssetIndex}.");
+            }
+
+            LookPresetResolution resMissing = lv.ResolveLookPreset("assets/looks/deleted.look.json", looks, rev);
+            if (resMissing.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                resMissing.CanOpenInLookDev ||
+                !resMissing.IsUnresolved ||
+                resMissing.DisplayLabel != "assets/looks/deleted.look.json")
+            {
+                throw new InvalidOperationException("ResolveLookPreset missing path did not preserve display label or mark unresolved.");
+            }
+
+            LookPresetResolution resNonLook = lv.ResolveLookPreset("assets/scenes/arena.blevel.json", looks, rev);
+            if (resNonLook.Kind != LookPresetResolutionKind.MissingOrInvalid || resNonLook.CanOpenInLookDev || !resNonLook.IsUnresolved)
+            {
+                throw new InvalidOperationException("ResolveLookPreset accepted a non-.look.json file as resolvable.");
+            }
+
+            LookPresetResolution resBadChars = lv.ResolveLookPreset("bad\0path.look.json", looks, rev);
+            if (resBadChars.Kind != LookPresetResolutionKind.MissingOrInvalid || resBadChars.CanOpenInLookDev)
+            {
+                throw new InvalidOperationException("ResolveLookPreset failed malformed path guard.");
+            }
+
+            // Cache hit proof: resolve external path, delete file without bumping revision -> stays cached (zero disk I/O),
+            // then Refresh() bumps revision -> resolves to MissingOrInvalid
+            LookPresetResolution resExt = lv.ResolveLookPreset("external_looks/legacy.look.json", looks, rev);
+            if (resExt.Kind != LookPresetResolutionKind.ExternalResolved || !resExt.CanOpenInLookDev || resExt.IsUnresolved)
+            {
+                throw new InvalidOperationException($"ResolveLookPreset external look failed: kind={resExt.Kind}.");
+            }
+
+            File.Delete(legacyPath);
+            LookPresetResolution resExtCached = lv.ResolveLookPreset("external_looks/legacy.look.json", looks, rev);
+            if (resExtCached.Kind != LookPresetResolutionKind.ExternalResolved)
+            {
+                throw new InvalidOperationException("ResolveLookPreset performed per-frame disk I/O instead of serving cached result.");
+            }
+
+            lookApp._assetBrowser.Refresh();
+            LookPresetResolution resExtAfterRefresh = lv.ResolveLookPreset(
+                "external_looks/legacy.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (resExtAfterRefresh.Kind != LookPresetResolutionKind.MissingOrInvalid || resExtAfterRefresh.CanOpenInLookDev)
+            {
+                throw new InvalidOperationException("ResolveLookPreset did not invalidate cache after AssetBrowserPanel.Refresh().");
+            }
+
+            LookDataSystem.SaveToFile(legacyPath, in legacyPreset, indented: true);
+            lookApp._assetBrowser.Refresh();
+
+            // 3. SetSceneLookPreset, Undo/Redo, Clear to (None / Default), PointLight preservation & additive isolation
+            if (!lookApp.OpenDocumentFile(scenePath, ref world, ref alloc, lookProj))
+            {
+                throw new InvalidOperationException("Failed to open look picker test scene.");
+            }
+
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            if (lv.ActiveScene.Doc.IsDirty)
+            {
+                throw new InvalidOperationException("Freshly opened scene should be clean.");
+            }
+
+            if (!lv.SetSceneLookPreset(0, "assets/looks/day.look.json", ref world) ||
+                !lv.ActiveScene.Doc.IsDirty ||
+                lv.ActiveScene.Doc.LookPresetPath != "assets/looks/day.look.json")
+            {
+                throw new InvalidOperationException("SetSceneLookPreset(day) did not update document or dirty flag.");
+            }
+
+            lv.GetActiveLightingAndPostFx(out SceneLighting dayLight, out PostFxSettings dayFx);
+            if (MathF.Abs(dayLight.SunIntensity - 2.40f) > 1e-3f ||
+                MathF.Abs(dayFx.BloomIntensity - 0.25f) > 1e-3f ||
+                MathF.Abs(dayLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"SetSceneLookPreset(day) lighting mismatch (sun={dayLight.SunIntensity}, bloom={dayFx.BloomIntensity}, ptX={dayLight.PointLightPos0.X}).");
+            }
+
+            int undoCursorAfterDay = lv.ActiveScene.Doc.Undo.Cursor;
+            if (lv.SetSceneLookPreset(0, "assets/looks/day.look.json", ref world) ||
+                lv.ActiveScene.Doc.Undo.Cursor != undoCursorAfterDay)
+            {
+                throw new InvalidOperationException("Re-selecting identical LookPresetPath pushed a redundant Undo entry.");
+            }
+
+            if (!lv.SetSceneLookPreset(0, "assets/looks/night.look.json", ref world))
+            {
+                throw new InvalidOperationException("SetSceneLookPreset(night) failed.");
+            }
+
+            lv.GetActiveLightingAndPostFx(out SceneLighting nightLight, out PostFxSettings nightFx);
+            if (MathF.Abs(nightLight.SunIntensity - 0.45f) > 1e-3f ||
+                MathF.Abs(nightFx.BloomIntensity - 0.92f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"SetSceneLookPreset(night) lighting mismatch (sun={nightLight.SunIntensity}, bloom={nightFx.BloomIntensity}).");
+            }
+
+            // Clear back to (None / Default)
+            if (!lv.SetSceneLookPreset(0, string.Empty, ref world) ||
+                !string.IsNullOrEmpty(lv.ActiveScene.Doc.LookPresetPath))
+            {
+                throw new InvalidOperationException("Clearing LookPresetPath back to (None / Default) failed.");
+            }
+
+            lv.GetActiveLightingAndPostFx(out SceneLighting clearedLight, out PostFxSettings clearedFx);
+            if (MathF.Abs(clearedLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                MathF.Abs(clearedFx.BloomIntensity - PostFxSettings.Default.BloomIntensity) > 1e-3f ||
+                MathF.Abs(clearedLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException("Clearing LookPresetPath did not restore default lighting/Post-FX while keeping scene PointLights.");
+            }
+
+            // Undo -> night -> Undo -> day -> Redo -> night
+            if (!lv.TryUndo() || lv.ActiveScene.Doc.LookPresetPath != "assets/looks/night.look.json")
+            {
+                throw new InvalidOperationException("First Undo did not restore night.look.json.");
+            }
+
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting undoNightLight, out _);
+            if (MathF.Abs(undoNightLight.SunIntensity - 0.45f) > 1e-3f)
+            {
+                throw new InvalidOperationException("Viewport lighting did not refresh after LookPresetPath Undo.");
+            }
+
+            if (!lv.TryUndo() || lv.ActiveScene.Doc.LookPresetPath != "assets/looks/day.look.json")
+            {
+                throw new InvalidOperationException("Second Undo did not restore day.look.json.");
+            }
+
+            if (!lv.TryRedo() || lv.ActiveScene.Doc.LookPresetPath != "assets/looks/night.look.json")
+            {
+                throw new InvalidOperationException("Redo did not restore night.look.json.");
+            }
+
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+
+            // Additive scene LookPreset isolation, non-active Open in Look-Dev, SetActiveScene switch & Undo
+            int addSceneIdx = lv.AddNewAdditiveScene("look_additive");
+            lv.SetActiveScene(0);
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            if (!lv.SetSceneLookPreset(addSceneIdx, "assets/looks/day.look.json", ref world) ||
+                lv.Scenes[addSceneIdx].Doc.LookPresetPath != "assets/looks/day.look.json")
+            {
+                throw new InvalidOperationException("Setting LookPresetPath on additive scene failed.");
+            }
+
+            lv.GetActiveLightingAndPostFx(out SceneLighting stillNightLight, out _);
+            if (MathF.Abs(stillNightLight.SunIntensity - 0.45f) > 1e-3f)
+            {
+                throw new InvalidOperationException("Editing additive scene LookPresetPath unexpectedly mutated Active Scene viewport lighting.");
+            }
+
+            // OpenLookPresetInLookDev from non-active inspected scene resolves and opens its Look preset
+            LookPresetResolution nonActiveRes = lv.ResolveLookPreset(
+                lv.Scenes[addSceneIdx].Doc.LookPresetPath,
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (!nonActiveRes.CanOpenInLookDev ||
+                !lookApp.OpenLookPresetInLookDev(nonActiveRes.ResolvedFullPath, ref world, ref alloc, lookProj) ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, dayPath))
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev failed from non-active additive scene.");
+            }
+
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+
+            // Switch Active Scene to additive -> Active lighting updates to day.look.json; Undo restores defaults
+            lv.SetActiveScene(addSceneIdx);
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting switchedAddLight, out PostFxSettings switchedAddFx);
+            if (MathF.Abs(switchedAddLight.SunIntensity - 2.40f) > 1e-3f ||
+                MathF.Abs(switchedAddFx.BloomIntensity - 0.25f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"SetActiveScene to additive scene did not apply its Look preset (sun={switchedAddLight.SunIntensity}).");
+            }
+
+            if (!lv.TryUndoScene(addSceneIdx) || !string.IsNullOrEmpty(lv.Scenes[addSceneIdx].Doc.LookPresetPath))
+            {
+                throw new InvalidOperationException("Undo on additive scene did not restore empty LookPresetPath.");
+            }
+
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting undoAddLight, out _);
+            if (MathF.Abs(undoAddLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Undo on active additive scene did not restore default lighting (sun={undoAddLight.SunIntensity}).");
+            }
+
+            lv.SetActiveScene(0);
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.UnloadScene(addSceneIdx, ref world, ref alloc, out _);
+            if (!lv.Scenes[0].Doc.Save(out err) || lv.Scenes[0].Doc.IsDirty)
+            {
+                throw new InvalidOperationException($"Saving test scene failed: {err}");
+            }
+
+            // 4. OpenLookPresetInLookDev routing & unsaved Look document guard
+            if (lookApp.OpenLookPresetInLookDev("assets/looks/missing.look.json", ref world, ref alloc, lookProj) ||
+                lookApp.OpenLookPresetInLookDev(scenePath, ref world, ref alloc, lookProj) ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.Level ||
+                lookApp._confirmActionModal)
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev accepted missing or non-.look.json file.");
+            }
+
+            if (!lookApp.OpenLookPresetInLookDev(nightPath, ref world, ref alloc, lookProj) ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !lookApp._vfxWorkspace.IsLookTabActive ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, nightPath))
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev failed to open clean night.look.json in VFX & Look-Dev.");
+            }
+
+            // Dirty different LookDoc -> pauses with confirmation modal, Save & Continue saves + live-syncs Level + opens day
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 3.33f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+
+            if (lookApp.OpenLookPresetInLookDev(dayPath, ref world, ref alloc, lookProj) ||
+                !lookApp._confirmActionModal ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.Level ||
+                MathF.Abs(lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity - 3.33f) > 1e-3f)
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev clobbered dirty LookDoc instead of prompting.");
+            }
+
+            lookApp.CancelPendingAction();
+            if (lookApp._confirmActionModal || !lookApp._vfxWorkspace.LookDoc.IsDirty)
+            {
+                throw new InvalidOperationException("CancelPendingAction did not preserve dirty LookDoc.");
+            }
+
+            lookApp.OpenLookPresetInLookDev(dayPath, ref world, ref alloc, lookProj);
+            if (!lookApp.BeginSaveAndContinuePendingAction(ref world, ref alloc, lookProj) ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !lookApp._vfxWorkspace.IsLookTabActive ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, dayPath))
+            {
+                throw new InvalidOperationException("BeginSaveAndContinuePendingAction did not save dirty Look and open day.look.json.");
+            }
+
+            // Saving night.look.json during Save & Continue must have live-refreshed Active Scene lighting (still referencing night.look.json)
+            lv.GetActiveLightingAndPostFx(out SceneLighting savedViaGuardLight, out _);
+            if (MathF.Abs(savedViaGuardLight.SunIntensity - 3.33f) > 1e-3f || lv.ActiveScene.Doc.IsDirty)
+            {
+                throw new InvalidOperationException($"Save & Continue on referenced Look preset did not live-refresh Level (sun={savedViaGuardLight.SunIntensity}, levelDirty={lv.ActiveScene.Doc.IsDirty}).");
+            }
+
+            // Discard & Continue opens night.look.json without saving dirty edits to day.look.json
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 9.90f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            lookApp.OpenLookPresetInLookDev(nightPath, ref world, ref alloc, lookProj);
+            lookApp.DiscardAndContinuePendingAction(ref world, ref alloc, lookProj);
+            if (lookApp._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, nightPath) ||
+                !LookDataSystem.TryLoadFromFile(dayPath, out LookPresetData checkDayDisk, out _) ||
+                MathF.Abs(checkDayDisk.Lighting.SunIntensity - 2.40f) > 1e-3f)
+            {
+                throw new InvalidOperationException("DiscardAndContinuePendingAction failed to discard dirty day.look.json and open night.look.json.");
+            }
+
+            // Dirty SAME LookDoc already open -> focuses VFX & Look-Dev directly without clobbering or prompting
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 4.44f;
+            lookApp._vfxWorkspace.LookDoc.Preset.PostFx.BloomIntensity = 0.77f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            if (!lookApp.OpenLookPresetInLookDev(nightPath, ref world, ref alloc, lookProj) ||
+                lookApp._confirmActionModal ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !lookApp._vfxWorkspace.IsLookTabActive ||
+                !lookApp._vfxWorkspace.LookDoc.IsDirty ||
+                MathF.Abs(lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity - 4.44f) > 1e-3f)
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev did not focus already-open dirty Look preset without clobbering.");
+            }
+
+            // 5a. Live Look sync on SaveActiveDocument in VfxLookWorkspace
+            lookApp.SaveActiveDocument(in world, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting savedActiveLight, out PostFxSettings savedActiveFx);
+            if (lookApp._vfxWorkspace.LookDoc.IsDirty ||
+                MathF.Abs(savedActiveLight.SunIntensity - 4.44f) > 1e-3f ||
+                MathF.Abs(savedActiveFx.BloomIntensity - 0.77f) > 1e-3f ||
+                MathF.Abs(savedActiveLight.PointLightPos0.X - 2f) > 1e-2f ||
+                lv.ActiveScene.Doc.IsDirty)
+            {
+                throw new InvalidOperationException($"SaveActiveDocument on referenced Look did not live-refresh Level (sun={savedActiveLight.SunIntensity}, bloom={savedActiveFx.BloomIntensity}, ptX={savedActiveLight.PointLightPos0.X}, levelDirty={lv.ActiveScene.Doc.IsDirty}).");
+            }
+
+            // 5b. Live Look sync on Save As in VfxLookWorkspace (when Level references target path)
+            string createdLookRel = "assets/looks/created_via_saveas.look.json";
+            lv.SetSceneLookPreset(0, createdLookRel, ref world);
+            if (!lv.ResolveLookPreset(lv.ActiveScene.Doc.LookPresetPath, lookApp._assetBrowser.LookAssets, lookApp._assetBrowser.Revision).IsUnresolved)
+            {
+                throw new InvalidOperationException("Non-existent SaveAs target look should initially resolve as MissingOrInvalid.");
+            }
+
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 5.55f;
+            lookApp._vfxWorkspace.LookDoc.Preset.PostFx.BloomIntensity = 0.42f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp._saveAsTarget = "look";
+            lookApp._modalFilePath = createdLookRel;
+            lookApp._saveAsModal = false;
+            if (!lookApp.TryCommitSaveAs(lookProj, ref world, ref alloc, out err))
+            {
+                throw new InvalidOperationException($"Look SaveAs failed: {err}");
+            }
+
+            lv.GetActiveLightingAndPostFx(out SceneLighting saveAsLight, out PostFxSettings saveAsFx);
+            LookPresetResolution afterSaveAsRes = lv.ResolveLookPreset(
+                lv.ActiveScene.Doc.LookPresetPath,
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (afterSaveAsRes.Kind != LookPresetResolutionKind.ProjectAsset ||
+                MathF.Abs(saveAsLight.SunIntensity - 5.55f) > 1e-3f ||
+                MathF.Abs(saveAsFx.BloomIntensity - 0.42f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Look SaveAs did not refresh AssetBrowser + Level lighting (kind={afterSaveAsRes.Kind}, sun={saveAsLight.SunIntensity}, bloom={saveAsFx.BloomIntensity}).");
+            }
+
+            // 5c. Live Look sync on Hot-Reload external edit, unrelated file, malformed JSON, dirty LookDoc guard & deletion
+            lv.SetSceneLookPreset(0, "assets/looks/day.look.json", ref world);
+            lv.ActiveScene.Doc.Save(out _);
+            lookApp.OpenDocumentFile(dayPath, ref world, ref alloc, lookProj);
+
+            LookPresetData extDayUpdate = dayPreset;
+            extDayUpdate.Lighting.SunIntensity = 6.25f;
+            extDayUpdate.PostFx.BloomIntensity = 0.88f;
+            LookDataSystem.SaveToFile(dayPath, in extDayUpdate, indented: true);
+
+            lookApp.HandleHotReloadFileChanged(dayPath, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting hrLight, out PostFxSettings hrFx);
+            if (MathF.Abs(hrLight.SunIntensity - 6.25f) > 1e-3f ||
+                MathF.Abs(hrFx.BloomIntensity - 0.88f) > 1e-3f ||
+                MathF.Abs(hrLight.PointLightPos0.X - 2f) > 1e-2f ||
+                lv.ActiveScene.Doc.IsDirty ||
+                MathF.Abs(lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity - 6.25f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Hot-reload external edit on referenced Look failed (sun={hrLight.SunIntensity}, bloom={hrFx.BloomIntensity}, lookDocSun={lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity}).");
+            }
+
+            // Unrelated Look edit does not disturb Active Scene lighting
+            LookPresetData extNightUpdate = nightPreset;
+            extNightUpdate.Lighting.SunIntensity = 0.11f;
+            LookDataSystem.SaveToFile(nightPath, in extNightUpdate, indented: true);
+            lookApp.HandleHotReloadFileChanged(nightPath, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting afterUnrelatedLight, out _);
+            if (MathF.Abs(afterUnrelatedLight.SunIntensity - 6.25f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Unrelated Look hot-reload altered Active Scene lighting (sun={afterUnrelatedLight.SunIntensity}).");
+            }
+
+            // Malformed external JSON preserves last valid Level lighting instead of blanking out
+            File.WriteAllText(dayPath, "{ invalid json");
+            lookApp.HandleHotReloadFileChanged(dayPath, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting afterBadJsonLight, out _);
+            if (MathF.Abs(afterBadJsonLight.SunIntensity - 6.25f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Malformed Look hot-reload wiped valid Level lighting (sun={afterBadJsonLight.SunIntensity}).");
+            }
+
+            // Dirty LookDoc is NOT overwritten by hot-reload, while Level still updates to valid on-disk Look
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 7.77f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            LookPresetData validDayAgain = dayPreset;
+            validDayAgain.Lighting.SunIntensity = 2.95f;
+            LookDataSystem.SaveToFile(dayPath, in validDayAgain, indented: true);
+            lookApp.HandleHotReloadFileChanged(dayPath, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting afterDirtyDocHrLight, out _);
+            if (MathF.Abs(afterDirtyDocHrLight.SunIntensity - 2.95f) > 1e-3f ||
+                MathF.Abs(lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity - 7.77f) > 1e-3f ||
+                !lookApp._vfxWorkspace.LookDoc.IsDirty)
+            {
+                throw new InvalidOperationException("Hot-reload failed dirty LookDoc preservation or Level refresh.");
+            }
+
+            // External deletion of referenced Look falls back cleanly to defaults & marks missing
+            File.Delete(dayPath);
+            lookApp.HandleHotReloadFileChanged(dayPath, lookProj, in world);
+            lookApp._assetBrowser.Refresh();
+            lv.GetActiveLightingAndPostFx(out SceneLighting afterDeleteLight, out PostFxSettings afterDeleteFx);
+            LookPresetResolution afterDeleteRes = lv.ResolveLookPreset(
+                lv.ActiveScene.Doc.LookPresetPath,
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (MathF.Abs(afterDeleteLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                MathF.Abs(afterDeleteFx.BloomIntensity - PostFxSettings.Default.BloomIntensity) > 1e-3f ||
+                MathF.Abs(afterDeleteLight.PointLightPos0.X - 2f) > 1e-2f ||
+                !afterDeleteRes.IsUnresolved ||
+                afterDeleteRes.CanOpenInLookDev)
+            {
+                throw new InvalidOperationException("Deleted referenced Look did not fall back to defaults or report MissingOrInvalid.");
+            }
+
+            // 6. Cross-OS backslash paths & path safety (.. traversal, partially-rooted, CWD isolation, non-.look.json)
+            LookDataSystem.SaveToFile(dayPath, in dayPreset, indented: true);
+            lookApp._assetBrowser.Refresh();
+
+            // 6a. Cross-OS backslash LookPresetPath across ResolveLookPreset, LoadActiveSceneLook, DoesPathMatchActiveSceneLook, OpenLookPresetInLookDev
+            LookPresetResolution bsDayRes = lv.ResolveLookPreset(
+                "./assets\\looks\\day.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            LookPresetResolution bsExtRes = lv.ResolveLookPreset(
+                "external_looks\\legacy.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (bsDayRes.Kind != LookPresetResolutionKind.ProjectAsset ||
+                !bsDayRes.CanOpenInLookDev ||
+                bsExtRes.Kind != LookPresetResolutionKind.ExternalResolved ||
+                !bsExtRes.CanOpenInLookDev)
+            {
+                throw new InvalidOperationException($"Cross-OS backslash ResolveLookPreset failed (day={bsDayRes.Kind}, ext={bsExtRes.Kind}).");
+            }
+
+            lv.ActiveScene.Doc.LookPresetPath = "./assets\\looks\\day.look.json";
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting bsDayLight, out PostFxSettings bsDayFx);
+            if (MathF.Abs(bsDayLight.SunIntensity - 2.40f) > 1e-3f ||
+                MathF.Abs(bsDayFx.BloomIntensity - 0.25f) > 1e-3f ||
+                MathF.Abs(bsDayLight.PointLightPos0.X - 2f) > 1e-2f ||
+                !lv.DoesPathMatchActiveSceneLook(dayPath, lookProj))
+            {
+                throw new InvalidOperationException($"Cross-OS backslash day Look load/match failed (sun={bsDayLight.SunIntensity}, match={lv.DoesPathMatchActiveSceneLook(dayPath, lookProj)}).");
+            }
+
+            lv.ActiveScene.Doc.LookPresetPath = "external_looks\\legacy.look.json";
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting bsExtLight, out PostFxSettings bsExtFx);
+            if (MathF.Abs(bsExtLight.SunIntensity - 1.65f) > 1e-3f ||
+                MathF.Abs(bsExtFx.BloomIntensity - 0.55f) > 1e-3f ||
+                MathF.Abs(bsExtLight.PointLightPos0.X - 2f) > 1e-2f ||
+                !lv.DoesPathMatchActiveSceneLook(legacyPath, lookProj))
+            {
+                throw new InvalidOperationException($"Cross-OS backslash external Look load/match failed (sun={bsExtLight.SunIntensity}).");
+            }
+
+            lookApp._vfxWorkspace.LookDoc.IsDirty = false;
+            if (!lookApp.OpenLookPresetInLookDev("./assets\\looks\\day.look.json", ref world, ref alloc, lookProj) ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, dayPath) ||
+                !lookApp.OpenLookPresetInLookDev("external_looks\\legacy.look.json", ref world, ref alloc, lookProj) ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, legacyPath))
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev failed on cross-OS backslash Look paths.");
+            }
+
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+
+            // 6b. Path safety: relative .. traversal escaping projectRoot rejected & raw path preserved
+            string outsideLookPath = Path.Combine(tempDir, "outside_escape.look.json");
+            LookPresetData outsidePreset = LookPresetData.Default;
+            outsidePreset.Name = FixedString64.From("outside_escape");
+            outsidePreset.Lighting.SunIntensity = 7.77f;
+            LookDataSystem.SaveToFile(outsideLookPath, in outsidePreset, indented: true);
+
+            LookPresetResolution traversalRes = lv.ResolveLookPreset(
+                "../outside_escape.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (traversalRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                traversalRes.CanOpenInLookDev ||
+                traversalRes.DisplayLabel != "../outside_escape.look.json")
+            {
+                throw new InvalidOperationException($"Relative '..' traversal Look path was not rejected (kind={traversalRes.Kind}).");
+            }
+
+            lv.ActiveScene.Doc.LookPresetPath = "../outside_escape.look.json";
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting traversalLight, out _);
+            if (lv.ActiveScene.Doc.LookPresetPath != "../outside_escape.look.json" ||
+                MathF.Abs(traversalLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                lv.DoesPathMatchActiveSceneLook(outsideLookPath, lookProj) ||
+                lookApp.OpenLookPresetInLookDev("../outside_escape.look.json", ref world, ref alloc, lookProj))
+            {
+                throw new InvalidOperationException("Relative '..' traversal Look path leaked outside projectRoot.");
+            }
+
+            // 6c. Partially-rooted paths rejected on Windows
+            if (OperatingSystem.IsWindows())
+            {
+                LookPresetResolution partialDriveRes = lv.ResolveLookPreset(
+                    "C:partial_drive.look.json",
+                    lookApp._assetBrowser.LookAssets,
+                    lookApp._assetBrowser.Revision);
+                LookPresetResolution partialSlashRes = lv.ResolveLookPreset(
+                    "/partial_root.look.json",
+                    lookApp._assetBrowser.LookAssets,
+                    lookApp._assetBrowser.Revision);
+                if (partialDriveRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                    partialSlashRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                    TryResolveDocumentFilePath(lookProj, "C:partial_drive.look.json", out _, out _) ||
+                    TryResolveDocumentFilePath(lookProj, "/partial_root.look.json", out _, out _))
+                {
+                    throw new InvalidOperationException("Partially-rooted Windows path was not rejected.");
+                }
+            }
+
+            // 6d. CWD bleed isolation: file exists in process CWD but NOT under projectRoot
+            string cwdBleedDir = Path.Combine(tempDir, "cwd_bleed_isolated");
+            Directory.CreateDirectory(cwdBleedDir);
+            string cwdOnlyLookPath = Path.Combine(cwdBleedDir, "cwd_only.look.json");
+            LookPresetData cwdPreset = LookPresetData.Default;
+            cwdPreset.Name = FixedString64.From("cwd_only");
+            cwdPreset.Lighting.SunIntensity = 8.88f;
+            LookDataSystem.SaveToFile(cwdOnlyLookPath, in cwdPreset, indented: true);
+
+            string prevCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                Directory.SetCurrentDirectory(cwdBleedDir);
+                lv.InvalidateLookResolutionCache();
+                LookPresetResolution cwdRes = lv.ResolveLookPreset(
+                    "cwd_only.look.json",
+                    lookApp._assetBrowser.LookAssets,
+                    lookApp._assetBrowser.Revision);
+                lv.ActiveScene.Doc.LookPresetPath = "cwd_only.look.json";
+                lv.MarkSceneDirty();
+                lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+                lv.GetActiveLightingAndPostFx(out SceneLighting cwdLight, out _);
+                if (cwdRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                    TryResolveDocumentFilePath(lookProj, "cwd_only.look.json", out _, out _) ||
+                    MathF.Abs(cwdLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                    lookApp.OpenLookPresetInLookDev("cwd_only.look.json", ref world, ref alloc, lookProj))
+                {
+                    throw new InvalidOperationException("CWD bleed isolation failed: relative Look path resolved outside projectRoot via process CWD.");
+                }
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(prevCwd);
+            }
+
+            // 6e. Non-.look.json rejected by LoadActiveSceneLook & DoesPathMatchActiveSceneLook
+            lv.ActiveScene.Doc.LookPresetPath = "assets/scenes/arena.blevel.json";
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting nonLookLight, out _);
+            if (lv.ActiveScene.Doc.LookPresetPath != "assets/scenes/arena.blevel.json" ||
+                MathF.Abs(nonLookLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                lv.DoesPathMatchActiveSceneLook(scenePath, lookProj))
+            {
+                throw new InvalidOperationException("Non-.look.json scene file was accepted by LoadActiveSceneLook or DoesPathMatchActiveSceneLook.");
+            }
+
+            lv.ActiveScene.Doc.LookPresetPath = "assets/ui/hud.ui.json";
+            if (lv.DoesPathMatchActiveSceneLook(uiPath, lookProj))
+            {
+                throw new InvalidOperationException("Non-.look.json UI file matched DoesPathMatchActiveSceneLook.");
+            }
+
+            // 7. CustomPostFxShaderName parity in LevelWorkspace (picker set, Save, Save As, hot-reload, malformed JSON)
+            string customFxRel = "assets/looks/custom_fx.look.json";
+            string customFxPath = Path.Combine(looksDir, "custom_fx.look.json");
+            LookPresetData customFxPreset = LookPresetData.Default;
+            customFxPreset.Name = FixedString64.From("custom_fx");
+            customFxPreset.Lighting.SunIntensity = 1.90f;
+            customFxPreset.PostFx.BloomIntensity = 0.66f;
+            customFxPreset.CustomPostFxShaderName = FixedString256.From("custom_vignette");
+            LookDataSystem.SaveToFile(customFxPath, in customFxPreset, indented: true);
+            lookApp._assetBrowser.Refresh();
+
+            ShaderHandle vignetteHandle = ShaderHandle.Create(7u, 1u);
+            ShaderHandle crtHandle = ShaderHandle.Create(9u, 1u);
+            GpuShaderSlot* fakeShaders = stackalloc GpuShaderSlot[2];
+            fakeShaders[0] = default;
+            fakeShaders[0].Handle = vignetteHandle;
+            fakeShaders[0].Name = StringId.Hash("custom_vignette");
+            fakeShaders[0].Alive = 1;
+            fakeShaders[1] = default;
+            fakeShaders[1].Handle = crtHandle;
+            fakeShaders[1].Name = StringId.Hash("custom_crt");
+            fakeShaders[1].Alive = 1;
+            GpuContext fakeGpu = default;
+            fakeGpu.Initialized = 1;
+            fakeGpu.Shaders = fakeShaders;
+            fakeGpu.MaxShaders = 2;
+
+            lv.SetSceneLookPreset(0, customFxRel, ref world, lookApp._console);
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out SceneLighting customFxLight, out PostFxSettings customFxPost);
+            lv.GetActiveLightingAndPostFx(out _, out PostFxSettings customFxNoGpuPost);
+            if (customFxPost.CustomShader != vignetteHandle ||
+                customFxNoGpuPost.CustomShader != ShaderHandle.Invalid ||
+                MathF.Abs(customFxLight.SunIntensity - 1.90f) > 1e-3f ||
+                MathF.Abs(customFxLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"CustomPostFxShaderName picker resolution mismatch (handle={customFxPost.CustomShader.Raw}).");
+            }
+
+            // Save in VFX & Look-Dev updates CustomPostFxShaderName live
+            if (!lookApp.OpenDocumentFile(customFxPath, ref world, ref alloc, lookProj))
+            {
+                throw new InvalidOperationException("Failed to open custom_fx.look.json.");
+            }
+
+            lookApp._vfxWorkspace.LookDoc.Preset.CustomPostFxShaderName = FixedString256.From("custom_crt");
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp.SaveActiveDocument(in world, lookProj);
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out _, out PostFxSettings afterSaveShaderPost);
+            if (afterSaveShaderPost.CustomShader != crtHandle)
+            {
+                throw new InvalidOperationException($"CustomPostFxShaderName did not update on SaveActiveDocument (handle={afterSaveShaderPost.CustomShader.Raw}).");
+            }
+
+            // IsSuppressedInternalSave immediately suppresses internal save echo for saved path only
+            if (!lookApp.IsSuppressedInternalSave(customFxPath) ||
+                lookApp.IsSuppressedInternalSave(uiPath))
+            {
+                throw new InvalidOperationException("IsSuppressedInternalSave did not match freshly saved Look preset.");
+            }
+
+            // Save As updates CustomPostFxShaderName live for referenced target
+            string customFxSaveAsRel = "assets/looks/custom_fx_saveas.look.json";
+            lv.SetSceneLookPreset(0, customFxSaveAsRel, ref world, lookApp._console);
+            lookApp._vfxWorkspace.LookDoc.Preset.CustomPostFxShaderName = FixedString256.From("custom_crt");
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            lookApp._saveAsTarget = "look";
+            lookApp._modalFilePath = customFxSaveAsRel;
+            lookApp._saveAsModal = false;
+            if (!lookApp.TryCommitSaveAs(lookProj, ref world, ref alloc, out err))
+            {
+                throw new InvalidOperationException($"CustomPostFxShaderName SaveAs failed: {err}");
+            }
+
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out _, out PostFxSettings afterSaveAsShaderPost);
+            if (afterSaveAsShaderPost.CustomShader != crtHandle)
+            {
+                throw new InvalidOperationException("CustomPostFxShaderName did not resolve after SaveAs.");
+            }
+
+            // Hot-reload external edit & malformed JSON preserve CustomPostFxShaderName
+            string customFxSaveAsFull = Path.Combine(looksDir, "custom_fx_saveas.look.json");
+            LookPresetData hrShaderUpdate = customFxPreset;
+            hrShaderUpdate.CustomPostFxShaderName = FixedString256.From("custom_vignette");
+            LookDataSystem.SaveToFile(customFxSaveAsFull, in hrShaderUpdate, indented: true);
+            lookApp.HandleHotReloadFileChanged(customFxSaveAsFull, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out _, out PostFxSettings afterHrShaderPost);
+            if (afterHrShaderPost.CustomShader != vignetteHandle)
+            {
+                throw new InvalidOperationException("CustomPostFxShaderName did not update on hot-reload.");
+            }
+
+            File.WriteAllText(customFxSaveAsFull, "{ broken custom shader json");
+            lookApp.HandleHotReloadFileChanged(customFxSaveAsFull, lookProj, in world);
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out _, out PostFxSettings afterBadHrShaderPost);
+            if (afterBadHrShaderPost.CustomShader != vignetteHandle)
+            {
+                throw new InvalidOperationException("Malformed Look hot-reload cleared valid CustomPostFxShaderName.");
+            }
+
+            lv.SetSceneLookPreset(0, string.Empty, ref world, lookApp._console);
+            lv.GetActiveLightingAndPostFx(&fakeGpu, out _, out PostFxSettings clearedShaderPost);
+            if (clearedShaderPost.CustomShader != ShaderHandle.Invalid)
+            {
+                throw new InvalidOperationException("Clearing Look preset did not clear CustomPostFxShaderName.");
+            }
+
+            // 8. Corrupt Look handling, AssignLookToLevel, AutoSavePathedDirtyDocuments, Focus regain, Project switch
+            string corruptPath = Path.Combine(looksDir, "corrupt.look.json");
+            File.WriteAllText(corruptPath, "{ invalid corrupt look json");
+            lookApp._assetBrowser.Refresh();
+
+            // Clean LookDoc on nightPath in Level workspace; OpenLookPresetInLookDev on corrupt file returns false & preserves LookDoc/workspace
+            if (!lookApp.OpenDocumentFile(nightPath, ref world, ref alloc, lookProj))
+            {
+                throw new InvalidOperationException("Failed to open night.look.json before corrupt Look test.");
+            }
+
+            float nightSunBeforeCorrupt = lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity;
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            int errorsBeforeCorruptOpen = lookApp._console.ErrorCount;
+            bool openedCorrupt = lookApp.OpenLookPresetInLookDev(corruptPath, ref world, ref alloc, lookProj);
+            if (openedCorrupt ||
+                lookApp._console.ErrorCount <= errorsBeforeCorruptOpen ||
+                lookApp._activeWorkspace != EditorWorkspaceKind.Level ||
+                !AreSameFilePath(lookApp._vfxWorkspace.LookDoc.FilePath, nightPath) ||
+                MathF.Abs(lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity - nightSunBeforeCorrupt) > 1e-3f)
+            {
+                throw new InvalidOperationException("OpenLookPresetInLookDev on corrupt .look.json did not fail cleanly or mutated LookDoc/workspace.");
+            }
+
+            // Picker selection on corrupt Look logs parse error to console
+            int errorsBeforeCorruptPick = lookApp._console.ErrorCount;
+            lv.SetSceneLookPreset(0, "assets/looks/corrupt.look.json", ref world, lookApp._console);
+            if (lookApp._console.ErrorCount <= errorsBeforeCorruptPick)
+            {
+                throw new InvalidOperationException("SetSceneLookPreset on corrupt .look.json did not log a parse error.");
+            }
+
+            // AssetBrowserActionKind.AssignLookToLevel assigns valid Look, switches to Level, and logs error on corrupt Look
+            ProjectAssetItem? dayBrowserItem = null;
+            ProjectAssetItem? corruptBrowserItem = null;
+            for (int i = 0; i < lookApp._assetBrowser.LookAssets.Count; i++)
+            {
+                ProjectAssetItem item = lookApp._assetBrowser.LookAssets[i];
+                if (item.RelativePath == "assets/looks/day.look.json")
+                {
+                    dayBrowserItem = item;
+                }
+                else if (item.RelativePath == "assets/looks/corrupt.look.json")
+                {
+                    corruptBrowserItem = item;
+                }
+            }
+
+            if (!dayBrowserItem.HasValue || !corruptBrowserItem.HasValue)
+            {
+                throw new InvalidOperationException("Expected day.look.json and corrupt.look.json in AssetBrowserPanel.LookAssets.");
+            }
+
+            lookApp.SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+            lookApp.HandleAssetBrowserAction(
+                new AssetBrowserAction(AssetBrowserActionKind.AssignLookToLevel, dayBrowserItem.Value),
+                ref world,
+                ref alloc,
+                lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting assignedDayLight, out _);
+            if (lookApp._activeWorkspace != EditorWorkspaceKind.Level ||
+                lv.ActiveScene.Doc.LookPresetPath != "assets/looks/day.look.json" ||
+                MathF.Abs(assignedDayLight.SunIntensity - 2.40f) > 1e-3f ||
+                MathF.Abs(assignedDayLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException("AssetBrowserActionKind.AssignLookToLevel failed to assign day.look.json.");
+            }
+
+            int errorsBeforeAssignCorrupt = lookApp._console.ErrorCount;
+            lookApp.HandleAssetBrowserAction(
+                new AssetBrowserAction(AssetBrowserActionKind.AssignLookToLevel, corruptBrowserItem.Value),
+                ref world,
+                ref alloc,
+                lookProj);
+            if (lookApp._console.ErrorCount <= errorsBeforeAssignCorrupt)
+            {
+                throw new InvalidOperationException("AssignLookToLevel on corrupt .look.json did not log a parse error.");
+            }
+
+            // AutoSavePathedDirtyDocuments Look live-sync preserves PointLights & refreshes AssetBrowser exactly once for external Look
+            lv.SetSceneLookPreset(0, "external_looks/legacy.look.json", ref world, lookApp._console);
+            lv.ActiveScene.Doc.Save(out _);
+            if (!lookApp.OpenDocumentFile(legacyPath, ref world, ref alloc, lookProj))
+            {
+                throw new InvalidOperationException("Failed to open legacy.look.json for AutoSave test.");
+            }
+
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 3.75f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            int revBeforeAutoSave = lookApp._assetBrowser.Revision;
+            int autoSaved = lookApp.AutoSavePathedDirtyDocuments(lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting autoSavedLight, out _);
+            if (autoSaved != 1 ||
+                lookApp._assetBrowser.Revision != revBeforeAutoSave + 1 ||
+                MathF.Abs(autoSavedLight.SunIntensity - 3.75f) > 1e-3f ||
+                MathF.Abs(autoSavedLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"AutoSavePathedDirtyDocuments Look live-sync mismatch (saved={autoSaved}, revDelta={lookApp._assetBrowser.Revision - revBeforeAutoSave}, sun={autoSavedLight.SunIntensity}, ptX={autoSavedLight.PointLightPos0.X}).");
+            }
+
+            // AutoSavePathedDirtyDocuments without world sets _lookDirty; EnsureSynced refreshes PointLights without re-reading disk
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lookApp._vfxWorkspace.LookDoc.Preset.Lighting.SunIntensity = 4.15f;
+            lookApp._vfxWorkspace.LookDoc.CommitUndo();
+            int autoSavedNoWorld = lookApp.AutoSavePathedDirtyDocuments(lookProj);
+            File.WriteAllText(legacyPath, "{ broken after autosave");
+            lv.EnsureSynced(ref world, ref alloc, stageAssets, lookProj);
+            lv.GetActiveLightingAndPostFx(out SceneLighting deferredPtLight, out _);
+            if (autoSavedNoWorld != 1 ||
+                MathF.Abs(deferredPtLight.SunIntensity - 4.15f) > 1e-3f ||
+                MathF.Abs(deferredPtLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"EnsureSynced(_lookDirty) re-read disk or lost PointLights (sun={deferredPtLight.SunIntensity}, ptX={deferredPtLight.PointLightPos0.X}).");
+            }
+
+            LookDataSystem.SaveToFile(legacyPath, in legacyPreset, indented: true);
+
+            // Window focus regain after external Look deletion refreshes AssetBrowser & falls back to default lighting (preserving PointLights)
+            lv.SetSceneLookPreset(0, "assets/looks/day.look.json", ref world, lookApp._console);
+            int revBeforeFocusRegain = lookApp._assetBrowser.Revision;
+            File.Delete(dayPath);
+            lookApp.HandleWindowFocusRegained(lookProj, in world);
+            lv.GetActiveLightingAndPostFx(out SceneLighting focusRegainLight, out _);
+            LookPresetResolution focusRegainRes = lv.ResolveLookPreset(
+                lv.ActiveScene.Doc.LookPresetPath,
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision);
+            if (lookApp._assetBrowser.Revision <= revBeforeFocusRegain ||
+                focusRegainRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                focusRegainRes.CanOpenInLookDev ||
+                MathF.Abs(focusRegainLight.SunIntensity - SceneLighting.Default.SunIntensity) > 1e-3f ||
+                MathF.Abs(focusRegainLight.PointLightPos0.X - 2f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"Window focus regain after Look deletion failed (kind={focusRegainRes.Kind}, sun={focusRegainLight.SunIntensity}, ptX={focusRegainLight.PointLightPos0.X}).");
+            }
+
+            LookDataSystem.SaveToFile(dayPath, in dayPreset, indented: true);
+            lookApp._assetBrowser.Refresh();
+
+            // Project switch (SetProjectRoot) invalidates cached LookPreset resolution cleanly
+            string lookProjB = Path.Combine(tempDir, "look_picker_proj_b");
+            string looksDirB = Path.Combine(lookProjB, "assets", "looks");
+            Directory.CreateDirectory(looksDirB);
+            LookPresetData desertPreset = LookPresetData.Default;
+            desertPreset.Name = FixedString64.From("desert");
+            LookDataSystem.SaveToFile(Path.Combine(looksDirB, "desert.look.json"), in desertPreset, indented: true);
+
+            LookPresetResolution beforeSwitchRes = lv.ResolveLookPreset(
+                "assets/looks/day.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision,
+                lookProj);
+            if (beforeSwitchRes.Kind != LookPresetResolutionKind.ProjectAsset)
+            {
+                throw new InvalidOperationException("Expected day.look.json to resolve in project A before project switch.");
+            }
+
+            lookApp._assetBrowser.SetProjectRoot(lookProjB);
+            LookPresetResolution afterSwitchDayRes = lv.ResolveLookPreset(
+                "assets/looks/day.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision,
+                lookProjB);
+            LookPresetResolution afterSwitchDesertRes = lv.ResolveLookPreset(
+                "assets/looks/desert.look.json",
+                lookApp._assetBrowser.LookAssets,
+                lookApp._assetBrowser.Revision,
+                lookProjB);
+            if (afterSwitchDayRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                afterSwitchDesertRes.Kind != LookPresetResolutionKind.ProjectAsset)
+            {
+                throw new InvalidOperationException($"Project switch SetProjectRoot cache invalidation failed (day={afterSwitchDayRes.Kind}, desert={afterSwitchDesertRes.Kind}).");
+            }
+
+            lookApp._assetBrowser.SetProjectRoot(lookProj);
+
+            // 9. Headless ImGui draw verification across all LookPreset states & narrow widths (0 ImGui stack imbalances)
+            string[] inspectorLookStates =
+            {
+                string.Empty,
+                "assets/looks/night.look.json",
+                "external_looks/legacy.look.json",
+                "assets/looks/deleted_missing.look.json",
+            };
+            float[] inspectorWidths = { 400f, 240f, 200f };
+            ImGuiContextPtr inspCtx = ImGui.CreateContext();
+            try
+            {
+                ImGui.SetCurrentContext(inspCtx);
+                ImGuiSdl3Input.ConfigureContext();
+                ImGuiIOPtr io = ImGui.GetIO();
+                for (int w = 0; w < inspectorWidths.Length; w++)
+                {
+                    float inspW = inspectorWidths[w];
+                    for (int s = 0; s < inspectorLookStates.Length; s++)
+                    {
+                        lv.ActiveScene.Doc.LookPresetPath = inspectorLookStates[s];
+                        lv.InvalidateLookResolutionCache();
+                        io.DisplaySize = new Vector2(1280f, 720f);
+                        io.DeltaTime = 1f / 60f;
+                        ImGui.NewFrame();
+                        ImGui.SetNextWindowPos(new Vector2(820f, 40f), ImGuiCond.Always);
+                        ImGui.SetNextWindowSize(new Vector2(inspW, 620f), ImGuiCond.Always);
+                        if (ImGui.Begin(EditorPanels.Inspector))
+                        {
+                            ImGui.PushID((int)lv.ActiveScene.RuntimeSceneId.Raw);
+                            ImGui.GetStateStorage().SetBool(ImGui.GetID("InspLevelDoc"), true);
+                            ImGui.PopID();
+                        }
+
+                        ImGui.End();
+                        _ = lv.DrawInspectorPanel(ref world, lookApp._console, lookApp._assetBrowser.LookAssets, lookApp._assetBrowser.Revision);
+                        ImGui.Render();
+                    }
+                }
+            }
+            finally
+            {
+                ImGui.DestroyContext(inspCtx);
+                EditorTheme.ResetFontRefs();
+            }
+        }
+        finally
+        {
+            lookApp._levelWorkspace.Dispose(ref world, ref alloc);
+            lookApp._uiWorkspace.Dispose();
+            lookApp._playController.Dispose();
+            lookApp._packController.Dispose();
         }
     }
 

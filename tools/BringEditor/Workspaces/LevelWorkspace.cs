@@ -11,6 +11,7 @@ using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
+using BringEngine.Rendering.Gpu;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Collision;
 using BringEngine.Simulation.RenderData;
@@ -47,6 +48,58 @@ public readonly struct LevelHierarchyAction
     {
         Kind = kind;
         SceneIndex = sceneIndex;
+    }
+}
+
+public enum LevelInspectorActionKind : byte
+{
+    None = 0,
+    OpenLookPreset = 1,
+}
+
+public readonly struct LevelInspectorAction
+{
+    public readonly LevelInspectorActionKind Kind;
+    public readonly string TargetPath;
+
+    public LevelInspectorAction(LevelInspectorActionKind kind, string targetPath)
+    {
+        Kind = kind;
+        TargetPath = targetPath;
+    }
+}
+
+public enum LookPresetResolutionKind : byte
+{
+    None = 0,
+    ProjectAsset = 1,
+    ExternalResolved = 2,
+    MissingOrInvalid = 3,
+}
+
+public readonly struct LookPresetResolution
+{
+    public readonly LookPresetResolutionKind Kind;
+    public readonly int MatchedAssetIndex;
+    public readonly string ResolvedFullPath;
+    public readonly string DisplayLabel;
+
+    public bool CanOpenInLookDev =>
+        (Kind == LookPresetResolutionKind.ProjectAsset || Kind == LookPresetResolutionKind.ExternalResolved) &&
+        !string.IsNullOrEmpty(ResolvedFullPath);
+
+    public bool IsUnresolved => Kind == LookPresetResolutionKind.MissingOrInvalid;
+
+    public LookPresetResolution(
+        LookPresetResolutionKind kind,
+        int matchedAssetIndex,
+        string resolvedFullPath,
+        string displayLabel)
+    {
+        Kind = kind;
+        MatchedAssetIndex = matchedAssetIndex;
+        ResolvedFullPath = resolvedFullPath;
+        DisplayLabel = displayLabel;
     }
 }
 
@@ -90,6 +143,10 @@ public sealed unsafe class LevelWorkspace
         "Tilemap",
     };
 
+    private static readonly StringComparison s_pathComparison = OperatingSystem.IsLinux()
+        ? StringComparison.Ordinal
+        : StringComparison.OrdinalIgnoreCase;
+
     private static readonly string[] s_colliderKindNames = { "Box3D", "Sphere3D", "Box2D", "Circle2D" };
     private static readonly string[] s_propertyKindNames = { "Float", "Int", "Bool", "String" };
     private static readonly string[] s_billboardNames = { "None", "Spherical", "CylindricalY" };
@@ -113,12 +170,21 @@ public sealed unsafe class LevelWorkspace
     private int _selectedSceneIndex;
 
     private CameraHandle _editorCamera;
+    private LookPresetData _activeLookPreset = LookPresetData.Default;
     private SceneLighting _baseLookLighting = SceneLighting.Default;
     private SceneLighting _levelLighting = SceneLighting.Default;
-    private PostFxSettings _levelPostFx = PostFxSettings.Default;
 
     private bool _sceneDirty = true;
+    private bool _lookDirty;
     private bool _isActive;
+
+    // Event-driven Look preset resolution cache (zero per-frame disk I/O)
+    private IReadOnlyList<ProjectAssetItem>? _cachedLookAssetsRef;
+    private int _cachedLookRev = int.MinValue;
+    private int _cachedLookCount = -1;
+    private string _cachedLookRoot = string.Empty;
+    private string _cachedLookRawPath = string.Empty;
+    private LookPresetResolution _cachedLookResolution;
 
     private LevelSelectionKind _selectionKind = LevelSelectionKind.None;
     private int _selectionIndex = -1;
@@ -279,6 +345,7 @@ public sealed unsafe class LevelWorkspace
         {
             _activeSceneIndex = sceneIndex;
             _sceneDirty = true;
+            InvalidateLookResolutionCache();
         }
 
         return true;
@@ -322,6 +389,7 @@ public sealed unsafe class LevelWorkspace
         _selectionIndex = -1;
         _gizmoDrag = default;
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
     }
 
     public bool OpenSceneSingle(string filePath, out string error)
@@ -342,6 +410,7 @@ public sealed unsafe class LevelWorkspace
         _selectionIndex = -1;
         _gizmoDrag = default;
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         return true;
     }
 
@@ -389,6 +458,7 @@ public sealed unsafe class LevelWorkspace
         _activeSceneIndex = openedSceneIndex;
         _gizmoDrag = default;
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         return true;
     }
 
@@ -405,6 +475,7 @@ public sealed unsafe class LevelWorkspace
         _activeSceneIndex = idx;
         _gizmoDrag = default;
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         return idx;
     }
 
@@ -437,6 +508,7 @@ public sealed unsafe class LevelWorkspace
             _selectionKind = LevelSelectionKind.None;
             _selectionIndex = -1;
             _sceneDirty = true;
+            InvalidateLookResolutionCache();
             if (world.Entities.Capacity > 0)
             {
                 RefreshPointLightsLive(in world);
@@ -468,6 +540,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         ValidateSelection();
         if (world.Entities.Capacity > 0)
         {
@@ -680,6 +753,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         return true;
     }
 
@@ -729,18 +803,444 @@ public sealed unsafe class LevelWorkspace
 
     public void GetActiveLightingAndPostFx(out SceneLighting lighting, out PostFxSettings postFx)
     {
+        GetActiveLightingAndPostFx(gpu: null, out lighting, out postFx);
+    }
+
+    public void GetActiveLightingAndPostFx(GpuContext* gpu, out SceneLighting lighting, out PostFxSettings postFx)
+    {
+        LookDataSystem.ApplyTo(in _activeLookPreset, gpu, out _, out postFx);
         lighting = _levelLighting;
-        postFx = _levelPostFx;
     }
 
     public void EnsureSynced(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
+        if (!string.IsNullOrWhiteSpace(projectRoot) &&
+            !string.Equals(_projectRoot, projectRoot, StringComparison.Ordinal))
+        {
+            _projectRoot = projectRoot;
+            InvalidateLookResolutionCache();
+        }
+
         if (_sceneDirty)
         {
             RebuildScene(ref world, ref alloc, stageAssets, projectRoot);
         }
+        else if (_lookDirty)
+        {
+            RefreshPointLightsLive(in world);
+            _lookDirty = false;
+        }
 
         UpdateEditorCameraData(ref world);
+    }
+
+    public void InvalidateLookResolutionCache()
+    {
+        _cachedLookAssetsRef = null;
+        _cachedLookRev = int.MinValue;
+        _cachedLookCount = -1;
+        _cachedLookRoot = string.Empty;
+        _cachedLookRawPath = string.Empty;
+    }
+
+    public static string NormalizeLookRelativePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        string normalized = path.Trim().Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized.Substring(2);
+        }
+
+        return normalized;
+    }
+
+    internal static bool TryResolveLookLexicalPath(string projectRoot, string? rawPath, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            !trimmed.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+                ? trimmed.Replace('\\', '/')
+                : trimmed;
+
+            if (Path.IsPathRooted(osPath))
+            {
+                if (!Path.IsPathFullyQualified(osPath))
+                {
+                    return false;
+                }
+
+                fullPath = Path.GetFullPath(osPath);
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(projectRoot) || projectRoot.IndexOf('\0') >= 0)
+            {
+                return false;
+            }
+
+            string fullRoot = Path.GetFullPath(projectRoot);
+            string fullRootWithSep = (fullRoot.EndsWith(Path.DirectorySeparatorChar) || fullRoot.EndsWith(Path.AltDirectorySeparatorChar))
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
+            string combined = Path.GetFullPath(Path.Combine(fullRoot, osPath));
+            if (!combined.StartsWith(fullRootWithSep, s_pathComparison))
+            {
+                return false;
+            }
+
+            fullPath = combined;
+            return true;
+        }
+        catch
+        {
+            fullPath = string.Empty;
+            return false;
+        }
+    }
+
+    internal static bool TryResolveLookFilePath(string projectRoot, string? rawPath, out string fullPath, out string error)
+    {
+        fullPath = string.Empty;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            error = "Look preset path cannot be empty.";
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            error = $"Invalid Look preset path '{rawPath}': contains null character.";
+            return false;
+        }
+
+        if (!trimmed.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Expected a .look.json preset file: '{trimmed}'.";
+            return false;
+        }
+
+        if (!TryResolveLookLexicalPath(projectRoot, trimmed, out string resolved))
+        {
+            error = $"Invalid or out-of-project Look preset path: '{trimmed}'.";
+            return false;
+        }
+
+        if (!File.Exists(resolved))
+        {
+            error = $"Look preset file not found: '{resolved}'.";
+            return false;
+        }
+
+        fullPath = resolved;
+        return true;
+    }
+
+    public LookPresetResolution ResolveLookPreset(
+        string? rawLookPresetPath,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
+        int lookAssetsRevision,
+        string? projectRootOverride = null)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRootOverride) ? projectRootOverride : _projectRoot;
+        string raw = rawLookPresetPath ?? string.Empty;
+        int listCount = lookAssets?.Count ?? -1;
+
+        if (_cachedLookRev == lookAssetsRevision &&
+            _cachedLookCount == listCount &&
+            ReferenceEquals(_cachedLookAssetsRef, lookAssets) &&
+            string.Equals(_cachedLookRoot, effectiveRoot, StringComparison.Ordinal) &&
+            string.Equals(_cachedLookRawPath, raw, StringComparison.Ordinal))
+        {
+            return _cachedLookResolution;
+        }
+
+        LookPresetResolution resolved = ComputeLookPresetResolution(raw, lookAssets, effectiveRoot);
+        _cachedLookAssetsRef = lookAssets;
+        _cachedLookRev = lookAssetsRevision;
+        _cachedLookCount = listCount;
+        _cachedLookRoot = effectiveRoot;
+        _cachedLookRawPath = raw;
+        _cachedLookResolution = resolved;
+        return resolved;
+    }
+
+    public bool SetSceneLookPreset(int sceneIndex, string? newLookPresetPath, EditorConsoleLog? log = null)
+    {
+        EngineWorld emptyWorld = default;
+        return SetSceneLookPreset(sceneIndex, newLookPresetPath, ref emptyWorld, log);
+    }
+
+    public bool SetSceneLookPreset(int sceneIndex, string? newLookPresetPath, ref EngineWorld world, EditorConsoleLog? log = null)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[sceneIndex].Doc;
+        string normalized = NormalizeLookRelativePath(newLookPresetPath);
+        if (string.Equals(doc.LookPresetPath, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        doc.LookPresetPath = normalized;
+        doc.CommitUndo();
+        InvalidateLookResolutionCache();
+
+        if (sceneIndex == _activeSceneIndex)
+        {
+            if (!RefreshActiveSceneLook(_projectRoot, in world, out string loadErr, keepExistingOnParseError: false) &&
+                !string.IsNullOrEmpty(loadErr))
+            {
+                log?.Error($"Failed to load Look preset '{normalized}': {loadErr}");
+            }
+        }
+
+        return true;
+    }
+
+    public bool DoesPathMatchActiveSceneLook(string? fullPath, string? projectRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || (uint)_activeSceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        string activeLook = _scenes[_activeSceneIndex].Doc.LookPresetPath;
+        if (string.IsNullOrWhiteSpace(activeLook))
+        {
+            return false;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if (!TryResolveLookLexicalPath(effectiveRoot, fullPath, out string normalizedTarget) ||
+            !TryResolveLookLexicalPath(effectiveRoot, activeLook, out string activeResolved))
+        {
+            return false;
+        }
+
+        return string.Equals(activeResolved, normalizedTarget, s_pathComparison);
+    }
+
+    public bool RefreshActiveSceneLookIfMissing(string projectRoot, in EngineWorld world)
+    {
+        InvalidateLookResolutionCache();
+        if ((uint)_activeSceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        string activeLook = _scenes[_activeSceneIndex].Doc.LookPresetPath;
+        if (string.IsNullOrWhiteSpace(activeLook))
+        {
+            return false;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if (TryResolveLookFilePath(effectiveRoot, activeLook, out _, out _))
+        {
+            return false;
+        }
+
+        RefreshActiveSceneLook(effectiveRoot, in world, out _, keepExistingOnParseError: false);
+        return true;
+    }
+
+    public bool TryReloadReferencedLook(
+        string? changedFullPath,
+        string? projectRoot,
+        out bool matchedActiveScene,
+        out string error)
+    {
+        EngineWorld emptyWorld = default;
+        return TryReloadReferencedLook(changedFullPath, projectRoot, in emptyWorld, out matchedActiveScene, out error);
+    }
+
+    public bool TryReloadReferencedLook(
+        string? changedFullPath,
+        string? projectRoot,
+        in EngineWorld world,
+        out bool matchedActiveScene,
+        out string error)
+    {
+        matchedActiveScene = false;
+        error = string.Empty;
+        InvalidateLookResolutionCache();
+
+        if (!DoesPathMatchActiveSceneLook(changedFullPath, projectRoot))
+        {
+            return false;
+        }
+
+        matchedActiveScene = true;
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        return RefreshActiveSceneLook(effectiveRoot, in world, out error, keepExistingOnParseError: true);
+    }
+
+    private static LookPresetResolution ComputeLookPresetResolution(
+        string raw,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
+        string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new LookPresetResolution(
+                LookPresetResolutionKind.None,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: "(None / Default)");
+        }
+
+        string trimmed = raw.Trim();
+        if (!TryResolveLookLexicalPath(projectRoot, trimmed, out string normalizedFull))
+        {
+            return new LookPresetResolution(
+                LookPresetResolutionKind.MissingOrInvalid,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: trimmed);
+        }
+
+        string normalizedRel = NormalizeLookRelativePath(trimmed);
+
+        // 1. Fast in-memory lookup against AssetBrowserPanel's cached .look.json list (zero disk I/O)
+        if (lookAssets != null)
+        {
+            for (int i = 0; i < lookAssets.Count; i++)
+            {
+                ProjectAssetItem item = lookAssets[i];
+                if (!item.FullPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool relMatch = string.Equals(item.RelativePath, normalizedRel, s_pathComparison);
+                bool fullMatch = false;
+                if (!relMatch)
+                {
+                    try
+                    {
+                        fullMatch = string.Equals(Path.GetFullPath(item.FullPath), normalizedFull, s_pathComparison);
+                    }
+                    catch
+                    {
+                        fullMatch = false;
+                    }
+                }
+
+                if (relMatch || fullMatch)
+                {
+                    return new LookPresetResolution(
+                        LookPresetResolutionKind.ProjectAsset,
+                        matchedAssetIndex: i,
+                        resolvedFullPath: item.FullPath,
+                        displayLabel: item.RelativePath);
+                }
+            }
+        }
+
+        // 2. One-shot fallback for external/non-canonical paths (cached until path or AssetBrowser revision changes)
+        try
+        {
+            if (File.Exists(normalizedFull))
+            {
+                return new LookPresetResolution(
+                    LookPresetResolutionKind.ExternalResolved,
+                    matchedAssetIndex: -1,
+                    resolvedFullPath: normalizedFull,
+                    displayLabel: trimmed);
+            }
+        }
+        catch
+        {
+        }
+
+        return new LookPresetResolution(
+            LookPresetResolutionKind.MissingOrInvalid,
+            matchedAssetIndex: -1,
+            resolvedFullPath: string.Empty,
+            displayLabel: trimmed);
+    }
+
+    private bool LoadActiveSceneLook(string projectRoot, out string error, bool keepExistingOnParseError)
+    {
+        error = string.Empty;
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if ((uint)_activeSceneIndex >= (uint)_scenes.Count)
+        {
+            _activeLookPreset = LookPresetData.Default;
+            _baseLookLighting = SceneLighting.Default;
+            _levelLighting = _baseLookLighting;
+            return true;
+        }
+
+        LevelDocument activeDoc = _scenes[_activeSceneIndex].Doc;
+        if (string.IsNullOrWhiteSpace(activeDoc.LookPresetPath) ||
+            !TryResolveLookFilePath(effectiveRoot, activeDoc.LookPresetPath, out string resolvedLook, out _))
+        {
+            _activeLookPreset = LookPresetData.Default;
+            _baseLookLighting = SceneLighting.Default;
+            _levelLighting = _baseLookLighting;
+            return true;
+        }
+
+        if (LookDataSystem.TryLoadFromFile(resolvedLook, out LookPresetData lookPreset, out string loadErr))
+        {
+            _activeLookPreset = lookPreset;
+            LookDataSystem.ApplyTo(in _activeLookPreset, out _baseLookLighting, out _);
+            _levelLighting = _baseLookLighting;
+            return true;
+        }
+
+        error = loadErr;
+        if (!keepExistingOnParseError)
+        {
+            _activeLookPreset = LookPresetData.Default;
+            _baseLookLighting = SceneLighting.Default;
+            _levelLighting = _baseLookLighting;
+        }
+
+        return false;
+    }
+
+    private bool RefreshActiveSceneLook(string projectRoot, in EngineWorld world, out string error, bool keepExistingOnParseError)
+    {
+        bool ok = LoadActiveSceneLook(projectRoot, out error, keepExistingOnParseError);
+        if (ok || !keepExistingOnParseError)
+        {
+            if (world.Entities.Capacity > 0)
+            {
+                RefreshPointLightsLive(in world);
+                _lookDirty = false;
+            }
+            else
+            {
+                _lookDirty = true;
+            }
+        }
+
+        return ok;
     }
 
     public void RebuildScene(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
@@ -799,19 +1299,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         // Load lighting & Post-FX from Active Scene's LookPresetPath
-        _baseLookLighting = SceneLighting.Default;
-        _levelPostFx = PostFxSettings.Default;
-        LevelDocument activeDoc = ActiveScene.Doc;
-        if (!string.IsNullOrWhiteSpace(activeDoc.LookPresetPath))
-        {
-            string? resolvedLook = PreviewStageAssets.ResolveAssetFilePath(projectRoot, activeDoc.LookPresetPath);
-            if (resolvedLook != null && LookDataSystem.TryLoadFromFile(resolvedLook, out LookPresetData lookPreset, out _))
-            {
-                LookDataSystem.ApplyTo(in lookPreset, out _baseLookLighting, out _levelPostFx);
-            }
-        }
-
-        _levelLighting = _baseLookLighting;
+        LoadActiveSceneLook(projectRoot, out _, keepExistingOnParseError: false);
 
         // Instantiate every visible scene slot under its own isolated RuntimeSceneId
         for (int s = 0; s < _scenes.Count; s++)
@@ -834,6 +1322,8 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = false;
+        _lookDirty = false;
+        InvalidateLookResolutionCache();
         ValidateSelection();
     }
 
@@ -1944,12 +2434,17 @@ public sealed unsafe class LevelWorkspace
         return pendingAction;
     }
 
-    public void DrawInspectorPanel(ref EngineWorld world, EditorConsoleLog? log = null)
+    public LevelInspectorAction DrawInspectorPanel(
+        ref EngineWorld world,
+        EditorConsoleLog? log = null,
+        IReadOnlyList<ProjectAssetItem>? lookAssets = null,
+        int lookAssetsRevision = 0)
     {
+        LevelInspectorAction pendingAction = default;
         if (!ImGui.Begin(EditorPanels.Inspector))
         {
             ImGui.End();
-            return;
+            return pendingAction;
         }
 
         try
@@ -1988,36 +2483,38 @@ public sealed unsafe class LevelWorkspace
 
                 if (EditorUi.BeginSection("InspLevelDoc", EditorIcons.FileJson, "Level Document", defaultOpen: false))
                 {
+                    LookPresetResolution lookResolution = default;
                     if (EditorUi.BeginPropertyGrid("LvDocGrid"))
                     {
-                        bool docEdited = false;
                         if (EditorUi.PropertyText("Level Name", ref inspectedDoc.Name, 60u, out bool c1))
                         {
                             inspectedDoc.IsDirty = true;
                         }
 
-                        docEdited |= c1;
-
-                        if (EditorUi.PropertyText("Look Preset", ref inspectedDoc.LookPresetPath, 240u, out bool c2))
-                        {
-                            inspectedDoc.IsDirty = true;
-                        }
-
-                        if (c2)
-                        {
-                            docEdited = true;
-                            if (isActiveScene)
-                            {
-                                _sceneDirty = true;
-                            }
-                        }
-
-                        if (docEdited)
+                        if (c1)
                         {
                             inspectedDoc.CommitUndo();
                         }
 
+                        lookResolution = DrawLookPresetPickerRow(
+                            ref world,
+                            inspectedSceneIdx,
+                            inspectedDoc,
+                            lookAssets,
+                            lookAssetsRevision,
+                            log,
+                            ref pendingAction);
+
                         EditorUi.EndPropertyGrid();
+                    }
+
+                    if (lookResolution.IsUnresolved)
+                    {
+                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                        ImGui.PushTextWrapPos(0f);
+                        ImGui.TextUnformatted($"{EditorIcons.AlertTriangle} Missing or invalid Look preset: {inspectedDoc.LookPresetPath}");
+                        ImGui.PopTextWrapPos();
+                        ImGui.PopStyleColor();
                     }
 
                     if (!string.IsNullOrEmpty(inspectedDoc.TilemapPath))
@@ -2070,6 +2567,180 @@ public sealed unsafe class LevelWorkspace
         {
             ImGui.End();
         }
+
+        return pendingAction;
+    }
+
+    private LookPresetResolution DrawLookPresetPickerRow(
+        ref EngineWorld world,
+        int inspectedSceneIdx,
+        LevelDocument inspectedDoc,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
+        int lookAssetsRevision,
+        EditorConsoleLog? log,
+        ref LevelInspectorAction pendingAction)
+    {
+        EditorUi.PropertyRow("Look Preset", "Lighting & Post-FX preset (.look.json) for this scene");
+        LookPresetResolution res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+
+        const float Gap = 4f;
+        const float MinComboWForLabel = 96f;
+        const float MinComboW = 32f;
+
+        float rawAvailW = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        float fullBtnW = ImGui.CalcTextSize($"{EditorIcons.Sun} Open in Look-Dev").X + 9f * 2f;
+        float shortBtnW = ImGui.CalcTextSize($"{EditorIcons.Sun} Look-Dev").X + 9f * 2f;
+        float iconBtnW = ImGui.CalcTextSize(EditorIcons.Sun).X + 7f * 2f;
+
+        string? openBtnLabel;
+        float openBtnW;
+        if (rawAvailW - fullBtnW - Gap >= MinComboWForLabel)
+        {
+            openBtnLabel = "Open in Look-Dev";
+            openBtnW = fullBtnW;
+        }
+        else if (rawAvailW - shortBtnW - Gap >= MinComboWForLabel)
+        {
+            openBtnLabel = "Look-Dev";
+            openBtnW = shortBtnW;
+        }
+        else
+        {
+            openBtnLabel = null;
+            openBtnW = iconBtnW;
+        }
+
+        float comboW = MathF.Max(MinComboW, rawAvailW - openBtnW - Gap);
+
+        string sanitizedDisplay = ImGuiFieldHelpers.SanitizeImGuiLabel(res.DisplayLabel);
+        string previewLabel = res.IsUnresolved
+            ? $"{EditorIcons.AlertTriangle} {sanitizedDisplay}"
+            : sanitizedDisplay;
+
+        ImGui.SetNextItemWidth(comboW);
+        if (res.IsUnresolved)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+        }
+
+        bool comboOpen = ImGui.BeginCombo("##LookPresetPicker", previewLabel, ImGuiComboFlags.HeightLarge);
+        if (res.IsUnresolved)
+        {
+            ImGui.PopStyleColor();
+        }
+
+        if (comboOpen)
+        {
+            try
+            {
+                bool isNone = res.Kind == LookPresetResolutionKind.None;
+                if (ImGui.Selectable("(None / Default)##LookNone", isNone))
+                {
+                    if (!isNone)
+                    {
+                        SetSceneLookPreset(inspectedSceneIdx, string.Empty, ref world, log);
+                        res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+                    }
+                }
+
+                if (isNone)
+                {
+                    ImGui.SetItemDefaultFocus();
+                }
+
+                if (!isNone && res.MatchedAssetIndex < 0)
+                {
+                    ImGui.Separator();
+                    if (res.IsUnresolved)
+                    {
+                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                        string missingLabel = ImGuiFieldHelpers.AppendId(
+                            $"{EditorIcons.AlertTriangle}  {res.DisplayLabel} (Missing)",
+                            "###LookCurrentCustom");
+                        ImGui.Selectable(missingLabel, true);
+                        ImGui.PopStyleColor();
+                    }
+                    else
+                    {
+                        string externalLabel = ImGuiFieldHelpers.AppendId(
+                            $"{EditorIcons.Sun}  {res.DisplayLabel} (External)",
+                            "###LookCurrentCustom");
+                        ImGui.Selectable(externalLabel, true);
+                    }
+
+                    ImGui.SetItemDefaultFocus();
+                }
+
+                ImGui.Separator();
+                if (lookAssets != null && lookAssets.Count > 0)
+                {
+                    for (int i = 0; i < lookAssets.Count; i++)
+                    {
+                        ProjectAssetItem item = lookAssets[i];
+                        bool isSelected = res.MatchedAssetIndex == i;
+                        ImGui.PushID(i);
+                        try
+                        {
+                            string itemLabel = ImGuiFieldHelpers.AppendId($"{EditorIcons.Sun}  {item.RelativePath}", "###LookOpt");
+                            if (ImGui.Selectable(itemLabel, isSelected))
+                            {
+                                SetSceneLookPreset(inspectedSceneIdx, item.RelativePath, ref world, log);
+                                res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+                            }
+
+                            if (isSelected)
+                            {
+                                ImGui.SetItemDefaultFocus();
+                            }
+                        }
+                        finally
+                        {
+                            ImGui.PopID();
+                        }
+                    }
+                }
+                else
+                {
+                    ImGuiFieldHelpers.TextDisabledUnformatted("No .look.json files found in assets/");
+                }
+            }
+            finally
+            {
+                ImGui.EndCombo();
+            }
+        }
+        else
+        {
+            string comboTooltip = res.Kind switch
+            {
+                LookPresetResolutionKind.ProjectAsset => $"Look preset: '{res.DisplayLabel}'",
+                LookPresetResolutionKind.ExternalResolved => $"External Look preset (outside assets/): '{res.ResolvedFullPath}'",
+                LookPresetResolutionKind.MissingOrInvalid => $"Missing or invalid Look preset: '{inspectedDoc.LookPresetPath}'.\nPath is preserved in the level document; pick another preset or (None / Default) to replace it.",
+                _ => "Using Bring Engine default scene lighting and Post-FX.",
+            };
+            EditorUi.Tooltip(comboTooltip);
+        }
+
+        ImGui.SameLine(0f, Gap);
+        string openTooltip = res.Kind switch
+        {
+            LookPresetResolutionKind.ProjectAsset => $"Open '{res.DisplayLabel}' in VFX & Look-Dev workspace",
+            LookPresetResolutionKind.ExternalResolved => $"Open external Look preset '{res.ResolvedFullPath}' in VFX & Look-Dev workspace",
+            LookPresetResolutionKind.MissingOrInvalid => $"Cannot open in Look-Dev: '{res.DisplayLabel}' could not be resolved to an existing .look.json file.",
+            _ => "Select a .look.json preset to open it in VFX & Look-Dev.",
+        };
+        if (EditorUi.ToolbarButton(
+            "OpenLookDev",
+            EditorIcons.Sun,
+            openBtnLabel,
+            openTooltip,
+            enabled: res.CanOpenInLookDev,
+            height: ImGui.GetFrameHeight()))
+        {
+            pendingAction = new LevelInspectorAction(LevelInspectorActionKind.OpenLookPreset, res.ResolvedFullPath);
+        }
+
+        return res;
     }
 
     public void InsertAssetFromBrowser(ProjectAssetItem item, EditorConsoleLog log)
@@ -2450,6 +3121,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         ValidateSelection();
         return true;
     }
@@ -2468,6 +3140,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = true;
+        InvalidateLookResolutionCache();
         ValidateSelection();
         return true;
     }
