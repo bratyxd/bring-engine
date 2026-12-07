@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "Bring Arena",
-  "engine_version": "0.19.1",
+  "engine_version": "0.20.0",
   "project_file": "ShowcaseGame.csproj",
   "game_exe": "",
   "startup_scene": "assets/scenes/arena.blevel.json",
