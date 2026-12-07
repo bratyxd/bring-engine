@@ -13,7 +13,10 @@ using BringEditor.UI;
 using BringEditor.Workspaces;
 using BringEngine;
 using BringEngine.Assets;
+using BringEngine.Assets.Compression;
 using BringEngine.Assets.Data;
+using BringEngine.Assets.Gltf;
+using BringEngine.Assets.Packing;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -25,10 +28,13 @@ using BringEngine.Rendering.Shaders;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Input;
 using BringEngine.Simulation.Particles;
+using BringEngine.Simulation.RenderData;
+using BringEngine.Simulation.Rig2D;
 using BringEngine.Simulation.Ui;
 using BringEngine.Simulation.World;
 using Hexa.NET.ImGui;
 using SDL3;
+using StbImageWriteSharp;
 
 namespace BringEditor;
 
@@ -220,11 +226,13 @@ public sealed unsafe class EditorApp
             _imguiRenderer.Initialize(in *gpuPtr);
 
             _assetBrowser.SetProjectRoot(projectRoot);
+            _stageAssets.RefreshProjectIndex(projectRoot);
+            _stageAssets.LogPendingIndexWarnings(_console);
             _packController.RefreshStaleStatus(projectRoot);
 
             _vfxWorkspace.Initialize(ref world, ref alloc, _stageAssets);
             _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
-            _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets);
+            _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
 
             bool openedPrimaryLevel = false;
             if (!string.IsNullOrWhiteSpace(_options.OpenFile))
@@ -297,7 +305,7 @@ public sealed unsafe class EditorApp
                 bool isWindowFocused = world.Input.IsWindowFocused;
                 if (!_wasWindowFocused && isWindowFocused)
                 {
-                    HandleWindowFocusRegained(projectRoot, in world);
+                    HandleWindowFocusRegained(projectRoot, ref world);
                 }
 
                 _wasWindowFocused = isWindowFocused;
@@ -325,7 +333,7 @@ public sealed unsafe class EditorApp
                 if (win.Minimized != 0 || (win.Window != nint.Zero && (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
                 {
                     _playController.Poll(_console);
-                    PollPackAndPendingPlay(projectRoot, out bool launchPlayWhileMinimized);
+                    PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayWhileMinimized);
                     if (launchPlayWhileMinimized)
                     {
                         LaunchPlayNow(projectRoot);
@@ -337,7 +345,7 @@ public sealed unsafe class EditorApp
 
                 if (watchPtr != null && _hotReloadEnabled)
                 {
-                    PollHotReloadEvents(watchPtr, projectRoot, in world);
+                    PollHotReloadEvents(watchPtr, projectRoot, ref world);
                 }
 
                 ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, projectRoot, dt, captureToOffscreen: false);
@@ -357,6 +365,7 @@ public sealed unsafe class EditorApp
                 AssetWatchSystem.Stop(watchPtr);
             }
 
+            _vfxWorkspace.Dispose(ref world, ref alloc);
             _levelWorkspace.Dispose(ref world, ref alloc);
             _uiWorkspace.Dispose();
             _thumbnailCache.Dispose(_imguiRenderer);
@@ -376,10 +385,7 @@ public sealed unsafe class EditorApp
 
             PlatformSystem.Shutdown(ref win);
 
-            if (world.Assets.MaxFonts > 0)
-            {
-                AssetSystem.UnloadByBundle(ref world.Assets, _stageAssets.PreviewBundle);
-            }
+            _stageAssets.Dispose(ref world);
 
             alloc.Dispose();
         }
@@ -471,6 +477,7 @@ public sealed unsafe class EditorApp
 
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
+            _vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, _stageAssets);
             _vfxWorkspace.StepCamera(ref world);
             _vfxWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
             simDt = _vfxWorkspace.IsPlaying ? dt : 0f;
@@ -482,7 +489,7 @@ public sealed unsafe class EditorApp
         }
         else
         {
-            _uiWorkspace.StepAndSync(ref world, in world.Input, _lastViewportMin, _lastViewportSize, _lastViewportHovered, dt);
+            _uiWorkspace.StepAndSync(ref world, ref alloc, in world.Input, _lastViewportMin, _lastViewportSize, _lastViewportHovered, dt, projectRoot);
             _uiWorkspace.GetActiveLightingAndPostFx(out lighting, out postFx);
         }
 
@@ -526,7 +533,7 @@ public sealed unsafe class EditorApp
         ImGui.NewFrame();
 
         _playController.Poll(_console);
-        PollPackAndPendingPlay(projectRoot, out bool launchPlayNow);
+        PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayNow);
         if (launchPlayNow)
         {
             LaunchPlayNow(projectRoot);
@@ -544,6 +551,11 @@ public sealed unsafe class EditorApp
         AssetBrowserAction browserAction = _assetBrowser.DrawPanel(_thumbnailCache, _imguiRenderer);
         if (_assetBrowser.ConsumeManualRefreshSignal())
         {
+            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: true);
+            _stageAssets.LogPendingIndexWarnings(_console);
+            _levelWorkspace.MarkSceneDirty();
+            _uiWorkspace.MarkAssetsDirty();
+            _vfxWorkspace.MarkAssetsDirty();
             _packController.RefreshStaleStatus(projectRoot);
         }
 
@@ -559,11 +571,16 @@ public sealed unsafe class EditorApp
         {
             RecordInternalSave(_spriteSliceEditor.PackJsonPath);
             _assetBrowser.Refresh();
+            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: false);
+            _stageAssets.LogPendingIndexWarnings(_console);
+            _levelWorkspace.MarkSceneDirty();
+            _uiWorkspace.MarkAssetsDirty();
+            _vfxWorkspace.MarkAssetsDirty();
             _packController.RefreshStaleStatus(projectRoot);
         }
 
         DrawConfirmUnsavedActionModal(ref world, ref alloc, projectRoot);
-        DrawConfirmQuitModal(projectRoot, in world);
+        DrawConfirmQuitModal(projectRoot, ref world);
 
         ImGui.Render();
 
@@ -1989,10 +2006,10 @@ public sealed unsafe class EditorApp
     internal bool BeginSaveAllAndQuit(string projectRoot)
     {
         EngineWorld emptyWorld = default;
-        return BeginSaveAllAndQuit(projectRoot, in emptyWorld);
+        return BeginSaveAllAndQuit(projectRoot, ref emptyWorld);
     }
 
-    internal bool BeginSaveAllAndQuit(string projectRoot, in EngineWorld world)
+    internal bool BeginSaveAllAndQuit(string projectRoot, ref EngineWorld world)
     {
         _pendingPlayAfterPack = false;
         _confirmQuitModal = false;
@@ -2009,6 +2026,12 @@ public sealed unsafe class EditorApp
             if (_spriteSliceEditor.TrySaveCurrent(_console))
             {
                 RecordInternalSave(_spriteSliceEditor.PackJsonPath);
+                _assetBrowser.Refresh();
+                _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: false);
+                _stageAssets.LogPendingIndexWarnings(_console);
+                _levelWorkspace.MarkSceneDirty();
+                _uiWorkspace.MarkAssetsDirty();
+                _vfxWorkspace.MarkAssetsDirty();
                 _packController.RefreshStaleStatus(projectRoot);
                 savedCount++;
             }
@@ -2136,7 +2159,7 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private void DrawConfirmQuitModal(string projectRoot, in EngineWorld world)
+    private void DrawConfirmQuitModal(string projectRoot, ref EngineWorld world)
     {
         const string PopupId = EditorIcons.AlertTriangle + "  Unsaved Changes###ConfirmQuitModal";
         if (_confirmQuitModal)
@@ -2197,7 +2220,7 @@ public sealed unsafe class EditorApp
                 active: EditorTheme.SuccessActive,
                 height: 28f))
             {
-                BeginSaveAllAndQuit(projectRoot, in world);
+                BeginSaveAllAndQuit(projectRoot, ref world);
                 ImGui.CloseCurrentPopup();
             }
 
@@ -3088,10 +3111,15 @@ public sealed unsafe class EditorApp
             targetPath: fullPath);
     }
 
-    internal void HandleWindowFocusRegained(string projectRoot, in EngineWorld world)
+    internal void HandleWindowFocusRegained(string projectRoot, ref EngineWorld world)
     {
         _packController.RefreshStaleStatus(projectRoot);
         _assetBrowser.Refresh();
+        _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: false);
+        _stageAssets.LogPendingIndexWarnings(_console);
+        _levelWorkspace.MarkSceneDirty();
+        _uiWorkspace.MarkAssetsDirty();
+        _vfxWorkspace.MarkAssetsDirty();
         _levelWorkspace.RefreshActiveSceneLookIfMissing(projectRoot, in world);
     }
 
@@ -3184,9 +3212,17 @@ public sealed unsafe class EditorApp
                 break;
 
             case AssetBrowserActionKind.AssignToVfx:
-                _vfxWorkspace.AssignTextureFromBrowser(action.Item.RelativePath, ref world, projectRoot, ref alloc, _stageAssets);
+                _vfxWorkspace.AssignTextureFromBrowser(action.Item, ref world, projectRoot, ref alloc, _stageAssets);
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
-                _console.Info($"Assigned VFX texture '{action.Item.RelativePath}'.");
+                if (_vfxWorkspace.VfxDoc.Preset.SpriteRegionName.Length > 0)
+                {
+                    _console.Info($"Assigned VFX sprite region '{_vfxWorkspace.VfxDoc.Preset.SpriteRegionName}'.");
+                }
+                else
+                {
+                    _console.Info($"Assigned VFX texture '{_vfxWorkspace.VfxDoc.Preset.TextureName}'.");
+                }
+
                 break;
 
             case AssetBrowserActionKind.EditSpriteSlice:
@@ -3708,9 +3744,41 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot, in EngineWorld world)
+    private static bool IsReloadableVisualAssetPath(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath))
+        {
+            return false;
+        }
+
+        if (fullPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) ||
+            fullPath.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string ext = Path.GetExtension(fullPath);
+        return ext.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".tga", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".glb", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".gltf", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".bglb", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ttc", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".brig", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".bpack", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ldtk", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".tmj", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot, ref EngineWorld world)
     {
         bool changedAny = false;
+        bool packJsonChanged = false;
+        bool visualAssetChanged = false;
         while (AssetWatchSystem.PollChanged(watchPtr, out AssetWatchEvent ev))
         {
             string full = ev.FullPath.Length > 0 ? ev.FullPath.ToString() : string.Empty;
@@ -3722,6 +3790,18 @@ public sealed unsafe class EditorApp
 
             _hotReloadEventCount++;
             changedAny = true;
+            if (!string.IsNullOrEmpty(full))
+            {
+                if (string.Equals(Path.GetFileName(full), "pack.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    packJsonChanged = true;
+                }
+                else if (IsReloadableVisualAssetPath(full))
+                {
+                    visualAssetChanged = true;
+                }
+            }
+
             string rel = ev.RelativePath.Length > 0 ? ev.RelativePath.ToString() : full;
             _console.Info($"[Hot-Reload] Detected file change: '{rel}'");
 
@@ -3733,7 +3813,15 @@ public sealed unsafe class EditorApp
 
         if (changedAny)
         {
-            _stageAssets.ClearFailedCache();
+            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: visualAssetChanged);
+            _stageAssets.LogPendingIndexWarnings(_console);
+            _uiWorkspace.MarkAssetsDirty();
+            if (packJsonChanged || visualAssetChanged)
+            {
+                _levelWorkspace.MarkSceneDirty();
+                _vfxWorkspace.MarkAssetsDirty();
+            }
+
             _assetBrowser.Refresh();
             _packController.RefreshStaleStatus(projectRoot);
         }
@@ -3862,6 +3950,12 @@ public sealed unsafe class EditorApp
 
     internal void PollPackAndPendingPlay(string projectRoot, out bool shouldLaunchPlayNow)
     {
+        EngineWorld emptyWorld = default;
+        PollPackAndPendingPlay(projectRoot, ref emptyWorld, out shouldLaunchPlayNow);
+    }
+
+    internal void PollPackAndPendingPlay(string projectRoot, ref EngineWorld world, out bool shouldLaunchPlayNow)
+    {
         shouldLaunchPlayNow = false;
         _packController.Poll(_console, out bool refreshAssetsAfterPack, out EditorPackOutcome packOutcome);
         if (packOutcome != EditorPackOutcome.None)
@@ -3872,6 +3966,11 @@ public sealed unsafe class EditorApp
         if (refreshAssetsAfterPack)
         {
             _assetBrowser.Refresh();
+            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: true);
+            _stageAssets.LogPendingIndexWarnings(_console);
+            _levelWorkspace.MarkSceneDirty();
+            _uiWorkspace.MarkAssetsDirty();
+            _vfxWorkspace.MarkAssetsDirty();
         }
 
         if (_pendingPlayAfterPack && packOutcome != EditorPackOutcome.None)
@@ -7681,6 +7780,7 @@ public sealed unsafe class EditorApp
                 {
                     quitApp._levelWorkspace.Dispose(ref world, ref alloc);
                     quitApp._uiWorkspace.Dispose();
+                    quitApp._stageAssets.UnloadProjectAssets(ref world);
                     quitApp._playController.Dispose();
                     quitApp._packController.Dispose();
                 }
@@ -7688,7 +7788,10 @@ public sealed unsafe class EditorApp
                 // 10. Level Look Preset Picker, Open-in-Look-Dev Guard & Live Look Sync Self-Test
                 RunLookPresetPickerSelfTest(tempDir, ref world, ref alloc, stageAssets);
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard verified.");
+                // 11. Wave 1: Canonical Asset Keys, pack.json/.bpack Parity Across All 3 Workspaces & Path-Safety Self-Test
+                RunAssetKeyParitySelfTest(tempDir, ref world, ref alloc, stageAssets);
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -7696,10 +7799,7 @@ public sealed unsafe class EditorApp
             {
                 levelWs.Dispose(ref world, ref alloc);
                 uiWs.Dispose();
-                if (world.Assets.MaxFonts > 0)
-                {
-                    AssetSystem.UnloadByBundle(ref world.Assets, stageAssets.PreviewBundle);
-                }
+                stageAssets.Dispose(ref world);
 
                 alloc.Dispose();
             }
@@ -8620,7 +8720,7 @@ public sealed unsafe class EditorApp
             lv.SetSceneLookPreset(0, "assets/looks/day.look.json", ref world, lookApp._console);
             int revBeforeFocusRegain = lookApp._assetBrowser.Revision;
             File.Delete(dayPath);
-            lookApp.HandleWindowFocusRegained(lookProj, in world);
+            lookApp.HandleWindowFocusRegained(lookProj, ref world);
             lv.GetActiveLightingAndPostFx(out SceneLighting focusRegainLight, out _);
             LookPresetResolution focusRegainRes = lv.ResolveLookPreset(
                 lv.ActiveScene.Doc.LookPresetPath,
@@ -8725,9 +8825,1114 @@ public sealed unsafe class EditorApp
         {
             lookApp._levelWorkspace.Dispose(ref world, ref alloc);
             lookApp._uiWorkspace.Dispose();
+            lookApp._stageAssets.UnloadProjectAssets(ref world);
             lookApp._playController.Dispose();
             lookApp._packController.Dispose();
         }
+    }
+
+    private static void RunAssetKeyParitySelfTest(
+        string tempDir,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        long liveBeforeParity = NativeMemoryTracker.LiveBytes;
+
+        string projDir = Path.Combine(tempDir, "asset_parity_proj");
+        string rawCommonDir = Path.Combine(projDir, "raw_assets", "common");
+        string uiRawDir = Path.Combine(rawCommonDir, "ui");
+        string vfxRawDir = Path.Combine(rawCommonDir, "vfx");
+        string texRawDir = Path.Combine(rawCommonDir, "textures");
+        string partsRawDir = Path.Combine(rawCommonDir, "parts");
+        string rigsRawDir = Path.Combine(rawCommonDir, "rigs");
+        string propsRawDir = Path.Combine(rawCommonDir, "props");
+        string fontsRawDir = Path.Combine(rawCommonDir, "fonts");
+        string vfxAssetsDir = Path.Combine(projDir, "assets", "vfx");
+        string tilemapAssetsDir = Path.Combine(projDir, "assets", "tilemaps");
+        string bundlesDir = Path.Combine(projDir, "bundles");
+
+        Directory.CreateDirectory(uiRawDir);
+        Directory.CreateDirectory(vfxRawDir);
+        Directory.CreateDirectory(texRawDir);
+        Directory.CreateDirectory(partsRawDir);
+        Directory.CreateDirectory(rigsRawDir);
+        Directory.CreateDirectory(propsRawDir);
+        Directory.CreateDirectory(fontsRawDir);
+        Directory.CreateDirectory(vfxAssetsDir);
+        Directory.CreateDirectory(tilemapAssetsDir);
+        Directory.CreateDirectory(bundlesDir);
+
+        // Write real valid 16x16 PNGs, GLB, TTF, Rig2D JSON, VFX JSON, Tilemap TMJ, and pack.json
+        string panelPng = Path.Combine(uiRawDir, "panel.png");
+        string sparkPng = Path.Combine(vfxRawDir, "spark.png");
+        string noisePng = Path.Combine(texRawDir, "noise.png");
+        string bodyPartPng = Path.Combine(partsRawDir, "body.png");
+        string fx0PartPng = Path.Combine(partsRawDir, "fx_0.png");
+        string fx1PartPng = Path.Combine(partsRawDir, "fx_1.png");
+        WriteSolidTestPng(panelPng, 16, 16, 40, 140, 220, 255);
+        WriteSolidTestPng(sparkPng, 16, 16, 255, 200, 60, 255);
+        WriteSolidTestPng(noisePng, 16, 16, 180, 180, 180, 255);
+        WriteSolidTestPng(bodyPartPng, 16, 16, 90, 220, 110, 255);
+        WriteSolidTestPng(fx0PartPng, 16, 16, 255, 90, 90, 255);
+        WriteSolidTestPng(fx1PartPng, 16, 16, 255, 180, 90, 255);
+
+        string crateGlbPath = Path.Combine(propsRawDir, "crate.glb");
+        byte[] crateGlbBytes = GlbBuilder.BuildGlb(GlbBuilder.CreateBoxSpec(Vec3.One, ColorF.White, metallic: 0.1f, roughness: 0.6f));
+        File.WriteAllBytes(crateGlbPath, crateGlbBytes);
+
+        string fontTtfPath = Path.Combine(fontsRawDir, "main.ttf");
+        using (Stream? fontStream = typeof(EditorApp).Assembly.GetManifestResourceStream("BringEditor.Fonts.Inter-Regular.ttf"))
+        {
+            if (fontStream == null)
+            {
+                throw new InvalidOperationException("Embedded Inter-Regular.ttf resource missing for asset key parity self-test.");
+            }
+
+            using var fs = new FileStream(fontTtfPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            fontStream.CopyTo(fs);
+        }
+
+        string rigJsonPath = Path.Combine(rigsRawDir, "hero.rig2d.json");
+        const string HeroRigJson = """
+            {
+              "name": "hero",
+              "pixelsPerUnit": 100,
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 }
+              ],
+              "slots": [
+                { "name": "body_slot", "bone": "root", "attachment": "body_att" },
+                { "name": "fx_slot", "bone": "root", "attachment": "fx_seq" }
+              ],
+              "skins": {
+                "default": {
+                  "body_slot": {
+                    "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                  },
+                  "fx_slot": {
+                    "fx_seq": { "type": "sequence", "frames": ["parts/fx_0", "parts/fx_1"], "width": 16, "height": 16, "fps": 12 }
+                  }
+                }
+              },
+              "animations": {
+                "idle": { "duration": 0.5 }
+              }
+            }
+            """;
+        File.WriteAllText(rigJsonPath, HeroRigJson, new UTF8Encoding(false));
+
+        string packJsonPath = Path.Combine(rawCommonDir, "pack.json");
+        const string PackJson = """
+            {
+              "compression": "lz4",
+              "sprites": [
+                { "path": "ui/panel.png", "name": "hud_panel", "slice": [4, 5, 6, 7], "pivot": [0.25, 0.75] },
+                { "path": "textures/noise.png", "name": "tile_noise", "atlas": false, "wrap": true, "nearest": true }
+              ],
+              "fonts": [
+                { "path": "fonts/main.ttf", "name": "game_font", "pixel_size": 48, "atlas_size": 512, "sdf_padding": 6 }
+              ]
+            }
+            """;
+        File.WriteAllText(packJsonPath, PackJson, new UTF8Encoding(false));
+
+        string vfxPresetPath = Path.Combine(vfxAssetsDir, "ember.vfx.json");
+        VfxPresetData emberPreset = VfxPresetData.Default;
+        emberPreset.Name = FixedString64.From("ember");
+        emberPreset.SpriteRegionName = FixedString256.From("vfx/spark");
+        emberPreset.TextureName = default;
+        emberPreset.InitialBurst = 4;
+        VfxDataSystem.SaveToFile(vfxPresetPath, in emberPreset, indented: true);
+
+        string tmjPath = Path.Combine(tilemapAssetsDir, "map.tmj");
+        const string SimpleTmj = """
+            {
+              "width": 2,
+              "height": 2,
+              "tilewidth": 16,
+              "tileheight": 16,
+              "layers": [
+                { "name": "solid", "type": "tilelayer", "width": 2, "height": 2, "data": [1, 1, 0, 1] }
+              ]
+            }
+            """;
+        File.WriteAllText(tmjPath, SimpleTmj, new UTF8Encoding(false));
+
+        // Corrupt stale bundles/common.bpack must be ignored when raw_assets/common/ exists
+        File.WriteAllBytes(Path.Combine(bundlesDir, "common.bpack"), new byte[] { 0xDE, 0xAD, 0xBE, 0xEF });
+
+        var parityLevelWs = new LevelWorkspace();
+        var parityVfxWs = new VfxLookWorkspace();
+        var parityUiWs = new UiWorkspace();
+        var consoleLog = new EditorConsoleLog();
+
+        try
+        {
+            // 1. AssetBrowserPanel canonical key emission (honoring pack.json name overrides, atlas:false, slice, pivot)
+            var browser = new AssetBrowserPanel();
+            browser.SetProjectRoot(projDir);
+
+            ProjectAssetItem? crateItem = null;
+            ProjectAssetItem? panelItem = null;
+            ProjectAssetItem? sparkItem = null;
+            ProjectAssetItem? noiseItem = null;
+            ProjectAssetItem? rigItem = null;
+            ProjectAssetItem? vfxItem = null;
+            ProjectAssetItem? tmjItem = null;
+
+            for (int i = 0; i < browser.Items.Count; i++)
+            {
+                ProjectAssetItem it = browser.Items[i];
+                if (it.RelativePath == "raw_assets/common/props/crate.glb")
+                {
+                    crateItem = it;
+                }
+                else if (it.RelativePath == "raw_assets/common/ui/panel.png")
+                {
+                    panelItem = it;
+                }
+                else if (it.RelativePath == "raw_assets/common/vfx/spark.png")
+                {
+                    sparkItem = it;
+                }
+                else if (it.RelativePath == "raw_assets/common/textures/noise.png")
+                {
+                    noiseItem = it;
+                }
+                else if (it.RelativePath == "raw_assets/common/rigs/hero.rig2d.json")
+                {
+                    rigItem = it;
+                }
+                else if (it.RelativePath == "assets/vfx/ember.vfx.json")
+                {
+                    vfxItem = it;
+                }
+                else if (it.RelativePath == "assets/tilemaps/map.tmj")
+                {
+                    tmjItem = it;
+                }
+            }
+
+            if (!crateItem.HasValue || crateItem.Value.CanonicalKey != "props/crate" ||
+                !panelItem.HasValue || panelItem.Value.CanonicalKey != "hud_panel" || panelItem.Value.IsStandaloneTexture || !panelItem.Value.HasPackSlice || !panelItem.Value.HasPackPivot ||
+                MathF.Abs(panelItem.Value.PackPivot.X - 0.25f) > 1e-3f || MathF.Abs(panelItem.Value.PackPivot.Y - 0.75f) > 1e-3f ||
+                !sparkItem.HasValue || sparkItem.Value.CanonicalKey != "vfx/spark" || sparkItem.Value.IsStandaloneTexture ||
+                !noiseItem.HasValue || noiseItem.Value.CanonicalKey != "tile_noise" || !noiseItem.Value.IsStandaloneTexture ||
+                !rigItem.HasValue || rigItem.Value.CanonicalKey != "rigs/hero" ||
+                !vfxItem.HasValue || vfxItem.Value.CanonicalKey != "assets/vfx/ember.vfx.json" ||
+                !tmjItem.HasValue || tmjItem.Value.CanonicalKey != "assets/tilemaps/map.tmj")
+            {
+                throw new InvalidOperationException("AssetBrowserPanel canonical key / pack.json metadata emission mismatch.");
+            }
+
+            // 2. Refresh project index and verify stale common.bpack is excluded when raw_assets/common/ exists
+            stageAssets.RefreshProjectIndex(projDir, ref world);
+            if (stageAssets.ProjectIndex.FallbackBpackPaths.Count != 0)
+            {
+                throw new InvalidOperationException("FallbackBpackPaths must exclude bundles whose raw_assets/<bundle>/ directory exists.");
+            }
+
+            // 3. LevelWorkspace: InsertAssetFromBrowser canonical key emission + 9-slice, Text font, Rig2D part regions, glTF & VFX parity
+            parityLevelWs.Initialize(ref world, ref alloc, stageAssets, projDir);
+            parityLevelWs.SetActive(ref world, true);
+            parityLevelWs.ActiveScene.Doc.NewEmpty("parity_level");
+
+            parityLevelWs.InsertAssetFromBrowser(crateItem.Value, consoleLog);
+            parityLevelWs.InsertAssetFromBrowser(panelItem.Value, consoleLog);
+            parityLevelWs.InsertAssetFromBrowser(noiseItem.Value, consoleLog);
+            parityLevelWs.InsertAssetFromBrowser(rigItem.Value, consoleLog);
+            parityLevelWs.InsertAssetFromBrowser(vfxItem.Value, consoleLog);
+            parityLevelWs.InsertAssetFromBrowser(tmjItem.Value, consoleLog);
+
+            LevelObjectData textObj = LevelObjectData.Default;
+            textObj.Id = StringId.Hash("title_text");
+            textObj.Name = FixedString64.From("TitleText");
+            textObj.Kind = LevelObjectKind.Text;
+            textObj.AssetName = FixedString256.From("game_font");
+            textObj.TextContent = FixedString256.From("Parity OK");
+            parityLevelWs.ActiveScene.Doc.Objects.Add(textObj);
+            parityLevelWs.MarkSceneDirty();
+
+            if (parityLevelWs.ActiveScene.Doc.Objects[0].AssetName.ToString() != "props/crate" ||
+                parityLevelWs.ActiveScene.Doc.Objects[1].AssetName.ToString() != "hud_panel" ||
+                parityLevelWs.ActiveScene.Doc.Objects[1].SpriteDrawMode != SpriteDrawMode.Sliced ||
+                MathF.Abs(parityLevelWs.ActiveScene.Doc.Objects[1].SpritePivot.X - 0.25f) > 1e-3f ||
+                parityLevelWs.ActiveScene.Doc.Objects[2].AssetName.ToString() != "tile_noise" ||
+                parityLevelWs.ActiveScene.Doc.Objects[3].Kind != LevelObjectKind.Rig2D ||
+                parityLevelWs.ActiveScene.Doc.Objects[3].AssetName.ToString() != "rigs/hero" ||
+                !parityLevelWs.ActiveScene.Doc.Objects[3].Name.ToString().StartsWith("hero_", StringComparison.Ordinal) ||
+                parityLevelWs.ActiveScene.Doc.Objects[4].AssetName.ToString() != "assets/vfx/ember.vfx.json" ||
+                parityLevelWs.ActiveScene.Doc.Objects[5].AssetName.ToString() != "assets/tilemaps/map.tmj")
+            {
+                throw new InvalidOperationException("LevelWorkspace.InsertAssetFromBrowser emitted unexpected canonical keys or sprite defaults.");
+            }
+
+            parityLevelWs.EnsureSynced(ref world, ref alloc, stageAssets, projDir);
+
+            // Verify GltfModel resolved
+            if (!AssetSystem.FindGltf(in world.Assets, StringId.Hash("props/crate")).IsValid)
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to resolve canonical GltfModel 'props/crate'.");
+            }
+
+            // Verify 9-slice SpriteRegionData & spawned SpriteData preserve slice borders + pivot
+            if (!AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData hudRegion) ||
+                !hudRegion.AtlasTexture.IsValid ||
+                hudRegion.AtlasTexture == stageAssets.WhiteTexture ||
+                MathF.Abs(hudRegion.SliceBorders.X - 4f) > 1e-3f ||
+                MathF.Abs(hudRegion.SliceBorders.Y - 5f) > 1e-3f ||
+                MathF.Abs(hudRegion.SliceBorders.Z - 6f) > 1e-3f ||
+                MathF.Abs(hudRegion.SliceBorders.W - 7f) > 1e-3f ||
+                MathF.Abs(hudRegion.Pivot.X - 0.25f) > 1e-3f ||
+                MathF.Abs(hudRegion.Pivot.Y - 0.75f) > 1e-3f)
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to register 9-slice SpriteRegionData for 'hud_panel'.");
+            }
+
+            EntityId panelEnt = parityLevelWs.ActiveScene.ObjectEntities[1];
+            bool foundSlicedLevelSprite = false;
+            for (int i = 0; i < world.RenderComponents.SpriteCount; i++)
+            {
+                ref readonly SpriteData sp = ref world.RenderComponents.Sprites[i];
+                if (sp.Entity == panelEnt)
+                {
+                    foundSlicedLevelSprite = sp.Texture == hudRegion.AtlasTexture &&
+                                             sp.DrawMode == SpriteDrawMode.Sliced &&
+                                             MathF.Abs(sp.SliceBorders.X - 4f) <= 1e-3f &&
+                                             MathF.Abs(sp.SliceBorders.W - 7f) <= 1e-3f;
+                    break;
+                }
+            }
+
+            if (!foundSlicedLevelSprite)
+            {
+                throw new InvalidOperationException("Spawned Level SpriteData did not preserve 9-slice borders or atlas texture.");
+            }
+
+            // Verify standalone ("atlas": false) texture is NOT registered as SpriteRegionData, IS registered as TextureHandle with wrap+nearest
+            if (AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_noise"), out _))
+            {
+                throw new InvalidOperationException("Standalone texture 'tile_noise' (atlas:false) must not register as SpriteRegionData.");
+            }
+
+            TextureHandle noiseTexH = AssetSystem.FindTexture(in world.Assets, StringId.Hash("tile_noise"));
+            TextureAssetData* noiseTexPtr = AssetSystem.TryGetTexture(in world.Assets, noiseTexH);
+            if (!noiseTexH.IsValid || noiseTexPtr == null || noiseTexPtr->ClampEdge != 0 || noiseTexPtr->NearestFilter != 1)
+            {
+                throw new InvalidOperationException("Standalone texture 'tile_noise' did not resolve with wrap=true & nearest=true.");
+            }
+
+            // Verify Level Text preloaded real project .ttf SDF font
+            FontHandle gameFontH = AssetSystem.FindFont(in world.Assets, StringId.Hash("game_font"));
+            if (!gameFontH.IsValid || gameFontH == stageAssets.DefaultFont)
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to preload project .ttf font 'game_font'.");
+            }
+
+            EntityId textEnt = parityLevelWs.ActiveScene.ObjectEntities[6];
+            bool foundCustomLevelTextFont = false;
+            for (int i = 0; i < world.RenderComponents.TextCount; i++)
+            {
+                ref readonly TextData td = ref world.RenderComponents.Texts[i];
+                if (td.Entity == textEnt)
+                {
+                    foundCustomLevelTextFont = td.Font == gameFontH;
+                    break;
+                }
+            }
+
+            if (!foundCustomLevelTextFont)
+            {
+                throw new InvalidOperationException("Spawned Level TextData fell back to DefaultFont instead of using 'game_font'.");
+            }
+
+            // Verify Rig2D loaded AND registered real attachment + sequence SpriteRegionData (not white silhouettes)
+            if (!Rig2DSystem.FindAsset(in world.Rigs, StringId.Hash("rigs/hero")).IsValid ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/body"), out SpriteRegionData bodyReg) ||
+                !bodyReg.AtlasTexture.IsValid || bodyReg.AtlasTexture == stageAssets.WhiteTexture ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/fx_0"), out SpriteRegionData fx0Reg) ||
+                !fx0Reg.AtlasTexture.IsValid || fx0Reg.AtlasTexture == stageAssets.WhiteTexture ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/fx_1"), out SpriteRegionData fx1Reg) ||
+                !fx1Reg.AtlasTexture.IsValid || fx1Reg.AtlasTexture == stageAssets.WhiteTexture)
+            {
+                throw new InvalidOperationException("Rig2D 'rigs/hero' failed to register real attachment or sequence part SpriteRegionData.");
+            }
+
+            // Verify Level ParticleEmitter referencing assets/vfx/ember.vfx.json resolved SpriteRegionName "vfx/spark"
+            if (!AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("vfx/spark"), out SpriteRegionData sparkReg) ||
+                !sparkReg.AtlasTexture.IsValid)
+            {
+                throw new InvalidOperationException("Level ParticleEmitter '.vfx.json' failed to preload SpriteRegionName 'vfx/spark'.");
+            }
+
+            EntityId vfxEnt = parityLevelWs.ActiveScene.ObjectEntities[4];
+            bool foundLevelVfxTex = false;
+            for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+            {
+                if (world.Particles.EmitterAlive[e] != 0 && world.Particles.Emitters[e].FollowEntity == vfxEnt)
+                {
+                    foundLevelVfxTex = world.Particles.Emitters[e].Texture == sparkReg.AtlasTexture;
+                    break;
+                }
+            }
+
+            if (!foundLevelVfxTex)
+            {
+                throw new InvalidOperationException("Level ParticleEmitter did not bind 'vfx/spark' SpriteRegionData texture.");
+            }
+
+            // Verify case-sensitive canonical key parity (wrong casing must NOT match runtime StringId)
+            if (stageAssets.TryEnsureProjectSpriteRegionLoaded(projDir, "HUD_PANEL", ref world, ref alloc))
+            {
+                throw new InvalidOperationException("Canonical sprite region key lookup must be case-sensitive to match runtime StringId.Hash.");
+            }
+
+            // 4. Live pack.json slice/pivot update on RefreshProjectIndex(projDir, ref world)
+            if (!SpriteSliceEditor.TrySaveSpriteMetaToPackJson(packJsonPath, "ui/panel.png", "hud_panel", new Vec4(2f, 3f, 4f, 5f), new Vec2(0.5f, 0.0f), savePivot: true, out string sliceErr))
+            {
+                throw new InvalidOperationException($"Failed to update pack.json for live slice refresh test: {sliceErr}");
+            }
+
+            stageAssets.RefreshProjectIndex(projDir, ref world);
+            if (!AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData updatedHudReg) ||
+                MathF.Abs(updatedHudReg.SliceBorders.X - 2f) > 1e-3f ||
+                MathF.Abs(updatedHudReg.SliceBorders.W - 5f) > 1e-3f ||
+                MathF.Abs(updatedHudReg.Pivot.Y - 0.0f) > 1e-3f)
+            {
+                throw new InvalidOperationException("RefreshProjectIndex did not synchronize updated pack.json slice borders & pivot to live SpriteRegionData.");
+            }
+
+            // 5. UiWorkspace: 9-slice Container, Image region, and custom .ttf Font resolution
+            parityUiWs.Initialize(ref world, ref alloc, stageAssets, projDir);
+            parityUiWs.SetActive(ref world, true);
+            parityUiWs.Doc.Nodes.Clear();
+
+            UiStyle panelStyle = UiStyle.DefaultPanel();
+            panelStyle.Width = UiSize.Fixed(300f);
+            panelStyle.Height = UiSize.Fixed(180f);
+            parityUiWs.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("hud_root"),
+                IdText = FixedString64.From("hud_root"),
+                Name = FixedString64.From("HudRoot"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Container,
+                AtlasRegionName = FixedString256.From("hud_panel"),
+                Style = panelStyle,
+                Visible = 1,
+            });
+
+            UiStyle imgStyle = UiStyle.DefaultContainer();
+            imgStyle.Width = UiSize.Fixed(48f);
+            imgStyle.Height = UiSize.Fixed(48f);
+            parityUiWs.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("spark_icon"),
+                IdText = FixedString64.From("spark_icon"),
+                Name = FixedString64.From("SparkIcon"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Image,
+                AtlasRegionName = FixedString256.From("vfx/spark"),
+                Style = imgStyle,
+                Visible = 1,
+            });
+
+            UiStyle lblStyle = UiStyle.DefaultLabel(default, 0.5f);
+            parityUiWs.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("hud_title"),
+                IdText = FixedString64.From("hud_title"),
+                Name = FixedString64.From("HudTitle"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Label,
+                Text = FixedString256.From("Bring UI"),
+                FontName = FixedString256.From("game_font"),
+                Style = lblStyle,
+                Visible = 1,
+            });
+            parityUiWs.MarkLayoutDirty();
+
+            InputState uiInput = default;
+            parityUiWs.StepHeadlessLayout(ref world, ref alloc, in uiInput, 1f / 60f, projDir);
+
+            bool uiPanelResolved = false;
+            bool uiImageResolved = false;
+            for (int i = 0; i < world.RenderComponents.SpriteCount; i++)
+            {
+                ref readonly SpriteData sp = ref world.RenderComponents.Sprites[i];
+                if ((sp.LayerMask & (1u << 31)) == 0u || sp.Visible == 0)
+                {
+                    continue;
+                }
+
+                if (sp.Texture == updatedHudReg.AtlasTexture &&
+                    sp.DrawMode == SpriteDrawMode.Sliced &&
+                    MathF.Abs(sp.SliceBorders.X - 2f) <= 1e-3f &&
+                    MathF.Abs(sp.SliceBorders.W - 5f) <= 1e-3f)
+                {
+                    uiPanelResolved = true;
+                }
+
+                if (sp.Texture == sparkReg.AtlasTexture)
+                {
+                    uiImageResolved = true;
+                }
+            }
+
+            bool uiFontResolved = false;
+            for (int i = 0; i < world.RenderComponents.TextCount; i++)
+            {
+                ref readonly TextData td = ref world.RenderComponents.Texts[i];
+                if ((td.LayerMask & (1u << 31)) != 0u && td.Visible != 0 && td.Font == gameFontH)
+                {
+                    uiFontResolved = true;
+                    break;
+                }
+            }
+
+            if (!uiPanelResolved || !uiImageResolved || !uiFontResolved)
+            {
+                throw new InvalidOperationException($"UiWorkspace failed to resolve project assets (panel9Slice={uiPanelResolved}, image={uiImageResolved}, font={uiFontResolved}).");
+            }
+
+            // 6. VfxLookWorkspace: browser assignment sets SpriteRegionName for atlased sprites & TextureName for standalone
+            parityVfxWs.Initialize(ref world, ref alloc, stageAssets);
+            parityVfxWs.SetActive(ref world, true);
+
+            parityVfxWs.AssignTextureFromBrowser(sparkItem.Value, ref world, projDir, ref alloc, stageAssets);
+            ParticleEmitterData* vfxEmAtlased = ParticleSystem.TryGetEmitter(in world.Particles, parityVfxWs.Emitter);
+            if (parityVfxWs.VfxDoc.Preset.SpriteRegionName.ToString() != "vfx/spark" ||
+                parityVfxWs.VfxDoc.Preset.TextureName.Length != 0 ||
+                vfxEmAtlased == null ||
+                vfxEmAtlased->Texture != sparkReg.AtlasTexture)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace.AssignTextureFromBrowser failed for atlased sprite 'vfx/spark'.");
+            }
+
+            parityVfxWs.AssignTextureFromBrowser(noiseItem.Value, ref world, projDir, ref alloc, stageAssets);
+            ParticleEmitterData* vfxEmStandalone = ParticleSystem.TryGetEmitter(in world.Particles, parityVfxWs.Emitter);
+            if (parityVfxWs.VfxDoc.Preset.TextureName.ToString() != "tile_noise" ||
+                parityVfxWs.VfxDoc.Preset.SpriteRegionName.Length != 0 ||
+                vfxEmStandalone == null ||
+                vfxEmStandalone->Texture != noiseTexH)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace.AssignTextureFromBrowser failed for standalone texture 'tile_noise'.");
+            }
+
+            // String overload also resolves raw_assets path -> canonical SpriteRegionName
+            parityVfxWs.AssignTextureFromBrowser("raw_assets/common/vfx/spark.png", ref world, projDir, ref alloc, stageAssets);
+            if (parityVfxWs.VfxDoc.Preset.SpriteRegionName.ToString() != "vfx/spark" ||
+                parityVfxWs.VfxDoc.Preset.TextureName.Length != 0)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace string AssignTextureFromBrowser did not normalize raw_assets path to canonical SpriteRegionName.");
+            }
+
+            // 7. Legacy raw_assets/... path fallback across Gltf, Sprite (with pack.json slice!), Font, Rig2D, and Texture
+            if (!stageAssets.TryEnsureProjectGltfLoaded(projDir, "raw_assets/common/props/crate.glb", ref world, ref alloc) ||
+                !AssetSystem.FindGltf(in world.Assets, StringId.Hash("raw_assets/common/props/crate.glb")).IsValid)
+            {
+                throw new InvalidOperationException("Legacy raw_assets Gltf fallback failed.");
+            }
+
+            if (!stageAssets.TryEnsureProjectSpriteLoaded(projDir, "raw_assets/common/ui/panel.png", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("raw_assets/common/ui/panel.png"), out SpriteRegionData legacyPanelReg) ||
+                MathF.Abs(legacyPanelReg.SliceBorders.X - 2f) > 1e-3f)
+            {
+                throw new InvalidOperationException("Legacy raw_assets Sprite fallback failed or dropped pack.json slice borders.");
+            }
+
+            if (!stageAssets.TryEnsureProjectFontLoaded(projDir, "raw_assets/common/fonts/main.ttf", ref world, ref alloc) ||
+                !AssetSystem.FindFont(in world.Assets, StringId.Hash("raw_assets/common/fonts/main.ttf")).IsValid)
+            {
+                throw new InvalidOperationException("Legacy raw_assets Font fallback failed.");
+            }
+
+            if (!stageAssets.TryEnsureProjectRig2DLoaded(projDir, "raw_assets/common/rigs/hero.rig2d.json", ref world, ref alloc) ||
+                !Rig2DSystem.FindAsset(in world.Rigs, StringId.Hash("raw_assets/common/rigs/hero.rig2d.json")).IsValid)
+            {
+                throw new InvalidOperationException("Legacy raw_assets Rig2D fallback failed.");
+            }
+
+            // Strict atlased-vs-standalone split (P1-2): canonical atlased key must NOT register in TextureByName
+            if (stageAssets.TryEnsureProjectTextureLoaded(projDir, "hud_panel", ref world, ref alloc) ||
+                AssetSystem.FindTexture(in world.Assets, StringId.Hash("hud_panel")).IsValid)
+            {
+                throw new InvalidOperationException("TryEnsureProjectTextureLoaded must reject canonical key of atlased sprite 'hud_panel'.");
+            }
+
+            // Legacy raw_assets/... path fallback still works for TextureName when matched via path
+            if (!stageAssets.TryEnsureProjectTextureLoaded(projDir, "raw_assets/common/vfx/spark.png", ref world, ref alloc) ||
+                !AssetSystem.FindTexture(in world.Assets, StringId.Hash("raw_assets/common/vfx/spark.png")).IsValid)
+            {
+                throw new InvalidOperationException("Legacy raw_assets Texture fallback failed.");
+            }
+
+            // 8. Single-root raw_assets/pack.json mode
+            string singleRootProj = Path.Combine(tempDir, "single_root_pack_proj");
+            string singleRawDir = Path.Combine(singleRootProj, "raw_assets");
+            Directory.CreateDirectory(singleRawDir);
+            WriteSolidTestPng(Path.Combine(singleRawDir, "icon.png"), 8, 8, 255, 255, 255, 255);
+            File.WriteAllText(Path.Combine(singleRawDir, "pack.json"), "{\"sprites\":[{\"path\":\"icon.png\",\"name\":\"star_icon\"}]}\n");
+            var singleBrowser = new AssetBrowserPanel();
+            singleBrowser.SetProjectRoot(singleRootProj);
+            if (singleBrowser.Items.Count != 1 || singleBrowser.Items[0].CanonicalKey != "star_icon")
+            {
+                throw new InvalidOperationException($"Single-root raw_assets/pack.json canonical key mismatch (count={singleBrowser.Items.Count}).");
+            }
+
+            // 9. Cross-OS & Path-Safety Guards (P0-2: backslash norm, \0, leading '\', UNC, .. escape, external abs, CWD bleed)
+            string outsideSecret = Path.Combine(tempDir, "outside_secret.png");
+            WriteSolidTestPng(outsideSecret, 8, 8, 255, 0, 255, 255);
+
+            string? backslashResolved = PreviewStageAssets.ResolveAssetFilePath(projDir, "raw_assets\\common\\ui\\panel.png");
+            if (backslashResolved == null || !AreSameFilePath(backslashResolved, panelPng))
+            {
+                throw new InvalidOperationException("ResolveAssetFilePath failed to normalize backslash separators cross-OS.");
+            }
+
+            string leadingBackslashProj = "\\" + projDir.TrimStart('\\', '/') + "\\raw_assets\\common\\ui\\panel.png";
+            string uncProjPath = "\\\\" + projDir.TrimStart('\\', '/') + "\\raw_assets\\common\\ui\\panel.png";
+            if (PreviewStageAssets.ResolveAssetFilePath(projDir, "raw_assets/common/ui/panel.png\0") != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "../outside_secret.png") != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "raw_assets/../../outside_secret.png") != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, outsideSecret) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "\\raw_assets\\common\\ui\\panel.png", allowExternalAbsolute: false) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "\\raw_assets\\common\\ui\\panel.png", allowExternalAbsolute: true) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, leadingBackslashProj, allowExternalAbsolute: false) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, leadingBackslashProj, allowExternalAbsolute: true) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "\\\\server\\share\\a.png", allowExternalAbsolute: false) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "\\\\server\\share\\a.png", allowExternalAbsolute: true) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "//server/share/a.png", allowExternalAbsolute: false) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "//server/share/a.png", allowExternalAbsolute: true) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, uncProjPath, allowExternalAbsolute: false) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, uncProjPath, allowExternalAbsolute: true) != null ||
+                PreviewStageAssets.ResolveAssetFilePath(projDir, "C:raw_assets/common/ui/panel.png") != null ||
+                PreviewStageAssets.ResolveAssetFilePath(string.Empty, "raw_assets/common/ui/panel.png") != null)
+            {
+                throw new InvalidOperationException("ResolveAssetFilePath accepted an unsafe, UNC, leading-backslash, or escaping path.");
+            }
+
+            string cwdBleedDir = Path.Combine(tempDir, "parity_cwd_bleed");
+            Directory.CreateDirectory(cwdBleedDir);
+            WriteSolidTestPng(Path.Combine(cwdBleedDir, "cwd_only.png"), 8, 8, 10, 20, 30, 255);
+            string prevCwd = Directory.GetCurrentDirectory();
+            try
+            {
+                Directory.SetCurrentDirectory(cwdBleedDir);
+                if (PreviewStageAssets.ResolveAssetFilePath(projDir, "cwd_only.png") != null ||
+                    stageAssets.TryEnsureProjectTextureLoaded(projDir, "cwd_only.png", ref world, ref alloc))
+                {
+                    throw new InvalidOperationException("PreviewStageAssets allowed CWD cross-project bleed.");
+                }
+            }
+            finally
+            {
+                Directory.SetCurrentDirectory(prevCwd);
+            }
+
+            // 10. Compiled bundles/*.bpack fallback when raw sources are absent + clean project switch unload
+            string bpackOnlyProj = Path.Combine(tempDir, "bpack_only_proj");
+            string bpackOutPath = Path.Combine(bpackOnlyProj, "bundles", "common.bpack");
+            _ = AssetPackBuilder.BuildPackFromDirectory(
+                rawCommonDir,
+                bpackOutPath,
+                compression: PackCompressionMode.Lz4,
+                atlasCompression: TextureCompressionPolicy.None,
+                gltfTextureCompression: TextureCompressionPolicy.None);
+
+            stageAssets.RefreshProjectIndex(bpackOnlyProj, ref world);
+            if (stageAssets.ProjectIndex.FallbackBpackPaths.Count != 1 ||
+                AssetSystem.FindGltf(in world.Assets, StringId.Hash("raw_assets/common/props/crate.glb")).IsValid)
+            {
+                throw new InvalidOperationException("Switching project root did not unload previous project assets or index fallback .bpack.");
+            }
+
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(bpackOnlyProj, "hud_panel", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData packedHudReg) ||
+                MathF.Abs(packedHudReg.SliceBorders.X - 2f) > 1e-3f ||
+                !stageAssets.TryEnsureProjectTextureLoaded(bpackOnlyProj, "tile_noise", ref world, ref alloc) ||
+                !stageAssets.TryEnsureProjectGltfLoaded(bpackOnlyProj, "props/crate", ref world, ref alloc) ||
+                !stageAssets.TryEnsureProjectFontLoaded(bpackOnlyProj, "game_font", ref world, ref alloc) ||
+                !stageAssets.TryEnsureProjectRig2DLoaded(bpackOnlyProj, "rigs/hero", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/body"), out _))
+            {
+                throw new InvalidOperationException("Raw-absent bundles/*.bpack fallback failed to resolve packed runtime assets.");
+            }
+
+            // 10b. P2-1: Missing key lookup via 3-arg UiWorkspace.StepHeadlessLayout after fallback .bpack load allocates 0 persistent bytes
+            parityUiWs.SetProjectRoot(bpackOnlyProj);
+            parityUiWs.Doc.Nodes.Clear();
+            UiStyle missingImgStyle = UiStyle.DefaultContainer();
+            missingImgStyle.Width = UiSize.Fixed(32f);
+            missingImgStyle.Height = UiSize.Fixed(32f);
+            parityUiWs.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("missing_img_node"),
+                IdText = FixedString64.From("missing_img_node"),
+                Name = FixedString64.From("MissingImg"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Image,
+                AtlasRegionName = FixedString256.From("nonexistent_ui_region_key"),
+                Style = missingImgStyle,
+                Visible = 1,
+            });
+            UiStyle missingLblStyle = UiStyle.DefaultLabel(default, 0.5f);
+            parityUiWs.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("missing_lbl_node"),
+                IdText = FixedString64.From("missing_lbl_node"),
+                Name = FixedString64.From("MissingLbl"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Label,
+                Text = FixedString256.From("Fallback"),
+                FontName = FixedString256.From("nonexistent_ui_font_key"),
+                Style = missingLblStyle,
+                Visible = 1,
+            });
+            parityUiWs.MarkLayoutDirty();
+            long liveBeforeMissingLookup = NativeMemoryTracker.LiveBytes;
+            parityUiWs.StepHeadlessLayout(ref world, in uiInput, 1f / 60f);
+            long liveAfterMissingLookup = NativeMemoryTracker.LiveBytes;
+            if (liveAfterMissingLookup != liveBeforeMissingLookup)
+            {
+                throw new InvalidOperationException($"Missing UI key lookup after fallback .bpack load allocated persistent bytes (before={liveBeforeMissingLookup}, after={liveAfterMissingLookup}).");
+            }
+
+            // 11. P0-1: Project-switch via no-world ResolveSpriteAssignment & 1-arg RefreshProjectIndex must not poison or leak
+            string projA = Path.Combine(tempDir, "switch_proj_a");
+            string projB = Path.Combine(tempDir, "switch_proj_b");
+            string projARaw = Path.Combine(projA, "raw_assets", "common");
+            string projBRaw = Path.Combine(projB, "raw_assets", "common");
+            Directory.CreateDirectory(projARaw);
+            Directory.CreateDirectory(projBRaw);
+            WriteSolidTestPng(Path.Combine(projARaw, "panel.png"), 12, 12, 200, 40, 40, 255);
+            WriteSolidTestPng(Path.Combine(projARaw, "only_a.png"), 8, 8, 10, 20, 30, 255);
+            File.WriteAllText(Path.Combine(projARaw, "pack.json"), "{\"sprites\":[{\"path\":\"panel.png\",\"name\":\"hud_panel\",\"slice\":[1,2,3,4]}]}\n");
+            WriteSolidTestPng(Path.Combine(projBRaw, "panel.png"), 24, 24, 40, 200, 40, 255);
+            File.WriteAllText(Path.Combine(projBRaw, "pack.json"), "{\"sprites\":[{\"path\":\"panel.png\",\"name\":\"hud_panel\",\"slice\":[7,8,9,10]}]}\n");
+
+            stageAssets.UnloadProjectAssets(ref world);
+            long liveBeforeSwitchTest = NativeMemoryTracker.LiveBytes;
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(projA, "hud_panel", ref world, ref alloc) ||
+                !stageAssets.TryEnsureProjectSpriteRegionLoaded(projA, "only_a", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData regA) ||
+                MathF.Abs(regA.PixelSize.X - 12f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P0-1 setup failed to load Project A assets.");
+            }
+
+            // Call no-world ResolveSpriteAssignment against Project B, then load colliding key from Project B
+            stageAssets.ResolveSpriteAssignment(projB, "raw_assets/common/panel.png", out string resolvedBKey, out bool resolvedBStandalone);
+            if (resolvedBKey != "hud_panel" || resolvedBStandalone)
+            {
+                throw new InvalidOperationException("ResolveSpriteAssignment failed for Project B.");
+            }
+
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(projB, "hud_panel", ref world, ref alloc) ||
+                AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("only_a"), out _) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData regB) ||
+                MathF.Abs(regB.PixelSize.X - 24f) > 1e-3f ||
+                MathF.Abs(regB.SliceBorders.X - 7f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P0-1 regression: ResolveSpriteAssignment(projB) left Project A assets loaded / poisoned 'hud_panel'.");
+            }
+
+            // Also verify 1-arg RefreshProjectIndex(projA) followed by ref-world load of projA unloads Project B cleanly
+            stageAssets.RefreshProjectIndex(projA);
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(projA, "hud_panel", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("hud_panel"), out SpriteRegionData regA2) ||
+                MathF.Abs(regA2.PixelSize.X - 12f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P0-1 regression: 1-arg RefreshProjectIndex(projA) failed to unload Project B before loading Project A.");
+            }
+
+            stageAssets.UnloadProjectAssets(ref world);
+            if (NativeMemoryTracker.LiveBytes != liveBeforeSwitchTest)
+            {
+                throw new InvalidOperationException("P0-1 regression: project-switch sequence leaked native memory.");
+            }
+
+            // 12. P1-1: Same-project refresh on atlas:false <-> true, pack.json rename, .png & .bpack disk update, and PollPackAndPendingPlay
+            string reloadProj = Path.Combine(tempDir, "reload_parity_proj");
+            string reloadRaw = Path.Combine(reloadProj, "raw_assets", "common");
+            Directory.CreateDirectory(reloadRaw);
+            string reloadPng = Path.Combine(reloadRaw, "tile.png");
+            string reloadPack = Path.Combine(reloadRaw, "pack.json");
+            WriteSolidTestPng(reloadPng, 16, 16, 100, 150, 200, 255);
+            File.WriteAllText(reloadPack, "{\"sprites\":[{\"path\":\"tile.png\",\"name\":\"tile_a\",\"atlas\":false,\"wrap\":true,\"nearest\":true}]}\n");
+
+            long liveBeforeReloadTest = NativeMemoryTracker.LiveBytes;
+            if (!stageAssets.TryEnsureProjectTextureLoaded(reloadProj, "tile_a", ref world, ref alloc) ||
+                !AssetSystem.FindTexture(in world.Assets, StringId.Hash("tile_a")).IsValid)
+            {
+                throw new InvalidOperationException("P1-1 setup failed to load initial standalone texture 'tile_a'.");
+            }
+
+            // Flip atlas:false -> atlas:true and refresh (default reloadLoadedAssets:false detects structural change)
+            File.WriteAllText(reloadPack, "{\"sprites\":[{\"path\":\"tile.png\",\"name\":\"tile_a\",\"atlas\":true,\"slice\":[2,2,2,2]}]}\n");
+            stageAssets.RefreshProjectIndex(reloadProj, ref world);
+            if (AssetSystem.FindTexture(in world.Assets, StringId.Hash("tile_a")).IsValid ||
+                !stageAssets.TryEnsureProjectSpriteRegionLoaded(reloadProj, "tile_a", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_a"), out SpriteRegionData flippedRegion) ||
+                MathF.Abs(flippedRegion.SliceBorders.X - 2f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P1-1 regression: flipping atlas:false -> true + RefreshProjectIndex did not reload world.Assets.");
+            }
+
+            // Rename in pack.json ("tile_a" -> "tile_b") and refresh
+            File.WriteAllText(reloadPack, "{\"sprites\":[{\"path\":\"tile.png\",\"name\":\"tile_b\",\"atlas\":true,\"slice\":[3,3,3,3]}]}\n");
+            stageAssets.RefreshProjectIndex(reloadProj, ref world);
+            if (AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_a"), out _) ||
+                !stageAssets.TryEnsureProjectSpriteRegionLoaded(reloadProj, "tile_b", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_b"), out SpriteRegionData renamedReg) ||
+                MathF.Abs(renamedReg.SliceBorders.X - 3f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P1-1 regression: renaming sprite in pack.json + RefreshProjectIndex left stale key.");
+            }
+
+            // Overwrite .png on disk (16x16 -> 32x32) and refresh
+            WriteSolidTestPng(reloadPng, 32, 32, 220, 60, 60, 255);
+            stageAssets.RefreshProjectIndex(reloadProj, ref world, reloadLoadedAssets: true);
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(reloadProj, "tile_b", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_b"), out SpriteRegionData resizedReg) ||
+                MathF.Abs(resizedReg.PixelSize.X - 32f) > 1e-3f)
+            {
+                throw new InvalidOperationException("P1-1 regression: updating .png on disk + RefreshProjectIndex did not reload updated dimensions.");
+            }
+
+            // Rebuild fallback .bpack with a new sprite and verify RefreshProjectIndex invalidates _loadedBpackPaths
+            string bpackUpdateProj = Path.Combine(tempDir, "bpack_update_proj");
+            string bpackUpdateOut = Path.Combine(bpackUpdateProj, "bundles", "common.bpack");
+            _ = AssetPackBuilder.BuildPackFromDirectory(reloadRaw, bpackUpdateOut, PackCompressionMode.Lz4, TextureCompressionPolicy.None, TextureCompressionPolicy.None);
+            stageAssets.RefreshProjectIndex(bpackUpdateProj, ref world);
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(bpackUpdateProj, "tile_b", ref world, ref alloc) ||
+                stageAssets.TryEnsureProjectSpriteRegionLoaded(bpackUpdateProj, "extra_bpack_icon", ref world, ref alloc))
+            {
+                throw new InvalidOperationException("P1-1 .bpack setup mismatch.");
+            }
+
+            WriteSolidTestPng(Path.Combine(reloadRaw, "extra_bpack_icon.png"), 16, 16, 40, 255, 180, 255);
+            _ = AssetPackBuilder.BuildPackFromDirectory(reloadRaw, bpackUpdateOut, PackCompressionMode.Lz4, TextureCompressionPolicy.None, TextureCompressionPolicy.None);
+            stageAssets.RefreshProjectIndex(bpackUpdateProj, ref world, reloadLoadedAssets: true);
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(bpackUpdateProj, "extra_bpack_icon", ref world, ref alloc))
+            {
+                throw new InvalidOperationException("P1-1 regression: updating .bpack on disk + RefreshProjectIndex did not reload new .bpack contents.");
+            }
+
+            stageAssets.UnloadProjectAssets(ref world);
+            if (NativeMemoryTracker.LiveBytes != liveBeforeReloadTest)
+            {
+                throw new InvalidOperationException("P1-1 regression: same-project reload sequence leaked native memory.");
+            }
+
+            // Deterministic zero-sleep PollPackAndPendingPlay verification (invalidates _loadedBpackPaths & marks Level/UI/VFX dirty)
+            var packPollApp = new EditorApp(new EditorLaunchOptions { ProjectDir = bpackUpdateProj, Headless = true });
+            EngineAllocators packAlloc = EngineAllocators.Create(
+                persistentBytes: 12 * 1024 * 1024,
+                frameBytes: 1 * 1024 * 1024,
+                scratchBytes: 4 * 1024 * 1024,
+                dynamicBytes: 1 * 1024 * 1024);
+            EngineWorld packWorld = default;
+            try
+            {
+                packWorld = EngineWorld.Create(ref packAlloc.Persistent, maxEntities: 256, maxParticles: 512);
+                packPollApp._stageAssets.Initialize(ref packWorld, ref packAlloc);
+                packPollApp._stageAssets.RefreshProjectIndex(bpackUpdateProj, ref packWorld);
+                if (!packPollApp._stageAssets.TryEnsureProjectSpriteRegionLoaded(bpackUpdateProj, "tile_b", ref packWorld, ref packAlloc))
+                {
+                    throw new InvalidOperationException("P1-1 PollPackAndPendingPlay setup failed to load 'tile_b'.");
+                }
+
+                int revBeforePack = packPollApp._stageAssets.IndexRevision;
+                packPollApp._levelWorkspace.Initialize(ref packWorld, ref packAlloc, packPollApp._stageAssets, bpackUpdateProj);
+                packPollApp._levelWorkspace.EnsureSynced(ref packWorld, ref packAlloc, packPollApp._stageAssets, bpackUpdateProj);
+                packPollApp._uiWorkspace.Initialize(ref packWorld, ref packAlloc, packPollApp._stageAssets, bpackUpdateProj);
+                packPollApp._uiWorkspace.PreloadReferencedAssets(ref packWorld, ref packAlloc, bpackUpdateProj);
+                packPollApp._vfxWorkspace.Initialize(ref packWorld, ref packAlloc, packPollApp._stageAssets);
+                packPollApp._vfxWorkspace.SyncEmitterLive(ref packWorld, bpackUpdateProj, ref packAlloc, packPollApp._stageAssets);
+
+                packPollApp._packController.SimulateCompletionForTest(EditorPackOutcome.Succeeded, anySuccess: true);
+                packPollApp.PollPackAndPendingPlay(bpackUpdateProj, ref packWorld, out _);
+                if (packPollApp._stageAssets.IndexRevision <= revBeforePack ||
+                    AssetSystem.TryFindSpriteRegion(in packWorld.Assets, StringId.Hash("tile_b"), out _) ||
+                    !packPollApp._levelWorkspace.IsSceneDirty ||
+                    !packPollApp._uiWorkspace.IsAssetsDirty ||
+                    !packPollApp._vfxWorkspace.AssetsDirty)
+                {
+                    throw new InvalidOperationException("P1-1 regression: PollPackAndPendingPlay did not refresh project index, unload stale assets, or mark Level/UI/VFX workspaces dirty.");
+                }
+            }
+            finally
+            {
+                packPollApp._vfxWorkspace.Dispose(ref packWorld, ref packAlloc);
+                packPollApp._levelWorkspace.Dispose(ref packWorld, ref packAlloc);
+                packPollApp._uiWorkspace.Dispose();
+                packPollApp._stageAssets.Dispose(ref packWorld);
+                packPollApp._packController.Dispose();
+                packPollApp._playController.Dispose();
+                packAlloc.Dispose();
+            }
+
+            // 13. P1-2: AssetPackBuilder & EditorPackController parity gaps
+            string p12Proj = Path.Combine(tempDir, "p12_parity_proj");
+            string p12RawEmpty = Path.Combine(p12Proj, "raw_assets", "empty_b");
+            string p12RawReal = Path.Combine(p12Proj, "raw_assets", "main");
+            Directory.CreateDirectory(p12RawEmpty);
+            Directory.CreateDirectory(p12RawReal);
+            string p12EmptyFallbackBpack = Path.Combine(p12Proj, "bundles", "empty_b.bpack");
+            _ = AssetPackBuilder.BuildPackFromDirectory(reloadRaw, p12EmptyFallbackBpack, PackCompressionMode.Lz4, TextureCompressionPolicy.None, TextureCompressionPolicy.None);
+
+            // %20 glTF external texture exclusion
+            WriteSolidTestPng(Path.Combine(p12RawReal, "my tex.png"), 8, 8, 120, 130, 140, 255);
+            File.WriteAllText(
+                Path.Combine(p12RawReal, "prop.gltf"),
+                "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"my%20tex.png\"}]}\n");
+
+            // Standalone sprite with "slice" & "pivot" must NOT emit HasPackSlice/HasPackPivot or SpriteDrawMode.Sliced
+            WriteSolidTestPng(Path.Combine(p12RawReal, "solo.png"), 16, 16, 200, 100, 50, 255);
+            // Atlased sprite with wrap:true, nearest:true must still use atlas defaults (ClampEdge=1, Nearest=0)
+            WriteSolidTestPng(Path.Combine(p12RawReal, "atlased_flags.png"), 16, 16, 50, 100, 200, 255);
+            // .brig file must be excluded from RigsByKey (AssetPack packs .brig as RawBlob)
+            File.WriteAllBytes(Path.Combine(p12RawReal, "raw_blob.brig"), new byte[] { 0x42, 0x52, 0x49, 0x47, 0x01, 0x00, 0x00, 0x00 });
+            // Font with ./ prefix or extensionless path in pack.json must NOT match (parity with AssetPack.cs)
+            Directory.CreateDirectory(Path.Combine(p12RawReal, "fonts"));
+            File.Copy(fontTtfPath, Path.Combine(p12RawReal, "fonts", "strict.ttf"), overwrite: true);
+            File.WriteAllText(
+                Path.Combine(p12RawReal, "pack.json"),
+                """
+                {
+                  "sprites": [
+                    { "path": "solo.png", "name": "solo_tex", "atlas": false, "slice": [4, 4, 4, 4], "pivot": [0.1, 0.9] },
+                    { "path": "atlased_flags.png", "name": "atlased_flags", "wrap": true, "nearest": true }
+                  ],
+                  "fonts": [
+                    { "path": "fonts/strict", "name": "wrong_no_ext" },
+                    { "path": "./fonts/strict.ttf", "name": "wrong_dot_slash" }
+                  ]
+                }
+                """);
+
+            stageAssets.RefreshProjectIndex(p12Proj, ref world);
+            if (stageAssets.ProjectIndex.FallbackBpackPaths.Count != 1 ||
+                !AreSameFilePath(stageAssets.ProjectIndex.FallbackBpackPaths[0], p12EmptyFallbackBpack))
+            {
+                throw new InvalidOperationException("P1-2 regression: empty raw_assets/<bundle>/ shadowed bundles/<bundle>.bpack.");
+            }
+
+            if (stageAssets.ProjectIndex.SpritesByKey.ContainsKey("my tex"))
+            {
+                throw new InvalidOperationException("P1-2 regression: %20 URI glTF external texture was not excluded from SpritesByKey.");
+            }
+
+            if (stageAssets.ProjectIndex.RigsByKey.ContainsKey("raw_blob"))
+            {
+                throw new InvalidOperationException("P1-2 regression: .brig file must be excluded from RigsByKey.");
+            }
+
+            if (!stageAssets.ProjectIndex.FontsByKey.ContainsKey("fonts/strict") ||
+                stageAssets.ProjectIndex.FontsByKey.ContainsKey("wrong_no_ext") ||
+                stageAssets.ProjectIndex.FontsByKey.ContainsKey("wrong_dot_slash"))
+            {
+                throw new InvalidOperationException("P1-2 regression: TryFindFontMeta / pack.json path matching diverged from AssetPack.cs.");
+            }
+
+            // Verify atlased sprite ignores per-sprite wrap/nearest and uses packed atlas defaults
+            if (!stageAssets.TryEnsureProjectSpriteRegionLoaded(p12Proj, "atlased_flags", ref world, ref alloc) ||
+                !AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("atlased_flags"), out SpriteRegionData atlFlagsReg))
+            {
+                throw new InvalidOperationException("P1-2 setup failed to load 'atlased_flags'.");
+            }
+
+            TextureAssetData* atlFlagsTex = AssetSystem.TryGetTexture(in world.Assets, atlFlagsReg.AtlasTexture);
+            if (atlFlagsTex == null || atlFlagsTex->ClampEdge != 1 || atlFlagsTex->NearestFilter != 0)
+            {
+                throw new InvalidOperationException("P1-2 regression: atlased sprite region did not enforce packed atlas defaults (ClampEdge=1, NearestFilter=0).");
+            }
+
+            var p12Browser = new AssetBrowserPanel();
+            p12Browser.SetProjectRoot(p12Proj);
+            ProjectAssetItem? soloBrowserItem = null;
+            for (int i = 0; i < p12Browser.Items.Count; i++)
+            {
+                if (p12Browser.Items[i].RelativePath == "raw_assets/main/solo.png")
+                {
+                    soloBrowserItem = p12Browser.Items[i];
+                    break;
+                }
+            }
+
+            if (!soloBrowserItem.HasValue ||
+                !soloBrowserItem.Value.IsStandaloneTexture ||
+                soloBrowserItem.Value.HasPackSlice ||
+                soloBrowserItem.Value.HasPackPivot)
+            {
+                throw new InvalidOperationException("P1-2 regression: standalone sprite with 'slice'/'pivot' must suppress HasPackSlice and HasPackPivot.");
+            }
+
+            int beforeSoloCount = parityLevelWs.ActiveScene.Doc.Objects.Count;
+            parityLevelWs.InsertAssetFromBrowser(soloBrowserItem.Value, consoleLog);
+            if (parityLevelWs.ActiveScene.Doc.Objects[beforeSoloCount].SpriteDrawMode != SpriteDrawMode.Simple)
+            {
+                throw new InvalidOperationException("P1-2 regression: standalone sprite with 'slice' was not inserted as SpriteDrawMode.Simple.");
+            }
+
+            // 14. P1-3: Rig2D part region parity & loading defects
+            string p13Proj = Path.Combine(tempDir, "p13_rig_proj");
+            string p13Raw = Path.Combine(p13Proj, "raw_assets", "common");
+            string p13RigsDir = Path.Combine(p13Raw, "rigs");
+            string p13RigsPartsDir = Path.Combine(p13RigsDir, "parts");
+            string p13LegacyDir = Path.Combine(p13Proj, "assets", "legacy_rigs");
+            string p13LegacyPartsDir = Path.Combine(p13LegacyDir, "parts");
+            Directory.CreateDirectory(p13RigsPartsDir);
+            Directory.CreateDirectory(p13LegacyPartsDir);
+
+            // Standalone (atlas:false) part in bundle + nested rigs/parts/sub_only.png that packs as "rigs/parts/sub_only"
+            WriteSolidTestPng(Path.Combine(p13Raw, "solo_part.png"), 16, 16, 255, 0, 0, 255);
+            WriteSolidTestPng(Path.Combine(p13RigsPartsDir, "sub_only.png"), 16, 16, 0, 255, 0, 255);
+            File.WriteAllText(p13Raw + Path.DirectorySeparatorChar + "pack.json", "{\"sprites\":[{\"path\":\"solo_part.png\",\"atlas\":false}]}\n");
+
+            const string BadAliasRigJson = """
+                {
+                  "name": "bad_alias",
+                  "pixelsPerUnit": 100,
+                  "bones": [{ "name": "root", "x": 0, "y": 0 }],
+                  "slots": [
+                    { "name": "s_solo", "bone": "root", "attachment": "a_solo" },
+                    { "name": "s_sub", "bone": "root", "attachment": "a_sub" }
+                  ],
+                  "skins": {
+                    "default": {
+                      "s_solo": { "a_solo": { "type": "region", "image": "solo_part", "width": 16, "height": 16 } },
+                      "s_sub": { "a_sub": { "type": "region", "image": "parts/sub_only", "width": 16, "height": 16 } }
+                    }
+                  },
+                  "animations": { "idle": { "duration": 0.5 } }
+                }
+                """;
+            File.WriteAllText(Path.Combine(p13RigsDir, "bad_alias.rig2d.json"), BadAliasRigJson, new UTF8Encoding(false));
+
+            // Legacy loose rig outside raw_assets/<bundle>/ with type:"none" + image-then-path last-property-wins + fallback .bpack present
+            WriteSolidTestPng(Path.Combine(p13LegacyPartsDir, "ignored_none.png"), 16, 16, 80, 80, 80, 255);
+            WriteSolidTestPng(Path.Combine(p13LegacyPartsDir, "first.png"), 16, 16, 255, 255, 0, 255);
+            WriteSolidTestPng(Path.Combine(p13LegacyPartsDir, "second.png"), 16, 16, 0, 255, 255, 255);
+            const string LegacyLooseRigJson = """
+                {
+                  "name": "loose",
+                  "pixelsPerUnit": 100,
+                  "bones": [{ "name": "root", "x": 0, "y": 0 }],
+                  "slots": [
+                    { "name": "s_none", "bone": "root", "attachment": "a_none" },
+                    { "name": "s_win", "bone": "root", "attachment": "a_win" }
+                  ],
+                  "skins": {
+                    "default": {
+                      "s_none": { "a_none": { "type": "none", "image": "parts/ignored_none", "width": 16, "height": 16 } },
+                      "s_win": { "a_win": { "type": "region", "image": "parts/first", "path": "parts/second", "width": 16, "height": 16 } }
+                    }
+                  },
+                  "animations": { "idle": { "duration": 0.5 } }
+                }
+                """;
+            File.WriteAllText(Path.Combine(p13LegacyDir, "loose.rig2d.json"), LegacyLooseRigJson, new UTF8Encoding(false));
+            // Raw-absent fallback bundle "extra.bpack" containing "tile_b" — must NOT be loaded when legacy loose rig resolves all parts via Way 2
+            string p13FallbackExtraBpack = Path.Combine(p13Proj, "bundles", "extra.bpack");
+            _ = AssetPackBuilder.BuildPackFromDirectory(reloadRaw, p13FallbackExtraBpack, PackCompressionMode.Lz4, TextureCompressionPolicy.None, TextureCompressionPolicy.None);
+
+            stageAssets.RefreshProjectIndex(p13Proj, ref world);
+            if (!stageAssets.TryEnsureProjectRig2DLoaded(p13Proj, "rigs/bad_alias", ref world, ref alloc))
+            {
+                throw new InvalidOperationException("P1-3 setup failed to load 'rigs/bad_alias'.");
+            }
+
+            if (AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("solo_part"), out _))
+            {
+                throw new InvalidOperationException("P1-3 regression: atlas:false Rig2D part 'solo_part' was registered as SpriteRegionData.");
+            }
+
+            if (AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/sub_only"), out _))
+            {
+                throw new InvalidOperationException("P1-3 regression: rig inside raw_assets/common/rigs/ falsely aliased rigs/parts/sub_only.png to 'parts/sub_only'.");
+            }
+
+            // Now unload (so fallback extra.bpack isn't already loaded from bad_alias) and test legacy loose rig alone
+            stageAssets.UnloadProjectAssets(ref world);
+            if (!stageAssets.TryEnsureProjectRig2DLoaded(p13Proj, "assets/legacy_rigs/loose.rig2d.json", ref world, ref alloc))
+            {
+                throw new InvalidOperationException("P1-3 setup failed to load legacy loose rig.");
+            }
+
+            if (!AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/second"), out _) ||
+                AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/first"), out _) ||
+                AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("parts/ignored_none"), out _) ||
+                AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash("tile_b"), out _))
+            {
+                throw new InvalidOperationException("P1-3 regression: legacy loose rig part resolution failed last-property-wins, type:none skip, or unnecessarily loaded fallback .bpack.");
+            }
+
+            // 15. P2-2: Cross-bundle duplicate key collision warning logged once per refresh
+            string dupProj = Path.Combine(tempDir, "dup_collision_proj");
+            string dupBundleA = Path.Combine(dupProj, "raw_assets", "bundle_a");
+            string dupBundleB = Path.Combine(dupProj, "raw_assets", "bundle_b");
+            Directory.CreateDirectory(dupBundleA);
+            Directory.CreateDirectory(dupBundleB);
+            WriteSolidTestPng(Path.Combine(dupBundleA, "shared.png"), 8, 8, 255, 0, 0, 255);
+            WriteSolidTestPng(Path.Combine(dupBundleB, "shared.png"), 8, 8, 0, 0, 255, 255);
+
+            stageAssets.RefreshProjectIndex(dupProj, ref world);
+            var dupLog = new EditorConsoleLog();
+            stageAssets.LogPendingIndexWarnings(dupLog);
+            stageAssets.LogPendingIndexWarnings(dupLog);
+            if (stageAssets.LastIndexWarnings.Count != 1 || dupLog.WarnCount != 1)
+            {
+                throw new InvalidOperationException($"P2-2 regression: expected 1 cross-bundle collision warning logged once per refresh (warnings={stageAssets.LastIndexWarnings.Count}, logged={dupLog.WarnCount}).");
+            }
+        }
+        finally
+        {
+            parityLevelWs.Dispose(ref world, ref alloc);
+            parityUiWs.Dispose();
+            parityVfxWs.Dispose(ref world, ref alloc);
+            stageAssets.UnloadProjectAssets(ref world);
+        }
+
+        // Verify parityVfxWs cleaned up all SceneId(1,1) stage objects
+        if (CountSceneEntities(in world, SceneId.Create(1u, 1u), ref alloc.Scratch) != 0)
+        {
+            throw new InvalidOperationException("RunAssetKeyParitySelfTest left leaked VfxLookWorkspace SceneId(1,1) entities after teardown.");
+        }
+
+        // 16. Zero native memory leaks across project asset loads, switches, .bpack fallback, and unload
+        long liveAfterParity = NativeMemoryTracker.LiveBytes;
+        if (liveAfterParity != liveBeforeParity)
+        {
+            throw new InvalidOperationException($"RunAssetKeyParitySelfTest leaked native memory (before={liveBeforeParity}, after={liveAfterParity}).");
+        }
+
+        // Built-in procedural PreviewBundle assets must remain intact after UnloadProjectAssets
+        if (!AssetSystem.FindTexture(in world.Assets, StringId.Hash(PreviewStageAssets.WhiteTextureName)).IsValid ||
+            !AssetSystem.FindFont(in world.Assets, StringId.Hash(PreviewStageAssets.DefaultFontName)).IsValid ||
+            !AssetSystem.FindGltf(in world.Assets, StringId.Hash(PreviewStageAssets.PreviewBoxAsset)).IsValid)
+        {
+            throw new InvalidOperationException("UnloadProjectAssets unexpectedly unloaded PreviewBundle built-in assets.");
+        }
+    }
+
+    private static void WriteSolidTestPng(string path, int width, int height, byte r, byte g, byte b, byte a)
+    {
+        byte[] rgba = new byte[width * height * 4];
+        for (int i = 0; i < width * height; i++)
+        {
+            int o = i * 4;
+            rgba[o + 0] = r;
+            rgba[o + 1] = g;
+            rgba[o + 2] = b;
+            rgba[o + 3] = a;
+        }
+
+        var writer = new ImageWriter();
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        writer.WritePng(rgba, width, height, ColorComponents.RedGreenBlueAlpha, fs);
     }
 
     private static ProcessStartInfo CreateShellCommandStartInfo(string shellExe, string workingDir, string flag, string command)

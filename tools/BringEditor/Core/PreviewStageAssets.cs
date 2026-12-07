@@ -1,21 +1,136 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 using BringEngine.Assets;
+using BringEngine.Assets.Compression;
 using BringEngine.Assets.Fonts;
 using BringEngine.Assets.Gltf;
+using BringEngine.Assets.Packing;
 using BringEngine.Assets.Textures;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
+using BringEngine.Simulation.Animation;
 using BringEngine.Simulation.Rig2D;
 using BringEngine.Simulation.World;
+using StbImageSharp;
 
 namespace BringEditor.Core;
 
+public enum ProjectIndexedAssetKind : byte
+{
+    None = 0,
+    Sprite = 1,
+    GltfModel = 2,
+    Font = 3,
+    Rig2D = 4,
+}
+
+public readonly struct IndexedProjectAsset
+{
+    public readonly string CanonicalKey;
+    public readonly string BundleName;
+    public readonly string BundleRelativePath;
+    public readonly string ProjectRelativePath;
+    public readonly string FullPath;
+    public readonly ProjectIndexedAssetKind Kind;
+    public readonly bool OptOutAtlas;
+    public readonly bool Nearest;
+    public readonly bool ClampEdge;
+    public readonly Vec4 SliceBorders;
+    public readonly Vec2 Pivot;
+    public readonly bool HasPivot;
+    public readonly float FontPixelSize;
+    public readonly int FontAtlasSize;
+    public readonly int FontSdfPadding;
+
+    public IndexedProjectAsset(
+        string canonicalKey,
+        string bundleName,
+        string bundleRelativePath,
+        string projectRelativePath,
+        string fullPath,
+        ProjectIndexedAssetKind kind,
+        bool optOutAtlas = false,
+        bool nearest = false,
+        bool clampEdge = true,
+        Vec4 sliceBorders = default,
+        Vec2 pivot = default,
+        bool hasPivot = false,
+        float fontPixelSize = 64f,
+        int fontAtlasSize = 1024,
+        int fontSdfPadding = 8)
+    {
+        CanonicalKey = canonicalKey;
+        BundleName = bundleName;
+        BundleRelativePath = bundleRelativePath;
+        ProjectRelativePath = projectRelativePath;
+        FullPath = fullPath;
+        Kind = kind;
+        OptOutAtlas = optOutAtlas;
+        Nearest = optOutAtlas && nearest;
+        ClampEdge = !optOutAtlas || clampEdge;
+        SliceBorders = optOutAtlas ? Vec4.Zero : sliceBorders;
+        Pivot = (!optOutAtlas && hasPivot) ? pivot : new Vec2(0.5f, 0.5f);
+        HasPivot = !optOutAtlas && hasPivot;
+        FontPixelSize = fontPixelSize;
+        FontAtlasSize = fontAtlasSize;
+        FontSdfPadding = fontSdfPadding;
+    }
+
+    public bool HasSliceBorders =>
+        !OptOutAtlas && (SliceBorders.X > 0f || SliceBorders.Y > 0f || SliceBorders.Z > 0f || SliceBorders.W > 0f);
+}
+
+public sealed class ProjectAssetIndex
+{
+    private static readonly StringComparer s_pathComparer = OperatingSystem.IsLinux()
+        ? StringComparer.Ordinal
+        : StringComparer.OrdinalIgnoreCase;
+
+    public string ProjectRoot = string.Empty;
+
+    // Canonical runtime keys are case-sensitive (exact match with StringId.Hash / .bpack runtime lookup).
+    public readonly Dictionary<string, IndexedProjectAsset> SpritesByKey = new(StringComparer.Ordinal);
+    public readonly Dictionary<ulong, IndexedProjectAsset> SpritesByKeyHash = new();
+    public readonly Dictionary<string, IndexedProjectAsset> GltfsByKey = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, IndexedProjectAsset> FontsByKey = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, IndexedProjectAsset> RigsByKey = new(StringComparer.Ordinal);
+
+    // Project-relative & absolute file path maps for legacy raw_assets/... fallback and AssetBrowser lookup.
+    public readonly Dictionary<string, IndexedProjectAsset> ByProjectRelPath = new(s_pathComparer);
+    public readonly Dictionary<string, IndexedProjectAsset> ByFullPath = new(s_pathComparer);
+
+    // Full paths (with trailing separator) of indexed raw_assets/<bundle>/ directories.
+    public readonly List<string> IndexedBundleRoots = new();
+
+    // Compiled bundles/<bundle>.bpack files whose raw_assets/<bundle>/ source directory is absent.
+    public readonly List<string> FallbackBpackPaths = new();
+
+    // Cross-bundle duplicate canonical key diagnostics collected during index refresh.
+    public readonly List<string> DuplicateKeyWarnings = new();
+
+    public void Clear()
+    {
+        ProjectRoot = string.Empty;
+        SpritesByKey.Clear();
+        SpritesByKeyHash.Clear();
+        GltfsByKey.Clear();
+        FontsByKey.Clear();
+        RigsByKey.Clear();
+        ByProjectRelPath.Clear();
+        ByFullPath.Clear();
+        IndexedBundleRoots.Clear();
+        FallbackBpackPaths.Clear();
+        DuplicateKeyWarnings.Clear();
+    }
+}
+
 /// <summary>
 /// Shared procedural preview assets (checker floor, radial particle glow, SDF font, primitive PBR glTF meshes)
-/// plus cached on-demand loaders for project <c>.glb</c>/<c>.gltf</c>/<c>.png</c>/<c>.jpg</c> files.
+/// plus event-driven indexed on-demand loaders for project <c>raw_assets/&lt;bundle&gt;/</c> + <c>pack.json</c>
+/// (with raw-absent <c>bundles/*.bpack</c> fallback and legacy <c>raw_assets/...</c> compatibility).
 /// </summary>
 public sealed unsafe class PreviewStageAssets
 {
@@ -29,7 +144,75 @@ public sealed unsafe class PreviewStageAssets
     public const string CheckerTextureName = "__editor_checker__";
     public const string DefaultFontName = "__editor_font__";
 
+    private const nuint DefaultProjectArenaBytes = 8u * 1024u * 1024u;
+    private const int MaxIndexScanDepth = 10;
+    private const int MaxIndexedFilesPerBundle = 8192;
+
+    private static readonly StringComparison s_pathComparison = OperatingSystem.IsLinux()
+        ? StringComparison.Ordinal
+        : StringComparison.OrdinalIgnoreCase;
+
+    private static readonly StringComparer s_pathComparer = OperatingSystem.IsLinux()
+        ? StringComparer.Ordinal
+        : StringComparer.OrdinalIgnoreCase;
+
+    private static readonly JsonDocumentOptions s_jsonDocOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    private static readonly string[] s_ignoredSubdirs = { "bin", "obj", ".git", ".vs", "dist", "node_modules" };
+
+    private struct PackSpriteMeta
+    {
+        public string RelativePath;
+        public string Name;
+        public Vec4 SliceBorders;
+        public Vec2 Pivot;
+        public bool HasPivot;
+        public bool OptOutAtlas;
+        public bool Nearest;
+        public bool ClampEdge;
+    }
+
+    private struct PackFontMeta
+    {
+        public string RelativePath;
+        public string Name;
+        public float PixelSize;
+        public int AtlasSize;
+        public int SdfPadding;
+    }
+
+    private readonly struct RegisteredRegionRecord
+    {
+        public readonly int SlotIndex;
+        public readonly string Key;
+        public readonly string FullPath;
+
+        public RegisteredRegionRecord(int slotIndex, string key, string fullPath)
+        {
+            SlotIndex = slotIndex;
+            Key = key;
+            FullPath = fullPath;
+        }
+    }
+
+    private readonly struct LoadedFileStamp
+    {
+        public readonly long Length;
+        public readonly long LastWriteTicksUtc;
+
+        public LoadedFileStamp(long length, long lastWriteTicksUtc)
+        {
+            Length = length;
+            LastWriteTicksUtc = lastWriteTicksUtc;
+        }
+    }
+
     public BundleId PreviewBundle;
+    public BundleId ProjectBundle;
     public TextureHandle WhiteTexture;
     public TextureHandle CheckerTexture;
     public TextureHandle RadialGlowTexture;
@@ -41,8 +224,42 @@ public sealed unsafe class PreviewStageAssets
     public MeshHandle FloorMesh;
     public MaterialHandle FloorMaterial;
 
-    private readonly HashSet<string> _loadedAssetKeys = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _failedAssetKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ProjectAssetIndex _projectIndex = new();
+    private readonly HashSet<string> _loadedAssetKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _failedAssetKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TextureHandle> _loadedRegionTexturesByFile = new(s_pathComparer);
+    private readonly List<RegisteredRegionRecord> _registeredProjectRegions = new(32);
+    private readonly HashSet<string> _loadedBpackPaths = new(s_pathComparer);
+    private readonly Dictionary<string, LoadedFileStamp> _loadedFileStamps = new(s_pathComparer);
+
+    private LinearArena[] _projectArenas = Array.Empty<LinearArena>();
+    private int _projectArenaCount;
+    private string _indexedProjectRoot = string.Empty;
+    private string _loadedAssetsProjectRoot = string.Empty;
+    private int _indexRevision;
+    private int _loggedWarningsRevision = -1;
+
+    public int IndexRevision => _indexRevision;
+
+    public string IndexedProjectRoot => _indexedProjectRoot;
+
+    public ProjectAssetIndex ProjectIndex => _projectIndex;
+
+    public IReadOnlyList<string> LastIndexWarnings => _projectIndex.DuplicateKeyWarnings;
+
+    public void LogPendingIndexWarnings(EditorConsoleLog console)
+    {
+        if (_loggedWarningsRevision == _indexRevision)
+        {
+            return;
+        }
+
+        _loggedWarningsRevision = _indexRevision;
+        for (int i = 0; i < _projectIndex.DuplicateKeyWarnings.Count; i++)
+        {
+            console.Warn($"[Assets] {_projectIndex.DuplicateKeyWarnings[i]}");
+        }
+    }
 
     public void ClearFailedCache()
     {
@@ -52,6 +269,7 @@ public sealed unsafe class PreviewStageAssets
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc)
     {
         PreviewBundle = BundleId.Create(1u, 1u);
+        ProjectBundle = BundleId.Create(2u, 1u);
 
         WhiteTexture = TextureLoader.CreateSolidColor(
             Color32.White,
@@ -102,12 +320,209 @@ public sealed unsafe class PreviewStageAssets
         CreateFloorMeshAndMaterial(ref world, ref alloc.Persistent);
     }
 
+    /// <summary>
+    /// Refreshes the in-memory index of <c>raw_assets/&lt;bundle&gt;/</c> + <c>pack.json</c> and raw-absent
+    /// <c>bundles/*.bpack</c> files for <paramref name="projectRoot"/> (event-driven; never called per-frame).
+    /// </summary>
+    public void RefreshProjectIndex(string projectRoot)
+    {
+        string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        BuildProjectAssetIndexInto(normalizedRoot, _projectIndex);
+        _indexedProjectRoot = normalizedRoot;
+        _indexRevision++;
+        _failedAssetKeys.Clear();
+    }
+
+    /// <summary>
+    /// Refreshes the project index and synchronizes live <see cref="SpriteRegionData"/> 9-slice borders &amp; pivots
+    /// (unloading stale project assets cleanly if <paramref name="projectRoot"/> switched to a different project,
+    /// if <paramref name="reloadLoadedAssets"/> is <see langword="true"/>, or if structural metadata / loaded files changed).
+    /// </summary>
+    public void RefreshProjectIndex(string projectRoot, ref EngineWorld world, bool reloadLoadedAssets = false)
+    {
+        string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        bool hasLoadedState = HasLoadedProjectState();
+        bool switchedLoadedProject = hasLoadedState &&
+            (string.IsNullOrEmpty(_loadedAssetsProjectRoot) ||
+             !string.Equals(_loadedAssetsProjectRoot, normalizedRoot, s_pathComparison));
+        bool switchedIndexedProject = !string.IsNullOrEmpty(_indexedProjectRoot) &&
+            !string.Equals(_indexedProjectRoot, normalizedRoot, s_pathComparison);
+
+        if (switchedLoadedProject || switchedIndexedProject || reloadLoadedAssets)
+        {
+            UnloadProjectAssets(ref world);
+            RefreshProjectIndex(normalizedRoot);
+            return;
+        }
+
+        if (!hasLoadedState)
+        {
+            RefreshProjectIndex(normalizedRoot);
+            return;
+        }
+
+        var nextIndex = new ProjectAssetIndex();
+        BuildProjectAssetIndexInto(normalizedRoot, nextIndex);
+        bool requiresReload = HasStructuralIndexChange(_projectIndex, nextIndex) || HaveLoadedFilesChangedOnDisk();
+        CopyIndexInto(nextIndex, _projectIndex);
+        _indexedProjectRoot = normalizedRoot;
+        _indexRevision++;
+        _failedAssetKeys.Clear();
+
+        if (requiresReload)
+        {
+            UnloadProjectAssets(ref world);
+        }
+        else
+        {
+            SyncRegisteredSpriteRegionMetadata(ref world);
+        }
+    }
+
+    /// <summary>
+    /// Unloads all project-owned preview assets from <paramref name="world"/> and disposes all project arenas
+    /// without disturbing the built-in procedural <see cref="PreviewBundle"/> assets.
+    /// </summary>
+    public void UnloadProjectAssets(ref EngineWorld world)
+    {
+        if (ProjectBundle.IsValid)
+        {
+            if (world.Assets.MaxFonts > 0 && world.Assets.Meshes != null)
+            {
+                AssetSystem.UnloadByBundle(ref world.Assets, ProjectBundle);
+            }
+
+            if (world.Animations.MaxClips > 0 && world.Animations.Clips != null)
+            {
+                AnimationSystem.UnregisterByBundle(ref world.Animations, ProjectBundle);
+            }
+
+            if (world.Rigs.MaxAssets > 0 && world.Rigs.Assets != null)
+            {
+                Rig2DSystem.UnregisterByBundle(ref world.Rigs, ProjectBundle);
+            }
+
+            ProjectBundle = BundleId.Create(2u, HandlePacking.NextGeneration(ProjectBundle.Generation));
+        }
+
+        DisposeProjectArenasOnly();
+        _loadedAssetKeys.Clear();
+        _failedAssetKeys.Clear();
+        _loadedRegionTexturesByFile.Clear();
+        _registeredProjectRegions.Clear();
+        _loadedBpackPaths.Clear();
+        _loadedFileStamps.Clear();
+        _loadedAssetsProjectRoot = string.Empty;
+    }
+
+    /// <summary>
+    /// Releases both project-owned arenas/assets and procedural <see cref="PreviewBundle"/> resources cleanly.
+    /// </summary>
+    public void Dispose(ref EngineWorld world)
+    {
+        UnloadProjectAssets(ref world);
+
+        if (PreviewBundle.IsValid)
+        {
+            if (world.Assets.MaxFonts > 0 && world.Assets.Meshes != null)
+            {
+                AssetSystem.UnloadByBundle(ref world.Assets, PreviewBundle);
+            }
+
+            if (world.Animations.MaxClips > 0 && world.Animations.Clips != null)
+            {
+                AnimationSystem.UnregisterByBundle(ref world.Animations, PreviewBundle);
+            }
+
+            if (world.Rigs.MaxAssets > 0 && world.Rigs.Assets != null)
+            {
+                Rig2DSystem.UnregisterByBundle(ref world.Rigs, PreviewBundle);
+            }
+        }
+
+        _projectIndex.Clear();
+        _indexedProjectRoot = string.Empty;
+        _loadedAssetsProjectRoot = string.Empty;
+    }
+
+    /// <summary>
+    /// Resolves a browser/relative image path or canonical key into its canonical packed runtime key
+    /// and whether <c>pack.json</c> marks it as standalone (<c>"atlas": false</c>).
+    /// </summary>
+    public void ResolveSpriteAssignment(string projectRoot, string rawOrCanonicalKey, out string canonicalKey, out bool isStandalone)
+    {
+        canonicalKey = string.Empty;
+        isStandalone = false;
+
+        if (string.IsNullOrWhiteSpace(rawOrCanonicalKey))
+        {
+            return;
+        }
+
+        EnsureIndexForRootNoWorld(projectRoot);
+        ResolveSpriteAssignmentCore(projectRoot, rawOrCanonicalKey, out canonicalKey, out isStandalone);
+    }
+
+    /// <summary>
+    /// Resolves a browser/relative image path or canonical key into its canonical packed runtime key
+    /// while ensuring any loaded project assets in <paramref name="world"/> stay synchronized with <paramref name="projectRoot"/>.
+    /// </summary>
+    public void ResolveSpriteAssignment(string projectRoot, string rawOrCanonicalKey, ref EngineWorld world, out string canonicalKey, out bool isStandalone)
+    {
+        canonicalKey = string.Empty;
+        isStandalone = false;
+
+        if (string.IsNullOrWhiteSpace(rawOrCanonicalKey))
+        {
+            return;
+        }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+        ResolveSpriteAssignmentCore(projectRoot, rawOrCanonicalKey, out canonicalKey, out isStandalone);
+    }
+
+    private void ResolveSpriteAssignmentCore(string projectRoot, string rawOrCanonicalKey, out string canonicalKey, out bool isStandalone)
+    {
+        string trimmed = rawOrCanonicalKey.Trim();
+        string normRel = NormalizeRelativeKey(trimmed);
+
+        if (_projectIndex.SpritesByKey.TryGetValue(normRel, out IndexedProjectAsset byKey))
+        {
+            canonicalKey = byKey.CanonicalKey;
+            isStandalone = byKey.OptOutAtlas;
+            return;
+        }
+
+        if (_projectIndex.ByProjectRelPath.TryGetValue(normRel, out IndexedProjectAsset byRel) &&
+            byRel.Kind == ProjectIndexedAssetKind.Sprite)
+        {
+            canonicalKey = byRel.CanonicalKey;
+            isStandalone = byRel.OptOutAtlas;
+            return;
+        }
+
+        string? resolvedFile = ResolveAssetFilePath(projectRoot, trimmed);
+        if (resolvedFile != null &&
+            _projectIndex.ByFullPath.TryGetValue(resolvedFile, out IndexedProjectAsset byFull) &&
+            byFull.Kind == ProjectIndexedAssetKind.Sprite)
+        {
+            canonicalKey = byFull.CanonicalKey;
+            isStandalone = byFull.OptOutAtlas;
+            return;
+        }
+
+        canonicalKey = normRel;
+        isStandalone = false;
+    }
+
     public bool TryEnsureProjectGltfLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
     {
         if (string.IsNullOrWhiteSpace(assetKey))
         {
             return false;
         }
+
+        EnsureIndexForRoot(projectRoot, ref world);
 
         StringId id = StringId.Hash(assetKey);
         if (AssetSystem.FindGltf(in world.Assets, id).IsValid)
@@ -121,24 +536,30 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
-        string? fullPath = ResolveAssetFilePath(projectRoot, assetKey);
-        if (fullPath == null)
+        string? fullPath = null;
+        string normKey = NormalizeRelativeKey(assetKey);
+        if (_projectIndex.GltfsByKey.TryGetValue(assetKey, out IndexedProjectAsset indexed) ||
+            (!string.Equals(normKey, assetKey, StringComparison.Ordinal) && _projectIndex.GltfsByKey.TryGetValue(normKey, out indexed)))
         {
-            _failedAssetKeys.Add(cacheKey);
-            return false;
+            fullPath = indexed.FullPath;
+        }
+        else if (_projectIndex.ByProjectRelPath.TryGetValue(normKey, out IndexedProjectAsset legacyIndexed) &&
+                 legacyIndexed.Kind == ProjectIndexedAssetKind.GltfModel)
+        {
+            fullPath = legacyIndexed.FullPath;
+        }
+        else
+        {
+            string? resolved = ResolveAssetFilePath(projectRoot, assetKey);
+            if (resolved != null && IsGltfExtension(Path.GetExtension(resolved)))
+            {
+                fullPath = resolved;
+            }
         }
 
-        try
+        if (fullPath != null && File.Exists(fullPath))
         {
-            GltfHandle handle = GltfLoader.LoadFromFile(
-                fullPath,
-                ref alloc.Persistent,
-                ref alloc.Scratch,
-                ref world.Assets,
-                ref world.Animations,
-                PreviewBundle,
-                id);
-            if (handle.IsValid)
+            if (TryLoadGltfIntoProjectArena(fullPath, id, ref world, ref alloc.Scratch))
             {
                 _loadedAssetKeys.Add(cacheKey);
                 return true;
@@ -147,11 +568,189 @@ public sealed unsafe class PreviewStageAssets
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
-        catch
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref alloc.Scratch) &&
+            AssetSystem.FindGltf(in world.Assets, id).IsValid)
         {
-            _failedAssetKeys.Add(cacheKey);
+            _loadedAssetKeys.Add(cacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
+    }
+
+    /// <summary>
+    /// Ensures a sprite asset (used by <c>LevelObjectKind.Sprite</c> or particle emitters) is loaded into
+    /// <paramref name="world"/> with full <c>pack.json</c> parity: registers <see cref="SpriteRegionData"/>
+    /// (including 9-slice borders &amp; pivot) for atlased sprites, or standalone <see cref="TextureHandle"/>
+    /// when <c>pack.json</c> specifies <c>"atlas": false</c>.
+    /// </summary>
+    public bool TryEnsureProjectSpriteLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        if (string.IsNullOrWhiteSpace(assetKey))
+        {
             return false;
         }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        StringId id = StringId.Hash(assetKey);
+        if (AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _) ||
+            AssetSystem.FindTexture(in world.Assets, id).IsValid)
+        {
+            return true;
+        }
+
+        string spriteCacheKey = "sprite:" + assetKey;
+        if (_loadedAssetKeys.Contains(spriteCacheKey) || _failedAssetKeys.Contains(spriteCacheKey))
+        {
+            return false;
+        }
+
+        if (TryResolveSpriteEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? looseFilePath, out _))
+        {
+            bool loaded = entry.Kind == ProjectIndexedAssetKind.Sprite && entry.OptOutAtlas
+                ? TryEnsureProjectTextureLoadedCore(projectRoot, assetKey, entry, entry.FullPath, ref world, ref alloc.Scratch)
+                : TryEnsureProjectSpriteRegionLoadedCore(projectRoot, assetKey, entry, looseFilePath, ref world, ref alloc.Scratch);
+            if (loaded)
+            {
+                _loadedAssetKeys.Add(spriteCacheKey);
+                return true;
+            }
+
+            _failedAssetKeys.Add(spriteCacheKey);
+            return false;
+        }
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref alloc.Scratch) &&
+            (AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _) ||
+             AssetSystem.FindTexture(in world.Assets, id).IsValid))
+        {
+            _loadedAssetKeys.Add(spriteCacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(spriteCacheKey);
+        _failedAssetKeys.Add("region:" + assetKey);
+        _failedAssetKeys.Add("tex:" + assetKey);
+        return false;
+    }
+
+    public bool TryEnsureProjectSpriteRegionLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        return TryEnsureProjectSpriteRegionLoadedWithScratch(projectRoot, assetKey, ref world, ref alloc.Scratch);
+    }
+
+    internal bool TryEnsureProjectSpriteRegionLoadedOptionalScratch(string projectRoot, string assetKey, ref EngineWorld world)
+    {
+        LinearArena tempScratch = default;
+        try
+        {
+            return TryEnsureProjectSpriteRegionLoadedCoreOptional(projectRoot, assetKey, ref world, ref tempScratch);
+        }
+        finally
+        {
+            if (tempScratch.IsValid)
+            {
+                tempScratch.Dispose();
+            }
+        }
+    }
+
+    private bool TryEnsureProjectSpriteRegionLoadedWithScratch(string projectRoot, string assetKey, ref EngineWorld world, ref LinearArena scratch)
+    {
+        if (string.IsNullOrWhiteSpace(assetKey))
+        {
+            return false;
+        }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        StringId id = StringId.Hash(assetKey);
+        if (AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _))
+        {
+            return true;
+        }
+
+        string cacheKey = "region:" + assetKey;
+        if (_loadedAssetKeys.Contains(cacheKey) || _failedAssetKeys.Contains(cacheKey))
+        {
+            return false;
+        }
+
+        if (TryResolveSpriteEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? looseFilePath, out _))
+        {
+            // Strict runtime parity: sprites marked "atlas": false in pack.json are standalone textures, not SpriteRegions.
+            if (entry.Kind == ProjectIndexedAssetKind.Sprite && entry.OptOutAtlas)
+            {
+                _failedAssetKeys.Add(cacheKey);
+                return false;
+            }
+
+            return TryEnsureProjectSpriteRegionLoadedCore(projectRoot, assetKey, entry, looseFilePath, ref world, ref scratch);
+        }
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref scratch) &&
+            AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _))
+        {
+            _loadedAssetKeys.Add(cacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
+    }
+
+    private bool TryEnsureProjectSpriteRegionLoadedCoreOptional(string projectRoot, string assetKey, ref EngineWorld world, ref LinearArena lazyScratch)
+    {
+        if (string.IsNullOrWhiteSpace(assetKey))
+        {
+            return false;
+        }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        StringId id = StringId.Hash(assetKey);
+        if (AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _))
+        {
+            return true;
+        }
+
+        string cacheKey = "region:" + assetKey;
+        if (_loadedAssetKeys.Contains(cacheKey) || _failedAssetKeys.Contains(cacheKey))
+        {
+            return false;
+        }
+
+        if (TryResolveSpriteEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? looseFilePath, out _))
+        {
+            if (entry.Kind == ProjectIndexedAssetKind.Sprite && entry.OptOutAtlas)
+            {
+                _failedAssetKeys.Add(cacheKey);
+                return false;
+            }
+
+            return TryEnsureProjectSpriteRegionLoadedCore(projectRoot, assetKey, entry, looseFilePath, ref world, ref lazyScratch);
+        }
+
+        if (HasUnloadedFallbackBpacks())
+        {
+            if (!lazyScratch.IsValid)
+            {
+                lazyScratch = LinearArena.Create(8u * 1024u * 1024u, StringId.Hash("PreviewStageLazyScratch").Value);
+            }
+
+            if (EnsureFallbackBpacksLoaded(ref world, ref lazyScratch) &&
+                AssetSystem.TryFindSpriteRegion(in world.Assets, id, out _))
+            {
+                _loadedAssetKeys.Add(cacheKey);
+                return true;
+            }
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
     }
 
     public bool TryEnsureProjectTextureLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
@@ -160,6 +759,8 @@ public sealed unsafe class PreviewStageAssets
         {
             return false;
         }
+
+        EnsureIndexForRoot(projectRoot, ref world);
 
         StringId id = StringId.Hash(assetKey);
         if (AssetSystem.FindTexture(in world.Assets, id).IsValid)
@@ -173,24 +774,91 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
-        string? fullPath = ResolveAssetFilePath(projectRoot, assetKey);
-        if (fullPath == null)
+        if (TryResolveSpriteEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? looseFilePath, out bool matchedByCanonicalKey))
         {
-            _failedAssetKeys.Add(cacheKey);
+            // Strict runtime parity: canonical keys of atlased (!OptOutAtlas) sprites live only in SpriteRegions,
+            // never in TextureByName. Keep legacy raw_assets/... path fallback only when matched via path.
+            if (matchedByCanonicalKey && entry.Kind == ProjectIndexedAssetKind.Sprite && !entry.OptOutAtlas)
+            {
+                _failedAssetKeys.Add(cacheKey);
+                return false;
+            }
+
+            string? targetPath = entry.Kind == ProjectIndexedAssetKind.Sprite ? entry.FullPath : looseFilePath;
+            if (targetPath != null)
+            {
+                return TryEnsureProjectTextureLoadedCore(projectRoot, assetKey, entry, targetPath, ref world, ref alloc.Scratch);
+            }
+        }
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref alloc.Scratch) &&
+            AssetSystem.FindTexture(in world.Assets, id).IsValid)
+        {
+            _loadedAssetKeys.Add(cacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
+    }
+
+    public bool TryEnsureProjectFontLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        return TryEnsureProjectFontLoadedWithScratch(projectRoot, assetKey, ref world, ref alloc.Scratch);
+    }
+
+    internal bool TryEnsureProjectFontLoadedOptionalScratch(string projectRoot, string assetKey, ref EngineWorld world)
+    {
+        LinearArena tempScratch = default;
+        try
+        {
+            return TryEnsureProjectFontLoadedCoreOptional(projectRoot, assetKey, ref world, ref tempScratch);
+        }
+        finally
+        {
+            if (tempScratch.IsValid)
+            {
+                tempScratch.Dispose();
+            }
+        }
+    }
+
+    private bool TryEnsureProjectFontLoadedWithScratch(string projectRoot, string assetKey, ref EngineWorld world, ref LinearArena scratch)
+    {
+        if (string.IsNullOrWhiteSpace(assetKey))
+        {
             return false;
         }
 
-        try
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        StringId id = StringId.Hash(assetKey);
+        if (AssetSystem.FindFont(in world.Assets, id).IsValid)
         {
-            TextureHandle handle = TextureLoader.LoadFromFile(
-                fullPath,
-                ref alloc.Persistent,
-                ref world.Assets,
-                PreviewBundle,
-                id,
-                srgb: true,
-                clampEdge: true);
-            if (handle.IsValid)
+            return true;
+        }
+
+        string cacheKey = "font:" + assetKey;
+        if (_loadedAssetKeys.Contains(cacheKey) || _failedAssetKeys.Contains(cacheKey))
+        {
+            return false;
+        }
+
+        if (TryResolveFontEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? fullPath) &&
+            fullPath != null &&
+            File.Exists(fullPath))
+        {
+            float pxSize = entry.Kind == ProjectIndexedAssetKind.Font && float.IsFinite(entry.FontPixelSize) && entry.FontPixelSize > 0f
+                ? entry.FontPixelSize
+                : 64f;
+            int atlasSize = entry.Kind == ProjectIndexedAssetKind.Font && entry.FontAtlasSize >= 16 && entry.FontAtlasSize <= 16384
+                ? entry.FontAtlasSize
+                : 1024;
+            int sdfPad = entry.Kind == ProjectIndexedAssetKind.Font && entry.FontSdfPadding > 0
+                ? entry.FontSdfPadding
+                : 8;
+
+            if (TryLoadFontIntoProjectArena(fullPath, id, pxSize, atlasSize, sdfPad, ref world))
             {
                 _loadedAssetKeys.Add(cacheKey);
                 return true;
@@ -199,11 +867,80 @@ public sealed unsafe class PreviewStageAssets
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
-        catch
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref scratch) &&
+            AssetSystem.FindFont(in world.Assets, id).IsValid)
         {
+            _loadedAssetKeys.Add(cacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
+    }
+
+    private bool TryEnsureProjectFontLoadedCoreOptional(string projectRoot, string assetKey, ref EngineWorld world, ref LinearArena lazyScratch)
+    {
+        if (string.IsNullOrWhiteSpace(assetKey))
+        {
+            return false;
+        }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        StringId id = StringId.Hash(assetKey);
+        if (AssetSystem.FindFont(in world.Assets, id).IsValid)
+        {
+            return true;
+        }
+
+        string cacheKey = "font:" + assetKey;
+        if (_loadedAssetKeys.Contains(cacheKey) || _failedAssetKeys.Contains(cacheKey))
+        {
+            return false;
+        }
+
+        if (TryResolveFontEntry(projectRoot, assetKey, out IndexedProjectAsset entry, out string? fullPath) &&
+            fullPath != null &&
+            File.Exists(fullPath))
+        {
+            float pxSize = entry.Kind == ProjectIndexedAssetKind.Font && float.IsFinite(entry.FontPixelSize) && entry.FontPixelSize > 0f
+                ? entry.FontPixelSize
+                : 64f;
+            int atlasSize = entry.Kind == ProjectIndexedAssetKind.Font && entry.FontAtlasSize >= 16 && entry.FontAtlasSize <= 16384
+                ? entry.FontAtlasSize
+                : 1024;
+            int sdfPad = entry.Kind == ProjectIndexedAssetKind.Font && entry.FontSdfPadding > 0
+                ? entry.FontSdfPadding
+                : 8;
+
+            if (TryLoadFontIntoProjectArena(fullPath, id, pxSize, atlasSize, sdfPad, ref world))
+            {
+                _loadedAssetKeys.Add(cacheKey);
+                return true;
+            }
+
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
+
+        if (HasUnloadedFallbackBpacks())
+        {
+            if (!lazyScratch.IsValid)
+            {
+                lazyScratch = LinearArena.Create(8u * 1024u * 1024u, StringId.Hash("PreviewStageLazyScratch").Value);
+            }
+
+            if (EnsureFallbackBpacksLoaded(ref world, ref lazyScratch) &&
+                AssetSystem.FindFont(in world.Assets, id).IsValid)
+            {
+                _loadedAssetKeys.Add(cacheKey);
+                return true;
+            }
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
     }
 
     public bool TryEnsureProjectRig2DLoaded(string projectRoot, string assetKey, ref EngineWorld world, ref EngineAllocators alloc)
@@ -213,8 +950,11 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
+        EnsureIndexForRoot(projectRoot, ref world);
+
         StringId id = StringId.Hash(assetKey);
-        if (Rig2DSystem.FindAsset(in world.Rigs, id).IsValid)
+        Rig2DAssetHandle existing = Rig2DSystem.FindAsset(in world.Rigs, id);
+        if (existing.IsValid)
         {
             return true;
         }
@@ -225,65 +965,2022 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
-        string? fullPath = ResolveAssetFilePath(projectRoot, assetKey);
-        if (fullPath == null)
+        string? fullPath = null;
+        string normKey = NormalizeRelativeKey(assetKey);
+        if (_projectIndex.RigsByKey.TryGetValue(assetKey, out IndexedProjectAsset indexed) ||
+            (!string.Equals(normKey, assetKey, StringComparison.Ordinal) && _projectIndex.RigsByKey.TryGetValue(normKey, out indexed)))
         {
-            _failedAssetKeys.Add(cacheKey);
-            return false;
+            fullPath = indexed.FullPath;
         }
-
-        try
+        else if (_projectIndex.ByProjectRelPath.TryGetValue(normKey, out IndexedProjectAsset legacyIndexed) &&
+                 legacyIndexed.Kind == ProjectIndexedAssetKind.Rig2D)
         {
-            byte[] brigBytes = fullPath.EndsWith(".brig", StringComparison.OrdinalIgnoreCase)
-                ? File.ReadAllBytes(fullPath)
-                : Rig2DCompiler.CompileFromFile(fullPath);
-
-            Rig2DAssetHandle handle = Rig2DLoader.LoadFromMemory(
-                brigBytes,
-                ref alloc.Persistent,
-                ref world.Rigs,
-                PreviewBundle,
-                nameOverride: id,
-                defaultAtlas: WhiteTexture);
-
-            if (handle.IsValid)
+            fullPath = legacyIndexed.FullPath;
+        }
+        else
+        {
+            string? resolved = ResolveAssetFilePath(projectRoot, assetKey);
+            if (resolved != null && IsRig2DFile(resolved))
             {
-                _loadedAssetKeys.Add(cacheKey);
-                return true;
+                fullPath = resolved;
             }
+        }
 
-            _failedAssetKeys.Add(cacheKey);
-            return false;
-        }
-        catch
+        if (fullPath != null && File.Exists(fullPath))
         {
-            _failedAssetKeys.Add(cacheKey);
-            return false;
+            try
+            {
+                byte[] brigBytes = fullPath.EndsWith(".brig", StringComparison.OrdinalIgnoreCase)
+                    ? File.ReadAllBytes(fullPath)
+                    : Rig2DCompiler.CompileFromFile(fullPath);
+
+                Rig2DAssetHandle handle = TryLoadRig2DIntoProjectArena(brigBytes, id, ref world);
+                if (handle.IsValid)
+                {
+                    RecordLoadedFileStamp(fullPath);
+                    PreloadRig2DPartRegions(projectRoot, fullPath, handle, ref world, ref alloc.Scratch);
+                    _loadedAssetKeys.Add(cacheKey);
+                    return true;
+                }
+
+                _failedAssetKeys.Add(cacheKey);
+                return false;
+            }
+            catch
+            {
+                _failedAssetKeys.Add(cacheKey);
+                return false;
+            }
         }
+
+        if (EnsureFallbackBpacksLoaded(ref world, ref alloc.Scratch) &&
+            Rig2DSystem.FindAsset(in world.Rigs, id).IsValid)
+        {
+            _loadedAssetKeys.Add(cacheKey);
+            return true;
+        }
+
+        _failedAssetKeys.Add(cacheKey);
+        return false;
     }
 
-    public static string? ResolveAssetFilePath(string projectRoot, string assetKey)
+    /// <summary>
+    /// Resolves a project file path safely with strict cross-OS containment:
+    /// normalizes <c>\</c> to <c>/</c> on non-Windows, rejects <c>\0</c>, partially-rooted paths,
+    /// Windows drive prefixes on non-Windows, <c>..</c> traversal escaping <paramref name="projectRoot"/>,
+    /// and never falls back to the process current working directory.
+    /// </summary>
+    public static string? ResolveAssetFilePath(string projectRoot, string assetKey, bool allowExternalAbsolute = false)
     {
         if (string.IsNullOrWhiteSpace(assetKey))
         {
             return null;
         }
 
-        if (Path.IsPathRooted(assetKey) && File.Exists(assetKey))
+        string trimmed = assetKey.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
         {
-            return assetKey;
+            return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(projectRoot))
+        // Reject Windows drive-letter paths on non-Windows (e.g. "C:\foo" or "C:foo")
+        if (!OperatingSystem.IsWindows() &&
+            trimmed.Length >= 2 &&
+            trimmed[1] == ':' &&
+            char.IsLetter(trimmed[0]))
         {
-            string combined = Path.Combine(projectRoot, assetKey);
-            if (File.Exists(combined))
+            return null;
+        }
+
+        // Reject Windows root-relative ("\foo") and UNC ("\\host\share" or "//host/share") paths
+        // on all OSes BEFORE normalizing '\' -> '/' on non-Windows.
+        if (trimmed.StartsWith('\\') || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+            ? trimmed.Replace('\\', '/')
+            : trimmed;
+
+        bool hasRoot = !string.IsNullOrWhiteSpace(projectRoot) && projectRoot.IndexOf('\0') < 0;
+        string? fullRoot = null;
+        string? fullRootWithSep = null;
+        if (hasRoot)
+        {
+            try
             {
-                return combined;
+                string osRoot = !OperatingSystem.IsWindows() && projectRoot.IndexOf('\\') >= 0
+                    ? projectRoot.Replace('\\', '/')
+                    : projectRoot;
+                fullRoot = Path.GetFullPath(osRoot);
+                fullRootWithSep = (fullRoot.EndsWith(Path.DirectorySeparatorChar) || fullRoot.EndsWith(Path.AltDirectorySeparatorChar))
+                    ? fullRoot
+                    : fullRoot + Path.DirectorySeparatorChar;
+            }
+            catch
+            {
+                return null;
             }
         }
 
-        return File.Exists(assetKey) ? assetKey : null;
+        try
+        {
+            if (Path.IsPathRooted(osPath))
+            {
+                // Reject partially-rooted paths (e.g. "\foo\bar" or "C:relative" on Windows).
+                if (!Path.IsPathFullyQualified(osPath))
+                {
+                    return null;
+                }
+
+                string fullAbs = Path.GetFullPath(osPath);
+                if (!allowExternalAbsolute)
+                {
+                    if (fullRootWithSep == null || !fullAbs.StartsWith(fullRootWithSep, s_pathComparison))
+                    {
+                        return null;
+                    }
+                }
+
+                return File.Exists(fullAbs) ? fullAbs : null;
+            }
+
+            // Relative paths require a valid projectRoot and must remain strictly inside it (never CWD bleed).
+            if (fullRoot == null || fullRootWithSep == null)
+            {
+                return null;
+            }
+
+            string combined = Path.GetFullPath(Path.Combine(fullRoot, osPath));
+            if (!combined.StartsWith(fullRootWithSep, s_pathComparison))
+            {
+                return null;
+            }
+
+            return File.Exists(combined) ? combined : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Builds a standalone <see cref="ProjectAssetIndex"/> for <paramref name="projectRoot"/> using the exact
+    /// bundle-discovery and <c>pack.json</c> rules of <see cref="AssetPackBuilder.BuildPackFromDirectory"/>.
+    /// </summary>
+    public static ProjectAssetIndex BuildProjectAssetIndex(string projectRoot)
+    {
+        var index = new ProjectAssetIndex();
+        BuildProjectAssetIndexInto(NormalizeProjectRoot(projectRoot), index);
+        return index;
+    }
+
+    private static void BuildProjectAssetIndexInto(string normalizedRoot, ProjectAssetIndex index)
+    {
+        index.Clear();
+        index.ProjectRoot = normalizedRoot;
+        if (string.IsNullOrEmpty(normalizedRoot) || !Directory.Exists(normalizedRoot))
+        {
+            return;
+        }
+
+        var activeRawBundles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<EditorPackJob> packJobs = EditorPackController.ResolvePackJobs(normalizedRoot, out _, out _);
+        for (int b = 0; b < packJobs.Count; b++)
+        {
+            EditorPackJob job = packJobs[b];
+            activeRawBundles.Add(job.BundleName);
+            IndexBundleDirectory(normalizedRoot, job.BundleName, job.InputDir, index);
+        }
+
+        // Collect raw-absent compiled bundles/<bundle>.bpack fallbacks (never shadow active raw_assets/<bundle>/).
+        string bundlesDir = Path.Combine(normalizedRoot, EditorPackController.BundlesFolderName);
+        if (Directory.Exists(bundlesDir))
+        {
+            try
+            {
+                string[] bpacks = Directory.GetFiles(bundlesDir, "*.bpack", SearchOption.TopDirectoryOnly);
+                Array.Sort(bpacks, static (a, b) =>
+                {
+                    int cmp = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                    return cmp != 0 ? cmp : s_pathComparer.Compare(a, b);
+                });
+
+                for (int i = 0; i < bpacks.Length; i++)
+                {
+                    string bundleName = Path.GetFileNameWithoutExtension(bpacks[i]);
+                    if (!string.IsNullOrWhiteSpace(bundleName) && !activeRawBundles.Contains(bundleName))
+                    {
+                        index.FallbackBpackPaths.Add(Path.GetFullPath(bpacks[i]));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static void IndexBundleDirectory(string projectRoot, string bundleName, string bundleDir, ProjectAssetIndex index)
+    {
+        string fullBundleDir = Path.GetFullPath(bundleDir);
+        string fullBundleDirWithSep = (fullBundleDir.EndsWith(Path.DirectorySeparatorChar) || fullBundleDir.EndsWith(Path.AltDirectorySeparatorChar))
+            ? fullBundleDir
+            : fullBundleDir + Path.DirectorySeparatorChar;
+        index.IndexedBundleRoots.Add(fullBundleDirWithSep);
+
+        ParsePackMetadataLenient(Path.Combine(fullBundleDir, "pack.json"), out PackSpriteMeta[] spriteMetas, out PackFontMeta[] fontMetas);
+
+        var files = new List<string>(64);
+        CollectBundleFiles(fullBundleDir, depth: 0, files);
+        files.Sort(static (a, b) =>
+        {
+            int cmp = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            return cmp != 0 ? cmp : s_pathComparer.Compare(a, b);
+        });
+
+        HashSet<string>? gltfExternalImages = CollectGltfExternalTexturePaths(files);
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            string fullFile = Path.GetFullPath(files[i]);
+            string bundleRel = Path.GetRelativePath(fullBundleDir, fullFile).Replace('\\', '/');
+            if (bundleRel.Equals("pack.json", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string projRel = Path.GetRelativePath(projectRoot, fullFile).Replace('\\', '/');
+            string ext = Path.GetExtension(fullFile).ToLowerInvariant();
+            string defaultKey = StripExtension(bundleRel);
+
+            if (IsImageExtension(ext))
+            {
+                if (gltfExternalImages != null && gltfExternalImages.Contains(fullFile))
+                {
+                    continue;
+                }
+
+                bool hasMeta = TryFindSpriteMeta(spriteMetas, bundleRel, defaultKey, out PackSpriteMeta sm);
+                string finalName = (hasMeta && !string.IsNullOrEmpty(sm.Name)) ? sm.Name : defaultKey;
+                bool optOutAtlas = hasMeta && sm.OptOutAtlas;
+                var item = new IndexedProjectAsset(
+                    canonicalKey: finalName,
+                    bundleName: bundleName,
+                    bundleRelativePath: bundleRel,
+                    projectRelativePath: projRel,
+                    fullPath: fullFile,
+                    kind: ProjectIndexedAssetKind.Sprite,
+                    optOutAtlas: optOutAtlas,
+                    nearest: optOutAtlas && hasMeta && sm.Nearest,
+                    clampEdge: !optOutAtlas || !hasMeta || sm.ClampEdge,
+                    sliceBorders: optOutAtlas ? Vec4.Zero : (hasMeta ? sm.SliceBorders : Vec4.Zero),
+                    pivot: (!optOutAtlas && hasMeta && sm.HasPivot) ? sm.Pivot : new Vec2(0.5f, 0.5f),
+                    hasPivot: !optOutAtlas && hasMeta && sm.HasPivot);
+
+                if (index.SpritesByKey.TryAdd(finalName, item))
+                {
+                    index.SpritesByKeyHash.TryAdd(StringId.Hash(finalName).Value, item);
+                }
+                else if (index.SpritesByKey.TryGetValue(finalName, out IndexedProjectAsset existing) &&
+                         !string.Equals(existing.FullPath, item.FullPath, s_pathComparison))
+                {
+                    index.DuplicateKeyWarnings.Add(
+                        $"Duplicate Sprite key '{finalName}': keeping '{existing.BundleName}/{existing.BundleRelativePath}', ignoring '{bundleName}/{bundleRel}' (runtime AssetRegistry uses last-loaded bundle).");
+                }
+
+                index.ByProjectRelPath.TryAdd(projRel, item);
+                index.ByFullPath.TryAdd(fullFile, item);
+            }
+            else if (IsGltfExtension(ext))
+            {
+                var item = new IndexedProjectAsset(
+                    canonicalKey: defaultKey,
+                    bundleName: bundleName,
+                    bundleRelativePath: bundleRel,
+                    projectRelativePath: projRel,
+                    fullPath: fullFile,
+                    kind: ProjectIndexedAssetKind.GltfModel);
+
+                if (!index.GltfsByKey.TryAdd(defaultKey, item) &&
+                    index.GltfsByKey.TryGetValue(defaultKey, out IndexedProjectAsset existing) &&
+                    !string.Equals(existing.FullPath, item.FullPath, s_pathComparison))
+                {
+                    index.DuplicateKeyWarnings.Add(
+                        $"Duplicate GltfModel key '{defaultKey}': keeping '{existing.BundleName}/{existing.BundleRelativePath}', ignoring '{bundleName}/{bundleRel}' (runtime AssetRegistry uses last-loaded bundle).");
+                }
+
+                index.ByProjectRelPath.TryAdd(projRel, item);
+                index.ByFullPath.TryAdd(fullFile, item);
+            }
+            else if (ext == ".ttf")
+            {
+                bool hasMeta = TryFindFontMeta(fontMetas, bundleRel, defaultKey, out PackFontMeta fm);
+                string finalName = (hasMeta && !string.IsNullOrEmpty(fm.Name)) ? fm.Name : defaultKey;
+                float pxSize = hasMeta && fm.PixelSize > 0f && float.IsFinite(fm.PixelSize) ? fm.PixelSize : 64f;
+                int aSize = hasMeta && fm.AtlasSize >= 16 && fm.AtlasSize <= 16384 ? fm.AtlasSize : 1024;
+                int sdfPad = hasMeta && fm.SdfPadding > 0 ? fm.SdfPadding : 8;
+
+                var item = new IndexedProjectAsset(
+                    canonicalKey: finalName,
+                    bundleName: bundleName,
+                    bundleRelativePath: bundleRel,
+                    projectRelativePath: projRel,
+                    fullPath: fullFile,
+                    kind: ProjectIndexedAssetKind.Font,
+                    fontPixelSize: pxSize,
+                    fontAtlasSize: aSize,
+                    fontSdfPadding: sdfPad);
+
+                if (!index.FontsByKey.TryAdd(finalName, item) &&
+                    index.FontsByKey.TryGetValue(finalName, out IndexedProjectAsset existing) &&
+                    !string.Equals(existing.FullPath, item.FullPath, s_pathComparison))
+                {
+                    index.DuplicateKeyWarnings.Add(
+                        $"Duplicate Font key '{finalName}': keeping '{existing.BundleName}/{existing.BundleRelativePath}', ignoring '{bundleName}/{bundleRel}' (runtime AssetRegistry uses last-loaded bundle).");
+                }
+
+                index.ByProjectRelPath.TryAdd(projRel, item);
+                index.ByFullPath.TryAdd(fullFile, item);
+            }
+            else if (bundleRel.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
+            {
+                string rigKey = Rig2DCompiler.StripRig2DExtension(bundleRel);
+                var item = new IndexedProjectAsset(
+                    canonicalKey: rigKey,
+                    bundleName: bundleName,
+                    bundleRelativePath: bundleRel,
+                    projectRelativePath: projRel,
+                    fullPath: fullFile,
+                    kind: ProjectIndexedAssetKind.Rig2D);
+
+                if (!index.RigsByKey.TryAdd(rigKey, item) &&
+                    index.RigsByKey.TryGetValue(rigKey, out IndexedProjectAsset existing) &&
+                    !string.Equals(existing.FullPath, item.FullPath, s_pathComparison))
+                {
+                    index.DuplicateKeyWarnings.Add(
+                        $"Duplicate Rig2D key '{rigKey}': keeping '{existing.BundleName}/{existing.BundleRelativePath}', ignoring '{bundleName}/{bundleRel}' (runtime AssetRegistry uses last-loaded bundle).");
+                }
+
+                index.ByProjectRelPath.TryAdd(projRel, item);
+                index.ByFullPath.TryAdd(fullFile, item);
+            }
+        }
+    }
+
+    private static void CollectBundleFiles(string dir, int depth, List<string> output)
+    {
+        if (depth > MaxIndexScanDepth || output.Count >= MaxIndexedFilesPerBundle)
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                string fn = Path.GetFileName(file);
+                if (fn.StartsWith('.') || fn.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                output.Add(file);
+                if (output.Count >= MaxIndexedFilesPerBundle)
+                {
+                    return;
+                }
+            }
+
+            foreach (string sub in Directory.EnumerateDirectories(dir))
+            {
+                string name = Path.GetFileName(sub);
+                if (IsIgnoredDirectoryName(name))
+                {
+                    continue;
+                }
+
+                CollectBundleFiles(sub, depth + 1, output);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static HashSet<string>? CollectGltfExternalTexturePaths(List<string> files)
+    {
+        HashSet<string>? externalImages = null;
+        for (int i = 0; i < files.Count; i++)
+        {
+            if (!files[i].EndsWith(".gltf", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                string dir = Path.GetDirectoryName(files[i]) ?? ".";
+                byte[] raw = File.ReadAllBytes(files[i]);
+                using JsonDocument doc = JsonDocument.Parse(StripUtf8Bom(raw), s_jsonDocOptions);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                    !doc.RootElement.TryGetProperty("images", out JsonElement imgs) ||
+                    imgs.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (JsonElement img in imgs.EnumerateArray())
+                {
+                    if (img.ValueKind != JsonValueKind.Object ||
+                        !img.TryGetProperty("uri", out JsonElement uriEl) ||
+                        uriEl.ValueKind != JsonValueKind.String)
+                    {
+                        continue;
+                    }
+
+                    string uri = uriEl.GetString() ?? string.Empty;
+                    if (string.IsNullOrEmpty(uri) || uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (PackCompressionSystem.TryResolveSafeRelativePath(dir, uri, out string fullImg))
+                    {
+                        externalImages ??= new HashSet<string>(s_pathComparer);
+                        externalImages.Add(fullImg);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return externalImages;
+    }
+
+    private static void ParsePackMetadataLenient(string packJsonPath, out PackSpriteMeta[] sprites, out PackFontMeta[] fonts)
+    {
+        sprites = Array.Empty<PackSpriteMeta>();
+        fonts = Array.Empty<PackFontMeta>();
+
+        if (!File.Exists(packJsonPath))
+        {
+            return;
+        }
+
+        try
+        {
+            byte[] raw = File.ReadAllBytes(packJsonPath);
+            using JsonDocument doc = JsonDocument.Parse(StripUtf8Bom(raw), s_jsonDocOptions);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            if (root.TryGetProperty("sprites", out JsonElement spEl) && spEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<PackSpriteMeta>(spEl.GetArrayLength());
+                foreach (JsonElement item in spEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var sm = new PackSpriteMeta
+                    {
+                        RelativePath = item.TryGetProperty("path", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.String
+                            ? (pEl.GetString() ?? string.Empty).Replace('\\', '/')
+                            : string.Empty,
+                        Name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                            ? (nEl.GetString() ?? string.Empty)
+                            : string.Empty,
+                        OptOutAtlas = item.TryGetProperty("atlas", out JsonElement aEl) &&
+                                      (aEl.ValueKind == JsonValueKind.False || (aEl.ValueKind == JsonValueKind.True && !aEl.GetBoolean())),
+                        Nearest = item.TryGetProperty("nearest", out JsonElement nrEl) && nrEl.ValueKind == JsonValueKind.True,
+                        ClampEdge = !item.TryGetProperty("wrap", out JsonElement wEl) || wEl.ValueKind != JsonValueKind.True,
+                        SliceBorders = Vec4.Zero,
+                        Pivot = new Vec2(0.5f, 0.5f),
+                        HasPivot = false,
+                    };
+
+                    if (item.TryGetProperty("slice", out JsonElement slEl) &&
+                        slEl.ValueKind == JsonValueKind.Array &&
+                        slEl.GetArrayLength() == 4)
+                    {
+                        float s0 = ReadNonNegativeFloat(slEl[0], 0f);
+                        float s1 = ReadNonNegativeFloat(slEl[1], 0f);
+                        float s2 = ReadNonNegativeFloat(slEl[2], 0f);
+                        float s3 = ReadNonNegativeFloat(slEl[3], 0f);
+                        sm.SliceBorders = new Vec4(s0, s1, s2, s3);
+                    }
+
+                    if (item.TryGetProperty("pivot", out JsonElement pvEl) &&
+                        pvEl.ValueKind == JsonValueKind.Array &&
+                        pvEl.GetArrayLength() == 2)
+                    {
+                        float px = Math.Clamp(ReadFiniteFloat(pvEl[0], 0.5f), 0f, 1f);
+                        float py = Math.Clamp(ReadFiniteFloat(pvEl[1], 0.5f), 0f, 1f);
+                        sm.Pivot = new Vec2(px, py);
+                        sm.HasPivot = true;
+                    }
+
+                    list.Add(sm);
+                }
+
+                sprites = list.ToArray();
+            }
+
+            if (root.TryGetProperty("fonts", out JsonElement fEl) && fEl.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<PackFontMeta>(fEl.GetArrayLength());
+                foreach (JsonElement item in fEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var fm = new PackFontMeta
+                    {
+                        RelativePath = item.TryGetProperty("path", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.String
+                            ? (pEl.GetString() ?? string.Empty).Replace('\\', '/')
+                            : string.Empty,
+                        Name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                            ? (nEl.GetString() ?? string.Empty)
+                            : string.Empty,
+                        PixelSize = item.TryGetProperty("pixel_size", out JsonElement psEl) ? ReadFiniteFloat(psEl, 64f) : 64f,
+                        AtlasSize = item.TryGetProperty("atlas_size", out JsonElement asEl) ? ReadInt(asEl, 1024) : 1024,
+                        SdfPadding = item.TryGetProperty("sdf_padding", out JsonElement sp2El) ? ReadInt(sp2El, 8) : 8,
+                    };
+                    list.Add(fm);
+                }
+
+                fonts = list.ToArray();
+            }
+        }
+        catch
+        {
+            sprites = Array.Empty<PackSpriteMeta>();
+            fonts = Array.Empty<PackFontMeta>();
+        }
+    }
+
+    private static bool TryFindSpriteMeta(PackSpriteMeta[] list, string rel, string key, out PackSpriteMeta meta)
+    {
+        for (int i = 0; i < list.Length; i++)
+        {
+            if (list[i].RelativePath.Equals(rel, StringComparison.OrdinalIgnoreCase) ||
+                list[i].RelativePath.Equals(key, StringComparison.OrdinalIgnoreCase) ||
+                list[i].Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                meta = list[i];
+                return true;
+            }
+        }
+
+        meta = default;
+        return false;
+    }
+
+    private static bool TryFindFontMeta(PackFontMeta[] list, string rel, string key, out PackFontMeta meta)
+    {
+        for (int i = 0; i < list.Length; i++)
+        {
+            if (list[i].RelativePath.Equals(rel, StringComparison.OrdinalIgnoreCase) ||
+                list[i].Name.Equals(key, StringComparison.OrdinalIgnoreCase))
+            {
+                meta = list[i];
+                return true;
+            }
+        }
+
+        meta = default;
+        return false;
+    }
+
+    private bool HasLoadedProjectState()
+    {
+        return _projectArenaCount > 0 ||
+               _loadedAssetKeys.Count > 0 ||
+               _loadedBpackPaths.Count > 0 ||
+               _loadedRegionTexturesByFile.Count > 0 ||
+               _registeredProjectRegions.Count > 0 ||
+               _loadedFileStamps.Count > 0;
+    }
+
+    private bool HasUnloadedFallbackBpacks()
+    {
+        for (int i = 0; i < _projectIndex.FallbackBpackPaths.Count; i++)
+        {
+            if (!_loadedBpackPaths.Contains(_projectIndex.FallbackBpackPaths[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void RecordLoadedFileStamp(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var fi = new FileInfo(fullPath);
+            if (fi.Exists)
+            {
+                _loadedFileStamps[fullPath] = new LoadedFileStamp(fi.Length, fi.LastWriteTimeUtc.Ticks);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private bool HaveLoadedFilesChangedOnDisk()
+    {
+        foreach (KeyValuePair<string, LoadedFileStamp> kv in _loadedFileStamps)
+        {
+            try
+            {
+                var fi = new FileInfo(kv.Key);
+                if (!fi.Exists ||
+                    fi.Length != kv.Value.Length ||
+                    fi.LastWriteTimeUtc.Ticks != kv.Value.LastWriteTicksUtc)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasStructuralIndexChange(ProjectAssetIndex prev, ProjectAssetIndex next)
+    {
+        if (prev.SpritesByKey.Count != next.SpritesByKey.Count ||
+            prev.GltfsByKey.Count != next.GltfsByKey.Count ||
+            prev.FontsByKey.Count != next.FontsByKey.Count ||
+            prev.RigsByKey.Count != next.RigsByKey.Count ||
+            prev.FallbackBpackPaths.Count != next.FallbackBpackPaths.Count)
+        {
+            return true;
+        }
+
+        for (int i = 0; i < prev.FallbackBpackPaths.Count; i++)
+        {
+            if (!string.Equals(prev.FallbackBpackPaths[i], next.FallbackBpackPaths[i], s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in prev.SpritesByKey)
+        {
+            if (!next.SpritesByKey.TryGetValue(kv.Key, out IndexedProjectAsset b))
+            {
+                return true;
+            }
+
+            IndexedProjectAsset a = kv.Value;
+            if (!string.Equals(a.FullPath, b.FullPath, s_pathComparison) ||
+                a.OptOutAtlas != b.OptOutAtlas ||
+                (a.OptOutAtlas && (a.Nearest != b.Nearest || a.ClampEdge != b.ClampEdge)))
+            {
+                return true;
+            }
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in prev.GltfsByKey)
+        {
+            if (!next.GltfsByKey.TryGetValue(kv.Key, out IndexedProjectAsset b) ||
+                !string.Equals(kv.Value.FullPath, b.FullPath, s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in prev.FontsByKey)
+        {
+            if (!next.FontsByKey.TryGetValue(kv.Key, out IndexedProjectAsset b))
+            {
+                return true;
+            }
+
+            IndexedProjectAsset a = kv.Value;
+            if (!string.Equals(a.FullPath, b.FullPath, s_pathComparison) ||
+                MathF.Abs(a.FontPixelSize - b.FontPixelSize) > 1e-4f ||
+                a.FontAtlasSize != b.FontAtlasSize ||
+                a.FontSdfPadding != b.FontSdfPadding)
+            {
+                return true;
+            }
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in prev.RigsByKey)
+        {
+            if (!next.RigsByKey.TryGetValue(kv.Key, out IndexedProjectAsset b) ||
+                !string.Equals(kv.Value.FullPath, b.FullPath, s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void CopyIndexInto(ProjectAssetIndex src, ProjectAssetIndex dst)
+    {
+        dst.Clear();
+        dst.ProjectRoot = src.ProjectRoot;
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.SpritesByKey)
+        {
+            dst.SpritesByKey[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<ulong, IndexedProjectAsset> kv in src.SpritesByKeyHash)
+        {
+            dst.SpritesByKeyHash[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.GltfsByKey)
+        {
+            dst.GltfsByKey[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.FontsByKey)
+        {
+            dst.FontsByKey[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.RigsByKey)
+        {
+            dst.RigsByKey[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.ByProjectRelPath)
+        {
+            dst.ByProjectRelPath[kv.Key] = kv.Value;
+        }
+
+        foreach (KeyValuePair<string, IndexedProjectAsset> kv in src.ByFullPath)
+        {
+            dst.ByFullPath[kv.Key] = kv.Value;
+        }
+
+        for (int i = 0; i < src.IndexedBundleRoots.Count; i++)
+        {
+            dst.IndexedBundleRoots.Add(src.IndexedBundleRoots[i]);
+        }
+
+        for (int i = 0; i < src.FallbackBpackPaths.Count; i++)
+        {
+            dst.FallbackBpackPaths.Add(src.FallbackBpackPaths[i]);
+        }
+
+        for (int i = 0; i < src.DuplicateKeyWarnings.Count; i++)
+        {
+            dst.DuplicateKeyWarnings.Add(src.DuplicateKeyWarnings[i]);
+        }
+    }
+
+    private void EnsureIndexForRoot(string projectRoot, ref EngineWorld world)
+    {
+        string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        bool loadedMismatch = HasLoadedProjectState() &&
+            (string.IsNullOrEmpty(_loadedAssetsProjectRoot) ||
+             !string.Equals(_loadedAssetsProjectRoot, normalizedRoot, s_pathComparison));
+        if (loadedMismatch)
+        {
+            UnloadProjectAssets(ref world);
+        }
+
+        if (!string.Equals(_indexedProjectRoot, normalizedRoot, s_pathComparison) || _indexRevision == 0)
+        {
+            RefreshProjectIndex(normalizedRoot, ref world);
+        }
+
+        _loadedAssetsProjectRoot = _indexedProjectRoot;
+    }
+
+    private void EnsureIndexForRootNoWorld(string projectRoot)
+    {
+        string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        if (string.Equals(_indexedProjectRoot, normalizedRoot, s_pathComparison) && _indexRevision > 0)
+        {
+            return;
+        }
+
+        RefreshProjectIndex(normalizedRoot);
+    }
+
+    private void SyncRegisteredSpriteRegionMetadata(ref EngineWorld world)
+    {
+        if (_registeredProjectRegions.Count == 0 || world.Assets.SpriteRegions == null)
+        {
+            return;
+        }
+
+        for (int i = _registeredProjectRegions.Count - 1; i >= 0; i--)
+        {
+            RegisteredRegionRecord rec = _registeredProjectRegions[i];
+            if ((uint)rec.SlotIndex >= (uint)world.Assets.MaxSpriteRegions)
+            {
+                _registeredProjectRegions.RemoveAt(i);
+                continue;
+            }
+
+            ref SpriteRegionData reg = ref world.Assets.SpriteRegions[rec.SlotIndex];
+            if (reg.Valid == 0 || reg.OwnerBundle != ProjectBundle)
+            {
+                _registeredProjectRegions.RemoveAt(i);
+                continue;
+            }
+
+            if (_projectIndex.ByFullPath.TryGetValue(rec.FullPath, out IndexedProjectAsset updated) &&
+                updated.Kind == ProjectIndexedAssetKind.Sprite &&
+                !updated.OptOutAtlas)
+            {
+                reg.SliceBorders = updated.SliceBorders;
+                reg.Pivot = updated.Pivot;
+            }
+        }
+    }
+
+    private bool TryResolveSpriteEntry(
+        string projectRoot,
+        string assetKey,
+        out IndexedProjectAsset indexed,
+        out string? looseFilePath,
+        out bool matchedByCanonicalKey)
+    {
+        indexed = default;
+        looseFilePath = null;
+        matchedByCanonicalKey = false;
+
+        string normKey = NormalizeRelativeKey(assetKey);
+        if (_projectIndex.SpritesByKey.TryGetValue(assetKey, out indexed) ||
+            (!string.Equals(normKey, assetKey, StringComparison.Ordinal) && _projectIndex.SpritesByKey.TryGetValue(normKey, out indexed)))
+        {
+            looseFilePath = indexed.FullPath;
+            matchedByCanonicalKey = true;
+            return true;
+        }
+
+        if (_projectIndex.ByProjectRelPath.TryGetValue(normKey, out IndexedProjectAsset legacyIndexed) &&
+            legacyIndexed.Kind == ProjectIndexedAssetKind.Sprite)
+        {
+            indexed = legacyIndexed;
+            looseFilePath = legacyIndexed.FullPath;
+            return true;
+        }
+
+        string? resolved = ResolveAssetFilePath(projectRoot, assetKey);
+        if (resolved != null && IsImageExtension(Path.GetExtension(resolved)))
+        {
+            if (_projectIndex.ByFullPath.TryGetValue(resolved, out IndexedProjectAsset byFull) &&
+                byFull.Kind == ProjectIndexedAssetKind.Sprite)
+            {
+                indexed = byFull;
+            }
+
+            looseFilePath = resolved;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryResolveFontEntry(string projectRoot, string assetKey, out IndexedProjectAsset indexed, out string? fullPath)
+    {
+        indexed = default;
+        fullPath = null;
+
+        string normKey = NormalizeRelativeKey(assetKey);
+        if (_projectIndex.FontsByKey.TryGetValue(assetKey, out indexed) ||
+            (!string.Equals(normKey, assetKey, StringComparison.Ordinal) && _projectIndex.FontsByKey.TryGetValue(normKey, out indexed)))
+        {
+            fullPath = indexed.FullPath;
+            return true;
+        }
+
+        if (_projectIndex.ByProjectRelPath.TryGetValue(normKey, out IndexedProjectAsset legacyIndexed) &&
+            legacyIndexed.Kind == ProjectIndexedAssetKind.Font)
+        {
+            indexed = legacyIndexed;
+            fullPath = legacyIndexed.FullPath;
+            return true;
+        }
+
+        string? resolved = ResolveAssetFilePath(projectRoot, assetKey);
+        if (resolved != null && IsFontExtension(Path.GetExtension(resolved)))
+        {
+            if (_projectIndex.ByFullPath.TryGetValue(resolved, out IndexedProjectAsset byFull) &&
+                byFull.Kind == ProjectIndexedAssetKind.Font)
+            {
+                indexed = byFull;
+            }
+
+            fullPath = resolved;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryEnsureProjectSpriteRegionLoadedCore(
+        string projectRoot,
+        string assetKey,
+        in IndexedProjectAsset indexed,
+        string? looseFilePath,
+        ref EngineWorld world,
+        ref LinearArena scratch)
+    {
+        _ = projectRoot;
+        _ = scratch;
+        string? filePath = indexed.Kind == ProjectIndexedAssetKind.Sprite ? indexed.FullPath : looseFilePath;
+        if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+        {
+            _failedAssetKeys.Add("region:" + assetKey);
+            return false;
+        }
+
+        StringId id = StringId.Hash(assetKey);
+        Vec4 slice = indexed.Kind == ProjectIndexedAssetKind.Sprite ? indexed.SliceBorders : Vec4.Zero;
+        Vec2 pivot = indexed.Kind == ProjectIndexedAssetKind.Sprite ? indexed.Pivot : new Vec2(0.5f, 0.5f);
+
+        // Strict atlas parity with AssetPack.cs (lines 408-410, 530-531): packed atlas pages always use ClampEdge=true, NearestFilter=false.
+        if (!TryGetOrLoadRegionBackingTexture(filePath, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int width, out int height))
+        {
+            _failedAssetKeys.Add("region:" + assetKey);
+            return false;
+        }
+
+        try
+        {
+            int slot = AssetSystem.RegisterSpriteRegion(ref world.Assets, new SpriteRegionData
+            {
+                Name = id,
+                OwnerBundle = ProjectBundle,
+                AtlasTexture = texH,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(width, height),
+                SliceBorders = slice,
+                Pivot = pivot,
+            });
+            _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, assetKey, filePath));
+            _loadedAssetKeys.Add("region:" + assetKey);
+            return true;
+        }
+        catch
+        {
+            _failedAssetKeys.Add("region:" + assetKey);
+            return false;
+        }
+    }
+
+    private bool TryEnsureProjectTextureLoadedCore(
+        string projectRoot,
+        string assetKey,
+        in IndexedProjectAsset indexed,
+        string filePath,
+        ref EngineWorld world,
+        ref LinearArena scratch)
+    {
+        _ = projectRoot;
+        _ = scratch;
+        if (!File.Exists(filePath))
+        {
+            _failedAssetKeys.Add("tex:" + assetKey);
+            return false;
+        }
+
+        StringId id = StringId.Hash(assetKey);
+        bool clampEdge = indexed.Kind != ProjectIndexedAssetKind.Sprite || indexed.ClampEdge;
+        bool nearest = indexed.Kind == ProjectIndexedAssetKind.Sprite && indexed.Nearest;
+
+        try
+        {
+            byte[] encoded = File.ReadAllBytes(filePath);
+            ImageResult img = ImageResult.FromMemory(encoded, ColorComponents.RedGreenBlueAlpha);
+            if (img.Width <= 0 || img.Height <= 0)
+            {
+                _failedAssetKeys.Add("tex:" + assetKey);
+                return false;
+            }
+
+            nuint needBytes = (nuint)checked((long)img.Width * img.Height * 4L + 1024L);
+            int arenaSlot = AcquireProjectArenaSlot(needBytes);
+            ref LinearArena arena = ref _projectArenas[arenaSlot];
+            ArenaMarker mark = arena.SaveMarker();
+            try
+            {
+                TextureHandle handle = TextureLoader.CreateFromRgba(
+                    img.Data,
+                    img.Width,
+                    img.Height,
+                    ref arena,
+                    ref world.Assets,
+                    ProjectBundle,
+                    id,
+                    srgb: true,
+                    clampEdge: clampEdge,
+                    nearest: nearest);
+                if (handle.IsValid)
+                {
+                    RecordLoadedFileStamp(filePath);
+                    _loadedAssetKeys.Add("tex:" + assetKey);
+                    return true;
+                }
+
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+            }
+            catch
+            {
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+                throw;
+            }
+        }
+        catch
+        {
+        }
+
+        _failedAssetKeys.Add("tex:" + assetKey);
+        return false;
+    }
+
+    private bool TryGetOrLoadRegionBackingTexture(
+        string fullPath,
+        bool clampEdge,
+        bool nearest,
+        ref EngineWorld world,
+        out TextureHandle handle,
+        out int width,
+        out int height)
+    {
+        handle = TextureHandle.Invalid;
+        width = 0;
+        height = 0;
+
+        if (_loadedRegionTexturesByFile.TryGetValue(fullPath, out TextureHandle cached))
+        {
+            TextureAssetData* texPtr = AssetSystem.TryGetTexture(in world.Assets, cached);
+            if (texPtr != null && texPtr->OwnerBundle == ProjectBundle)
+            {
+                handle = cached;
+                width = texPtr->Width;
+                height = texPtr->Height;
+                return true;
+            }
+
+            _loadedRegionTexturesByFile.Remove(fullPath);
+        }
+
+        try
+        {
+            byte[] encoded = File.ReadAllBytes(fullPath);
+            ImageResult img = ImageResult.FromMemory(encoded, ColorComponents.RedGreenBlueAlpha);
+            if (img.Width <= 0 || img.Height <= 0)
+            {
+                return false;
+            }
+
+            nuint needBytes = (nuint)checked((long)img.Width * img.Height * 4L + 1024L);
+            int arenaSlot = AcquireProjectArenaSlot(needBytes);
+            ref LinearArena arena = ref _projectArenas[arenaSlot];
+            ArenaMarker mark = arena.SaveMarker();
+            try
+            {
+                // Register backing texture with StringId.Empty so atlased regions do not pollute TextureByName.
+                handle = TextureLoader.CreateFromRgba(
+                    img.Data,
+                    img.Width,
+                    img.Height,
+                    ref arena,
+                    ref world.Assets,
+                    ProjectBundle,
+                    StringId.Empty,
+                    srgb: true,
+                    clampEdge: clampEdge,
+                    nearest: nearest);
+                if (!handle.IsValid)
+                {
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    return false;
+                }
+
+                width = img.Width;
+                height = img.Height;
+                RecordLoadedFileStamp(fullPath);
+                _loadedRegionTexturesByFile[fullPath] = handle;
+                return true;
+            }
+            catch
+            {
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryLoadGltfIntoProjectArena(string fullPath, StringId id, ref EngineWorld world, ref LinearArena scratch)
+    {
+        try
+        {
+            long fileLen = new FileInfo(fullPath).Length;
+            nuint estBytes = (nuint)Math.Clamp(fileLen * 8L + 1024L * 1024L, 2L * 1024L * 1024L, 128L * 1024L * 1024L);
+            nuint nextPageBytes = estBytes;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                int arenaSlot = AcquireProjectArenaSlot(nextPageBytes, forceNewPage: attempt > 0);
+                ref LinearArena arena = ref _projectArenas[arenaSlot];
+                ArenaMarker mark = arena.SaveMarker();
+                nuint prevScratchPeak = scratch.PeakOffset;
+                try
+                {
+                    GltfHandle handle = GltfLoader.LoadFromFile(
+                        fullPath,
+                        ref arena,
+                        ref scratch,
+                        ref world.Assets,
+                        ref world.Animations,
+                        ProjectBundle,
+                        id);
+                    if (handle.IsValid)
+                    {
+                        RecordLoadedFileStamp(fullPath);
+                        return true;
+                    }
+
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    return false;
+                }
+                catch (OutOfMemoryException ex) when (attempt == 0)
+                {
+                    bool shouldRetry = IsProjectArenaOverflow(ex, in arena, in scratch, hasScratch: true, prevScratchPeak, estBytes, out nuint retryBytes);
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    if (!shouldRetry)
+                    {
+                        return false;
+                    }
+
+                    nextPageBytes = retryBytes;
+                }
+                catch
+                {
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    return false;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private bool TryLoadFontIntoProjectArena(string fullPath, StringId id, float pixelSize, int atlasSize, int sdfPadding, ref EngineWorld world)
+    {
+        try
+        {
+            byte[] ttfBytes = File.ReadAllBytes(fullPath);
+            if (ttfBytes.Length == 0)
+            {
+                return false;
+            }
+
+            nuint estBytes = (nuint)Math.Max((long)atlasSize * atlasSize + 512L * 1024L, 1024L * 1024L);
+            nuint nextPageBytes = estBytes;
+            LinearArena noScratch = default;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                int arenaSlot = AcquireProjectArenaSlot(nextPageBytes, forceNewPage: attempt > 0);
+                ref LinearArena arena = ref _projectArenas[arenaSlot];
+                ArenaMarker mark = arena.SaveMarker();
+                try
+                {
+                    FontHandle handle = SdfFontLoader.BakeSdfFromMemory(
+                        ttfBytes,
+                        ref arena,
+                        ref world.Assets,
+                        ProjectBundle,
+                        id,
+                        pixelSize,
+                        atlasSize,
+                        sdfPadding);
+                    if (handle.IsValid)
+                    {
+                        RecordLoadedFileStamp(fullPath);
+                        return true;
+                    }
+
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    return false;
+                }
+                catch (OutOfMemoryException ex) when (attempt == 0)
+                {
+                    bool shouldRetry = IsProjectArenaOverflow(ex, in arena, in noScratch, hasScratch: false, 0u, estBytes, out nuint retryBytes);
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    if (!shouldRetry)
+                    {
+                        return false;
+                    }
+
+                    nextPageBytes = retryBytes;
+                }
+                catch
+                {
+                    arena.Rollback(mark);
+                    ReclaimEmptyProjectArenaPage(arenaSlot);
+                    return false;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private Rig2DAssetHandle TryLoadRig2DIntoProjectArena(byte[] brigBytes, StringId id, ref EngineWorld world)
+    {
+        nuint estBytes = (nuint)Math.Max((long)brigBytes.Length * 2L + 65536L, 256L * 1024L);
+        nuint nextPageBytes = estBytes;
+        LinearArena noScratch = default;
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            int arenaSlot = AcquireProjectArenaSlot(nextPageBytes, forceNewPage: attempt > 0);
+            ref LinearArena arena = ref _projectArenas[arenaSlot];
+            ArenaMarker mark = arena.SaveMarker();
+            try
+            {
+                Rig2DAssetHandle handle = Rig2DLoader.LoadFromMemory(
+                    brigBytes,
+                    ref arena,
+                    ref world.Rigs,
+                    ProjectBundle,
+                    nameOverride: id,
+                    defaultAtlas: WhiteTexture);
+                if (handle.IsValid)
+                {
+                    return handle;
+                }
+
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+                return Rig2DAssetHandle.Invalid;
+            }
+            catch (OutOfMemoryException ex) when (attempt == 0)
+            {
+                bool shouldRetry = IsProjectArenaOverflow(ex, in arena, in noScratch, hasScratch: false, 0u, estBytes, out nuint retryBytes);
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+                if (!shouldRetry)
+                {
+                    return Rig2DAssetHandle.Invalid;
+                }
+
+                nextPageBytes = retryBytes;
+            }
+            catch
+            {
+                arena.Rollback(mark);
+                ReclaimEmptyProjectArenaPage(arenaSlot);
+                return Rig2DAssetHandle.Invalid;
+            }
+        }
+
+        return Rig2DAssetHandle.Invalid;
+    }
+
+    private void PreloadRig2DPartRegions(
+        string projectRoot,
+        string rigFullPath,
+        Rig2DAssetHandle rigHandle,
+        ref EngineWorld world,
+        ref LinearArena scratch)
+    {
+        Rig2DAssetData* assetPtr = Rig2DSystem.TryGetAsset(in world.Rigs, rigHandle);
+        if (assetPtr == null || assetPtr->AttachmentCount <= 0 || assetPtr->Attachments == null)
+        {
+            return;
+        }
+
+        bool anyUnresolved = false;
+        for (int a = 0; a < assetPtr->AttachmentCount; a++)
+        {
+            ref readonly Rig2DAttachmentData att = ref assetPtr->Attachments[a];
+            if (att.Kind == Rig2DAttachmentKind.None)
+            {
+                continue;
+            }
+
+            if (att.SpriteRegionName.IsValid && !TryEnsureRig2DRegionHashLoaded(att.SpriteRegionName, ref world))
+            {
+                anyUnresolved = true;
+            }
+
+            if (att.Kind == Rig2DAttachmentKind.Sequence &&
+                att.SeqFrameCount > 0 &&
+                assetPtr->SequenceFrameNames != null)
+            {
+                for (int f = 0; f < att.SeqFrameCount; f++)
+                {
+                    StringId frameKey = assetPtr->SequenceFrameNames[att.SeqFrameStart + f];
+                    if (frameKey.IsValid && !TryEnsureRig2DRegionHashLoaded(frameKey, ref world))
+                    {
+                        anyUnresolved = true;
+                    }
+                }
+            }
+        }
+
+        // Way 2: legacy loose .rig2d.json files OUTSIDE indexed raw_assets/<bundle>/ roots (rig-relative part folders).
+        // Rigs inside indexed raw_assets/<bundle>/ roots MUST resolve strictly via bundle-relative SpriteRegionData keys
+        // to match .bpack runtime packing (never falsely aliasing <bundle>/rigs/parts/body.png to "parts/body").
+        if (anyUnresolved &&
+            rigFullPath.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase) &&
+            !IsInsideIndexedRawBundle(rigFullPath))
+        {
+            TryPreloadRig2DJsonRelativeParts(projectRoot, rigFullPath, ref world);
+            anyUnresolved = HasUnresolvedRig2DPartRegions(assetPtr, in world);
+        }
+
+        // Way 3: check raw-absent fallback .bpack bundles only if any part is still missing
+        if (anyUnresolved && HasUnloadedFallbackBpacks())
+        {
+            EnsureFallbackBpacksLoaded(ref world, ref scratch);
+        }
+    }
+
+    private static bool HasUnresolvedRig2DPartRegions(Rig2DAssetData* assetPtr, in EngineWorld world)
+    {
+        for (int a = 0; a < assetPtr->AttachmentCount; a++)
+        {
+            ref readonly Rig2DAttachmentData att = ref assetPtr->Attachments[a];
+            if (att.Kind == Rig2DAttachmentKind.None)
+            {
+                continue;
+            }
+
+            if (att.SpriteRegionName.IsValid && !AssetSystem.TryFindSpriteRegion(in world.Assets, att.SpriteRegionName, out _))
+            {
+                return true;
+            }
+
+            if (att.Kind == Rig2DAttachmentKind.Sequence &&
+                att.SeqFrameCount > 0 &&
+                assetPtr->SequenceFrameNames != null)
+            {
+                for (int f = 0; f < att.SeqFrameCount; f++)
+                {
+                    StringId frameKey = assetPtr->SequenceFrameNames[att.SeqFrameStart + f];
+                    if (frameKey.IsValid && !AssetSystem.TryFindSpriteRegion(in world.Assets, frameKey, out _))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsInsideIndexedRawBundle(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath) || _projectIndex.IndexedBundleRoots.Count == 0)
+        {
+            return false;
+        }
+
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(fullPath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _projectIndex.IndexedBundleRoots.Count; i++)
+        {
+            if (normalized.StartsWith(_projectIndex.IndexedBundleRoots[i], s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryEnsureRig2DRegionHashLoaded(StringId regionId, ref EngineWorld world)
+    {
+        if (AssetSystem.TryFindSpriteRegion(in world.Assets, regionId, out _))
+        {
+            return true;
+        }
+
+        if (!_projectIndex.SpritesByKeyHash.TryGetValue(regionId.Value, out IndexedProjectAsset indexed))
+        {
+            return false;
+        }
+
+        // Strict runtime parity: Rig2D parts resolve strictly via atlased SpriteRegionData, never standalone ("atlas": false) textures.
+        if (indexed.OptOutAtlas || !File.Exists(indexed.FullPath))
+        {
+            return false;
+        }
+
+        if (!TryGetOrLoadRegionBackingTexture(indexed.FullPath, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int w, out int h))
+        {
+            return false;
+        }
+
+        try
+        {
+            int slot = AssetSystem.RegisterSpriteRegion(ref world.Assets, new SpriteRegionData
+            {
+                Name = regionId,
+                OwnerBundle = ProjectBundle,
+                AtlasTexture = texH,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(w, h),
+                SliceBorders = indexed.SliceBorders,
+                Pivot = indexed.Pivot,
+            });
+            _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, indexed.CanonicalKey, indexed.FullPath));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void TryPreloadRig2DJsonRelativeParts(string projectRoot, string rigFullPath, ref EngineWorld world)
+    {
+        string? rigDir = Path.GetDirectoryName(rigFullPath);
+        if (string.IsNullOrEmpty(rigDir))
+        {
+            return;
+        }
+
+        try
+        {
+            byte[] raw = File.ReadAllBytes(rigFullPath);
+            using JsonDocument doc = JsonDocument.Parse(StripUtf8Bom(raw), s_jsonDocOptions);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("skins", out JsonElement skinsEl) ||
+                skinsEl.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty skinProp in skinsEl.EnumerateObject())
+            {
+                if (skinProp.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                foreach (JsonProperty slotProp in skinProp.Value.EnumerateObject())
+                {
+                    if (slotProp.Value.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    foreach (JsonProperty attProp in slotProp.Value.EnumerateObject())
+                    {
+                        if (attProp.Value.ValueKind != JsonValueKind.Object)
+                        {
+                            continue;
+                        }
+
+                        bool isNoneType = false;
+                        string rawImg = string.Empty;
+                        foreach (JsonProperty fieldProp in attProp.Value.EnumerateObject())
+                        {
+                            if (fieldProp.Value.ValueKind != JsonValueKind.String)
+                            {
+                                continue;
+                            }
+
+                            if (fieldProp.NameEquals("type"))
+                            {
+                                string typeStr = fieldProp.Value.GetString() ?? string.Empty;
+                                isNoneType = string.Equals(typeStr, "none", StringComparison.OrdinalIgnoreCase);
+                            }
+                            else if (fieldProp.NameEquals("image") || fieldProp.NameEquals("path"))
+                            {
+                                // Last property wins, matching Rig2DCompiler.cs:1382-1385.
+                                rawImg = fieldProp.Value.GetString() ?? string.Empty;
+                            }
+                        }
+
+                        if (isNoneType)
+                        {
+                            continue;
+                        }
+
+                        string regionStr = !string.IsNullOrEmpty(rawImg)
+                            ? Rig2DCompiler.NormalizeRegionKey(rawImg)
+                            : Rig2DCompiler.NormalizeRegionKey(attProp.Name);
+                        TryLoadRigRelativePart(projectRoot, rigDir, rawImg, regionStr, ref world);
+
+                        if (attProp.Value.TryGetProperty("frames", out JsonElement framesEl) && framesEl.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (JsonElement fr in framesEl.EnumerateArray())
+                            {
+                                if (fr.ValueKind != JsonValueKind.String)
+                                {
+                                    continue;
+                                }
+
+                                string frameRaw = fr.GetString() ?? string.Empty;
+                                if (!string.IsNullOrEmpty(frameRaw))
+                                {
+                                    TryLoadRigRelativePart(projectRoot, rigDir, frameRaw, Rig2DCompiler.NormalizeRegionKey(frameRaw), ref world);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void TryLoadRigRelativePart(string projectRoot, string rigDir, string rawImgPath, string normalizedRegionKey, ref EngineWorld world)
+    {
+        if (string.IsNullOrEmpty(normalizedRegionKey))
+        {
+            return;
+        }
+
+        StringId regionId = StringId.Hash(normalizedRegionKey);
+        if (AssetSystem.TryFindSpriteRegion(in world.Assets, regionId, out _))
+        {
+            return;
+        }
+
+        string? partFile = FindRigPartImageFile(projectRoot, rigDir, !string.IsNullOrEmpty(rawImgPath) ? rawImgPath : normalizedRegionKey);
+        if (partFile == null)
+        {
+            return;
+        }
+
+        if (!TryGetOrLoadRegionBackingTexture(partFile, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int w, out int h))
+        {
+            return;
+        }
+
+        try
+        {
+            int slot = AssetSystem.RegisterSpriteRegion(ref world.Assets, new SpriteRegionData
+            {
+                Name = regionId,
+                OwnerBundle = ProjectBundle,
+                AtlasTexture = texH,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(w, h),
+                SliceBorders = Vec4.Zero,
+                Pivot = new Vec2(0.5f, 0.5f),
+            });
+            _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, normalizedRegionKey, partFile));
+        }
+        catch
+        {
+        }
+    }
+
+    private static string? FindRigPartImageFile(string projectRoot, string rigDir, string rawCandidate)
+    {
+        string normalized = NormalizeRelativeKey(rawCandidate);
+        if (string.IsNullOrEmpty(normalized) || normalized.IndexOf('\0') >= 0)
+        {
+            return null;
+        }
+
+        string[] exts = IsImageExtension(Path.GetExtension(normalized))
+            ? new[] { string.Empty }
+            : new[] { ".png", ".jpg", ".jpeg", ".bmp", ".tga" };
+
+        for (int i = 0; i < exts.Length; i++)
+        {
+            string relCand = normalized + exts[i];
+            if (TryResolveContainedRelativePath(rigDir, relCand, out string rigLocal) &&
+                File.Exists(rigLocal) &&
+                ResolveAssetFilePath(projectRoot, rigLocal) != null)
+            {
+                return rigLocal;
+            }
+        }
+
+        return null;
+    }
+
+    private bool EnsureFallbackBpacksLoaded(ref EngineWorld world, ref LinearArena scratch)
+    {
+        if (!HasUnloadedFallbackBpacks())
+        {
+            return false;
+        }
+
+        bool loadedAny = false;
+        for (int i = 0; i < _projectIndex.FallbackBpackPaths.Count; i++)
+        {
+            string bpackPath = _projectIndex.FallbackBpackPaths[i];
+            if (_loadedBpackPaths.Contains(bpackPath))
+            {
+                continue;
+            }
+
+            _loadedBpackPaths.Add(bpackPath);
+            if (!File.Exists(bpackPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                long packFileLen = new FileInfo(bpackPath).Length;
+                if (packFileLen <= 0)
+                {
+                    continue;
+                }
+
+                nuint estBytes = (nuint)Math.Clamp(packFileLen * 8L + 4L * 1024L * 1024L, 4L * 1024L * 1024L, 128L * 1024L * 1024L);
+                nuint nextPageBytes = estBytes;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    int arenaSlot = AcquireProjectArenaSlot(nextPageBytes, forceNewPage: attempt > 0);
+                    ref LinearArena arena = ref _projectArenas[arenaSlot];
+                    ArenaMarker mark = arena.SaveMarker();
+                    nuint prevScratchPeak = scratch.PeakOffset;
+                    try
+                    {
+                        int count = AssetPackLoader.LoadIntoBundle(bpackPath, ref arena, ref scratch, ref world, ProjectBundle);
+                        RecordLoadedFileStamp(bpackPath);
+                        if (count > 0)
+                        {
+                            loadedAny = true;
+                        }
+                        else
+                        {
+                            ReclaimEmptyProjectArenaPage(arenaSlot);
+                        }
+
+                        break;
+                    }
+                    catch (OutOfMemoryException ex) when (attempt == 0)
+                    {
+                        bool shouldRetry = IsProjectArenaOverflow(ex, in arena, in scratch, hasScratch: true, prevScratchPeak, estBytes, out nuint retryBytes);
+                        arena.Rollback(mark);
+                        ReclaimEmptyProjectArenaPage(arenaSlot);
+                        if (!shouldRetry)
+                        {
+                            break;
+                        }
+
+                        nextPageBytes = retryBytes;
+                    }
+                    catch
+                    {
+                        arena.Rollback(mark);
+                        ReclaimEmptyProjectArenaPage(arenaSlot);
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return loadedAny;
+    }
+
+    private static bool IsProjectArenaOverflow(
+        OutOfMemoryException ex,
+        in LinearArena arena,
+        in LinearArena scratch,
+        bool hasScratch,
+        nuint prevScratchPeak,
+        nuint estBytes,
+        out nuint retryBytes)
+    {
+        const nuint MaxRetryArenaBytes = 256u * 1024u * 1024u;
+        retryBytes = 0u;
+
+        // Ignore OOMs from AssetRegistry/Rig2DTable slot exhaustion or managed heap; only retry LinearArena overflow.
+        string msg = ex.Message ?? string.Empty;
+        const string Prefix = "LinearArena overflow: requested ";
+        if (!msg.StartsWith(Prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Parse "... requested <req> bytes ..., used <used>/<cap>."
+        int bytesIdx = msg.IndexOf(" bytes", Prefix.Length, StringComparison.Ordinal);
+        int usedIdx = msg.IndexOf(", used ", StringComparison.Ordinal);
+        int slashIdx = usedIdx >= 0 ? msg.IndexOf('/', usedIdx + 7) : -1;
+        int dotIdx = slashIdx >= 0 ? msg.IndexOf('.', slashIdx + 1) : -1;
+        if (bytesIdx <= Prefix.Length || usedIdx < 0 || slashIdx <= usedIdx + 7 || dotIdx <= slashIdx + 1)
+        {
+            return false;
+        }
+
+        if (!ulong.TryParse(msg.AsSpan(Prefix.Length, bytesIdx - Prefix.Length), out ulong reqBytes) ||
+            !ulong.TryParse(msg.AsSpan(usedIdx + 7, slashIdx - (usedIdx + 7)), out ulong usedBytes) ||
+            !ulong.TryParse(msg.AsSpan(slashIdx + 1, dotIdx - (slashIdx + 1)), out ulong capBytes))
+        {
+            return false;
+        }
+
+        // If the overflowing arena's capacity does not match bundleArena, it came from scratch (retrying bundleArena won't help).
+        if (capBytes != (ulong)arena.Capacity)
+        {
+            return false;
+        }
+
+        // Disambiguate when scratch happens to have the exact same capacity as bundleArena:
+        // if the reported 'used' bytes exceed bundleArena's peak, the overflow mathematically came from scratch.
+        if (hasScratch &&
+            scratch.Capacity == arena.Capacity &&
+            usedBytes > (ulong)arena.PeakOffset &&
+            scratch.PeakOffset > prevScratchPeak)
+        {
+            return false;
+        }
+
+        // Guard against impossible arithmetic where bundleArena wasn't actually exceeded.
+        if (usedBytes <= (ulong)arena.Capacity && reqBytes <= (ulong)arena.Capacity - usedBytes)
+        {
+            return false;
+        }
+
+        ulong needed = usedBytes + reqBytes + (256ul * 1024ul);
+        ulong doubled = (ulong)estBytes * 2ul;
+        ulong target = Math.Max(needed, doubled);
+        if (target > MaxRetryArenaBytes)
+        {
+            return false;
+        }
+
+        retryBytes = (nuint)target;
+        return true;
+    }
+
+    private int AcquireProjectArenaSlot(nuint minFreeBytes, bool forceNewPage = false)
+    {
+        nuint requested = minFreeBytes > 0u ? minFreeBytes : 64u * 1024u;
+        if (!forceNewPage)
+        {
+            for (int i = 0; i < _projectArenaCount; i++)
+            {
+                if (_projectArenas[i].IsValid &&
+                    _projectArenas[i].Capacity >= _projectArenas[i].Offset &&
+                    (_projectArenas[i].Capacity - _projectArenas[i].Offset) >= requested)
+                {
+                    return i;
+                }
+            }
+        }
+
+        nuint pageSize = requested > DefaultProjectArenaBytes ? requested : DefaultProjectArenaBytes;
+        if (_projectArenaCount >= _projectArenas.Length)
+        {
+            int newLen = _projectArenas.Length == 0 ? 4 : _projectArenas.Length * 2;
+            Array.Resize(ref _projectArenas, newLen);
+        }
+
+        int slot = _projectArenaCount++;
+        _projectArenas[slot] = LinearArena.Create(pageSize, StringId.Hash($"PreviewStageProjectArena_{slot}").Value);
+        return slot;
+    }
+
+    private void ReclaimEmptyProjectArenaPage(int slotIndex)
+    {
+        if ((uint)slotIndex >= (uint)_projectArenaCount)
+        {
+            return;
+        }
+
+        if (_projectArenas[slotIndex].IsValid && _projectArenas[slotIndex].Offset == 0u)
+        {
+            _projectArenas[slotIndex].Dispose();
+            for (int i = slotIndex; i < _projectArenaCount - 1; i++)
+            {
+                _projectArenas[i] = _projectArenas[i + 1];
+            }
+
+            _projectArenaCount--;
+            _projectArenas[_projectArenaCount] = default;
+        }
+    }
+
+    private void DisposeProjectArenasOnly()
+    {
+        for (int i = 0; i < _projectArenaCount; i++)
+        {
+            if (_projectArenas[i].IsValid)
+            {
+                _projectArenas[i].Dispose();
+            }
+
+            _projectArenas[i] = default;
+        }
+
+        _projectArenaCount = 0;
+    }
+
+    private static string NormalizeProjectRoot(string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(projectRoot) || projectRoot.IndexOf('\0') >= 0)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            string osRoot = !OperatingSystem.IsWindows() && projectRoot.IndexOf('\\') >= 0
+                ? projectRoot.Replace('\\', '/')
+                : projectRoot;
+            return Path.GetFullPath(osRoot);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static string NormalizeRelativeKey(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string s = raw.Trim().Replace('\\', '/');
+        while (s.StartsWith("./", StringComparison.Ordinal))
+        {
+            s = s.Substring(2);
+        }
+
+        return s;
+    }
+
+    private static bool TryResolveContainedRelativePath(string baseDir, string relPath, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(baseDir) || string.IsNullOrWhiteSpace(relPath))
+        {
+            return false;
+        }
+
+        string trimmed = relPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            Path.IsPathRooted(trimmed) ||
+            trimmed.StartsWith('/') ||
+            trimmed.StartsWith('\\') ||
+            (trimmed.Length >= 2 && trimmed[1] == ':' && char.IsLetter(trimmed[0])))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullBase = Path.GetFullPath(baseDir);
+            string fullBaseWithSep = (fullBase.EndsWith(Path.DirectorySeparatorChar) || fullBase.EndsWith(Path.AltDirectorySeparatorChar))
+                ? fullBase
+                : fullBase + Path.DirectorySeparatorChar;
+            string normRel = trimmed.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+            string combined = Path.GetFullPath(Path.Combine(fullBase, normRel));
+            if (!combined.StartsWith(fullBaseWithSep, s_pathComparison))
+            {
+                return false;
+            }
+
+            fullPath = combined;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsIgnoredDirectoryName(string dirName)
+    {
+        if (dirName.StartsWith('.'))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < s_ignoredSubdirs.Length; i++)
+        {
+            if (string.Equals(dirName, s_ignoredSubdirs[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsImageExtension(string ext) =>
+        ext.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".tga", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsGltfExtension(string ext) =>
+        ext.Equals(".glb", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".gltf", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".bglb", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsFontExtension(string ext) =>
+        ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) ||
+        ext.Equals(".ttc", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsRig2DFile(string path) =>
+        path.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".brig", StringComparison.OrdinalIgnoreCase);
+
+    private static string StripExtension(string rel)
+    {
+        int dot = rel.LastIndexOf('.');
+        int slash = rel.LastIndexOf('/');
+        return dot > slash ? rel.Substring(0, dot) : rel;
+    }
+
+    private static ReadOnlyMemory<byte> StripUtf8Bom(byte[] data) =>
+        (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+            ? new ReadOnlyMemory<byte>(data, 3, data.Length - 3)
+            : new ReadOnlyMemory<byte>(data);
+
+    private static float ReadFiniteFloat(JsonElement el, float fallback)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetSingle(out float f) && float.IsFinite(f))
+        {
+            return f;
+        }
+
+        return fallback;
+    }
+
+    private static float ReadNonNegativeFloat(JsonElement el, float fallback)
+    {
+        float v = ReadFiniteFloat(el, fallback);
+        return v >= 0f ? v : fallback;
+    }
+
+    private static int ReadInt(JsonElement el, int fallback)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int v))
+        {
+            return v;
+        }
+
+        return fallback;
     }
 
     private void CreateFloorMeshAndMaterial(ref EngineWorld world, ref LinearArena arena)

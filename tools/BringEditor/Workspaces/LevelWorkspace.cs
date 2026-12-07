@@ -777,6 +777,8 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
+    internal bool IsSceneDirty => _sceneDirty;
+
     public void MarkSceneDirty()
     {
         _sceneDirty = true;
@@ -1353,11 +1355,38 @@ public sealed unsafe class LevelWorkspace
             }
             else if (obj.Kind == LevelObjectKind.Sprite)
             {
-                stageAssets.TryEnsureProjectTextureLoaded(projectRoot, assetKey, ref world, ref alloc);
+                stageAssets.TryEnsureProjectSpriteLoaded(projectRoot, assetKey, ref world, ref alloc);
             }
             else if (obj.Kind == LevelObjectKind.Rig2D)
             {
                 stageAssets.TryEnsureProjectRig2DLoaded(projectRoot, assetKey, ref world, ref alloc);
+            }
+            else if (obj.Kind == LevelObjectKind.Text)
+            {
+                stageAssets.TryEnsureProjectFontLoaded(projectRoot, assetKey, ref world, ref alloc);
+            }
+            else if (obj.Kind == LevelObjectKind.ParticleEmitter)
+            {
+                if (assetKey.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? vfxFile = PreviewStageAssets.ResolveAssetFilePath(projectRoot, assetKey);
+                    if (vfxFile != null && VfxDataSystem.TryLoadFromFile(vfxFile, out VfxPresetData vfxPreset, out _))
+                    {
+                        if (vfxPreset.SpriteRegionName.Length > 0)
+                        {
+                            stageAssets.TryEnsureProjectSpriteRegionLoaded(projectRoot, vfxPreset.SpriteRegionName.ToString(), ref world, ref alloc);
+                        }
+
+                        if (vfxPreset.TextureName.Length > 0)
+                        {
+                            stageAssets.TryEnsureProjectTextureLoaded(projectRoot, vfxPreset.TextureName.ToString(), ref world, ref alloc);
+                        }
+                    }
+                }
+                else
+                {
+                    stageAssets.TryEnsureProjectSpriteLoaded(projectRoot, assetKey, ref world, ref alloc);
+                }
             }
         }
 
@@ -2748,8 +2777,9 @@ public sealed unsafe class LevelWorkspace
         string targetSceneName = ActiveScene.Doc.DisplayName;
         if (item.Category == AssetCategory.Models3D)
         {
-            AddObject(LevelObjectKind.GltfModel, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
-            log.Info($"Inserted 3D model '{item.RelativePath}' into '{targetSceneName}'.");
+            string key = item.CanonicalKey;
+            AddObject(LevelObjectKind.GltfModel, Path.GetFileNameWithoutExtension(item.FileName), key);
+            log.Info($"Inserted 3D model '{key}' into '{targetSceneName}'.");
         }
         else if (item.Category == AssetCategory.Vfx)
         {
@@ -2758,11 +2788,16 @@ public sealed unsafe class LevelWorkspace
         }
         else if (item.Category == AssetCategory.Art2D)
         {
-            LevelObjectKind kind = item.FileName.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase)
-                ? LevelObjectKind.Rig2D
-                : LevelObjectKind.Sprite;
-            AddObject(kind, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
-            log.Info($"Inserted {kind} '{item.RelativePath}' into '{targetSceneName}'.");
+            bool isRig = item.FileName.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase);
+            LevelObjectKind kind = isRig ? LevelObjectKind.Rig2D : LevelObjectKind.Sprite;
+            string key = item.CanonicalKey;
+            string baseName = isRig
+                ? Rig2DCompiler.StripRig2DExtension(item.FileName)
+                : Path.GetFileNameWithoutExtension(item.FileName);
+            Vec2? pivotOverride = !isRig && !item.IsStandaloneTexture && item.HasPackPivot ? item.PackPivot : null;
+            SpriteDrawMode? drawModeOverride = !isRig && !item.IsStandaloneTexture && item.HasPackSlice ? SpriteDrawMode.Sliced : null;
+            AddObject(kind, baseName, key, pivotOverride, drawModeOverride);
+            log.Info($"Inserted {kind} '{key}' into '{targetSceneName}'.");
         }
         else if (item.Category == AssetCategory.Tilemaps)
         {
@@ -2782,12 +2817,7 @@ public sealed unsafe class LevelWorkspace
             return false;
         }
 
-        string? resolvedPath = PreviewStageAssets.ResolveAssetFilePath(effectiveRoot, path);
-        if (resolvedPath == null && File.Exists(path))
-        {
-            resolvedPath = path;
-        }
-
+        string? resolvedPath = PreviewStageAssets.ResolveAssetFilePath(effectiveRoot, path, allowExternalAbsolute: true);
         if (resolvedPath == null || !File.Exists(resolvedPath))
         {
             error = $"Tilemap file not found: '{path}'.";
@@ -3145,7 +3175,12 @@ public sealed unsafe class LevelWorkspace
         return true;
     }
 
-    private void AddObject(LevelObjectKind kind, string baseName, string assetName)
+    private void AddObject(
+        LevelObjectKind kind,
+        string baseName,
+        string assetName,
+        Vec2? spritePivotOverride = null,
+        SpriteDrawMode? spriteDrawModeOverride = null)
     {
         _gizmoDrag = default;
         LevelDocument doc = ActiveScene.Doc;
@@ -3157,7 +3192,19 @@ public sealed unsafe class LevelWorkspace
         obj.Kind = kind;
         obj.AssetName = FixedString256.From(assetName);
         obj.Position = new Vec3(0f, kind == LevelObjectKind.PointLight ? 2.5f : (kind == LevelObjectKind.Tilemap ? 0f : 0.5f), 0f);
-        if (kind == LevelObjectKind.Text)
+        if (kind == LevelObjectKind.Sprite)
+        {
+            if (spritePivotOverride.HasValue)
+            {
+                obj.SpritePivot = spritePivotOverride.Value;
+            }
+
+            if (spriteDrawModeOverride.HasValue)
+            {
+                obj.SpriteDrawMode = spriteDrawModeOverride.Value;
+            }
+        }
+        else if (kind == LevelObjectKind.Text)
         {
             obj.TextContent = FixedString256.From("Bring Engine");
             obj.TextScale = 0.03f;
@@ -4202,11 +4249,6 @@ public sealed unsafe class LevelWorkspace
         {
             string rawAsset = obj.AssetName.ToString();
             string? resolved = PreviewStageAssets.ResolveAssetFilePath(projectRoot, rawAsset);
-            if (resolved == null && File.Exists(rawAsset))
-            {
-                resolved = rawAsset;
-            }
-
             if (resolved != null)
             {
                 try

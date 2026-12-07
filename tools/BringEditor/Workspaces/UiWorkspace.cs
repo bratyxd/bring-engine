@@ -77,6 +77,8 @@ public sealed unsafe class UiWorkspace
     private UiLayoutAsset _liveAsset;
     private UiLayoutState _liveState;
     private InputState _previewInput;
+    private PreviewStageAssets? _stageAssets;
+    private string _projectRoot = string.Empty;
 
     private int _resolutionPresetIndex;
     private int _canvasWidth = 1280;
@@ -84,6 +86,7 @@ public sealed unsafe class UiWorkspace
     private bool _interactivePreview;
     private bool _showOverlays = true;
     private bool _layoutDirty = true;
+    private bool _assetsPreloadDirty = true;
     private bool _isActive;
     private bool _initialized;
     private bool _previewMouseDragging;
@@ -105,10 +108,17 @@ public sealed unsafe class UiWorkspace
 
     public int SelectedNodeIndex => _selectedNodeIndex;
 
-    public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot = "")
     {
+        _stageAssets = stageAssets;
+        if (!string.IsNullOrWhiteSpace(projectRoot))
+        {
+            _projectRoot = projectRoot;
+        }
+
         if (_initialized)
         {
+            _assetsPreloadDirty = true;
             return;
         }
 
@@ -142,8 +152,15 @@ public sealed unsafe class UiWorkspace
         }
 
         _layoutDirty = true;
+        _assetsPreloadDirty = true;
         _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
         _initialized = true;
+    }
+
+    public void SetProjectRoot(string projectRoot)
+    {
+        _projectRoot = projectRoot ?? string.Empty;
+        _assetsPreloadDirty = true;
     }
 
     public void SetActive(ref EngineWorld world, bool active)
@@ -163,6 +180,65 @@ public sealed unsafe class UiWorkspace
     public void MarkLayoutDirty()
     {
         _layoutDirty = true;
+        _assetsPreloadDirty = true;
+    }
+
+    internal bool IsAssetsDirty => _assetsPreloadDirty;
+
+    public void MarkAssetsDirty()
+    {
+        _assetsPreloadDirty = true;
+    }
+
+    public void PreloadReferencedAssets(ref EngineWorld world, ref EngineAllocators alloc, string? projectRootOverride = null)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRootOverride) ? projectRootOverride : _projectRoot;
+        if (_stageAssets == null || string.IsNullOrWhiteSpace(effectiveRoot))
+        {
+            _assetsPreloadDirty = false;
+            return;
+        }
+
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            UiLayoutNodeData node = Doc.Nodes[i];
+            if (node.AtlasRegionName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectSpriteRegionLoaded(effectiveRoot, node.AtlasRegionName.ToString(), ref world, ref alloc);
+            }
+
+            if (node.FontName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectFontLoaded(effectiveRoot, node.FontName.ToString(), ref world, ref alloc);
+            }
+        }
+
+        _assetsPreloadDirty = false;
+    }
+
+    private void PreloadReferencedAssetsOptionalScratch(ref EngineWorld world)
+    {
+        if (_stageAssets == null || string.IsNullOrWhiteSpace(_projectRoot))
+        {
+            _assetsPreloadDirty = false;
+            return;
+        }
+
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            UiLayoutNodeData node = Doc.Nodes[i];
+            if (node.AtlasRegionName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectSpriteRegionLoadedOptionalScratch(_projectRoot, node.AtlasRegionName.ToString(), ref world);
+            }
+
+            if (node.FontName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectFontLoadedOptionalScratch(_projectRoot, node.FontName.ToString(), ref world);
+            }
+        }
+
+        _assetsPreloadDirty = false;
     }
 
     public void GetActiveLightingAndPostFx(out SceneLighting lighting, out PostFxSettings postFx)
@@ -173,20 +249,35 @@ public sealed unsafe class UiWorkspace
 
     public void StepAndSync(
         ref EngineWorld world,
+        ref EngineAllocators alloc,
         in InputState rawPlatformInput,
         Vector2 vpMin,
         Vector2 vpSize,
         bool viewportHovered,
-        float dt)
+        float dt,
+        string? projectRoot = null)
     {
         if (!_initialized)
         {
             return;
         }
 
+        if (!string.IsNullOrWhiteSpace(projectRoot) &&
+            !string.Equals(_projectRoot, projectRoot, StringComparison.Ordinal))
+        {
+            _projectRoot = projectRoot;
+            _assetsPreloadDirty = true;
+        }
+
         if (_layoutDirty)
         {
             RebuildLiveLayout();
+            _assetsPreloadDirty = true;
+        }
+
+        if (_assetsPreloadDirty)
+        {
+            PreloadReferencedAssets(ref world, ref alloc, _projectRoot);
         }
 
         // Keep orthographic UI camera aligned with current canvas preset dimensions
@@ -326,6 +417,43 @@ public sealed unsafe class UiWorkspace
         if (_layoutDirty)
         {
             RebuildLiveLayout();
+            _assetsPreloadDirty = true;
+        }
+
+        if (_assetsPreloadDirty)
+        {
+            PreloadReferencedAssetsOptionalScratch(ref world);
+        }
+
+        UiSystem.BeginFrame(ref _uiCtx, in input, _canvasWidth, _canvasHeight, dt, _canvasWidth, _canvasHeight);
+        UiLayoutSystem.Render(ref _uiCtx, in _liveAsset, ref _liveState, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref _uiCtx, in input);
+        UiSystem.SyncToWorld(ref _uiCtx, ref world, _uiScene);
+    }
+
+    public void StepHeadlessLayout(ref EngineWorld world, ref EngineAllocators alloc, in InputState input, float dt, string? projectRoot = null)
+    {
+        if (!_initialized)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectRoot) &&
+            !string.Equals(_projectRoot, projectRoot, StringComparison.Ordinal))
+        {
+            _projectRoot = projectRoot;
+            _assetsPreloadDirty = true;
+        }
+
+        if (_layoutDirty)
+        {
+            RebuildLiveLayout();
+            _assetsPreloadDirty = true;
+        }
+
+        if (_assetsPreloadDirty)
+        {
+            PreloadReferencedAssets(ref world, ref alloc, _projectRoot);
         }
 
         UiSystem.BeginFrame(ref _uiCtx, in input, _canvasWidth, _canvasHeight, dt, _canvasWidth, _canvasHeight);
@@ -919,6 +1047,7 @@ public sealed unsafe class UiWorkspace
             Doc.Nodes[_selectedNodeIndex] = node;
             Doc.IsDirty = true;
             _layoutDirty = true;
+            _assetsPreloadDirty = true;
         }
 
         if (commit)
@@ -1001,6 +1130,9 @@ public sealed unsafe class UiWorkspace
         _layoutArena.Dispose();
         _liveAsset = default;
         _liveState = default;
+        _stageAssets = null;
+        _projectRoot = string.Empty;
+        _assetsPreloadDirty = true;
         _initialized = false;
     }
 

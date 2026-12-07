@@ -4,6 +4,7 @@ using System.IO;
 using System.Numerics;
 using BringEditor.ImGuiBackend;
 using BringEditor.UI;
+using BringEngine.Core.Math;
 using Hexa.NET.ImGui;
 
 namespace BringEditor.Core;
@@ -28,8 +29,23 @@ public readonly struct ProjectAssetItem
     public readonly string FileName;
     public readonly AssetCategory Category;
     public readonly long SizeBytes;
+    public readonly string CanonicalKey;
+    public readonly bool IsStandaloneTexture;
+    public readonly bool HasPackSlice;
+    public readonly bool HasPackPivot;
+    public readonly Vec2 PackPivot;
 
-    public ProjectAssetItem(string fullPath, string relativePath, string fileName, AssetCategory category, long sizeBytes)
+    public ProjectAssetItem(
+        string fullPath,
+        string relativePath,
+        string fileName,
+        AssetCategory category,
+        long sizeBytes,
+        string? canonicalKey = null,
+        bool isStandaloneTexture = false,
+        bool hasPackSlice = false,
+        bool hasPackPivot = false,
+        Vec2 packPivot = default)
     {
         FullPath = fullPath;
         RelativePath = relativePath;
@@ -38,6 +54,11 @@ public readonly struct ProjectAssetItem
         FileName = fileName;
         Category = category;
         SizeBytes = sizeBytes;
+        CanonicalKey = !string.IsNullOrWhiteSpace(canonicalKey) ? canonicalKey : relativePath;
+        IsStandaloneTexture = isStandaloneTexture;
+        HasPackSlice = hasPackSlice;
+        HasPackPivot = hasPackPivot;
+        PackPivot = hasPackPivot ? packPivot : new Vec2(0.5f, 0.5f);
     }
 }
 
@@ -195,12 +216,13 @@ public sealed class AssetBrowserPanel
 
         if (_hasAssetsDir)
         {
-            ScanDirectory(assetsDir, depth: 1);
+            ScanDirectory(assetsDir, depth: 1, packIndex: null);
         }
 
         if (_hasRawAssetsDir)
         {
-            ScanDirectory(rawAssetsDir, depth: 1);
+            ProjectAssetIndex packIndex = PreviewStageAssets.BuildProjectAssetIndex(_projectRoot);
+            ScanDirectory(rawAssetsDir, depth: 1, packIndex: packIndex);
         }
 
         _items.Sort(static (a, b) =>
@@ -868,6 +890,14 @@ public sealed class AssetBrowserPanel
             ImGui.TextUnformatted(item.FileName);
             EditorUi.PopFont(bold);
             ImGuiFieldHelpers.TextDisabledUnformatted(item.RelativePath);
+            if (!string.Equals(item.CanonicalKey, item.RelativePath, StringComparison.Ordinal))
+            {
+                string keyText = item.IsStandaloneTexture
+                    ? $"Key: {item.CanonicalKey} (standalone)"
+                    : $"Key: {item.CanonicalKey}";
+                ImGuiFieldHelpers.TextDisabledUnformatted(keyText);
+            }
+
             string details = hasThumb
                 ? $"{thumbInfo.SourceWidth}×{thumbInfo.SourceHeight} px  ·  {FormatBytes(item.SizeBytes)}  ·  Right-click for 9-Slice"
                 : $"{FormatBytes(item.SizeBytes)}  ·  Double-click or Right-click for actions";
@@ -1089,7 +1119,7 @@ public sealed class AssetBrowserPanel
         _ => default,
     };
 
-    private void ScanDirectory(string dir, int depth)
+    private void ScanDirectory(string dir, int depth, ProjectAssetIndex? packIndex)
     {
         if (depth > 8 || _items.Count >= 4096)
         {
@@ -1112,7 +1142,37 @@ public sealed class AssetBrowserPanel
                     }
 
                     string rel = Path.GetRelativePath(_projectRoot, file).Replace('\\', '/');
-                    _items.Add(new ProjectAssetItem(file, rel, Path.GetFileName(file), cat, len));
+                    string canonicalKey = rel;
+                    bool isStandalone = false;
+                    bool hasPackSlice = false;
+                    bool hasPackPivot = false;
+                    Vec2 packPivot = new Vec2(0.5f, 0.5f);
+
+                    if (packIndex != null)
+                    {
+                        string fullFile = Path.GetFullPath(file);
+                        if (packIndex.ByFullPath.TryGetValue(fullFile, out IndexedProjectAsset indexed) ||
+                            packIndex.ByProjectRelPath.TryGetValue(rel, out indexed))
+                        {
+                            canonicalKey = indexed.CanonicalKey;
+                            isStandalone = indexed.OptOutAtlas;
+                            hasPackSlice = !isStandalone && indexed.HasSliceBorders;
+                            hasPackPivot = !isStandalone && indexed.HasPivot;
+                            packPivot = hasPackPivot ? indexed.Pivot : new Vec2(0.5f, 0.5f);
+                        }
+                    }
+
+                    _items.Add(new ProjectAssetItem(
+                        file,
+                        rel,
+                        Path.GetFileName(file),
+                        cat,
+                        len,
+                        canonicalKey,
+                        isStandalone,
+                        hasPackSlice,
+                        hasPackPivot,
+                        packPivot));
                     if (_items.Count >= 4096)
                     {
                         return;
@@ -1128,7 +1188,7 @@ public sealed class AssetBrowserPanel
                     continue;
                 }
 
-                ScanDirectory(sub, depth + 1);
+                ScanDirectory(sub, depth + 1, packIndex);
             }
         }
         catch

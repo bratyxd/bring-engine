@@ -623,6 +623,16 @@ public sealed class EditorPackController
         }
     }
 
+    internal void SimulateCompletionForTest(EditorPackOutcome outcome, bool anySuccess)
+    {
+        lock (_stateLock)
+        {
+            _completionPending = true;
+            _completedAnySuccess = anySuccess;
+            _completedOutcome = outcome;
+        }
+    }
+
     public void Cancel()
     {
         lock (_stateLock)

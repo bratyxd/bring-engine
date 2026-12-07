@@ -54,6 +54,7 @@ public sealed unsafe class VfxLookWorkspace
     private bool _showEmitterShape = true;
     private bool _stageBuilt;
     private bool _isActive;
+    private bool _assetsDirty;
     private int _activeInspectorTab; // 0 = VFX, 1 = Lighting, 2 = Post-FX
     private int _pendingInspectorTab = -1;
 
@@ -61,9 +62,49 @@ public sealed unsafe class VfxLookWorkspace
 
     public EmitterHandle Emitter => _emitter;
 
+    public bool AssetsDirty => _assetsDirty;
+
     public int ActiveInspectorTab => _activeInspectorTab;
 
     public bool IsLookTabActive => _activeInspectorTab != 0;
+
+    public void MarkAssetsDirty()
+    {
+        _assetsDirty = true;
+    }
+
+    public void EnsureAssetsSynced(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    {
+        if (!_assetsDirty)
+        {
+            return;
+        }
+
+        _assetsDirty = false;
+        SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+    }
+
+    public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        if (_stageBuilt && _stageScene.IsValid)
+        {
+            EngineWorldSystem.DestroySceneObjects(ref world, _stageScene, ref alloc.Scratch);
+            _stageBuilt = false;
+        }
+        else if (_emitter.IsValid)
+        {
+            ParticleSystem.DestroyEmitter(ref world.Particles, _emitter);
+        }
+
+        _emitter = EmitterHandle.Invalid;
+        _camera = CameraHandle.Invalid;
+        _floorEntity = EntityId.Invalid;
+        _pillarEntity = EntityId.Invalid;
+        _sphereEntity = EntityId.Invalid;
+        _crystalEntity = EntityId.Invalid;
+        _isActive = false;
+        _assetsDirty = false;
+    }
 
     public void SelectVfxTab()
     {
@@ -211,12 +252,17 @@ public sealed unsafe class VfxLookWorkspace
         _ = stageAssets;
     }
 
+    public void SpawnActiveEmitter(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    {
+        _assetsDirty = false;
+        EnsureVfxPresetAssetsLoaded(projectRoot, ref world, ref alloc, stageAssets);
+        SpawnActiveEmitter(ref world, stageAssets);
+    }
+
     public void SyncEmitterLive(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
     {
-        if (VfxDoc.Preset.TextureName.Length > 0)
-        {
-            stageAssets.TryEnsureProjectTextureLoaded(projectRoot, VfxDoc.Preset.TextureName.ToString(), ref world, ref alloc);
-        }
+        _assetsDirty = false;
+        EnsureVfxPresetAssetsLoaded(projectRoot, ref world, ref alloc, stageAssets);
 
         if (!_emitter.IsValid)
         {
@@ -237,6 +283,19 @@ public sealed unsafe class VfxLookWorkspace
         }
 
         VfxDataSystem.ApplyToEmitter(ref world, _emitter, in eff);
+    }
+
+    private void EnsureVfxPresetAssetsLoaded(string projectRoot, ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    {
+        if (VfxDoc.Preset.SpriteRegionName.Length > 0)
+        {
+            stageAssets.TryEnsureProjectSpriteRegionLoaded(projectRoot, VfxDoc.Preset.SpriteRegionName.ToString(), ref world, ref alloc);
+        }
+
+        if (VfxDoc.Preset.TextureName.Length > 0)
+        {
+            stageAssets.TryEnsureProjectTextureLoaded(projectRoot, VfxDoc.Preset.TextureName.ToString(), ref world, ref alloc);
+        }
     }
 
     public void GetActiveLightingAndPostFx(GpuContext* gpu, out SceneLighting lighting, out PostFxSettings postFx)
@@ -359,7 +418,7 @@ public sealed unsafe class VfxLookWorkspace
         ImGui.SameLine(0f, 5f);
         if (EditorUi.ToolbarButton("VfxReset", EditorIcons.Restart, "Reset", "Respawn emitter from current preset", height: 24f))
         {
-            SpawnActiveEmitter(ref world, stageAssets);
+            SpawnActiveEmitter(ref world, projectRoot, ref alloc, stageAssets);
         }
 
         ImGui.SameLine(0f, 6f);
@@ -531,9 +590,59 @@ public sealed unsafe class VfxLookWorkspace
         return false;
     }
 
-    public void AssignTextureFromBrowser(string relativePath, ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    public void AssignTextureFromBrowser(
+        ProjectAssetItem item,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
     {
-        VfxDoc.Preset.TextureName = FixedString256.From(relativePath);
+        string key = item.CanonicalKey;
+        bool isStandalone = item.IsStandaloneTexture;
+        if (!string.IsNullOrWhiteSpace(item.FullPath))
+        {
+            stageAssets.ResolveSpriteAssignment(projectRoot, item.FullPath, ref world, out string resolvedKey, out bool resolvedStandalone);
+            if (!string.IsNullOrEmpty(resolvedKey) &&
+                !string.Equals(resolvedKey, item.FullPath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                key = resolvedKey;
+                isStandalone = resolvedStandalone;
+            }
+        }
+
+        ApplyAssignedSpriteKey(key, isStandalone, ref world, projectRoot, ref alloc, stageAssets);
+    }
+
+    public void AssignTextureFromBrowser(
+        string relativePath,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        stageAssets.ResolveSpriteAssignment(projectRoot, relativePath, ref world, out string key, out bool isStandalone);
+        ApplyAssignedSpriteKey(key, isStandalone, ref world, projectRoot, ref alloc, stageAssets);
+    }
+
+    private void ApplyAssignedSpriteKey(
+        string canonicalKey,
+        bool isStandalone,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        if (isStandalone)
+        {
+            VfxDoc.Preset.TextureName = FixedString256.From(canonicalKey);
+            VfxDoc.Preset.SpriteRegionName = default;
+        }
+        else
+        {
+            VfxDoc.Preset.SpriteRegionName = FixedString256.From(canonicalKey);
+            VfxDoc.Preset.TextureName = default;
+        }
+
         VfxDoc.CommitUndo();
         SelectVfxTab();
         SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);

@@ -951,7 +951,7 @@ public static unsafe class PackCompressionSystem
             ? new ReadOnlyMemory<byte>(data, 3, data.Length - 3)
             : new ReadOnlyMemory<byte>(data);
 
-    internal static bool TryResolveSafeRelativePath(string baseDir, string uri, out string fullPath)
+    public static bool TryResolveSafeRelativePath(string baseDir, string uri, out string fullPath)
     {
         fullPath = string.Empty;
         if (string.IsNullOrWhiteSpace(baseDir) || string.IsNullOrWhiteSpace(uri))

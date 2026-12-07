@@ -40,10 +40,10 @@ Namespace: `BringEngine.Assets.Data` ([`LevelData.cs`](../../src/BringEngine/Ass
 - **`Markers` (`LevelMarkerData`) & `Properties` (`LevelPropertyData`)**: Named gameplay anchors (e.g., `PlayerSpawn`, `EnemySpawner`, `TriggerZone`) with typed properties (`Float`, `Int`, `Bool`, `String`).
 
 ```csharp
-if (LevelDataSystem.TryLoadFromFile("assets/levels/arena.blevel.json", ref levelArena, out LevelAssetData level, out string err))
+if (LevelDataSystem.TryLoadFromFile("assets/scenes/arena.blevel.json", ref levelArena, out LevelAssetData level, out string err))
 {
     LevelInstanceSummary summary = LevelDataSystem.InstantiateVisuals(
-        ref world, in level, arenaScene, ref lighting, ref alloc.Scratch, baseDir: "assets/levels");
+        ref world, in level, arenaScene, ref lighting, ref alloc.Scratch, baseDir: ".");
 
     if (LevelDataSystem.TryFindMarker(in level, StringId.Hash("player_spawn"), out LevelMarkerData spawn))
     {
@@ -216,6 +216,18 @@ Every new Bring Engine game MUST structure its folders using the clean **3-folde
 │   └── <bundle>.bpack        # e.g. common.bpack, level1.bpack
 └── src/                      # Simulation/ (deterministic rules) + View/ (loads authoring files + bundles + dynamic spawns)
 ```
+
+### Canonical Asset Key Contract (Editor ↔ Runtime `.bpack` Parity)
+- **Packed runtime keys** (`<bundle-rel-no-ext>` with `/` separators, honoring `pack.json` `name` overrides — matching `AssetPackBuilder.BuildPackFromDirectory` verbatim):
+  - `LevelObjectKind.GltfModel`: `raw_assets/common/props/crate.glb` → `"props/crate"`.
+  - **Strict Atlased vs. Standalone Split** (enforced identically by `AssetPackBuilder` and `BringEditor`):
+    - **Atlased sprites (default, `"atlas": true` or omitted in `pack.json`)**: Packed into compressed atlas pages and registered **only** as `SpriteRegionData` (never in `TextureByName`), carrying 9-slice `slice` borders and `pivot` with atlas page sampler defaults (`ClampEdge=true`, linear filter). Referenced by `LevelObjectKind.Sprite`, `UiLayoutNodeData.AtlasRegionName`, `VfxPresetData.SpriteRegionName`, and `Rig2D` attachment part regions — e.g. `raw_assets/common/ui/panel.png` → `"ui/panel"` (or `pack.json` `"name"` override).
+    - **Standalone textures (`"atlas": false` in `pack.json`)**: Packed as individual textures and registered **only** in `TextureByName` (never as `SpriteRegionData`; per-texture `wrap` and `nearest` sampler flags apply, while `slice`/`pivot` fields are ignored). Referenced by `VfxPresetData.TextureName` (e.g. `"textures/noise"`) or standalone `LevelObjectKind.Sprite` objects (inserted as `SpriteDrawMode.Simple`, never `Sliced`; cannot be bound as `UiLayoutNodeData.AtlasRegionName` or `Rig2D` attachment parts).
+  - `LevelObjectKind.Rig2D`: compiled strictly from `*.rig2d.json` (`raw_assets/common/rigs/hero.rig2d.json` → `"rigs/hero"` with `.rig2d.json` stripped; raw `.brig` files pack as `RawBlob`, not `Rig2D`). Attachment part images resolve via atlased `SpriteRegionData` keys.
+  - `LevelObjectKind.Text` / `UiLayoutNodeData.FontName`: `raw_assets/common/fonts/main.ttf` → `"fonts/main"` (or `pack.json` `fonts[].name` override matching exact bundle-relative `path` with `.ttf` extension).
+- **Project-root-relative file paths** (`assets/...` with `/` separators):
+  - `.look.json` (`LookPresetPath`), `.vfx.json` (`LevelObjectKind.ParticleEmitter` — pass `baseDir: "."` / project root to `LevelDataSystem.InstantiateVisuals`), `.ldtk`/`.tmj` tilemaps (`LevelObjectKind.Tilemap`), `.blevel.json`, and `.ui.json`.
+- **3-Workspace Editor Parity & Legacy Fallback**: `BringEditor`'s `PreviewStageAssets` indexes `raw_assets/<bundle>/` + `pack.json` (plus raw-absent compiled `bundles/*.bpack` fallback, legacy `raw_assets/...` path fallback, and cross-bundle duplicate-key collision warnings) event-driven with zero per-frame disk I/O so 9-slice sprites/panels, `.ttf` SDF fonts, glTF models, `Rig2D` part regions, and VFX `SpriteRegionName`/`TextureName` preview identically across Level, VFX & Look-Dev, and UI workspaces. Inserting or assigning assets from the Asset Browser emits canonical packed keys automatically.
 
 ### Hybrid Authoring vs. Runtime Boundary
 - **MUST live in serialized editor files (NEVER hardcoded as static entities in C#)**:
