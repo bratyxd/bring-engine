@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="Assets\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="Assets" />
+    <Content Include="assets/**/*" CopyToOutputDirectory="PreserveNewest" LinkBase="assets" />
+    <Content Include="bundles/**/*.bpack" CopyToOutputDirectory="PreserveNewest" LinkBase="bundles" />
   </ItemGroup>
 </Project>

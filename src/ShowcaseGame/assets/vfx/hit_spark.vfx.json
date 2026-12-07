@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "name": "Hit Spark",
+  "textureName": "",
+  "spriteRegionName": "vfx/radial_glow",
+  "customShaderName": "",
+  "shape": "Sphere",
+  "blendMode": "Additive",
+  "enabled": true,
+  "worldSpace": true,
+  "stretchedBillboard": false,
+  "atlasColumns": 1,
+  "atlasRows": 1,
+  "shapeExtents": [
+    0.2,
+    0.2,
+    0.2
+  ],
+  "baseDirection": [
+    0,
+    1,
+    0
+  ],
+  "spreadAngleRad": 3.1415927,
+  "emitRate": 0,
+  "initialBurst": 16,
+  "lifetimeMin": 0.25,
+  "lifetimeMax": 0.55,
+  "speedMin": 3.5,
+  "speedMax": 8.5,
+  "startSizeMin": 0.18,
+  "startSizeMax": 0.34,
+  "endSizeMin": 0.02,
+  "endSizeMax": 0.06,
+  "angularVelMin": -2,
+  "angularVelMax": 2,
+  "gravity": [
+    0,
+    -4.5,
+    0
+  ],
+  "drag": 1.2,
+  "turbulence": 0.15,
+  "startColor": [
+    1,
+    0.82,
+    0.2,
+    1
+  ],
+  "endColor": [
+    1,
+    0.2,
+    0.1,
+    0
+  ],
+  "layerMask": 1,
+  "seed": 203,
+  "baseUvRect": [
+    0,
+    0,
+    0,
+    0
+  ],
+  "flipbookMode": "OverLifetime",
+  "flipbookRandomStart": false,
+  "flipbookBlend": false,
+  "flipbookFrameCount": 0,
+  "flipbookFps": 0
+}

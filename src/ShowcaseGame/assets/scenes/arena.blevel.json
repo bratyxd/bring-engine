@@ -1,0 +1,1046 @@
+{
+  "schemaVersion": 1,
+  "name": "Bring Arena",
+  "lookPresetPath": "assets/looks/arena.look.json",
+  "objects": [
+    {
+      "name": "pillar_0",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        10.543965,
+        2.1,
+        4.3341475
+      ],
+      "rotationEulerDeg": [
+        0,
+        -22.345352,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_1",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        4.391005,
+        2.1,
+        10.520415
+      ],
+      "rotationEulerDeg": [
+        0,
+        -67.345345,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_2",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        -4.334149,
+        2.1,
+        10.543965
+      ],
+      "rotationEulerDeg": [
+        0,
+        -112.34535,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_3",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        -10.520415,
+        2.1,
+        4.391005
+      ],
+      "rotationEulerDeg": [
+        0,
+        -157.34534,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_4",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        -10.5439625,
+        2.1,
+        -4.3341513
+      ],
+      "rotationEulerDeg": [
+        0,
+        -202.34535,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_5",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        -4.391002,
+        2.1,
+        -10.520414
+      ],
+      "rotationEulerDeg": [
+        0,
+        -247.34534,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_6",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        4.3341465,
+        2.1,
+        -10.543965
+      ],
+      "rotationEulerDeg": [
+        0,
+        -292.34534,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_7",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        10.520415,
+        2.1,
+        -4.3910007
+      ],
+      "rotationEulerDeg": [
+        0,
+        -337.34534,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "models/arena_pillar",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "energy_core",
+      "parentIndex": -1,
+      "kind": "GltfModel",
+      "position": [
+        0,
+        0.25,
+        -5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.95,
+        0.95,
+        0.95
+      ],
+      "assetName": "models/energy_core",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "core_sparks",
+      "parentIndex": -1,
+      "kind": "ParticleEmitter",
+      "position": [
+        0,
+        0.5,
+        -5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "assets/vfx/hit_spark.vfx.json",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "light_core",
+      "parentIndex": -1,
+      "kind": "PointLight",
+      "position": [
+        0,
+        2.5,
+        -5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        0.15,
+        0.95,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 14,
+      "lightIntensity": 3,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "light_west",
+      "parentIndex": -1,
+      "kind": "PointLight",
+      "position": [
+        -7,
+        2.5,
+        4
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        0.2,
+        0.85,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 10,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "light_east",
+      "parentIndex": -1,
+      "kind": "PointLight",
+      "position": [
+        7,
+        2.5,
+        4
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        0.82,
+        0.2,
+        1
+      ],
+      "layerMask": 1,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 10,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "arena_camera",
+      "parentIndex": -1,
+      "kind": "Camera",
+      "position": [
+        0,
+        11.5,
+        13.5
+      ],
+      "rotationEulerDeg": [
+        -40,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        0.04,
+        0.06,
+        0.11,
+        1
+      ],
+      "layerMask": 1073741823,
+      "sortingLayer": 0,
+      "orderInLayer": 0,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 52,
+      "cameraNear": 0.1,
+      "cameraFar": 150,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    }
+  ],
+  "colliders": [
+    {
+      "name": "arena_bounds",
+      "kind": "Box3D",
+      "center": [
+        0,
+        1.5,
+        0
+      ],
+      "halfExtents": [
+        12,
+        1.5,
+        12
+      ],
+      "radius": 0,
+      "layerMask": 1,
+      "isTrigger": false
+    }
+  ],
+  "markers": [
+    {
+      "name": "player_spawn",
+      "kind": "PlayerSpawn",
+      "position": [
+        0,
+        0,
+        2
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": []
+    },
+    {
+      "name": "core_anchor",
+      "kind": "CoreAnchor",
+      "position": [
+        0,
+        0.25,
+        -5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": []
+    },
+    {
+      "name": "enemy_spawn_0",
+      "kind": "EnemySpawn",
+      "position": [
+        -5.5,
+        0,
+        -4.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "enemyKind",
+          "kind": "Int",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "name": "enemy_spawn_1",
+      "kind": "EnemySpawn",
+      "position": [
+        5.5,
+        0,
+        -4.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "enemyKind",
+          "kind": "Int",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "enemy_spawn_2",
+      "kind": "EnemySpawn",
+      "position": [
+        0,
+        0,
+        -7
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "enemyKind",
+          "kind": "Int",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "name": "enemy_spawn_3",
+      "kind": "EnemySpawn",
+      "position": [
+        -6.5,
+        0,
+        1.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "enemyKind",
+          "kind": "Int",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "enemy_spawn_4",
+      "kind": "EnemySpawn",
+      "position": [
+        6.5,
+        0,
+        1.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "enemyKind",
+          "kind": "Int",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "name": "pickup_spawn_0",
+      "kind": "PickupSpawn",
+      "position": [
+        -3.2,
+        0,
+        -1.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "value",
+          "kind": "Int",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "name": "pickup_spawn_1",
+      "kind": "PickupSpawn",
+      "position": [
+        3.2,
+        0,
+        -1.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "value",
+          "kind": "Int",
+          "value": 100
+        }
+      ]
+    },
+    {
+      "name": "pickup_spawn_2",
+      "kind": "PickupSpawn",
+      "position": [
+        0,
+        0,
+        -3.5
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "properties": [
+        {
+          "key": "value",
+          "kind": "Int",
+          "value": 150
+        }
+      ]
+    }
+  ]
+}

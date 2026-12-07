@@ -32,7 +32,18 @@ public struct BringProjectData
     public FixedString64 EngineVersion;
     public FixedString256 ProjectFile;
     public FixedString256 GameExe;
+    /// <summary>
+    /// Deprecated v1 manifest field kept only for backwards-compatible deserialization.
+    /// Ignored at runtime and omitted by <see cref="BringProjectSystem.SerializeToUtf8"/>;
+    /// Bring Engine and BringEditor always use the canonical <c>assets/</c> directory.
+    /// </summary>
     public FixedString256 AssetsDir;
+
+    /// <summary>
+    /// Deprecated v1 manifest field kept only for backwards-compatible deserialization.
+    /// Ignored at runtime and omitted by <see cref="BringProjectSystem.SerializeToUtf8"/>;
+    /// Bring Engine and BringEditor always use the canonical <c>raw_assets/</c> directory.
+    /// </summary>
     public FixedString256 RawAssetsDir;
     public FixedString256 StartupScene;
     public BringProjectWorkspace DefaultWorkspace;
@@ -461,6 +472,8 @@ public static class BringProjectSystem
 
     /// <summary>
     /// Serializes <paramref name="data"/> to indented UTF-8 JSON without a byte-order mark (BOM).
+    /// Deprecated v1 directory fields (<c>assets_dir</c>, <c>raw_assets_dir</c>) are intentionally omitted
+    /// because Bring Engine and BringEditor always use the canonical 3-folder layout (<c>raw_assets/</c>, <c>assets/</c>, <c>bundles/</c>).
     /// </summary>
     public static byte[] SerializeToUtf8(in BringProjectData data, bool indented = true)
     {
@@ -476,8 +489,6 @@ public static class BringProjectSystem
 
             AuthoringJsonHelper.WriteFixedString256(writer, "project_file"u8, in data.ProjectFile);
             AuthoringJsonHelper.WriteFixedString256(writer, "game_exe"u8, in data.GameExe);
-            AuthoringJsonHelper.WriteFixedString256(writer, "assets_dir"u8, in data.AssetsDir);
-            AuthoringJsonHelper.WriteFixedString256(writer, "raw_assets_dir"u8, in data.RawAssetsDir);
             AuthoringJsonHelper.WriteFixedString256(writer, "startup_scene"u8, in data.StartupScene);
             writer.WriteString("default_workspace"u8, WorkspaceToUtf8(data.DefaultWorkspace));
             writer.WriteEndObject();

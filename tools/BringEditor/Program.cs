@@ -29,7 +29,7 @@ public static class Program
                 Console.WriteLine($"[BringEditor --headless] Loaded project '{options.ProjectName}' from '{options.ProjectFilePath}'.");
             }
 
-            return EditorApp.RunHeadlessSelfTest();
+            return EditorApp.RunHeadlessSelfTest(options);
         }
 
         var app = new EditorApp(options);

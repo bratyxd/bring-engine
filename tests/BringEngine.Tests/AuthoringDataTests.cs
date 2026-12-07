@@ -3468,7 +3468,7 @@ public static unsafe class AuthoringDataTests
                     $"TryLoadFromBytes rejects unsafe engine_version '{badVer}'");
             }
 
-            // 2. JSON round-trip (serialize -> load -> compare every field)
+            // 2. JSON round-trip (serialize -> load -> compare every active field; deprecated dir keys omitted)
             BringProjectData expected = new BringProjectData
             {
                 SchemaVersion = 1,
@@ -3476,17 +3476,56 @@ public static unsafe class AuthoringDataTests
                 EngineVersion = FixedString64.From("0.18.0"),
                 ProjectFile = FixedString256.From("src/SkylineTactics.csproj"),
                 GameExe = FixedString256.From("dist/SkylineTactics.exe"),
-                AssetsDir = FixedString256.From("content/assets"),
-                RawAssetsDir = FixedString256.From("content/raw_assets"),
-                StartupScene = FixedString256.From("content/assets/levels/mission_01.blevel.json"),
+                AssetsDir = FixedString256.From("assets"),
+                RawAssetsDir = FixedString256.From("raw_assets"),
+                StartupScene = FixedString256.From("assets/scenes/mission_01.blevel.json"),
                 DefaultWorkspace = BringProjectWorkspace.Ui,
             };
 
             byte[] serialized = BringProjectSystem.SerializeToUtf8(in expected);
             Assert.True(serialized.Length > 0, "SerializeToUtf8 produced non-empty bytes");
             Assert.True(!(serialized.Length >= 3 && serialized[0] == 0xEF && serialized[1] == 0xBB && serialized[2] == 0xBF), "SerializeToUtf8 writes UTF-8 without BOM");
+            string serializedText = Encoding.UTF8.GetString(serialized);
+            Assert.True(!serializedText.Contains("\"assets_dir\"", StringComparison.Ordinal), "SerializeToUtf8 omits deprecated assets_dir");
+            Assert.True(!serializedText.Contains("\"raw_assets_dir\"", StringComparison.Ordinal), "SerializeToUtf8 omits deprecated raw_assets_dir");
             Assert.True(BringProjectSystem.TryLoadFromBytes(serialized, out BringProjectData roundTripped, out string rtErr), $"TryLoadFromBytes round-trip succeeded ({rtErr})");
             AssertProjectsEqual(in expected, in roundTripped, "Bytes round-trip");
+
+            // Deprecated AssetsDir/RawAssetsDir populated in memory are still omitted on serialize and reload to canonical defaults
+            BringProjectData customDirProj = expected;
+            customDirProj.AssetsDir = FixedString256.From("content/assets");
+            customDirProj.RawAssetsDir = FixedString256.From("content/raw_assets");
+            byte[] customDirBytes = BringProjectSystem.SerializeToUtf8(in customDirProj);
+            string customDirText = Encoding.UTF8.GetString(customDirBytes);
+            Assert.True(!customDirText.Contains("\"assets_dir\"", StringComparison.Ordinal), "SerializeToUtf8 omits custom AssetsDir");
+            Assert.True(!customDirText.Contains("\"raw_assets_dir\"", StringComparison.Ordinal), "SerializeToUtf8 omits custom RawAssetsDir");
+            Assert.True(BringProjectSystem.TryLoadFromBytes(customDirBytes, out BringProjectData customDirReloaded, out string customDirErr), $"Custom-dir omitted reload succeeded ({customDirErr})");
+            Assert.Equal("assets", customDirReloaded.AssetsDir.ToString(), "Reloaded omitted assets_dir defaults to assets");
+            Assert.Equal("raw_assets", customDirReloaded.RawAssetsDir.ToString(), "Reloaded omitted raw_assets_dir defaults to raw_assets");
+
+            // Legacy v1 manifests containing assets_dir/raw_assets_dir still load cleanly for backwards compatibility,
+            // and re-serializing them omits both deprecated keys.
+            string legacyV1Json =
+                "{\n" +
+                "  \"schema_version\": 1,\n" +
+                "  \"name\": \"Legacy V1 Game\",\n" +
+                "  \"engine_version\": \"0.18.0\",\n" +
+                "  \"project_file\": \"Legacy.csproj\",\n" +
+                "  \"assets_dir\": \"Assets\",\n" +
+                "  \"raw_assets_dir\": \"source_art\",\n" +
+                "  \"startup_scene\": \"assets/scenes/arena.blevel.json\",\n" +
+                "  \"default_workspace\": \"level\"\n" +
+                "}\n";
+            string legacyV1Path = Path.Combine(tempDir, "LegacyV1.bproj");
+            File.WriteAllText(legacyV1Path, legacyV1Json, new UTF8Encoding(false));
+            Assert.True(BringProjectSystem.TryLoadFromFile(legacyV1Path, out BringProjectData legacyLoaded, out string legacyErr), $"Legacy v1 .bproj loads cleanly ({legacyErr})");
+            Assert.Equal("Legacy V1 Game", legacyLoaded.Name.ToString(), "Legacy v1 Name preserved");
+            Assert.Equal("Assets", legacyLoaded.AssetsDir.ToString(), "Legacy v1 AssetsDir tolerated on read");
+            Assert.Equal("source_art", legacyLoaded.RawAssetsDir.ToString(), "Legacy v1 RawAssetsDir tolerated on read");
+            Assert.Equal("assets/scenes/arena.blevel.json", legacyLoaded.StartupScene.ToString(), "Legacy v1 StartupScene preserved");
+            string reserializedLegacy = Encoding.UTF8.GetString(BringProjectSystem.SerializeToUtf8(in legacyLoaded));
+            Assert.True(!reserializedLegacy.Contains("\"assets_dir\"", StringComparison.Ordinal), "Re-serialized legacy v1 omits assets_dir");
+            Assert.True(!reserializedLegacy.Contains("\"raw_assets_dir\"", StringComparison.Ordinal), "Re-serialized legacy v1 omits raw_assets_dir");
 
             // Also verify Vfx workspace round-trip & v-prefix normalization on serialize
             BringProjectData vfxProj = expected;

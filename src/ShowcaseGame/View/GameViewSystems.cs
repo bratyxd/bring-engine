@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Text;
+using System.IO;
 using BringEngine.Assets;
+using BringEngine.Assets.Data;
 using BringEngine.Assets.Gltf;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
@@ -47,13 +49,13 @@ public static unsafe class GameViewSystems
             AssetSystem.FindMaterial(in w.Assets, StringId.Hash("title_floor_mat")), sc);
 
         // Central glowing holographic energy core (uses custom hologram_energy.hlsl shader!)
-        GltfHandle coreGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("title_core"));
+        GltfHandle coreGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/energy_core"));
         v.TitleCoreEntity = GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, coreGltf, new Vec3(0, 0.35f, 0), Quat.Identity, new Vec3(1.25f, 1.25f, 1.25f), sc);
         ApplyHologramShaderToGltf(ref w, coreGltf, v.HologramShader, sc);
 
         // Hero Mech & Sentinel Showcase ring
-        GltfHandle heroGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("title_hero"));
-        GltfHandle sentGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("title_sentinel"));
+        GltfHandle heroGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/hero_mech"));
+        GltfHandle sentGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/sentinel_crystal"));
         GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, heroGltf, new Vec3(-3.0f, 0f, 1.8f), Quat.FromAxisAngle(Vec3.UnitY, 2.75f), new Vec3(1.2f, 1.2f, 1.2f), sc);
         GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, sentGltf, new Vec3(3.1f, 0.1f, 1.4f), Quat.FromAxisAngle(Vec3.UnitY, -0.5f), new Vec3(1.1f, 1.1f, 1.1f), sc);
 
@@ -121,10 +123,11 @@ public static unsafe class GameViewSystems
         v.SubtitleText = RenderComponentSystem.AddText(ref w.RenderComponents, in subTd);
         TweenSystem.TextTypewriter(ref w.Tweens, v.SubtitleText, 0f, 1f, 0.9f, EaseType.OutQuad, scene: sc);
 
-        // Ambient golden embers emitter
-        TextureHandle glow = AssetSystem.FindTexture(in w.Assets, StringId.Hash("radial_glow"));
+        // Ambient golden embers emitter (uses packed vfx/radial_glow atlas region with fallback)
+        TryResolveGlowSprite(in w.Assets, out TextureHandle glow, out Vec4 glowUv);
         var em = ParticleSystem.DefaultEmitter(new Vec3(0, 0.2f, 0), seed: 101);
         em.Texture = glow;
+        em.BaseUvRect = glowUv;
         em.Shape = ParticleShape.CircleXZ;
         em.ShapeExtents = new Vec3(5.5f, 0f, 5.5f);
         em.EmitRate = 45f;
@@ -142,11 +145,12 @@ public static unsafe class GameViewSystems
         v.TitleCamera = CameraSystem.CreatePerspective(ref w.Cameras, new Vec3(0, 4.2f, 10.5f), new Vec3(0, 1.9f, 0), 50f, 0.1f, 120f, sc);
         CameraSystem.SetClearColor(ref w.Cameras, v.TitleCamera, new ColorF(0.04f, 0.05f, 0.10f, 1f));
 
-        // Dynamic Title point lights
+        // Dynamic Title point lights (Post-FX disabled on Title)
         v.Lighting = SceneLighting.Default;
         v.Lighting.SetPointLight(0, new Vec3(0, 2.2f, 0), 12f, ColorF.Cyan, 2.6f);
         v.Lighting.SetPointLight(1, new Vec3(-3.5f, 2.0f, 2.5f), 8f, ColorF.Blue, 1.6f);
         v.Lighting.SetPointLight(2, new Vec3(3.5f, 2.0f, 2.0f), 8f, ColorF.Magenta, 1.8f);
+        v.PostFx = PostFxSettings.Disabled;
     }
 
     public static void OnTitleViewSync(ref SceneContext ctx)
@@ -214,24 +218,95 @@ public static unsafe class GameViewSystems
             AssetSystem.FindMesh(in w.Assets, StringId.Hash("arena_floor_mesh")),
             AssetSystem.FindMaterial(in w.Assets, StringId.Hash("arena_floor_mat")), sc);
 
-        // 2. 8 Perimeter Arena Pillars (ALL instanced into ONE draw call!)
-        GltfHandle pillarGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_pillar"));
-        for (int i = 0; i < 8; i++)
+        // 2. Load authored lighting & Post-FX preset (assets/looks/arena.look.json) with graceful fallback
+        string lookPath = Path.Combine(GameAssets.LooksDir, "arena.look.json");
+        if (LookDataSystem.TryLoadFromFile(lookPath, out LookPresetData arenaLook, out _))
         {
-            float ang = i * (DetMath.TwoPi / 8f) + 0.39f;
-            Vec3 p = new Vec3(DetMath.Cos(ang) * 11.4f, 2.1f, DetMath.Sin(ang) * 11.4f);
-            GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, pillarGltf, p, Quat.FromAxisAngle(Vec3.UnitY, -ang), Vec3.One, sc);
+            LookDataSystem.ApplyTo(in arenaLook, out v.Lighting, out v.PostFx);
+        }
+        else
+        {
+            v.Lighting = SceneLighting.Default;
+            v.Lighting.SetPointLight(0, new Vec3(0, 2.5f, -5.0f), 14f, ColorF.Cyan, 3.0f);
+            v.Lighting.SetPointLight(1, new Vec3(-7f, 2.5f, 4f), 10f, ColorF.Magenta, 1.5f);
+            v.Lighting.SetPointLight(2, new Vec3(7f, 2.5f, 4f), 10f, ColorF.Gold, 1.5f);
+            v.PostFx = PostFxSettings.Disabled;
         }
 
-        // 3. Central Hologram Energy Core (Custom HLSL shader + handle-safe TweenSystem.MaterialCustomParam!)
-        GltfHandle coreGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_core"));
-        v.CoreEntity = GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, coreGltf, new Vec3(0, 0.25f, -5.0f), Quat.Identity, new Vec3(0.95f, 0.95f, 0.95f), sc);
-        v.CoreMaterial = ApplyHologramShaderToGltf(ref w, coreGltf, v.HologramShader, sc);
+        // 3. Load authored stage (assets/scenes/arena.blevel.json): pillars, energy core, VFX, point lights, camera, markers
+        v.CoreEntity = EntityId.Invalid;
+        v.CoreMaterial = MaterialHandle.Invalid;
+        v.ArenaCamera = CameraHandle.Invalid;
+        Vec3 corePos = new Vec3(0f, 0.25f, -5.0f);
+        bool loadedAuthoredArena = false;
 
-        // 4. Unity-style 2D animated floor rune sprite under the core
+        ArenaMarker scratchMark = ctx.AllocatorsRef.Scratch.SaveMarker();
+        try
+        {
+            string levelPath = Path.Combine(GameAssets.ScenesDir, "arena.blevel.json");
+            if (LevelDataSystem.TryLoadFromFile(levelPath, ref ctx.AllocatorsRef.Scratch, out LevelAssetData level, out _))
+            {
+                EntityId* objEntities = level.ObjectCount > 0
+                    ? ctx.AllocatorsRef.Scratch.Alloc<EntityId>(level.ObjectCount, 16)
+                    : null;
+                LevelDataSystem.InstantiateVisuals(
+                    ref w,
+                    in level,
+                    sc,
+                    ref v.Lighting,
+                    ref ctx.AllocatorsRef.Scratch,
+                    objEntities,
+                    level.ObjectCount,
+                    baseDir: GameAssets.BaseDir);
+
+                if (LevelDataSystem.TryFindMarker(in level, StringId.Hash("core_anchor"), out LevelMarkerData coreMarker))
+                {
+                    corePos = coreMarker.Position;
+                }
+
+                StringId coreObjId = StringId.Hash("energy_core");
+                for (int i = 0; i < level.ObjectCount; i++)
+                {
+                    if (level.Objects[i].Id == coreObjId && objEntities != null && objEntities[i].IsValid)
+                    {
+                        v.CoreEntity = objEntities[i];
+                        break;
+                    }
+                }
+
+                v.ArenaCamera = FindScenePerspectiveCamera(in w.Cameras, sc);
+                loadedAuthoredArena = true;
+            }
+        }
+        finally
+        {
+            ctx.AllocatorsRef.Scratch.Rollback(scratchMark);
+        }
+
+        GltfHandle coreGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/energy_core"));
+        if (!loadedAuthoredArena)
+        {
+            // Procedural fallback when arena.blevel.json is absent
+            GltfHandle pillarGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/arena_pillar"));
+            for (int i = 0; i < 8; i++)
+            {
+                float ang = i * (DetMath.TwoPi / 8f) + 0.39f;
+                Vec3 p = new Vec3(DetMath.Cos(ang) * 11.4f, 2.1f, DetMath.Sin(ang) * 11.4f);
+                GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, pillarGltf, p, Quat.FromAxisAngle(Vec3.UnitY, -ang), Vec3.One, sc);
+            }
+
+            v.CoreEntity = GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, coreGltf, corePos, Quat.Identity, new Vec3(0.95f, 0.95f, 0.95f), sc);
+        }
+
+        if (v.CoreEntity.IsValid)
+        {
+            v.CoreMaterial = ApplyHologramShaderToGltf(ref w, coreGltf, v.HologramShader, sc);
+        }
+
+        // 4. Unity-style 2D animated floor rune sprite anchored under core_anchor marker
         TextureHandle sheet = AssetSystem.FindTexture(in w.Assets, StringId.Hash("arcade_sheet"));
         v.FloorRuneEntity = EntitySystem.Spawn(ref w.Entities, sc);
-        TransformSystem.Add(ref w.Transforms, v.FloorRuneEntity, new Vec3(0, 0.04f, -5.0f), Quat.FromAxisAngle(Vec3.UnitX, -DetMath.HalfPi), Vec3.One);
+        TransformSystem.Add(ref w.Transforms, v.FloorRuneEntity, new Vec3(corePos.X, 0.04f, corePos.Z), Quat.FromAxisAngle(Vec3.UnitX, -DetMath.HalfPi), Vec3.One);
         v.FloorRuneSprite = RenderComponentSystem.AddSprite(ref w.RenderComponents, new SpriteData
         {
             Entity = v.FloorRuneEntity,
@@ -271,16 +346,17 @@ public static unsafe class GameViewSystems
             Loop = 1,
         });
 
-        // 5. Player Skinned Animated Hero Mech (.glb)
-        GltfHandle heroGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_hero"));
+        // 5. Player Skinned Animated Hero Mech (from bundles/common.bpack canonical key)
+        GltfHandle heroGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/hero_mech"));
         v.PlayerEntity = GltfLoader.Instantiate(ref w, ref ctx.AllocatorsRef.Scratch, heroGltf, v.Sim->PlayerPos.ToVec3(), Quat.Identity, Vec3.One, sc);
 
-        // 6. Particle Emitters (Player trail, Ambient embers, Hit bursts, Kill explosions)
-        TextureHandle glow = AssetSystem.FindTexture(in w.Assets, StringId.Hash("radial_glow"));
+        // 6. Particle Emitters (Player trail, Ambient embers, authored assets/vfx/hit_spark.vfx.json, Kill explosions)
+        TryResolveGlowSprite(in w.Assets, out TextureHandle glow, out Vec4 glowUv);
 
         var trailCfg = ParticleSystem.DefaultEmitter(Vec3.Zero, seed: 201);
         trailCfg.FollowEntity = v.PlayerEntity;
         trailCfg.Texture = glow;
+        trailCfg.BaseUvRect = glowUv;
         trailCfg.EmitRate = 38f;
         trailCfg.Shape = ParticleShape.Sphere;
         trailCfg.ShapeExtents = new Vec3(0.25f, 0.25f, 0.25f);
@@ -295,6 +371,7 @@ public static unsafe class GameViewSystems
 
         var ambCfg = ParticleSystem.DefaultEmitter(new Vec3(0, 0.2f, 0), seed: 202);
         ambCfg.Texture = glow;
+        ambCfg.BaseUvRect = glowUv;
         ambCfg.Shape = ParticleShape.CircleXZ;
         ambCfg.ShapeExtents = new Vec3(10.5f, 0, 10.5f);
         ambCfg.EmitRate = 25f;
@@ -307,20 +384,35 @@ public static unsafe class GameViewSystems
         ambCfg.EndColor = new ColorF(1f, 0.8f, 0.3f, 0f);
         v.AmbientEmbersEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in ambCfg, sc);
 
-        var hitCfg = ParticleSystem.DefaultEmitter(Vec3.Zero, seed: 203);
-        hitCfg.Texture = glow;
-        hitCfg.EmitRate = 0f;
-        hitCfg.Shape = ParticleShape.Sphere;
-        hitCfg.ShapeExtents = new Vec3(0.2f, 0.2f, 0.2f);
-        hitCfg.SpreadAngleRad = DetMath.Pi;
-        hitCfg.SpeedMin = 3.5f;
-        hitCfg.SpeedMax = 8.5f;
-        hitCfg.StartColor = ColorF.Gold;
-        hitCfg.EndColor = new ColorF(1f, 0.2f, 0.1f, 0f);
-        v.BurstHitEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in hitCfg, sc);
+        string hitSparkPath = Path.Combine(GameAssets.VfxDir, "hit_spark.vfx.json");
+        if (VfxDataSystem.TryLoadFromFile(hitSparkPath, out VfxPresetData hitPreset, out _))
+        {
+            hitPreset.InitialBurst = 0;
+            v.BurstHitEmitter = VfxDataSystem.SpawnEmitter(ref w, in hitPreset, Vec3.Zero, sc);
+        }
+        else
+        {
+            var hitCfg = ParticleSystem.DefaultEmitter(Vec3.Zero, seed: 203);
+            hitCfg.Texture = glow;
+            hitCfg.BaseUvRect = glowUv;
+            hitCfg.EmitRate = 0f;
+            hitCfg.Shape = ParticleShape.Sphere;
+            hitCfg.ShapeExtents = new Vec3(0.2f, 0.2f, 0.2f);
+            hitCfg.SpreadAngleRad = DetMath.Pi;
+            hitCfg.SpeedMin = 3.5f;
+            hitCfg.SpeedMax = 8.5f;
+            hitCfg.StartColor = ColorF.Gold;
+            hitCfg.EndColor = new ColorF(1f, 0.2f, 0.1f, 0f);
+            v.BurstHitEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in hitCfg, sc);
+        }
 
-        var killCfg = hitCfg;
-        killCfg.Rng = DetRng.Create(204);
+        var killCfg = ParticleSystem.DefaultEmitter(Vec3.Zero, seed: 204);
+        killCfg.Texture = glow;
+        killCfg.BaseUvRect = glowUv;
+        killCfg.EmitRate = 0f;
+        killCfg.Shape = ParticleShape.Sphere;
+        killCfg.ShapeExtents = new Vec3(0.2f, 0.2f, 0.2f);
+        killCfg.SpreadAngleRad = DetMath.Pi;
         killCfg.SpeedMin = 4.5f;
         killCfg.SpeedMax = 11.5f;
         killCfg.StartSizeMin = 0.35f;
@@ -329,16 +421,14 @@ public static unsafe class GameViewSystems
         killCfg.EndColor = new ColorF(0.2f, 0.95f, 1f, 0f);
         v.BurstKillEmitter = ParticleSystem.CreateEmitter(ref w.Particles, in killCfg, sc);
 
-        // 7. Main 3D Follow Camera with Smooth Damping & Trauma Shake (handle-safe setters!)
-        v.ArenaCamera = CameraSystem.CreatePerspective(ref w.Cameras, new Vec3(0, 11.5f, 13.5f), Vec3.Zero, 52f, 0.1f, 150f, sc, depthOrder: 0);
-        CameraSystem.SetFollowTarget(ref w.Cameras, v.ArenaCamera, v.PlayerEntity, new Vec3(0f, 10.5f, 12.0f), new Vec3(0f, 0.8f, -1.5f), followDamping: 6.5f);
-        CameraSystem.SetClearColor(ref w.Cameras, v.ArenaCamera, new ColorF(0.04f, 0.06f, 0.11f, 1f));
+        // 7. Main 3D Follow Camera with Smooth Damping & Trauma Shake (reuses authored arena_camera when present)
+        if (!v.ArenaCamera.IsValid)
+        {
+            v.ArenaCamera = CameraSystem.CreatePerspective(ref w.Cameras, new Vec3(0, 11.5f, 13.5f), Vec3.Zero, 52f, 0.1f, 150f, sc, depthOrder: 0);
+            CameraSystem.SetClearColor(ref w.Cameras, v.ArenaCamera, new ColorF(0.04f, 0.06f, 0.11f, 1f));
+        }
 
-        // 8. Dramatic Arena Point Lights
-        v.Lighting = SceneLighting.Default;
-        v.Lighting.SetPointLight(0, new Vec3(0, 2.5f, -5.0f), 14f, ColorF.Cyan, 3.0f);
-        v.Lighting.SetPointLight(1, new Vec3(-7f, 2.5f, 4f), 10f, ColorF.Magenta, 1.5f);
-        v.Lighting.SetPointLight(2, new Vec3(7f, 2.5f, 4f), 10f, ColorF.Gold, 1.5f);
+        CameraSystem.SetFollowTarget(ref w.Cameras, v.ArenaCamera, v.PlayerEntity, new Vec3(0f, 10.5f, 12.0f), new Vec3(0f, 0.8f, -1.5f), followDamping: 6.5f);
     }
 
     public static void OnArenaViewSync(ref SceneContext ctx)
@@ -355,11 +445,14 @@ public static unsafe class GameViewSystems
         v.Lighting.SetPointLight(3, pPos + new Vec3(0, 2.2f, 0), 9f, ColorF.Cyan, 2.0f);
 
         // Spin central hologram core (FloorRuneSprite UV is driven automatically via AnimationSystem.BindSpritePlayer!)
-        TransformSystem.SetLocalRotation(ref w.Transforms, v.CoreEntity, Quat.FromAxisAngle(Vec3.UnitY, w.TotalTime * 1.4f));
+        if (v.CoreEntity.IsValid)
+        {
+            TransformSystem.SetLocalRotation(ref w.Transforms, v.CoreEntity, Quat.FromAxisAngle(Vec3.UnitY, w.TotalTime * 1.4f));
+        }
 
         // 2. Sync Enemies (skinned glTF models + 3D billboarded 2D health bar sprites!)
-        GltfHandle chaserGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_chaser"));
-        GltfHandle orbitalGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("arena_orbital"));
+        GltfHandle chaserGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/sentinel_crystal"));
+        GltfHandle orbitalGltf = AssetSystem.FindGltf(in w.Assets, StringId.Hash("models/orbital_sentinel"));
         TextureHandle whiteTex = AssetSystem.FindTexture(in w.Assets, StringId.Hash("white"));
 
         for (int i = 0; i < GameSimState.MaxEnemies; i++)
@@ -416,8 +509,8 @@ public static unsafe class GameViewSystems
             }
         }
 
-        // 3. Sync Projectiles (Glowing 2D sprites in 3D space!)
-        TextureHandle glowTex = AssetSystem.FindTexture(in w.Assets, StringId.Hash("radial_glow"));
+        // 3. Sync Projectiles (Glowing 2D sprites in 3D space using packed vfx/radial_glow region!)
+        TryResolveGlowSprite(in w.Assets, out TextureHandle glowTex, out Vec4 projUvRect);
         for (int i = 0; i < GameSimState.MaxProjectiles; i++)
         {
             if (sim.ProjAlive[i] != 0)
@@ -435,6 +528,7 @@ public static unsafe class GameViewSystems
                         Texture = glowTex,
                         Size = new Vec2(0.72f, 0.72f),
                         Pivot = new Vec2(0.5f, 0.5f),
+                        UvRect = projUvRect,
                         Color = new ColorF(0.3f, 0.95f, 1.0f, 1f),
                         LayerMask = 1u,
                         Billboard = SpriteBillboardMode.Spherical,
@@ -600,13 +694,27 @@ public static unsafe class GameViewSystems
             uiLayerMask: 1u << 31,
             baseOrderInLayer: 10);
         v.HudUiInitialized = 1;
+
+        // Load declarative 9-slice HUD shell (assets/ui/hud_shell.ui.json) with graceful fallback
+        v.HudLayout = default;
+        v.HudLayoutState = default;
+        v.HasHudLayout = 0;
+        string hudPath = Path.Combine(GameAssets.UiDir, "hud_shell.ui.json");
+        if (UiLayoutSystem.TryLoadFromFile(hudPath, ref ctx.SceneArenaRef, out v.HudLayout, out _))
+        {
+            v.HudLayoutState = UiLayoutSystem.CreateState(ref ctx.SceneArenaRef, in v.HudLayout);
+            v.HasHudLayout = 1;
+        }
     }
 
     public static void OnHudUnload(ref SceneContext ctx)
     {
         ref GameViewState v = ref ctx.GetUserData<GameViewState>();
         v.HudUi = default;
+        v.HudLayout = default;
+        v.HudLayoutState = default;
         v.HudUiInitialized = 0;
+        v.HasHudLayout = 0;
         v.HudSceneId = SceneId.Invalid;
         v.HudCamera = CameraHandle.Invalid;
     }
@@ -624,45 +732,55 @@ public static unsafe class GameViewSystems
 
         UiSystem.BeginFrame(ref v.HudUi, in w.Input, 1280f, 720f, ctx.DeltaTime);
 
-        // 1. Top-left Score / Wave / Combo + Player HP Bar card (zero raw pointers, 0 GC!)
-        UiStyle topCard = UiStyle.DefaultPanel(new ColorF(0.04f, 0.06f, 0.11f, 0.88f));
-        topCard.Anchor = UiAnchor.TopLeft;
-        topCard.AnchorOffset = new Vec2(16f, -16f);
-        topCard.Padding = UiEdges.Symmetric(14f, 10f);
-        topCard.Gap = 8f;
-        topCard.BlockPointer = 0;
-        UiSystem.BeginContainer(ref v.HudUi, StringId.Hash("hud_top_card"), in topCard);
+        Span<char> scoreBuf = stackalloc char[128];
+        ReadOnlySpan<char> scoreSpan = scoreBuf.TryWrite($"SCORE: {sim.Score}   WAVE: {sim.Wave}   COMBO x{sim.Combo}", out int scoreLen)
+            ? scoreBuf.Slice(0, scoreLen)
+            : ReadOnlySpan<char>.Empty;
+        float hpFrac = DetMath.Clamp01(sim.PlayerHp.ToFloat() / DetMath.Max(1f, sim.PlayerMaxHp.ToFloat()));
+
+        if (v.HasHudLayout != 0)
         {
-            Span<char> scoreBuf = stackalloc char[128];
-            ReadOnlySpan<char> scoreSpan = scoreBuf.TryWrite($"SCORE: {sim.Score}   WAVE: {sim.Wave}   COMBO x{sim.Combo}", out int scoreLen)
-                ? scoreBuf.Slice(0, scoreLen)
-                : ReadOnlySpan<char>.Empty;
-
-            UiStyle scoreStyle = UiStyle.DefaultLabel(v.HudFont, 0.50f, ColorF.Gold);
-            UiSystem.Label(ref v.HudUi, StringId.Hash("hud_score"), scoreSpan, in scoreStyle, in w.Assets);
-
-            float hpFrac = DetMath.Clamp01(sim.PlayerHp.ToFloat() / DetMath.Max(1f, sim.PlayerMaxHp.ToFloat()));
-            UiStyle hpBarStyle = UiStyle.DefaultProgressBar();
-            hpBarStyle.Width = UiSize.Fixed(248f);
-            hpBarStyle.Height = UiSize.Fixed(18f);
-            hpBarStyle.BackgroundColor = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
-            hpBarStyle.AccentColor = ColorF.Lerp(ColorF.Red, ColorF.Cyan, hpFrac);
-            UiSystem.ProgressBar(ref v.HudUi, StringId.Hash("hud_hp_bar"), hpFrac, in hpBarStyle);
+            // Render authored assets/ui/hud_shell.ui.json (9-slice ui/hud_panel) with 0 GC per frame!
+            UiLayoutSystem.SetText(ref v.HudLayoutState, StringId.Hash("hud_score"), scoreSpan);
+            UiLayoutSystem.SetProgress(ref v.HudLayoutState, StringId.Hash("hud_hp_bar"), hpFrac);
+            UiLayoutSystem.SetText(ref v.HudLayoutState, StringId.Hash("hud_controls_text"), GameContent.Strings.Get(GameContent.HudControlsKey));
+            UiLayoutSystem.Render(ref v.HudUi, in v.HudLayout, ref v.HudLayoutState, in w.Input, in w.Assets);
         }
-        UiSystem.EndContainer(ref v.HudUi);
-
-        // 2. Bottom-left Controls hint strip sourced from cold immutable StringTable (0 GC!)
-        UiStyle ctrlBar = UiStyle.DefaultPanel(new ColorF(0.04f, 0.06f, 0.11f, 0.94f));
-        ctrlBar.Anchor = UiAnchor.BottomLeft;
-        ctrlBar.AnchorOffset = new Vec2(14f, 10f);
-        ctrlBar.Padding = UiEdges.Symmetric(12f, 6f);
-        ctrlBar.BlockPointer = 0;
-        UiSystem.BeginContainer(ref v.HudUi, StringId.Hash("hud_controls_bar"), in ctrlBar);
+        else
         {
-            UiStyle ctrlLabel = UiStyle.DefaultLabel(v.HudFont, 0.34f, ColorF.White);
-            UiSystem.Label(ref v.HudUi, StringId.Hash("hud_controls_text"), GameContent.Strings.Get(GameContent.HudControlsKey), in ctrlLabel, in w.Assets);
+            // Immediate-mode fallback when hud_shell.ui.json is absent
+            UiStyle topCard = UiStyle.DefaultPanel(new ColorF(0.04f, 0.06f, 0.11f, 0.88f));
+            topCard.Anchor = UiAnchor.TopLeft;
+            topCard.AnchorOffset = new Vec2(16f, -16f);
+            topCard.Padding = UiEdges.Symmetric(14f, 10f);
+            topCard.Gap = 8f;
+            topCard.BlockPointer = 0;
+            UiSystem.BeginContainer(ref v.HudUi, StringId.Hash("hud_top_card"), in topCard);
+            {
+                UiStyle scoreStyle = UiStyle.DefaultLabel(v.HudFont, 0.50f, ColorF.Gold);
+                UiSystem.Label(ref v.HudUi, StringId.Hash("hud_score"), scoreSpan, in scoreStyle, in w.Assets);
+
+                UiStyle hpBarStyle = UiStyle.DefaultProgressBar();
+                hpBarStyle.Width = UiSize.Fixed(248f);
+                hpBarStyle.Height = UiSize.Fixed(18f);
+                hpBarStyle.BackgroundColor = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
+                hpBarStyle.AccentColor = ColorF.Lerp(ColorF.Red, ColorF.Cyan, hpFrac);
+                UiSystem.ProgressBar(ref v.HudUi, StringId.Hash("hud_hp_bar"), hpFrac, in hpBarStyle);
+            }
+            UiSystem.EndContainer(ref v.HudUi);
+
+            UiStyle ctrlBar = UiStyle.DefaultPanel(new ColorF(0.04f, 0.06f, 0.11f, 0.94f));
+            ctrlBar.Anchor = UiAnchor.BottomLeft;
+            ctrlBar.AnchorOffset = new Vec2(14f, 10f);
+            ctrlBar.Padding = UiEdges.Symmetric(12f, 6f);
+            ctrlBar.BlockPointer = 0;
+            UiSystem.BeginContainer(ref v.HudUi, StringId.Hash("hud_controls_bar"), in ctrlBar);
+            {
+                UiStyle ctrlLabel = UiStyle.DefaultLabel(v.HudFont, 0.34f, ColorF.White);
+                UiSystem.Label(ref v.HudUi, StringId.Hash("hud_controls_text"), GameContent.Strings.Get(GameContent.HudControlsKey), in ctrlLabel, in w.Assets);
+            }
+            UiSystem.EndContainer(ref v.HudUi);
         }
-        UiSystem.EndContainer(ref v.HudUi);
 
         UiSystem.EndFrameAndLayout(ref v.HudUi, in w.Input);
         UiSystem.SyncToWorld(ref v.HudUi, ref w, ctx.Scene);
@@ -671,6 +789,34 @@ public static unsafe class GameViewSystems
     // =========================================================================
     // HELPERS (Handle-Safe — Zero Raw Component/Material Pointers!)
     // =========================================================================
+
+    private static void TryResolveGlowSprite(in AssetRegistry assets, out TextureHandle texture, out Vec4 uvRect)
+    {
+        if (AssetSystem.TryFindSpriteRegion(in assets, StringId.Hash("vfx/radial_glow"), out SpriteRegionData region))
+        {
+            texture = region.AtlasTexture;
+            uvRect = region.UvRect;
+            return;
+        }
+
+        texture = AssetSystem.FindTexture(in assets, StringId.Hash("radial_glow"));
+        uvRect = new Vec4(0f, 0f, 1f, 1f);
+    }
+
+    private static CameraHandle FindScenePerspectiveCamera(in CameraTable cameras, SceneId scene)
+    {
+        for (int i = 0; i < cameras.Capacity; i++)
+        {
+            if (cameras.Alive[i] != 0 &&
+                cameras.Slots[i].OwnerScene == scene &&
+                cameras.Slots[i].Projection == CameraProjection.Perspective)
+            {
+                return cameras.Slots[i].Handle;
+            }
+        }
+
+        return CameraHandle.Invalid;
+    }
 
     private static MaterialHandle ApplyHologramShaderToGltf(ref EngineWorld w, GltfHandle gltf, ShaderHandle holoShader, SceneId sc)
     {

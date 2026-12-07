@@ -30,6 +30,7 @@ public unsafe struct GameViewState
     public GameSimState* Sim;
     public ShaderHandle HologramShader;
     public SceneLighting Lighting;
+    public PostFxSettings PostFx;
 
     // Active mode tracking (0 = Title, 1 = Arena)
     public byte Mode;
@@ -76,11 +77,14 @@ public unsafe struct GameViewState
     // Floating 3D animated SDF combat numbers
     public FloatingTextSlot* FloatingTexts;
 
-    // Additive HUD scene handles & immediate-mode UiContext (2D Orthographic camera, zero raw pointers in HUD!)
+    // Additive HUD scene handles & declarative UiLayoutAsset / UiContext (2D Orthographic camera, zero raw pointers in HUD!)
     public CameraHandle HudCamera;
     public FontHandle HudFont;
     public UiContext HudUi;
+    public UiLayoutAsset HudLayout;
+    public UiLayoutState HudLayoutState;
     public byte HudUiInitialized;
+    public byte HasHudLayout;
     public RenderStats CachedRenderStats;
 
     public static GameViewState Create(ref LinearArena gamePersistent, GameSimState* simPtr)

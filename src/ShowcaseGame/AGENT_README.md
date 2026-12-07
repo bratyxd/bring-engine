@@ -1,13 +1,13 @@
 # AI Agent Game Blueprint — Building Games on Bring Engine (`ShowcaseGame`)
 
-> Use `src/ShowcaseGame/` as your **canonical template** whenever creating a new game with Bring Engine.
+> Use `src/ShowcaseGame/` as your **canonical template** whenever creating a new game with Bring Engine — it dogfoods the canonical 3-folder layout (`raw_assets/common/`, `assets/{scenes,looks,vfx,ui,shaders}/`, `bundles/common.bpack`) and opens directly into `assets/scenes/arena.blevel.json` via `BringEditor src/ShowcaseGame/ShowcaseGame.bproj`.
 > For the full subsystem index see [`AGENTS.md`](../../AGENTS.md); for cross-OS publishing, packaging, macOS signing without a Mac, and shipped build sizes see [`docs/agents/14-publishing-and-distribution.md`](../../docs/agents/14-publishing-and-distribution.md).
 > **Modifying Bring Engine itself**: Whenever engine code is updated, every agent MUST follow the mandatory post-implementation PR review & fix workflow (**`Neon xhigh`** creates a review plan from scratch → **`Neon high`** applies that review plan in a fix phase), CI-only testing, and SDK release process in [`docs/agents/15-engine-ci-and-releasing.md`](../../docs/agents/15-engine-ci-and-releasing.md).
 
 ## 1. Folder Structure (Authoring-First Assets + Strict Simulation vs. View Separation)
 ```text
 <YourGame>/
-├── <YourGame>.bproj              # Canonical project manifest (engine_version, project_file, game_exe, startup_scene)
+├── <YourGame>.bproj              # Canonical project manifest (engine_version, project_file, game_exe, startup_scene, default_workspace; no directory overrides)
 ├── raw_assets/                   # REQUIRED source media root (.png/.jpg/.glb/.rig2d.json/.ttf + pack.json; shown in BringEditor; NEVER shipped)
 │   └── <bundle>/                 # e.g. common/, level1/ — each subfolder packs to bundles/<bundle>.bpack
 │       └── pack.json             # 9-slice borders ("slice": [L,B,R,T]), pivots, atlas & font settings (editable in BringEditor)

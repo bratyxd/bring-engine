@@ -116,27 +116,25 @@ AssetWatchSystem.Stop(watcher);
 
 Namespace: `BringEngine.Assets.Data` ([`ProjectFileData.cs`](../../src/BringEngine/Assets/Data/ProjectFileData.cs)).
 
-Every Bring Engine game project can declare an Unreal-style root `<ProjectName>.bproj` UTF-8 JSON manifest (see sample [`src/ShowcaseGame/ShowcaseGame.bproj`](../../src/ShowcaseGame/ShowcaseGame.bproj)):
+Every Bring Engine game project can declare an Unreal-style root `<ProjectName>.bproj` UTF-8 JSON manifest (see [`src/ShowcaseGame/ShowcaseGame.bproj`](../../src/ShowcaseGame/ShowcaseGame.bproj), which dogfoods the canonical 3-folder layout end-to-end with `raw_assets/common/`, `assets/{scenes,looks,vfx,ui,shaders}/`, and `bundles/common.bpack`):
 
 ```json
 {
   "schema_version": 1,
   "name": "Bring Arena",
-  "engine_version": "0.18.0",
+  "engine_version": "0.19.1",
   "project_file": "ShowcaseGame.csproj",
-  "game_exe": "bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe",
-  "assets_dir": "Assets",
-  "raw_assets_dir": "raw_assets",
-  "startup_scene": "",
+  "game_exe": "",
+  "startup_scene": "assets/scenes/arena.blevel.json",
   "default_workspace": "level"
 }
 ```
 
-- **Unmanaged data struct (`BringProjectData`)**: `[StructLayout(LayoutKind.Sequential)]` struct (`SchemaVersion`, `Name`, normalized `EngineVersion` without leading `'v'`, `ProjectFile`, `GameExe`, `AssetsDir`, `RawAssetsDir`, `StartupScene`, `DefaultWorkspace` = `Level` | `Vfx` | `Ui`).
+- **Unmanaged data struct (`BringProjectData`)**: `[StructLayout(LayoutKind.Sequential)]` struct (`SchemaVersion`, `Name`, normalized `EngineVersion` without leading `'v'`, `ProjectFile`, `GameExe`, `StartupScene`, `DefaultWorkspace` = `Level` | `Vfx` | `Ui`). Legacy v1 `AssetsDir` (`"assets_dir"`) and `RawAssetsDir` (`"raw_assets_dir"`) fields are **deprecated and ignored at runtime**: `TryLoadFromBytes` / `TryLoadFromFile` continue to tolerate them on read for v1 backwards compatibility, while `SerializeToUtf8` omits them so the canonical 3-folder layout (`raw_assets/`, `assets/`, `bundles/`) is the single source of truth.
 - **Zero-reflection API (`BringProjectSystem`)**:
   - `NormalizeEngineVersion(raw)` / `IsValidEngineVersion(normalized)` / `FormatReleaseTag(version)` — normalizes `"v0.18.0"` / `" V1.2.3 "` to bare semver (`"0.18.0"`) or release tag (`"v0.18.0"`), validating path-safe characters (`[0-9A-Za-z._+-]`, no leading `.` or `..`) so `engine_version` can never perform path traversal when mapped to SDK/editor cache folders.
-  - `TryLoadFromBytes` / `TryLoadFromFile` / `TryFindInDirectory` — parses UTF-8 JSON (tolerating optional BOM, comments, trailing commas, and unknown future fields; deterministic `StringComparer.OrdinalIgnoreCase` scan for root `*.bproj`; when a corrupt `.bproj` is found, `TryFindInDirectory` returns `false` with `bprojPath` populated for diagnostics).
-  - `SerializeToUtf8` / `SaveToFile` — writes indented UTF-8 JSON without BOM atomically via same-directory `.tmp` + move.
+  - `TryLoadFromBytes` / `TryLoadFromFile` / `TryFindInDirectory` — parses UTF-8 JSON (tolerating optional BOM, comments, trailing commas, legacy v1 `assets_dir`/`raw_assets_dir`, and unknown future fields; deterministic `StringComparer.OrdinalIgnoreCase` scan for root `*.bproj`; when a corrupt `.bproj` is found, `TryFindInDirectory` returns `false` with `bprojPath` populated for diagnostics).
+  - `SerializeToUtf8` / `SaveToFile` — writes indented UTF-8 JSON without BOM atomically via same-directory `.tmp` + move (omitting deprecated `assets_dir`/`raw_assets_dir`).
   - `TryResolveProjectPath` — cross-OS project-relative/absolute path resolution.
   - `IsPlatformRunnableFile` / `TryDetectGameExecutable` / `TryDetectGameCsproj` — verifies files are runnable on the current OS (`.exe` on Windows; non-library/non-data files with Unix `+x` on Linux/macOS/FreeBSD), resolves configured `game_exe` / `project_file` first (gracefully skipping foreign-OS binaries), then auto-scans `dist/` and current-OS RID subdirectories (`win-x64`/`win-arm64`, `linux-x64`/`linux-arm64`, or `osx-arm64`/`osx-x64`, skipping Bring tool binaries) or `src/*.csproj` / `src/*/*.csproj` (skipping engine/tool/test projects).
 - **`BringHub` Integration**: Standalone desktop launcher (`BringHub`) uses `.bproj` manifests to list local game projects, pin each project's `engine_version`, download/cache matching prebuilt `BringEditor` release archives, and open projects directly by passing `<path>.bproj` to `BringEditor`.
@@ -156,10 +154,10 @@ dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/Show
 dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --project src/ShowcaseGame
 
 # Explicit CLI flags (--workspace, --open, --game-exe) always override .bproj defaults regardless of argument order
-dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/ShowcaseGame/ShowcaseGame.bproj --workspace vfx --open assets/vfx/fire.vfx.json
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- src/ShowcaseGame/ShowcaseGame.bproj --workspace vfx --open assets/vfx/hit_spark.vfx.json
 
 # Open a primary level alongside one or more additive sub-scenes (Unity-style multi-scene editing)
-dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --open assets/levels/arena.blevel.json --add-scene assets/levels/arena_props.blevel.json --add-scene assets/levels/arena_lights.blevel.json
+dotnet run --project tools/BringEditor/BringEditor.csproj -c Release -- --open assets/scenes/arena.blevel.json --add-scene assets/scenes/arena_props.blevel.json --add-scene assets/scenes/arena_lights.blevel.json
 
 # Self-contained ReadyToRun publish for Windows (CLI or GUI WinExe), Linux, or macOS
 dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64   -o dist/editor-win-x64

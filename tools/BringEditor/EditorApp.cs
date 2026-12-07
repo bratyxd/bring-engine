@@ -4947,7 +4947,7 @@ public sealed unsafe class EditorApp
     /// Undo/Redo, 3D gizmo projection &amp; ray picking, LDtk &amp; Tiled tilemap import, UI layout hit-testing,
     /// and zero native memory leaks (<c>NativeMemoryTracker.LiveBytes == 0</c>).
     /// </summary>
-    public static int RunHeadlessSelfTest()
+    public static int RunHeadlessSelfTest(EditorLaunchOptions? launchOptions = null)
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"bring_editor_selftest_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -6200,8 +6200,6 @@ public sealed unsafe class EditorApp
                 initialProj.EngineVersion = FixedString64.From("v0.18.0");
                 initialProj.ProjectFile = FixedString256.From("src/HeadlessArena.csproj");
                 initialProj.GameExe = FixedString256.From(sampleGameExeRel);
-                initialProj.AssetsDir = FixedString256.From("assets");
-                initialProj.RawAssetsDir = FixedString256.From("raw_assets");
                 initialProj.StartupScene = FixedString256.From("levels/start.blevel.json");
                 initialProj.DefaultWorkspace = BringProjectWorkspace.Vfx;
 
@@ -6336,6 +6334,13 @@ public sealed unsafe class EditorApp
                     if (!projApp.SaveProjectManifest(bprojProjectDir, out string savedBprojPath, out string saveProjErr))
                     {
                         throw new InvalidOperationException($"SaveProjectManifest failed: {saveProjErr}");
+                    }
+
+                    string savedProjJson = File.ReadAllText(savedBprojPath);
+                    if (savedProjJson.Contains("\"assets_dir\"", StringComparison.Ordinal) ||
+                        savedProjJson.Contains("\"raw_assets_dir\"", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("SaveProjectManifest serialized deprecated assets_dir/raw_assets_dir keys.");
                     }
 
                     if (!BringProjectSystem.TryLoadFromFile(savedBprojPath, out BringProjectData reloadedProj, out string reloadProjErr) ||
@@ -8328,7 +8333,16 @@ public sealed unsafe class EditorApp
                 // 14. Wave 4: Lean 2D Viewport Ergonomics (2D/3D Ortho Toggle, XY Grid, Accurate Sprite/Rig2D Picking & Camera Frames)
                 RunLevel2DViewportErgonomicsSelfTest(tempDir);
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation, GeneralizedPickers, Level2DErgonomics verified.");
+                // 15. Wave 5: Headless Launch-Project Verification Regression Tests (startup_scene, project-relative --open, missing startup_scene, missing --add-scene)
+                RunLaunchProjectHeadlessVerificationSelfTest(tempDir);
+
+                // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
+                if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
+                {
+                    RunLaunchProjectHeadlessVerification(launchOptions!);
+                }
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation, GeneralizedPickers, Level2DErgonomics, LaunchProjectVerification verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -14188,6 +14202,300 @@ public sealed unsafe class EditorApp
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
                 UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
                 UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        }
+    }
+
+    private static bool ShouldRunLaunchProjectHeadlessVerification(EditorLaunchOptions? launchOptions)
+    {
+        return launchOptions != null &&
+               (!string.IsNullOrWhiteSpace(launchOptions.ProjectFilePath) ||
+                !string.IsNullOrWhiteSpace(launchOptions.OpenFile) ||
+                launchOptions.AdditiveScenes.Count > 0);
+    }
+
+    private static void RunLaunchProjectHeadlessVerification(EditorLaunchOptions launchOptions)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string projectRoot = string.IsNullOrWhiteSpace(launchOptions.ProjectDir)
+            ? Directory.GetCurrentDirectory()
+            : Path.GetFullPath(launchOptions.ProjectDir);
+
+        if (launchOptions.HasProjectData && launchOptions.ProjectData.StartupScene.Length > 0)
+        {
+            if (!BringProjectSystem.TryResolveProjectPath(
+                    projectRoot,
+                    launchOptions.ProjectData.StartupScene.ToString().AsSpan(),
+                    out string resolvedStartup) ||
+                !File.Exists(resolvedStartup))
+            {
+                throw new InvalidOperationException(
+                    $"Project '{launchOptions.ProjectName}' declares startup_scene '{launchOptions.ProjectData.StartupScene}', which could not be resolved under '{projectRoot}'.");
+            }
+        }
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 32 * 1024 * 1024,
+            frameBytes: 8 * 1024 * 1024,
+            scratchBytes: 16 * 1024 * 1024,
+            dynamicBytes: 4 * 1024 * 1024);
+
+        EngineWorld world = default;
+        var app = new EditorApp(launchOptions);
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 4096, maxParticles: 16384);
+            app._stageAssets.Initialize(ref world, ref alloc);
+            app._assetBrowser.SetProjectRoot(projectRoot);
+            app._stageAssets.RefreshProjectIndex(projectRoot);
+            app._packController.RefreshStaleStatus(projectRoot);
+
+            app._vfxWorkspace.Initialize(ref world, ref alloc, app._stageAssets);
+            app._levelWorkspace.Initialize(ref world, ref alloc, app._stageAssets, projectRoot);
+            app._uiWorkspace.Initialize(ref world, ref alloc, app._stageAssets, projectRoot);
+
+            if (!string.IsNullOrWhiteSpace(launchOptions.OpenFile))
+            {
+                if (!app.OpenDocumentFile(launchOptions.OpenFile, ref world, ref alloc, projectRoot))
+                {
+                    throw new InvalidOperationException($"Failed to open startup document '{launchOptions.OpenFile}' in headless project verification.");
+                }
+            }
+
+            for (int i = 0; i < launchOptions.AdditiveScenes.Count; i++)
+            {
+                string additivePath = launchOptions.AdditiveScenes[i];
+                if (!app.OpenSceneAdditiveFile(additivePath, ref world, projectRoot))
+                {
+                    throw new InvalidOperationException($"Failed to open additive scene '{additivePath}' in headless project verification.");
+                }
+            }
+
+            app.ApplyStartupWorkspace(ref world);
+            alloc.BeginFrame();
+            if (app._activeWorkspace == EditorWorkspaceKind.Level)
+            {
+                app._levelWorkspace.EnsureSynced(ref world, ref alloc, app._stageAssets, projectRoot);
+            }
+            else if (app._activeWorkspace == EditorWorkspaceKind.VfxLook)
+            {
+                app._vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, app._stageAssets);
+                app._vfxWorkspace.StepCamera(ref world);
+            }
+            else if (app._activeWorkspace == EditorWorkspaceKind.Ui)
+            {
+                app._uiWorkspace.StepHeadlessLayout(ref world, ref alloc, in world.Input, 1f / 60f, projectRoot);
+            }
+
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+            int sceneCount = app._levelWorkspace.Scenes.Count;
+            int primaryObjCount = sceneCount > 0 ? app._levelWorkspace.Scenes[0].Doc.Objects.Count : 0;
+            Console.WriteLine(
+                $"[BringEditor --headless] Verified project '{launchOptions.ProjectName ?? projectRoot}': " +
+                $"workspace={app._activeWorkspace}, assets={app._assetBrowser.Items.Count}, " +
+                $"startup='{launchOptions.OpenFile ?? "(none)"}', scenes={sceneCount}, objects={primaryObjCount}.");
+        }
+        finally
+        {
+            app._vfxWorkspace.Dispose(ref world, ref alloc);
+            app._levelWorkspace.Dispose(ref world, ref alloc);
+            app._uiWorkspace.Dispose();
+            app._stageAssets.Dispose(ref world);
+            app._playController.Dispose();
+            app._packController.Dispose();
+            alloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunLaunchProjectHeadlessVerification leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunLaunchProjectHeadlessVerificationSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string testProjDir = Path.Combine(tempRoot, "launch_project_verify");
+        string scenesDir = Path.Combine(testProjDir, "assets", "scenes");
+        string uiDir = Path.Combine(testProjDir, "assets", "ui");
+        string vfxDir = Path.Combine(testProjDir, "assets", "vfx");
+        Directory.CreateDirectory(scenesDir);
+        Directory.CreateDirectory(uiDir);
+        Directory.CreateDirectory(vfxDir);
+
+        string mainScenePath = Path.Combine(scenesDir, "main.blevel.json");
+        var levelDoc = new LevelDocument();
+        levelDoc.NewDefault();
+        if (!levelDoc.SaveAs(mainScenePath, out string saveErr))
+        {
+            throw new InvalidOperationException($"Failed to save test level: {saveErr}");
+        }
+
+        string uiDocPath = Path.Combine(uiDir, "hud.ui.json");
+        var uiDoc = new UiDocument();
+        uiDoc.NewDefault();
+        if (!uiDoc.SaveAs(uiDocPath, out saveErr))
+        {
+            throw new InvalidOperationException($"Failed to save test UI layout: {saveErr}");
+        }
+
+        string vfxDocPath = Path.Combine(vfxDir, "spark.vfx.json");
+        var vfxDoc = new VfxDocument();
+        vfxDoc.NewDefault();
+        if (!vfxDoc.SaveAs(vfxDocPath, out saveErr))
+        {
+            throw new InvalidOperationException($"Failed to save test VFX preset: {saveErr}");
+        }
+
+        string validBprojPath = Path.Combine(testProjDir, "ValidGame.bproj");
+        BringProjectData validProj = BringProjectData.Default;
+        validProj.Name = FixedString64.From("ValidGame");
+        validProj.DefaultWorkspace = BringProjectWorkspace.Level;
+        validProj.StartupScene = FixedString256.From("assets/scenes/main.blevel.json");
+        BringProjectSystem.SaveToFile(validBprojPath, in validProj);
+
+        // (a) Valid .bproj + startup_scene
+        if (!Program.TryParseArgs(new[] { validBprojPath, "--headless" }, out EditorLaunchOptions validOpts, out string parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for valid .bproj: {parseErr}");
+        }
+
+        if (!ShouldRunLaunchProjectHeadlessVerification(validOpts))
+        {
+            throw new InvalidOperationException("ShouldRunLaunchProjectHeadlessVerification returned false for valid .bproj.");
+        }
+
+        RunLaunchProjectHeadlessVerification(validOpts);
+
+        // (b) Valid .bproj + project-relative --open assets/ui/hud.ui.json override (plus VFX override for workspace sync coverage)
+        if (!Program.TryParseArgs(
+                new[] { validBprojPath, "--open", "assets/ui/hud.ui.json", "--headless" },
+                out EditorLaunchOptions relUiOpts,
+                out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for project-relative UI --open: {parseErr}");
+        }
+
+        RunLaunchProjectHeadlessVerification(relUiOpts);
+
+        if (!Program.TryParseArgs(
+                new[] { validBprojPath, "--open", "assets/vfx/spark.vfx.json", "--headless" },
+                out EditorLaunchOptions relVfxOpts,
+                out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for project-relative VFX --open: {parseErr}");
+        }
+
+        RunLaunchProjectHeadlessVerification(relVfxOpts);
+
+        // (c) .bproj with missing startup_scene must throw — both alone and even when a valid absolute --open file is also supplied
+        string brokenBprojPath = Path.Combine(testProjDir, "BrokenStartup.bproj");
+        BringProjectData brokenProj = BringProjectData.Default;
+        brokenProj.Name = FixedString64.From("BrokenStartup");
+        brokenProj.DefaultWorkspace = BringProjectWorkspace.Level;
+        brokenProj.StartupScene = FixedString256.From("assets/scenes/does_not_exist.blevel.json");
+        BringProjectSystem.SaveToFile(brokenBprojPath, in brokenProj);
+
+        if (!Program.TryParseArgs(new[] { brokenBprojPath, "--headless" }, out EditorLaunchOptions brokenOpts, out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for broken .bproj: {parseErr}");
+        }
+
+        bool threwBrokenStartup = false;
+        try
+        {
+            RunLaunchProjectHeadlessVerification(brokenOpts);
+        }
+        catch (InvalidOperationException)
+        {
+            threwBrokenStartup = true;
+        }
+
+        if (!threwBrokenStartup)
+        {
+            throw new InvalidOperationException("Expected RunLaunchProjectHeadlessVerification to throw for missing startup_scene.");
+        }
+
+        if (!Program.TryParseArgs(
+                new[] { brokenBprojPath, "--open", uiDocPath, "--headless" },
+                out EditorLaunchOptions brokenWithAbsOpenOpts,
+                out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for broken .bproj + absolute --open: {parseErr}");
+        }
+
+        bool threwBrokenWithOpen = false;
+        try
+        {
+            RunLaunchProjectHeadlessVerification(brokenWithAbsOpenOpts);
+        }
+        catch (InvalidOperationException)
+        {
+            threwBrokenWithOpen = true;
+        }
+
+        if (!threwBrokenWithOpen)
+        {
+            throw new InvalidOperationException("Expected RunLaunchProjectHeadlessVerification to throw for missing startup_scene even with --open override.");
+        }
+
+        // (d) Missing --add-scene must throw (both with .bproj and standalone --add-scene trigger guard)
+        if (!Program.TryParseArgs(
+                new[] { validBprojPath, "--add-scene", "assets/scenes/missing_additive.blevel.json", "--headless" },
+                out EditorLaunchOptions missingAddWithProjOpts,
+                out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for .bproj + missing --add-scene: {parseErr}");
+        }
+
+        bool threwMissingAdditiveWithProj = false;
+        try
+        {
+            RunLaunchProjectHeadlessVerification(missingAddWithProjOpts);
+        }
+        catch (InvalidOperationException)
+        {
+            threwMissingAdditiveWithProj = true;
+        }
+
+        if (!threwMissingAdditiveWithProj)
+        {
+            throw new InvalidOperationException("Expected RunLaunchProjectHeadlessVerification to throw for missing --add-scene with .bproj.");
+        }
+
+        if (!Program.TryParseArgs(
+                new[] { "--add-scene", Path.Combine(scenesDir, "missing_standalone.blevel.json"), "--headless" },
+                out EditorLaunchOptions standaloneAddOpts,
+                out parseErr))
+        {
+            throw new InvalidOperationException($"TryParseArgs failed for standalone --add-scene: {parseErr}");
+        }
+
+        if (!ShouldRunLaunchProjectHeadlessVerification(standaloneAddOpts))
+        {
+            throw new InvalidOperationException("ShouldRunLaunchProjectHeadlessVerification must return true when only --add-scene is passed.");
+        }
+
+        bool threwStandaloneAdditive = false;
+        try
+        {
+            RunLaunchProjectHeadlessVerification(standaloneAddOpts);
+        }
+        catch (InvalidOperationException)
+        {
+            threwStandaloneAdditive = true;
+        }
+
+        if (!threwStandaloneAdditive)
+        {
+            throw new InvalidOperationException("Expected RunLaunchProjectHeadlessVerification to throw for standalone missing --add-scene.");
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunLaunchProjectHeadlessVerificationSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

@@ -4,8 +4,6 @@
   "engine_version": "0.19.1",
   "project_file": "ShowcaseGame.csproj",
   "game_exe": "",
-  "assets_dir": "Assets",
-  "raw_assets_dir": "raw_assets",
-  "startup_scene": "",
+  "startup_scene": "assets/scenes/arena.blevel.json",
   "default_workspace": "level"
 }

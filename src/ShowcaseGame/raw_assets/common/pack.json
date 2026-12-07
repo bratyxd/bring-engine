@@ -1,0 +1,37 @@
+{
+  "compression": "brotli",
+  "atlas_compression": "auto",
+  "gltf_texture_compression": "auto",
+  "max_atlas_size": 1024,
+  "atlas_padding": 2,
+  "sprites": [
+    {
+      "path": "ui/hud_panel.png",
+      "name": "ui/hud_panel",
+      "slice": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "pivot": [
+        0.5,
+        0.5
+      ]
+    },
+    {
+      "path": "vfx/radial_glow.png",
+      "name": "vfx/radial_glow",
+      "pivot": [
+        0.5,
+        0.5
+      ]
+    },
+    {
+      "path": "textures/arena_grid.png",
+      "name": "textures/arena_grid",
+      "atlas": false,
+      "wrap": true
+    }
+  ]
+}

@@ -276,7 +276,7 @@ public static unsafe class Program
 
         // Extract immutable Frame N RenderPacket into engAlloc.Frame (pure CPU, zero GPU calls!)
         BatchRenderer.ExtractRenderPacket(
-            in frameIn.BuiltinShaders, in world, in ctx->View->Lighting,
+            in frameIn.BuiltinShaders, in world, in ctx->View->Lighting, in ctx->View->PostFx,
             ref engAlloc.Frame, ref engAlloc.Scratch, out outPacket, prof);
     }
 
@@ -494,7 +494,6 @@ public static unsafe class Program
     private static int RunPipelinedGame(bool verifyRender, string outDir, int targetFps, bool vsync, WindowMode windowMode)
     {
         Console.WriteLine($"{EngineInfo.Name} v{EngineInfo.Version} - Bring Arena ({(verifyRender ? "Verify Render Mode" : windowMode.ToString())}, 2-Thread Pipelined, VSync={(vsync ? "ON" : "OFF")}, FPS Cap={(targetFps > 0 ? targetFps.ToString() : "Uncapped")})");
-        GameAssets.EnsureGlbFilesOnDisk();
         NativeMemoryTracker.ResetStatsForTest();
 
         var engAlloc = EngineAllocators.Create(
@@ -578,9 +577,9 @@ public static unsafe class Program
             string holoPath = Path.Combine(GameAssets.ShadersDir, "hologram_energy.hlsl");
             view->HologramShader = ShaderSystem.CompileFromFile(ref *gpu, holoPath, "hologram_energy", ShaderVertexLayout.Mesh3D, SDL.GPUCullMode.None);
 
-            var bCommon = BundleSystem.Register(ref *bundles, "common", 4 * 1024 * 1024, &GameAssets.LoadCommonBundle);
-            var bTitle = BundleSystem.Register(ref *bundles, "title", 4 * 1024 * 1024, &GameAssets.LoadTitleBundle);
-            var bArena = BundleSystem.Register(ref *bundles, "arena", 6 * 1024 * 1024, &GameAssets.LoadArenaBundle);
+            var bCommon = GameAssets.RegisterCommonBundle(ref *bundles);
+            var bTitle = BundleSystem.Register(ref *bundles, "title", 1024 * 1024, &GameAssets.LoadTitleBundle);
+            var bArena = BundleSystem.Register(ref *bundles, "arena", 1024 * 1024, &GameAssets.LoadArenaBundle);
 
             Span<BundleId> titleDeps = stackalloc BundleId[] { bCommon, bTitle };
             Span<BundleId> arenaDeps = stackalloc BundleId[] { bCommon, bArena };
@@ -590,7 +589,7 @@ public static unsafe class Program
                 onLoad: &GameViewSystems.OnTitleLoad, onViewSync: &GameViewSystems.OnTitleViewSync, userData: view);
             SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "Arena", arenaDeps, 1024 * 1024,
                 onLoad: &GameViewSystems.OnArenaLoad, onViewSync: &GameViewSystems.OnArenaViewSync, userData: view);
-            SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "HUD", hudDeps, 256 * 1024,
+            SceneSystem.RegisterScene<GameViewState>(ref *scenes, ref engAlloc.Persistent, "HUD", hudDeps, 512 * 1024,
                 onLoad: &GameViewSystems.OnHudLoad, onUnload: &GameViewSystems.OnHudUnload, onViewSync: &GameViewSystems.OnHudViewSync, userData: view);
 
             // Load Title Scene & immediately upload scene assets on Main Thread before starting 2-thread pipeline!

@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "name": "Bring Arena Look",
+  "customPostFxShaderName": "",
+  "lighting": {
+    "sunDirection": [
+      0.43967876,
+      0.83050436,
+      0.34197238
+    ],
+    "sunIntensity": 1.65,
+    "sunColor": [
+      1,
+      0.96,
+      0.88,
+      1
+    ],
+    "ambientSky": [
+      0.28,
+      0.38,
+      0.58,
+      1
+    ],
+    "ambientGround": [
+      0.1,
+      0.09,
+      0.14,
+      1
+    ],
+    "fogColor": [
+      0.06,
+      0.08,
+      0.14,
+      1
+    ],
+    "fogDensity": 0.012,
+    "pointLights": [
+      {
+        "index": 0,
+        "position": [
+          0,
+          2.5,
+          -5
+        ],
+        "radius": 14,
+        "color": [
+          0.15,
+          0.95,
+          1,
+          1
+        ],
+        "intensity": 3
+      },
+      {
+        "index": 1,
+        "position": [
+          -7,
+          2.5,
+          4
+        ],
+        "radius": 10,
+        "color": [
+          1,
+          0.2,
+          0.85,
+          1
+        ],
+        "intensity": 1.5
+      },
+      {
+        "index": 2,
+        "position": [
+          7,
+          2.5,
+          4
+        ],
+        "radius": 10,
+        "color": [
+          1,
+          0.82,
+          0.2,
+          1
+        ],
+        "intensity": 1.5
+      }
+    ],
+    "shadowCenter": [
+      0,
+      0,
+      0
+    ],
+    "shadowDistance": 28,
+    "shadowBias": 0.0018,
+    "shadowNormalBias": 0.04,
+    "shadowStrength": 0.72,
+    "shadowMapSize": 2048,
+    "shadowsEnabled": true
+  },
+  "postFx": {
+    "enabled": true,
+    "bloomEnabled": true,
+    "toneMap": "Aces",
+    "bloomBlurPasses": 2,
+    "exposure": 1,
+    "gamma": 1,
+    "bloomThreshold": 1,
+    "bloomSoftKnee": 0.5,
+    "bloomIntensity": 0.28,
+    "vignetteIntensity": 0.12,
+    "vignetteSmoothness": 0.5,
+    "saturation": 1,
+    "contrast": 1,
+    "uiCameraDepthCutoff": 50,
+    "customParams0": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "customParams1": [
+      0,
+      0,
+      0,
+      0
+    ]
+  }
+}

@@ -1,0 +1,463 @@
+{
+  "schemaVersion": 1,
+  "name": "Bring Arena HUD",
+  "referenceWidth": 1280,
+  "referenceHeight": 720,
+  "nodes": [
+    {
+      "id": "hud_top_card",
+      "name": "Top Status Card",
+      "parentIndex": -1,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "ui/hud_panel",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 14,
+          "bottom": 10,
+          "right": 14,
+          "top": 10
+        },
+        "gap": 8,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "TopLeft",
+        "anchorOffset": [
+          16,
+          -16
+        ],
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          0.94
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.45,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "hud_score",
+      "name": "Score Label",
+      "parentIndex": 0,
+      "kind": "Label",
+      "visible": true,
+      "text": "SCORE: 0   WAVE: 1   COMBO x1",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 6,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          1,
+          0.82,
+          0.2,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.5,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "hud_hp_bar",
+      "name": "HP Bar",
+      "parentIndex": 0,
+      "kind": "ProgressBar",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 1,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 248
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 18
+        },
+        "padding": {
+          "left": 2,
+          "bottom": 2,
+          "right": 2,
+          "top": 2
+        },
+        "gap": 6,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "backgroundColor": [
+          0.05,
+          0.07,
+          0.13,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.15,
+          0.95,
+          1,
+          1
+        ],
+        "textColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.45,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "hud_controls_bar",
+      "name": "Controls Bar",
+      "parentIndex": -1,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "ui/hud_panel",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Row",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 12,
+          "bottom": 6,
+          "right": 12,
+          "top": 6
+        },
+        "gap": 8,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "BottomLeft",
+        "anchorOffset": [
+          14,
+          10
+        ],
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          0.94
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.45,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "hud_controls_text",
+      "name": "Controls Hint",
+      "parentIndex": 3,
+      "kind": "Label",
+      "visible": true,
+      "text": "WASD Move | SPACE Dash | F1 Profiler | F2 VSync | F3 Cap | F11 Fullscreen | 1 Title | ESC Quit",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 6,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.34,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    }
+  ]
+}
