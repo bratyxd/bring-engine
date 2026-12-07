@@ -55,6 +55,7 @@ public enum LevelInspectorActionKind : byte
 {
     None = 0,
     OpenLookPreset = 1,
+    OpenVfxPreset = 2,
 }
 
 public readonly struct LevelInspectorAction
@@ -91,6 +92,54 @@ public readonly struct LookPresetResolution
     public bool IsUnresolved => Kind == LookPresetResolutionKind.MissingOrInvalid;
 
     public LookPresetResolution(
+        LookPresetResolutionKind kind,
+        int matchedAssetIndex,
+        string resolvedFullPath,
+        string displayLabel)
+    {
+        Kind = kind;
+        MatchedAssetIndex = matchedAssetIndex;
+        ResolvedFullPath = resolvedFullPath;
+        DisplayLabel = displayLabel;
+    }
+}
+
+public readonly struct VfxPresetResolution
+{
+    public readonly LookPresetResolutionKind Kind;
+    public readonly int MatchedAssetIndex;
+    public readonly string ResolvedFullPath;
+    public readonly string DisplayLabel;
+
+    public bool CanOpenInVfx =>
+        (Kind == LookPresetResolutionKind.ProjectAsset || Kind == LookPresetResolutionKind.ExternalResolved) &&
+        !string.IsNullOrEmpty(ResolvedFullPath);
+
+    public bool IsUnresolved => Kind == LookPresetResolutionKind.MissingOrInvalid;
+
+    public VfxPresetResolution(
+        LookPresetResolutionKind kind,
+        int matchedAssetIndex,
+        string resolvedFullPath,
+        string displayLabel)
+    {
+        Kind = kind;
+        MatchedAssetIndex = matchedAssetIndex;
+        ResolvedFullPath = resolvedFullPath;
+        DisplayLabel = displayLabel;
+    }
+}
+
+public readonly struct TilemapAssetResolution
+{
+    public readonly LookPresetResolutionKind Kind;
+    public readonly int MatchedAssetIndex;
+    public readonly string ResolvedFullPath;
+    public readonly string DisplayLabel;
+
+    public bool IsUnresolved => Kind == LookPresetResolutionKind.MissingOrInvalid;
+
+    public TilemapAssetResolution(
         LookPresetResolutionKind kind,
         int matchedAssetIndex,
         string resolvedFullPath,
@@ -178,13 +227,43 @@ public sealed unsafe class LevelWorkspace
     private bool _lookDirty;
     private bool _isActive;
 
-    // Event-driven Look preset resolution cache (zero per-frame disk I/O)
+    // Event-driven Look, VFX, Tilemap & Rig2D resolution caches (zero per-frame disk I/O)
     private IReadOnlyList<ProjectAssetItem>? _cachedLookAssetsRef;
     private int _cachedLookRev = int.MinValue;
     private int _cachedLookCount = -1;
     private string _cachedLookRoot = string.Empty;
     private string _cachedLookRawPath = string.Empty;
     private LookPresetResolution _cachedLookResolution;
+
+    private IReadOnlyList<ProjectAssetItem>? _fallbackLookOptSrc;
+    private int _fallbackLookOptRev = int.MinValue;
+    private int _fallbackLookOptCount = -1;
+    private AssetPickerOption[] _fallbackLookPickerOptions = Array.Empty<AssetPickerOption>();
+
+    private IReadOnlyList<ProjectAssetItem>? _cachedVfxAssetsRef;
+    private int _cachedVfxRev = int.MinValue;
+    private int _cachedVfxCount = -1;
+    private string _cachedVfxRoot = string.Empty;
+    private readonly Dictionary<string, VfxPresetResolution> _cachedVfxResolutions = new(StringComparer.Ordinal);
+
+    private IReadOnlyList<ProjectAssetItem>? _cachedTilemapAssetsRef;
+    private int _cachedTilemapRev = int.MinValue;
+    private int _cachedTilemapCount = -1;
+    private string _cachedTilemapRoot = string.Empty;
+    private readonly Dictionary<string, TilemapAssetResolution> _cachedTilemapResolutions = new(StringComparer.Ordinal);
+
+    private nint _cachedRigTablePtr;
+    private Rig2DAssetHandle _cachedRigSecondaryHandle = Rig2DAssetHandle.Invalid;
+    private StringId _cachedRigName;
+    private nint _cachedRigClipsPtr;
+    private nint _cachedRigSkinsPtr;
+    private int _cachedRigClipCount = -1;
+    private int _cachedRigSkinCount = -1;
+    private readonly List<AssetPickerOption> _cachedRigSecondaryOptions = new(16);
+
+    internal int CachedVfxResolutionCount => _cachedVfxResolutions.Count;
+
+    internal int CachedTilemapResolutionCount => _cachedTilemapResolutions.Count;
 
     private LevelSelectionKind _selectionKind = LevelSelectionKind.None;
     private int _selectionIndex = -1;
@@ -271,6 +350,7 @@ public sealed unsafe class LevelWorkspace
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
         _projectRoot = projectRoot ?? string.Empty;
+        InvalidateLookResolutionCache();
         _editorCameraScene = SceneId.Create(2u, 1u);
         if (_scenes.Count == 0)
         {
@@ -291,6 +371,7 @@ public sealed unsafe class LevelWorkspace
     public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
     {
         _gizmoDrag = default;
+        InvalidateLookResolutionCache();
         if (world.Entities.Capacity <= 0)
         {
             _pendingDestroyScenes.Clear();
@@ -843,6 +924,370 @@ public sealed unsafe class LevelWorkspace
         _cachedLookCount = -1;
         _cachedLookRoot = string.Empty;
         _cachedLookRawPath = string.Empty;
+        _fallbackLookOptSrc = null;
+        _fallbackLookOptRev = int.MinValue;
+        _fallbackLookOptCount = -1;
+        _fallbackLookPickerOptions = Array.Empty<AssetPickerOption>();
+        InvalidateVfxResolutionCache();
+        InvalidateTilemapResolutionCache();
+        InvalidateRigSecondaryCache();
+    }
+
+    public void InvalidateRigSecondaryCache()
+    {
+        _cachedRigTablePtr = 0;
+        _cachedRigSecondaryHandle = Rig2DAssetHandle.Invalid;
+        _cachedRigName = default;
+        _cachedRigClipsPtr = 0;
+        _cachedRigSkinsPtr = 0;
+        _cachedRigClipCount = -1;
+        _cachedRigSkinCount = -1;
+        _cachedRigSecondaryOptions.Clear();
+    }
+
+    public void InvalidateVfxResolutionCache()
+    {
+        _cachedVfxAssetsRef = null;
+        _cachedVfxRev = int.MinValue;
+        _cachedVfxCount = -1;
+        _cachedVfxRoot = string.Empty;
+        _cachedVfxResolutions.Clear();
+    }
+
+    public void InvalidateTilemapResolutionCache()
+    {
+        _cachedTilemapAssetsRef = null;
+        _cachedTilemapRev = int.MinValue;
+        _cachedTilemapCount = -1;
+        _cachedTilemapRoot = string.Empty;
+        _cachedTilemapResolutions.Clear();
+    }
+
+    public static bool KindUsesAssetName(LevelObjectKind kind)
+    {
+        return kind is not (LevelObjectKind.Empty or LevelObjectKind.PointLight or LevelObjectKind.Camera);
+    }
+
+    public static bool KindUsesSecondaryAssetName(LevelObjectKind kind)
+    {
+        return kind == LevelObjectKind.Rig2D;
+    }
+
+    public bool SetObjectAssetName(int sceneIndex, int objectIndex, string? newAssetName, bool isStandaloneSprite = false)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[sceneIndex].Doc;
+        if ((uint)objectIndex >= (uint)doc.Objects.Count)
+        {
+            return false;
+        }
+
+        LevelObjectData obj = doc.Objects[objectIndex];
+        string normalized = NormalizeObjectAssetValue(obj.Kind, newAssetName);
+        if (string.Equals(obj.AssetName.ToString(), normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        obj.AssetName = FixedString256.From(normalized);
+        if (obj.Kind == LevelObjectKind.Sprite &&
+            isStandaloneSprite &&
+            obj.SpriteDrawMode != SpriteDrawMode.Simple)
+        {
+            obj.SpriteDrawMode = SpriteDrawMode.Simple;
+        }
+
+        doc.Objects[objectIndex] = obj;
+        doc.CommitUndo();
+        _sceneDirty = true;
+        InvalidateVfxResolutionCache();
+        InvalidateTilemapResolutionCache();
+        return true;
+    }
+
+    public bool SetObjectSecondaryAssetName(int sceneIndex, int objectIndex, string? newSecondaryAssetName)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[sceneIndex].Doc;
+        if ((uint)objectIndex >= (uint)doc.Objects.Count)
+        {
+            return false;
+        }
+
+        LevelObjectData obj = doc.Objects[objectIndex];
+        string normalized = string.IsNullOrWhiteSpace(newSecondaryAssetName) ? string.Empty : newSecondaryAssetName.Trim();
+        if (string.Equals(obj.SecondaryAssetName.ToString(), normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        obj.SecondaryAssetName = FixedString256.From(normalized);
+        doc.Objects[objectIndex] = obj;
+        doc.CommitUndo();
+        _sceneDirty = true;
+        return true;
+    }
+
+    private static string NormalizeObjectAssetValue(LevelObjectKind kind, string? rawValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return string.Empty;
+        }
+
+        if (kind == LevelObjectKind.Tilemap ||
+            (kind == LevelObjectKind.ParticleEmitter && rawValue.Trim().EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase)))
+        {
+            return NormalizeLookRelativePath(rawValue);
+        }
+
+        return rawValue.Trim();
+    }
+
+    internal static bool TryResolveVfxLexicalPath(string projectRoot, string? rawPath, out string fullPath, bool allowAbsolute = true)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            !trimmed.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return TryResolveProjectContainedLexicalPath(projectRoot, trimmed, out fullPath, allowAbsolute);
+    }
+
+    internal static bool TryResolveVfxFilePath(string projectRoot, string? rawPath, out string fullPath, out string error)
+    {
+        fullPath = string.Empty;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            error = "VFX preset path cannot be empty.";
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            error = $"Invalid VFX preset path '{rawPath}': contains null character.";
+            return false;
+        }
+
+        if (!trimmed.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Expected a .vfx.json preset file: '{trimmed}'.";
+            return false;
+        }
+
+        if (!TryResolveVfxLexicalPath(projectRoot, trimmed, out string resolved))
+        {
+            error = $"Invalid or out-of-project VFX preset path: '{trimmed}'.";
+            return false;
+        }
+
+        if (!File.Exists(resolved))
+        {
+            error = $"VFX preset file not found: '{resolved}'.";
+            return false;
+        }
+
+        fullPath = resolved;
+        return true;
+    }
+
+    public VfxPresetResolution ResolveVfxPreset(
+        string? rawVfxPresetPath,
+        IReadOnlyList<ProjectAssetItem>? vfxAssets,
+        int assetsRevision,
+        string? projectRootOverride = null)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRootOverride) ? projectRootOverride : _projectRoot;
+        string raw = rawVfxPresetPath ?? string.Empty;
+        int listCount = vfxAssets?.Count ?? -1;
+
+        bool sameEpoch = _cachedVfxRev == assetsRevision &&
+            _cachedVfxCount == listCount &&
+            ReferenceEquals(_cachedVfxAssetsRef, vfxAssets) &&
+            string.Equals(_cachedVfxRoot, effectiveRoot, StringComparison.Ordinal);
+
+        if (sameEpoch && _cachedVfxResolutions.TryGetValue(raw, out VfxPresetResolution cached))
+        {
+            return cached;
+        }
+
+        if (!sameEpoch || _cachedVfxResolutions.Count >= 64)
+        {
+            _cachedVfxResolutions.Clear();
+            _cachedVfxAssetsRef = vfxAssets;
+            _cachedVfxRev = assetsRevision;
+            _cachedVfxCount = listCount;
+            _cachedVfxRoot = effectiveRoot;
+        }
+
+        VfxPresetResolution resolved = ComputeVfxPresetResolution(raw, vfxAssets, effectiveRoot);
+        _cachedVfxResolutions[raw] = resolved;
+        return resolved;
+    }
+
+    public TilemapAssetResolution ResolveTilemapAsset(
+        string? rawTilemapPath,
+        IReadOnlyList<ProjectAssetItem>? tilemapAssets,
+        int assetsRevision,
+        string? projectRootOverride = null)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRootOverride) ? projectRootOverride : _projectRoot;
+        string raw = rawTilemapPath ?? string.Empty;
+        int listCount = tilemapAssets?.Count ?? -1;
+
+        bool sameEpoch = _cachedTilemapRev == assetsRevision &&
+            _cachedTilemapCount == listCount &&
+            ReferenceEquals(_cachedTilemapAssetsRef, tilemapAssets) &&
+            string.Equals(_cachedTilemapRoot, effectiveRoot, StringComparison.Ordinal);
+
+        if (sameEpoch && _cachedTilemapResolutions.TryGetValue(raw, out TilemapAssetResolution cached))
+        {
+            return cached;
+        }
+
+        if (!sameEpoch || _cachedTilemapResolutions.Count >= 64)
+        {
+            _cachedTilemapResolutions.Clear();
+            _cachedTilemapAssetsRef = tilemapAssets;
+            _cachedTilemapRev = assetsRevision;
+            _cachedTilemapCount = listCount;
+            _cachedTilemapRoot = effectiveRoot;
+        }
+
+        TilemapAssetResolution resolved = ComputeTilemapAssetResolution(raw, tilemapAssets, effectiveRoot);
+        _cachedTilemapResolutions[raw] = resolved;
+        return resolved;
+    }
+
+    /// <summary>
+    /// Event-driven, generational-handle-cached list of available animation clips and skins on the
+    /// loaded <see cref="Rig2DAssetData"/> matching <paramref name="rigAssetKey"/> (zero per-frame allocations).
+    /// Clips are listed first, matching <see cref="LevelDataSystem.InstantiateVisuals"/> clip-before-skin priority.
+    /// </summary>
+    public IReadOnlyList<AssetPickerOption> GetRig2DSecondaryOptions(
+        in EngineWorld world,
+        string? rigAssetKey,
+        out bool rigLoaded)
+    {
+        rigLoaded = false;
+        if (string.IsNullOrWhiteSpace(rigAssetKey) || world.Rigs.Assets == null || world.Rigs.MaxAssets <= 0)
+        {
+            return Array.Empty<AssetPickerOption>();
+        }
+
+        Rig2DAssetHandle handle = Rig2DSystem.FindAsset(in world.Rigs, StringId.Hash(rigAssetKey.Trim()));
+        Rig2DAssetData* asset = Rig2DSystem.TryGetAsset(in world.Rigs, handle);
+        if (asset == null)
+        {
+            return Array.Empty<AssetPickerOption>();
+        }
+
+        rigLoaded = true;
+        nint tablePtr = (nint)world.Rigs.Assets;
+        StringId assetName = asset->Name;
+        nint clipsPtr = (nint)asset->Clips;
+        nint skinsPtr = (nint)asset->Skins;
+        int clipCount = asset->Clips != null && asset->ClipCount > 0 ? asset->ClipCount : 0;
+        int skinCount = asset->Skins != null && asset->SkinCount > 0 ? asset->SkinCount : 0;
+
+        if (tablePtr == _cachedRigTablePtr &&
+            handle == _cachedRigSecondaryHandle &&
+            assetName == _cachedRigName &&
+            clipsPtr == _cachedRigClipsPtr &&
+            skinsPtr == _cachedRigSkinsPtr &&
+            clipCount == _cachedRigClipCount &&
+            skinCount == _cachedRigSkinCount)
+        {
+            return _cachedRigSecondaryOptions;
+        }
+
+        _cachedRigSecondaryOptions.Clear();
+        _cachedRigTablePtr = tablePtr;
+        _cachedRigSecondaryHandle = handle;
+        _cachedRigName = assetName;
+        _cachedRigClipsPtr = clipsPtr;
+        _cachedRigSkinsPtr = skinsPtr;
+        _cachedRigClipCount = clipCount;
+        _cachedRigSkinCount = skinCount;
+
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < clipCount; i++)
+        {
+            ref readonly Rig2DAnimClipData clip = ref asset->Clips[i];
+            if (clip.NameText.Length <= 0)
+            {
+                continue;
+            }
+
+            string name = clip.NameText.ToString();
+            if (seenNames.Add(name))
+            {
+                _cachedRigSecondaryOptions.Add(new AssetPickerOption(
+                    value: name,
+                    displayLabel: name,
+                    icon: EditorIcons.Play,
+                    badge: "Clip",
+                    tooltip: $"Animation clip '{name}' ({clip.Duration:F2}s)"));
+            }
+        }
+
+        int clipOptionCount = _cachedRigSecondaryOptions.Count;
+        if (clipOptionCount > 1)
+        {
+            _cachedRigSecondaryOptions.Sort(0, clipOptionCount, Comparer<AssetPickerOption>.Create(ComparePickerOptions));
+        }
+
+        for (int i = 0; i < skinCount; i++)
+        {
+            ref readonly Rig2DSkinData skin = ref asset->Skins[i];
+            if (skin.NameText.Length <= 0)
+            {
+                continue;
+            }
+
+            string name = skin.NameText.ToString();
+            if (seenNames.Add(name))
+            {
+                _cachedRigSecondaryOptions.Add(new AssetPickerOption(
+                    value: name,
+                    displayLabel: name,
+                    icon: EditorIcons.Palette,
+                    badge: "Skin",
+                    tooltip: $"Rig skin '{name}'"));
+            }
+        }
+
+        int skinOptionCount = _cachedRigSecondaryOptions.Count - clipOptionCount;
+        if (skinOptionCount > 1)
+        {
+            _cachedRigSecondaryOptions.Sort(clipOptionCount, skinOptionCount, Comparer<AssetPickerOption>.Create(ComparePickerOptions));
+        }
+
+        return _cachedRigSecondaryOptions;
+    }
+
+    private static int ComparePickerOptions(AssetPickerOption a, AssetPickerOption b)
+    {
+        int cmp = string.Compare(a.Value, b.Value, StringComparison.OrdinalIgnoreCase);
+        return cmp != 0 ? cmp : string.Compare(a.Value, b.Value, StringComparison.Ordinal);
     }
 
     public static string NormalizeLookRelativePath(string? path)
@@ -1113,7 +1558,11 @@ public sealed unsafe class LevelWorkspace
                trimmed.EndsWith(".tmj", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool TryResolveProjectContainedLexicalPath(string projectRoot, string? rawPath, out string fullPath)
+    internal static bool TryResolveProjectContainedLexicalPath(
+        string projectRoot,
+        string? rawPath,
+        out string fullPath,
+        bool allowAbsolute = true)
     {
         fullPath = string.Empty;
         if (string.IsNullOrWhiteSpace(rawPath) || string.IsNullOrWhiteSpace(projectRoot))
@@ -1123,6 +1572,15 @@ public sealed unsafe class LevelWorkspace
 
         string trimmed = rawPath.Trim();
         if (trimmed.IndexOf('\0') >= 0 || projectRoot.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        if (!allowAbsolute &&
+            (Path.IsPathRooted(trimmed) ||
+             trimmed.StartsWith('/') ||
+             trimmed.StartsWith('\\') ||
+             (trimmed.Length >= 2 && trimmed[1] == ':' && char.IsLetter(trimmed[0]))))
         {
             return false;
         }
@@ -1157,7 +1615,7 @@ public sealed unsafe class LevelWorkspace
             string resolved;
             if (Path.IsPathRooted(osPath))
             {
-                if (!Path.IsPathFullyQualified(osPath))
+                if (!allowAbsolute || !Path.IsPathFullyQualified(osPath))
                 {
                     return false;
                 }
@@ -1221,7 +1679,7 @@ public sealed unsafe class LevelWorkspace
                     continue;
                 }
 
-                if (TryResolveProjectContainedLexicalPath(effectiveRoot, rawAsset, out string objFull) &&
+                if (TryResolveProjectContainedLexicalPath(effectiveRoot, rawAsset, out string objFull, allowAbsolute: false) &&
                     string.Equals(objFull, targetFull, s_pathComparison))
                 {
                     return true;
@@ -1234,6 +1692,7 @@ public sealed unsafe class LevelWorkspace
 
     public bool TryRefreshReferencedVfx(string? changedFullPath, string? projectRoot = null)
     {
+        InvalidateVfxResolutionCache();
         if (!DoesAnyVisibleSceneReferenceVfx(changedFullPath, projectRoot))
         {
             return false;
@@ -1292,6 +1751,7 @@ public sealed unsafe class LevelWorkspace
 
     public bool TryRefreshReferencedTilemap(string? changedFullPath, string? projectRoot = null)
     {
+        InvalidateTilemapResolutionCache();
         if (!DoesAnyVisibleSceneReferenceTilemap(changedFullPath, projectRoot))
         {
             return false;
@@ -1299,6 +1759,175 @@ public sealed unsafe class LevelWorkspace
 
         _sceneDirty = true;
         return true;
+    }
+
+    private static VfxPresetResolution ComputeVfxPresetResolution(
+        string raw,
+        IReadOnlyList<ProjectAssetItem>? vfxAssets,
+        string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new VfxPresetResolution(
+                LookPresetResolutionKind.None,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: "(None / Default)");
+        }
+
+        string trimmed = raw.Trim();
+        if (!TryResolveVfxLexicalPath(projectRoot, trimmed, out string normalizedFull, allowAbsolute: false))
+        {
+            return new VfxPresetResolution(
+                LookPresetResolutionKind.MissingOrInvalid,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: trimmed);
+        }
+
+        string normalizedRel = NormalizeLookRelativePath(trimmed);
+
+        // 1. Fast in-memory lookup against AssetBrowserPanel's cached .vfx.json list (zero disk I/O)
+        if (vfxAssets != null)
+        {
+            for (int i = 0; i < vfxAssets.Count; i++)
+            {
+                ProjectAssetItem item = vfxAssets[i];
+                if (!item.FullPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool relMatch = string.Equals(item.RelativePath, normalizedRel, s_pathComparison);
+                bool fullMatch = false;
+                if (!relMatch)
+                {
+                    try
+                    {
+                        fullMatch = string.Equals(Path.GetFullPath(item.FullPath), normalizedFull, s_pathComparison);
+                    }
+                    catch
+                    {
+                        fullMatch = false;
+                    }
+                }
+
+                if (relMatch || fullMatch)
+                {
+                    return new VfxPresetResolution(
+                        LookPresetResolutionKind.ProjectAsset,
+                        matchedAssetIndex: i,
+                        resolvedFullPath: item.FullPath,
+                        displayLabel: item.RelativePath);
+                }
+            }
+        }
+
+        // 2. One-shot fallback for project-contained non-assets/ paths (cached until path or AssetBrowser revision changes)
+        try
+        {
+            if (File.Exists(normalizedFull))
+            {
+                return new VfxPresetResolution(
+                    LookPresetResolutionKind.ExternalResolved,
+                    matchedAssetIndex: -1,
+                    resolvedFullPath: normalizedFull,
+                    displayLabel: trimmed);
+            }
+        }
+        catch
+        {
+        }
+
+        return new VfxPresetResolution(
+            LookPresetResolutionKind.MissingOrInvalid,
+            matchedAssetIndex: -1,
+            resolvedFullPath: string.Empty,
+            displayLabel: trimmed);
+    }
+
+    private static TilemapAssetResolution ComputeTilemapAssetResolution(
+        string raw,
+        IReadOnlyList<ProjectAssetItem>? tilemapAssets,
+        string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new TilemapAssetResolution(
+                LookPresetResolutionKind.None,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: "(None / Default)");
+        }
+
+        string trimmed = raw.Trim();
+        if (!IsTilemapFileExtension(trimmed) ||
+            !TryResolveProjectContainedLexicalPath(projectRoot, trimmed, out string normalizedFull))
+        {
+            return new TilemapAssetResolution(
+                LookPresetResolutionKind.MissingOrInvalid,
+                matchedAssetIndex: -1,
+                resolvedFullPath: string.Empty,
+                displayLabel: trimmed);
+        }
+
+        string normalizedRel = NormalizeLookRelativePath(trimmed);
+
+        if (tilemapAssets != null)
+        {
+            for (int i = 0; i < tilemapAssets.Count; i++)
+            {
+                ProjectAssetItem item = tilemapAssets[i];
+                if (!IsTilemapFileExtension(item.FullPath))
+                {
+                    continue;
+                }
+
+                bool relMatch = string.Equals(item.RelativePath, normalizedRel, s_pathComparison);
+                bool fullMatch = false;
+                if (!relMatch)
+                {
+                    try
+                    {
+                        fullMatch = string.Equals(Path.GetFullPath(item.FullPath), normalizedFull, s_pathComparison);
+                    }
+                    catch
+                    {
+                        fullMatch = false;
+                    }
+                }
+
+                if (relMatch || fullMatch)
+                {
+                    return new TilemapAssetResolution(
+                        LookPresetResolutionKind.ProjectAsset,
+                        matchedAssetIndex: i,
+                        resolvedFullPath: item.FullPath,
+                        displayLabel: item.RelativePath);
+                }
+            }
+        }
+
+        try
+        {
+            if (File.Exists(normalizedFull))
+            {
+                return new TilemapAssetResolution(
+                    LookPresetResolutionKind.ExternalResolved,
+                    matchedAssetIndex: -1,
+                    resolvedFullPath: normalizedFull,
+                    displayLabel: trimmed);
+            }
+        }
+        catch
+        {
+        }
+
+        return new TilemapAssetResolution(
+            LookPresetResolutionKind.MissingOrInvalid,
+            matchedAssetIndex: -1,
+            resolvedFullPath: string.Empty,
+            displayLabel: trimmed);
     }
 
     private static LookPresetResolution ComputeLookPresetResolution(
@@ -2667,8 +3296,31 @@ public sealed unsafe class LevelWorkspace
     public LevelInspectorAction DrawInspectorPanel(
         ref EngineWorld world,
         EditorConsoleLog? log = null,
-        IReadOnlyList<ProjectAssetItem>? lookAssets = null,
+        AssetBrowserPanel? assetBrowser = null)
+    {
+        return DrawInspectorPanelCore(
+            ref world,
+            log,
+            assetBrowser,
+            assetBrowser?.LookAssets,
+            assetBrowser?.Revision ?? 0);
+    }
+
+    public LevelInspectorAction DrawInspectorPanel(
+        ref EngineWorld world,
+        EditorConsoleLog? log,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
         int lookAssetsRevision = 0)
+    {
+        return DrawInspectorPanelCore(ref world, log, assetBrowser: null, lookAssets, lookAssetsRevision);
+    }
+
+    private LevelInspectorAction DrawInspectorPanelCore(
+        ref EngineWorld world,
+        EditorConsoleLog? log,
+        AssetBrowserPanel? assetBrowser,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
+        int lookAssetsRevision)
     {
         LevelInspectorAction pendingAction = default;
         if (!ImGui.Begin(EditorPanels.Inspector))
@@ -2730,6 +3382,7 @@ public sealed unsafe class LevelWorkspace
                             ref world,
                             inspectedSceneIdx,
                             inspectedDoc,
+                            assetBrowser,
                             lookAssets,
                             lookAssetsRevision,
                             log,
@@ -2772,7 +3425,7 @@ public sealed unsafe class LevelWorkspace
 
                 if (hasSelection && _selectionKind == LevelSelectionKind.Object)
                 {
-                    DrawObjectInspector(ref world, inspectedSceneIdx, _selectionIndex, log);
+                    DrawObjectInspector(ref world, inspectedSceneIdx, _selectionIndex, log, assetBrowser, ref pendingAction);
                 }
                 else if (hasSelection && _selectionKind == LevelSelectionKind.Collider)
                 {
@@ -2801,157 +3454,72 @@ public sealed unsafe class LevelWorkspace
         return pendingAction;
     }
 
+    private IReadOnlyList<AssetPickerOption> GetLookPickerOptions(
+        AssetBrowserPanel? assetBrowser,
+        IReadOnlyList<ProjectAssetItem>? lookAssets,
+        int lookAssetsRevision)
+    {
+        if (assetBrowser != null)
+        {
+            return assetBrowser.LookPickerOptions;
+        }
+
+        if (lookAssets == null || lookAssets.Count == 0)
+        {
+            return Array.Empty<AssetPickerOption>();
+        }
+
+        if (ReferenceEquals(_fallbackLookOptSrc, lookAssets) &&
+            _fallbackLookOptRev == lookAssetsRevision &&
+            _fallbackLookOptCount == lookAssets.Count)
+        {
+            return _fallbackLookPickerOptions;
+        }
+
+        var built = new AssetPickerOption[lookAssets.Count];
+        for (int i = 0; i < lookAssets.Count; i++)
+        {
+            ProjectAssetItem item = lookAssets[i];
+            built[i] = new AssetPickerOption(item.RelativePath, item.RelativePath, EditorIcons.Sun, null, item.RelativePath);
+        }
+
+        _fallbackLookOptSrc = lookAssets;
+        _fallbackLookOptRev = lookAssetsRevision;
+        _fallbackLookOptCount = lookAssets.Count;
+        _fallbackLookPickerOptions = built;
+        return built;
+    }
+
     private LookPresetResolution DrawLookPresetPickerRow(
         ref EngineWorld world,
         int inspectedSceneIdx,
         LevelDocument inspectedDoc,
+        AssetBrowserPanel? assetBrowser,
         IReadOnlyList<ProjectAssetItem>? lookAssets,
         int lookAssetsRevision,
         EditorConsoleLog? log,
         ref LevelInspectorAction pendingAction)
     {
-        EditorUi.PropertyRow("Look Preset", "Lighting & Post-FX preset (.look.json) for this scene");
         LookPresetResolution res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+        IReadOnlyList<AssetPickerOption> options = GetLookPickerOptions(assetBrowser, lookAssets, lookAssetsRevision);
 
-        const float Gap = 4f;
-        const float MinComboWForLabel = 96f;
-        const float MinComboW = 32f;
-
-        float rawAvailW = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        float fullBtnW = ImGui.CalcTextSize($"{EditorIcons.Sun} Open in Look-Dev").X + 9f * 2f;
-        float shortBtnW = ImGui.CalcTextSize($"{EditorIcons.Sun} Look-Dev").X + 9f * 2f;
-        float iconBtnW = ImGui.CalcTextSize(EditorIcons.Sun).X + 7f * 2f;
-
-        string? openBtnLabel;
-        float openBtnW;
-        if (rawAvailW - fullBtnW - Gap >= MinComboWForLabel)
+        AssetPickerValueStatus pickerStatus = res.Kind switch
         {
-            openBtnLabel = "Open in Look-Dev";
-            openBtnW = fullBtnW;
-        }
-        else if (rawAvailW - shortBtnW - Gap >= MinComboWForLabel)
+            LookPresetResolutionKind.ProjectAsset => AssetPickerValueStatus.MatchedOption,
+            LookPresetResolutionKind.ExternalResolved => AssetPickerValueStatus.ResolvedCustom,
+            LookPresetResolutionKind.MissingOrInvalid => AssetPickerValueStatus.MissingOrInvalid,
+            _ => AssetPickerValueStatus.None,
+        };
+
+        string valueTooltip = res.Kind switch
         {
-            openBtnLabel = "Look-Dev";
-            openBtnW = shortBtnW;
-        }
-        else
-        {
-            openBtnLabel = null;
-            openBtnW = iconBtnW;
-        }
+            LookPresetResolutionKind.ProjectAsset => $"Look preset: '{res.DisplayLabel}'",
+            LookPresetResolutionKind.ExternalResolved => $"External Look preset (outside assets/): '{res.ResolvedFullPath}'",
+            _ => "Using Bring Engine default scene lighting and Post-FX.",
+        };
 
-        float comboW = MathF.Max(MinComboW, rawAvailW - openBtnW - Gap);
+        string missingTooltip = $"Missing or invalid Look preset: '{inspectedDoc.LookPresetPath}'.\nPath is preserved in the level document; pick another preset or (None / Default) to replace it.";
 
-        string sanitizedDisplay = ImGuiFieldHelpers.SanitizeImGuiLabel(res.DisplayLabel);
-        string previewLabel = res.IsUnresolved
-            ? $"{EditorIcons.AlertTriangle} {sanitizedDisplay}"
-            : sanitizedDisplay;
-
-        ImGui.SetNextItemWidth(comboW);
-        if (res.IsUnresolved)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
-        }
-
-        bool comboOpen = ImGui.BeginCombo("##LookPresetPicker", previewLabel, ImGuiComboFlags.HeightLarge);
-        if (res.IsUnresolved)
-        {
-            ImGui.PopStyleColor();
-        }
-
-        if (comboOpen)
-        {
-            try
-            {
-                bool isNone = res.Kind == LookPresetResolutionKind.None;
-                if (ImGui.Selectable("(None / Default)##LookNone", isNone))
-                {
-                    if (!isNone)
-                    {
-                        SetSceneLookPreset(inspectedSceneIdx, string.Empty, ref world, log);
-                        res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
-                    }
-                }
-
-                if (isNone)
-                {
-                    ImGui.SetItemDefaultFocus();
-                }
-
-                if (!isNone && res.MatchedAssetIndex < 0)
-                {
-                    ImGui.Separator();
-                    if (res.IsUnresolved)
-                    {
-                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
-                        string missingLabel = ImGuiFieldHelpers.AppendId(
-                            $"{EditorIcons.AlertTriangle}  {res.DisplayLabel} (Missing)",
-                            "###LookCurrentCustom");
-                        ImGui.Selectable(missingLabel, true);
-                        ImGui.PopStyleColor();
-                    }
-                    else
-                    {
-                        string externalLabel = ImGuiFieldHelpers.AppendId(
-                            $"{EditorIcons.Sun}  {res.DisplayLabel} (External)",
-                            "###LookCurrentCustom");
-                        ImGui.Selectable(externalLabel, true);
-                    }
-
-                    ImGui.SetItemDefaultFocus();
-                }
-
-                ImGui.Separator();
-                if (lookAssets != null && lookAssets.Count > 0)
-                {
-                    for (int i = 0; i < lookAssets.Count; i++)
-                    {
-                        ProjectAssetItem item = lookAssets[i];
-                        bool isSelected = res.MatchedAssetIndex == i;
-                        ImGui.PushID(i);
-                        try
-                        {
-                            string itemLabel = ImGuiFieldHelpers.AppendId($"{EditorIcons.Sun}  {item.RelativePath}", "###LookOpt");
-                            if (ImGui.Selectable(itemLabel, isSelected))
-                            {
-                                SetSceneLookPreset(inspectedSceneIdx, item.RelativePath, ref world, log);
-                                res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
-                            }
-
-                            if (isSelected)
-                            {
-                                ImGui.SetItemDefaultFocus();
-                            }
-                        }
-                        finally
-                        {
-                            ImGui.PopID();
-                        }
-                    }
-                }
-                else
-                {
-                    ImGuiFieldHelpers.TextDisabledUnformatted("No .look.json files found in assets/");
-                }
-            }
-            finally
-            {
-                ImGui.EndCombo();
-            }
-        }
-        else
-        {
-            string comboTooltip = res.Kind switch
-            {
-                LookPresetResolutionKind.ProjectAsset => $"Look preset: '{res.DisplayLabel}'",
-                LookPresetResolutionKind.ExternalResolved => $"External Look preset (outside assets/): '{res.ResolvedFullPath}'",
-                LookPresetResolutionKind.MissingOrInvalid => $"Missing or invalid Look preset: '{inspectedDoc.LookPresetPath}'.\nPath is preserved in the level document; pick another preset or (None / Default) to replace it.",
-                _ => "Using Bring Engine default scene lighting and Post-FX.",
-            };
-            EditorUi.Tooltip(comboTooltip);
-        }
-
-        ImGui.SameLine(0f, Gap);
         string openTooltip = res.Kind switch
         {
             LookPresetResolutionKind.ProjectAsset => $"Open '{res.DisplayLabel}' in VFX & Look-Dev workspace",
@@ -2959,13 +3527,38 @@ public sealed unsafe class LevelWorkspace
             LookPresetResolutionKind.MissingOrInvalid => $"Cannot open in Look-Dev: '{res.DisplayLabel}' could not be resolved to an existing .look.json file.",
             _ => "Select a .look.json preset to open it in VFX & Look-Dev.",
         };
-        if (EditorUi.ToolbarButton(
-            "OpenLookDev",
-            EditorIcons.Sun,
-            openBtnLabel,
-            openTooltip,
-            enabled: res.CanOpenInLookDev,
-            height: ImGui.GetFrameHeight()))
+
+        AssetPickerResult pick = EditorUi.AssetPickerCombo(
+            id: "LookPresetPicker",
+            rowLabel: "Look Preset",
+            currentValue: inspectedDoc.LookPresetPath,
+            options: options,
+            emptyDisplayLabel: "(None / Default)",
+            emptyListHint: "No .look.json files found in assets/",
+            rowTooltip: "Lighting & Post-FX preset (.look.json) for this scene",
+            valueTooltip: valueTooltip,
+            missingTooltip: missingTooltip,
+            customIcon: EditorIcons.Sun,
+            customBadge: "External",
+            statusOverride: pickerStatus,
+            matchedIndexOverride: res.MatchedAssetIndex,
+            displayLabelOverride: res.DisplayLabel,
+            caseSensitiveMatch: false,
+            actionButton: new AssetPickerActionButton(
+                id: "OpenLookDev",
+                icon: EditorIcons.Sun,
+                fullLabel: "Open in Look-Dev",
+                shortLabel: "Look-Dev",
+                tooltip: openTooltip,
+                enabled: res.CanOpenInLookDev));
+
+        if (pick.Changed)
+        {
+            SetSceneLookPreset(inspectedSceneIdx, pick.NewValue, ref world, log);
+            res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+        }
+
+        if (pick.ActionClicked && res.CanOpenInLookDev)
         {
             pendingAction = new LevelInspectorAction(LevelInspectorActionKind.OpenLookPreset, res.ResolvedFullPath);
         }
@@ -3004,6 +3597,12 @@ public sealed unsafe class LevelWorkspace
         {
             AddObject(LevelObjectKind.Tilemap, Path.GetFileNameWithoutExtension(item.FileName), item.RelativePath);
             log.Info($"Inserted Tilemap '{item.RelativePath}' into '{targetSceneName}'.");
+        }
+        else if (item.Category == AssetCategory.Fonts)
+        {
+            string key = item.CanonicalKey;
+            AddObject(LevelObjectKind.Text, Path.GetFileNameWithoutExtension(item.FileName), key);
+            log.Info($"Inserted Text with font '{key}' into '{targetSceneName}'.");
         }
     }
 
@@ -3556,7 +4155,13 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
-    private void DrawObjectInspector(ref EngineWorld world, int sceneIdx, int idx, EditorConsoleLog? log)
+    private void DrawObjectInspector(
+        ref EngineWorld world,
+        int sceneIdx,
+        int idx,
+        EditorConsoleLog? log,
+        AssetBrowserPanel? assetBrowser,
+        ref LevelInspectorAction pendingAction)
     {
         ImGui.PushID((int)LevelSelectionKind.Object);
         ImGui.PushID(idx);
@@ -3720,31 +4325,15 @@ public sealed unsafe class LevelWorkspace
             {
                 if (EditorUi.BeginPropertyGrid("ObjAppearanceGrid"))
                 {
-                    string assetLabel = obj.Kind == LevelObjectKind.Tilemap ? "Tilemap File" : "Asset Key";
-                    string? assetTip = obj.Kind == LevelObjectKind.Tilemap
-                        ? "Project-relative path to .ldtk, .ldtkl, or .tmj tilemap file"
-                        : null;
-                    if (EditorUi.PropertyText(assetLabel, ref obj.AssetName, out bool cAsset, assetTip))
+                    if (KindUsesAssetName(obj.Kind))
                     {
-                        doc.IsDirty = true;
-                    }
-
-                    if (cAsset)
-                    {
-                        structChanged = true;
-                        commit = true;
-                    }
-
-                    string secLabel = obj.Kind == LevelObjectKind.Tilemap ? "Tileset / Region" : "Secondary";
-                    if (EditorUi.PropertyText(secLabel, ref obj.SecondaryAssetName, out bool cSec))
-                    {
-                        doc.IsDirty = true;
-                    }
-
-                    if (cSec)
-                    {
-                        structChanged = true;
-                        commit = true;
+                        DrawObjectAssetPickerRows(
+                            in world,
+                            ref obj,
+                            assetBrowser,
+                            ref structChanged,
+                            ref commit,
+                            ref pendingAction);
                     }
 
                     if (EditorUi.PropertyColor4("Tint Color", ref obj.Color, out bool cCol))
@@ -4005,6 +4594,400 @@ public sealed unsafe class LevelWorkspace
             ImGui.PopID();
             ImGui.PopID();
         }
+    }
+
+    private void DrawObjectAssetPickerRows(
+        in EngineWorld world,
+        ref LevelObjectData obj,
+        AssetBrowserPanel? assetBrowser,
+        ref bool structChanged,
+        ref bool commit,
+        ref LevelInspectorAction pendingAction)
+    {
+        string currentAsset = obj.AssetName.Length > 0 ? obj.AssetName.ToString() : string.Empty;
+        string trimmedAsset = string.IsNullOrWhiteSpace(currentAsset) ? string.Empty : currentAsset.Trim();
+        int assetsRev = assetBrowser?.Revision ?? 0;
+
+        switch (obj.Kind)
+        {
+            case LevelObjectKind.GltfModel:
+            {
+                IReadOnlyList<AssetPickerOption>? options = assetBrowser?.ModelPickerOptions;
+                ResolveCanonicalKeyStatus(
+                    trimmedAsset,
+                    options,
+                    isBuiltIn: PreviewStageAssets.IsBuiltInModelKey(trimmedAsset),
+                    isLoadedInWorld: trimmedAsset.Length > 0 && world.Assets.GltfByName.Capacity > 0 &&
+                                     AssetSystem.FindGltf(in world.Assets, StringId.Hash(trimmedAsset)).IsValid,
+                    out AssetPickerValueStatus status,
+                    out int matchedIdx,
+                    out string? customBadge);
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjModelAsset",
+                    rowLabel: "3D Model",
+                    currentValue: currentAsset,
+                    options: options,
+                    emptyDisplayLabel: "(None / Preview Box)",
+                    emptyListHint: "No .glb or .gltf models found in raw_assets/",
+                    rowTooltip: "Canonical packed 3D model key (raw_assets/<bundle>/... .glb/.gltf)",
+                    missingTooltip: $"Missing 3D model key '{trimmedAsset}'.\nValue is preserved; pick a project model or (None / Preview Box) to replace it.",
+                    customIcon: EditorIcons.Cuboid,
+                    customBadge: customBadge,
+                    statusOverride: status,
+                    matchedIndexOverride: matchedIdx);
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(res.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                break;
+            }
+
+            case LevelObjectKind.Sprite:
+            {
+                IReadOnlyList<AssetPickerOption>? options = assetBrowser?.AllSpritePickerOptions;
+                bool loadedInWorld = trimmedAsset.Length > 0 &&
+                    ((world.Assets.SpriteRegionByName.Capacity > 0 && AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash(trimmedAsset), out _)) ||
+                     (world.Assets.TextureByName.Capacity > 0 && AssetSystem.FindTexture(in world.Assets, StringId.Hash(trimmedAsset)).IsValid));
+                ResolveCanonicalKeyStatus(
+                    trimmedAsset,
+                    options,
+                    isBuiltIn: PreviewStageAssets.IsBuiltInTextureKey(trimmedAsset),
+                    isLoadedInWorld: loadedInWorld,
+                    out AssetPickerValueStatus status,
+                    out int matchedIdx,
+                    out string? customBadge);
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjSpriteAsset",
+                    rowLabel: "Sprite / Texture",
+                    currentValue: currentAsset,
+                    options: options,
+                    emptyDisplayLabel: "(None / White Quad)",
+                    emptyListHint: "No 2D sprites found in raw_assets/",
+                    rowTooltip: "Canonical sprite region key (Atlased / 9-Slice) or standalone texture key",
+                    missingTooltip: $"Missing sprite or texture key '{trimmedAsset}'.\nValue is preserved; pick a sprite or (None / White Quad) to replace it.",
+                    customIcon: EditorIcons.Image,
+                    customBadge: customBadge,
+                    statusOverride: status,
+                    matchedIndexOverride: matchedIdx);
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(res.NewValue);
+                    if (assetBrowser != null &&
+                        (uint)res.MatchedOptionIndex < (uint)assetBrowser.AllSpriteAssets.Count &&
+                        assetBrowser.AllSpriteAssets[res.MatchedOptionIndex].IsStandaloneTexture &&
+                        obj.SpriteDrawMode != SpriteDrawMode.Simple)
+                    {
+                        obj.SpriteDrawMode = SpriteDrawMode.Simple;
+                    }
+
+                    structChanged = true;
+                    commit = true;
+                }
+
+                break;
+            }
+
+            case LevelObjectKind.Rig2D:
+            {
+                IReadOnlyList<AssetPickerOption>? options = assetBrowser?.Rig2DPickerOptions;
+                bool loadedInWorld = trimmedAsset.Length > 0 &&
+                    world.Rigs.Assets != null &&
+                    world.Rigs.MaxAssets > 0 &&
+                    Rig2DSystem.FindAsset(in world.Rigs, StringId.Hash(trimmedAsset)).IsValid;
+                ResolveCanonicalKeyStatus(
+                    trimmedAsset,
+                    options,
+                    isBuiltIn: false,
+                    isLoadedInWorld: loadedInWorld,
+                    out AssetPickerValueStatus status,
+                    out int matchedIdx,
+                    out string? customBadge);
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjRig2DAsset",
+                    rowLabel: "Rig2D Asset",
+                    currentValue: currentAsset,
+                    options: options,
+                    emptyDisplayLabel: "(None)",
+                    emptyListHint: "No .rig2d.json files found in raw_assets/",
+                    rowTooltip: "Canonical Rig2D key compiled from raw_assets/<bundle>/... .rig2d.json",
+                    missingTooltip: $"Missing Rig2D key '{trimmedAsset}'.\nValue is preserved; pick a project Rig2D or (None) to replace it.",
+                    customIcon: EditorIcons.Bone,
+                    customBadge: customBadge,
+                    statusOverride: status,
+                    matchedIndexOverride: matchedIdx);
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(res.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                // Rig2D SecondaryAssetName: initial animation clip or skin from loaded Rig2DAssetData
+                IReadOnlyList<AssetPickerOption> secondaryOptions = GetRig2DSecondaryOptions(
+                    in world,
+                    obj.AssetName.Length > 0 ? obj.AssetName.ToString() : string.Empty,
+                    out bool rigLoaded);
+                string currentSec = obj.SecondaryAssetName.Length > 0 ? obj.SecondaryAssetName.ToString() : string.Empty;
+                string trimmedSec = string.IsNullOrWhiteSpace(currentSec) ? string.Empty : currentSec.Trim();
+                string secMissingTip = rigLoaded
+                    ? $"Clip or skin '{trimmedSec}' was not found on loaded Rig2D '{obj.AssetName}'.\nValue is preserved; pick an available clip/skin or (Default Pose / Skin)."
+                    : $"Rig2D '{obj.AssetName}' is not loaded; cannot verify clip or skin '{trimmedSec}'.\nValue is preserved cleanly.";
+
+                AssetPickerResult secRes = EditorUi.AssetPickerCombo(
+                    id: "ObjRig2DSecondary",
+                    rowLabel: "Clip / Skin",
+                    currentValue: currentSec,
+                    options: secondaryOptions,
+                    emptyDisplayLabel: "(Default Pose / Skin)",
+                    emptyListHint: rigLoaded ? "No named clips or skins on this Rig2D" : "Select a valid Rig2D asset first",
+                    rowTooltip: "Initial Rig2D animation clip or skin name (LevelData evaluates clips before skins)",
+                    missingTooltip: secMissingTip);
+
+                if (secRes.Changed)
+                {
+                    obj.SecondaryAssetName = FixedString256.From(secRes.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                break;
+            }
+
+            case LevelObjectKind.ParticleEmitter:
+            {
+                IReadOnlyList<ProjectAssetItem>? vfxAssets = assetBrowser?.VfxAssets;
+                VfxPresetResolution vfxRes = ResolveVfxPreset(currentAsset, vfxAssets, assetsRev);
+
+                AssetPickerValueStatus pickerStatus;
+                int matchedIdx = vfxRes.MatchedAssetIndex;
+                string? customIcon = EditorIcons.Sparkles;
+                string? customBadge = "External";
+                string valueTip;
+                string missingTip = $"Missing or invalid VFX preset: '{trimmedAsset}'.\nPath is preserved; pick a .vfx.json preset or (None / Default) to replace it.";
+
+                if (vfxRes.Kind == LookPresetResolutionKind.None)
+                {
+                    pickerStatus = AssetPickerValueStatus.None;
+                    valueTip = "Using default inline particle emitter settings.";
+                }
+                else if (vfxRes.Kind == LookPresetResolutionKind.ProjectAsset)
+                {
+                    pickerStatus = AssetPickerValueStatus.MatchedOption;
+                    valueTip = $"VFX preset: '{vfxRes.DisplayLabel}'";
+                }
+                else if (vfxRes.Kind == LookPresetResolutionKind.ExternalResolved)
+                {
+                    pickerStatus = AssetPickerValueStatus.ResolvedCustom;
+                    valueTip = $"Project VFX preset (outside assets/): '{vfxRes.DisplayLabel}'";
+                }
+                else if (!trimmedAsset.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) &&
+                         (PreviewStageAssets.IsBuiltInTextureKey(trimmedAsset) ||
+                          (world.Assets.SpriteRegionByName.Capacity > 0 && AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash(trimmedAsset), out _)) ||
+                          (world.Assets.TextureByName.Capacity > 0 && AssetSystem.FindTexture(in world.Assets, StringId.Hash(trimmedAsset)).IsValid)))
+                {
+                    pickerStatus = AssetPickerValueStatus.ResolvedCustom;
+                    customIcon = EditorIcons.Image;
+                    customBadge = "Sprite/Tex";
+                    valueTip = $"Inline particle texture/region: '{trimmedAsset}' (select a .vfx.json preset for full emitter authoring).";
+                }
+                else
+                {
+                    pickerStatus = AssetPickerValueStatus.MissingOrInvalid;
+                    valueTip = missingTip;
+                }
+
+                string openVfxTip = vfxRes.Kind switch
+                {
+                    LookPresetResolutionKind.ProjectAsset => $"Open '{vfxRes.DisplayLabel}' in VFX & Look-Dev workspace",
+                    LookPresetResolutionKind.ExternalResolved => $"Open '{vfxRes.DisplayLabel}' in VFX & Look-Dev workspace",
+                    LookPresetResolutionKind.MissingOrInvalid => $"Cannot open in VFX: '{vfxRes.DisplayLabel}' could not be resolved to an existing .vfx.json file.",
+                    _ => "Select a .vfx.json preset to open it in VFX & Look-Dev.",
+                };
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjVfxAsset",
+                    rowLabel: "VFX Preset",
+                    currentValue: currentAsset,
+                    options: assetBrowser?.VfxPickerOptions,
+                    emptyDisplayLabel: "(None / Default)",
+                    emptyListHint: "No .vfx.json files found in assets/",
+                    rowTooltip: "Particle emitter preset (.vfx.json) relative to project root",
+                    valueTooltip: valueTip,
+                    missingTooltip: missingTip,
+                    customIcon: customIcon,
+                    customBadge: customBadge,
+                    statusOverride: pickerStatus,
+                    matchedIndexOverride: matchedIdx,
+                    displayLabelOverride: vfxRes.DisplayLabel,
+                    caseSensitiveMatch: false,
+                    actionButton: new AssetPickerActionButton(
+                        id: "OpenVfxPreset",
+                        icon: EditorIcons.Sparkles,
+                        fullLabel: "Open in VFX",
+                        shortLabel: "VFX",
+                        tooltip: openVfxTip,
+                        enabled: vfxRes.CanOpenInVfx));
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(NormalizeLookRelativePath(res.NewValue));
+                    InvalidateVfxResolutionCache();
+                    vfxRes = ResolveVfxPreset(obj.AssetName.ToString(), vfxAssets, assetsRev);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                if (res.ActionClicked && vfxRes.CanOpenInVfx)
+                {
+                    pendingAction = new LevelInspectorAction(LevelInspectorActionKind.OpenVfxPreset, vfxRes.ResolvedFullPath);
+                }
+
+                break;
+            }
+
+            case LevelObjectKind.Text:
+            {
+                IReadOnlyList<AssetPickerOption>? options = assetBrowser?.FontPickerOptions;
+                bool loadedInWorld = trimmedAsset.Length > 0 &&
+                    world.Assets.FontByName.Capacity > 0 &&
+                    AssetSystem.FindFont(in world.Assets, StringId.Hash(trimmedAsset)).IsValid;
+                ResolveCanonicalKeyStatus(
+                    trimmedAsset,
+                    options,
+                    isBuiltIn: PreviewStageAssets.IsBuiltInFontKey(trimmedAsset),
+                    isLoadedInWorld: loadedInWorld,
+                    out AssetPickerValueStatus status,
+                    out int matchedIdx,
+                    out string? customBadge);
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjFontAsset",
+                    rowLabel: "Font",
+                    currentValue: currentAsset,
+                    options: options,
+                    emptyDisplayLabel: "(None / Default Font)",
+                    emptyListHint: "No .ttf fonts found in raw_assets/",
+                    rowTooltip: "Canonical SDF font key from raw_assets/<bundle>/... .ttf (or pack.json font name)",
+                    missingTooltip: $"Missing font key '{trimmedAsset}'.\nValue is preserved; pick a project .ttf font or (None / Default Font) to replace it.",
+                    customIcon: EditorIcons.Type,
+                    customBadge: customBadge,
+                    statusOverride: status,
+                    matchedIndexOverride: matchedIdx);
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(res.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                break;
+            }
+
+            case LevelObjectKind.Tilemap:
+            {
+                IReadOnlyList<ProjectAssetItem>? tilemapAssets = assetBrowser?.TilemapAssets;
+                TilemapAssetResolution tileRes = ResolveTilemapAsset(currentAsset, tilemapAssets, assetsRev);
+                AssetPickerValueStatus pickerStatus = tileRes.Kind switch
+                {
+                    LookPresetResolutionKind.ProjectAsset => AssetPickerValueStatus.MatchedOption,
+                    LookPresetResolutionKind.ExternalResolved => AssetPickerValueStatus.ResolvedCustom,
+                    LookPresetResolutionKind.MissingOrInvalid => AssetPickerValueStatus.MissingOrInvalid,
+                    _ => AssetPickerValueStatus.None,
+                };
+
+                string valueTip = tileRes.Kind switch
+                {
+                    LookPresetResolutionKind.ProjectAsset => $"Tilemap: '{tileRes.DisplayLabel}'",
+                    LookPresetResolutionKind.ExternalResolved => $"Project tilemap (outside assets/): '{tileRes.DisplayLabel}'",
+                    _ => "No tilemap file assigned.",
+                };
+
+                AssetPickerResult res = EditorUi.AssetPickerCombo(
+                    id: "ObjTilemapAsset",
+                    rowLabel: "Tilemap File",
+                    currentValue: currentAsset,
+                    options: assetBrowser?.TilemapPickerOptions,
+                    emptyDisplayLabel: "(None)",
+                    emptyListHint: "No .ldtk, .ldtkl, or .tmj tilemaps found in assets/",
+                    rowTooltip: "Project-relative path to .ldtk, .ldtkl, or .tmj tilemap file",
+                    valueTooltip: valueTip,
+                    missingTooltip: $"Missing or invalid tilemap file: '{trimmedAsset}'.\nPath is preserved; pick a tilemap or (None) to replace it.",
+                    customIcon: EditorIcons.Map,
+                    customBadge: "External",
+                    statusOverride: pickerStatus,
+                    matchedIndexOverride: tileRes.MatchedAssetIndex,
+                    displayLabelOverride: tileRes.DisplayLabel,
+                    caseSensitiveMatch: false);
+
+                if (res.Changed)
+                {
+                    obj.AssetName = FixedString256.From(NormalizeLookRelativePath(res.NewValue));
+                    InvalidateTilemapResolutionCache();
+                    structChanged = true;
+                    commit = true;
+                }
+
+                break;
+            }
+        }
+    }
+
+    private static void ResolveCanonicalKeyStatus(
+        string trimmedKey,
+        IReadOnlyList<AssetPickerOption>? options,
+        bool isBuiltIn,
+        bool isLoadedInWorld,
+        out AssetPickerValueStatus status,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+
+        if (trimmedKey.Length == 0)
+        {
+            status = AssetPickerValueStatus.None;
+            return;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmedKey, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    status = AssetPickerValueStatus.MatchedOption;
+                    return;
+                }
+            }
+        }
+
+        if (isBuiltIn)
+        {
+            status = AssetPickerValueStatus.ResolvedCustom;
+            customBadge = "Built-in";
+            return;
+        }
+
+        if (isLoadedInWorld)
+        {
+            status = AssetPickerValueStatus.ResolvedCustom;
+            customBadge = "Loaded";
+            return;
+        }
+
+        status = AssetPickerValueStatus.MissingOrInvalid;
     }
 
     private void DrawColliderInspector(int sceneIdx, int idx)

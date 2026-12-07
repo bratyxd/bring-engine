@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using BringEditor.Core;
 using BringEngine.Core.Math;
@@ -18,6 +19,86 @@ public static class EditorPanels
     public const string Inspector = EditorIcons.SlidersHorizontal + " Inspector###Inspector";
     public const string AssetBrowser = EditorIcons.FolderOpen + " Asset Browser###AssetBrowser";
     public const string Console = EditorIcons.Terminal + " Console###Console";
+}
+
+public enum AssetPickerValueStatus : byte
+{
+    None = 0,
+    MatchedOption = 1,
+    ResolvedCustom = 2,
+    MissingOrInvalid = 3,
+}
+
+public readonly struct AssetPickerOption
+{
+    public readonly string Value;
+    public readonly string DisplayLabel;
+    public readonly string? Icon;
+    public readonly string? Badge;
+    public readonly string? Tooltip;
+
+    public AssetPickerOption(
+        string value,
+        string? displayLabel = null,
+        string? icon = null,
+        string? badge = null,
+        string? tooltip = null)
+    {
+        Value = value ?? string.Empty;
+        DisplayLabel = string.IsNullOrEmpty(displayLabel) ? Value : displayLabel;
+        Icon = icon;
+        Badge = badge;
+        Tooltip = tooltip;
+    }
+}
+
+public readonly struct AssetPickerActionButton
+{
+    public readonly string Id;
+    public readonly string Icon;
+    public readonly string FullLabel;
+    public readonly string? ShortLabel;
+    public readonly string Tooltip;
+    public readonly bool Enabled;
+
+    public AssetPickerActionButton(
+        string id,
+        string icon,
+        string fullLabel,
+        string? shortLabel,
+        string tooltip,
+        bool enabled)
+    {
+        Id = id;
+        Icon = icon;
+        FullLabel = fullLabel;
+        ShortLabel = shortLabel;
+        Tooltip = tooltip;
+        Enabled = enabled;
+    }
+}
+
+public readonly struct AssetPickerResult
+{
+    public readonly bool Changed;
+    public readonly string NewValue;
+    public readonly bool ActionClicked;
+    public readonly AssetPickerValueStatus Status;
+    public readonly int MatchedOptionIndex;
+
+    public AssetPickerResult(
+        bool changed,
+        string newValue,
+        bool actionClicked,
+        AssetPickerValueStatus status,
+        int matchedOptionIndex)
+    {
+        Changed = changed;
+        NewValue = newValue;
+        ActionClicked = actionClicked;
+        Status = status;
+        MatchedOptionIndex = matchedOptionIndex;
+    }
 }
 
 /// <summary>
@@ -968,5 +1049,313 @@ public static unsafe class EditorUi
 
         draw.AddText(new Vector2(textX, min.Y + PadY), EditorTheme.ColorU32(EditorTheme.TextSecondary), text);
         PopFont(small);
+    }
+
+    /// <summary>
+    /// Reusable studio-styled, narrow-inspector-safe event-driven asset picker row inside an
+    /// <see cref="BeginPropertyGrid"/> table. Performs zero per-frame disk I/O, provides a
+    /// <c>(None / Default)</c> clear entry, preserves custom/missing/unresolved values without wiping
+    /// them (with amber warning styling + tooltip), and supports an optional adaptive right-side action button.
+    /// </summary>
+    public static AssetPickerResult AssetPickerCombo(
+        string id,
+        string rowLabel,
+        string? currentValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        string emptyDisplayLabel = "(None / Default)",
+        string emptyListHint = "No matching project assets found",
+        string? rowTooltip = null,
+        string? valueTooltip = null,
+        string? missingTooltip = null,
+        string? customIcon = null,
+        string? customBadge = null,
+        AssetPickerValueStatus? statusOverride = null,
+        int matchedIndexOverride = -2,
+        string? displayLabelOverride = null,
+        bool caseSensitiveMatch = true,
+        AssetPickerActionButton? actionButton = null)
+    {
+        PropertyRow(rowLabel, rowTooltip);
+
+        string trimmed = string.IsNullOrWhiteSpace(currentValue) ? string.Empty : currentValue.Trim();
+        int matchedIndex = -1;
+        AssetPickerValueStatus status;
+
+        if (statusOverride.HasValue)
+        {
+            status = statusOverride.Value;
+            if (matchedIndexOverride >= -1)
+            {
+                matchedIndex = (options != null && (uint)matchedIndexOverride < (uint)options.Count)
+                    ? matchedIndexOverride
+                    : -1;
+            }
+            else if (status == AssetPickerValueStatus.MatchedOption && options != null && trimmed.Length > 0)
+            {
+                StringComparison cmp = caseSensitiveMatch ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                for (int i = 0; i < options.Count; i++)
+                {
+                    if (string.Equals(options[i].Value, trimmed, cmp))
+                    {
+                        matchedIndex = i;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (trimmed.Length == 0)
+        {
+            status = AssetPickerValueStatus.None;
+        }
+        else
+        {
+            StringComparison cmp = caseSensitiveMatch ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            if (options != null)
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    if (string.Equals(options[i].Value, trimmed, cmp))
+                    {
+                        matchedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            status = matchedIndex >= 0
+                ? AssetPickerValueStatus.MatchedOption
+                : AssetPickerValueStatus.MissingOrInvalid;
+        }
+
+        string displayLabel;
+        if (!string.IsNullOrEmpty(displayLabelOverride))
+        {
+            displayLabel = displayLabelOverride;
+        }
+        else if (status == AssetPickerValueStatus.None)
+        {
+            displayLabel = emptyDisplayLabel;
+        }
+        else if (matchedIndex >= 0 && options != null)
+        {
+            displayLabel = options[matchedIndex].DisplayLabel;
+        }
+        else
+        {
+            displayLabel = trimmed;
+        }
+
+        bool changed = false;
+        string newValue = currentValue ?? string.Empty;
+        bool actionClicked = false;
+
+        ImGui.PushID(id);
+        try
+        {
+            const float Gap = 4f;
+            const float MinComboWForLabel = 96f;
+            const float MinComboW = 32f;
+
+            string? effectiveBtnLabel = null;
+            float comboW = -1f;
+
+            if (actionButton.HasValue)
+            {
+                AssetPickerActionButton btn = actionButton.Value;
+                float rawAvailW = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+                float fullBtnW = ImGui.CalcTextSize(string.IsNullOrEmpty(btn.FullLabel) ? btn.Icon : $"{btn.Icon} {btn.FullLabel}").X + 18f;
+                float shortBtnW = !string.IsNullOrEmpty(btn.ShortLabel)
+                    ? ImGui.CalcTextSize($"{btn.Icon} {btn.ShortLabel}").X + 18f
+                    : fullBtnW;
+                float iconBtnW = ImGui.CalcTextSize(btn.Icon).X + 14f;
+
+                float btnW;
+                if (!string.IsNullOrEmpty(btn.FullLabel) && rawAvailW - fullBtnW - Gap >= MinComboWForLabel)
+                {
+                    effectiveBtnLabel = btn.FullLabel;
+                    btnW = fullBtnW;
+                }
+                else if (!string.IsNullOrEmpty(btn.ShortLabel) && rawAvailW - shortBtnW - Gap >= MinComboWForLabel)
+                {
+                    effectiveBtnLabel = btn.ShortLabel;
+                    btnW = shortBtnW;
+                }
+                else
+                {
+                    effectiveBtnLabel = null;
+                    btnW = iconBtnW;
+                }
+
+                comboW = MathF.Max(MinComboW, rawAvailW - btnW - Gap);
+            }
+
+            string sanitizedDisplay = ImGuiFieldHelpers.SanitizeImGuiLabel(displayLabel);
+            bool isMissing = status == AssetPickerValueStatus.MissingOrInvalid;
+            string previewLabel = isMissing
+                ? $"{EditorIcons.AlertTriangle} {sanitizedDisplay}"
+                : sanitizedDisplay;
+
+            ImGui.SetNextItemWidth(comboW);
+            if (isMissing)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+            }
+
+            bool comboOpen = ImGui.BeginCombo("##AssetPickerCombo", previewLabel, ImGuiComboFlags.HeightLarge);
+            if (isMissing)
+            {
+                ImGui.PopStyleColor();
+            }
+
+            if (comboOpen)
+            {
+                try
+                {
+                    bool isNone = status == AssetPickerValueStatus.None;
+                    string noneLabel = ImGuiFieldHelpers.AppendId(emptyDisplayLabel, "###PickerNone");
+                    if (ImGui.Selectable(noneLabel, isNone))
+                    {
+                        if (!isNone)
+                        {
+                            changed = true;
+                            newValue = string.Empty;
+                            status = AssetPickerValueStatus.None;
+                            matchedIndex = -1;
+                        }
+                    }
+
+                    if (isNone)
+                    {
+                        ImGui.SetItemDefaultFocus();
+                    }
+
+                    if (!isNone && matchedIndex < 0)
+                    {
+                        ImGui.Separator();
+                        if (isMissing)
+                        {
+                            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                            string missingEntry = ImGuiFieldHelpers.AppendId(
+                                $"{EditorIcons.AlertTriangle}  {displayLabel} (Missing)",
+                                "###PickerCurrentCustom");
+                            ImGui.Selectable(missingEntry, true);
+                            ImGui.PopStyleColor();
+                        }
+                        else
+                        {
+                            string badge = string.IsNullOrEmpty(customBadge) ? "Custom" : customBadge;
+                            string prefix = string.IsNullOrEmpty(customIcon) ? string.Empty : $"{customIcon}  ";
+                            string customEntry = ImGuiFieldHelpers.AppendId(
+                                $"{prefix}{displayLabel} ({badge})",
+                                "###PickerCurrentCustom");
+                            ImGui.Selectable(customEntry, true);
+                        }
+
+                        ImGui.SetItemDefaultFocus();
+                    }
+
+                    ImGui.Separator();
+                    if (options != null && options.Count > 0)
+                    {
+                        for (int i = 0; i < options.Count; i++)
+                        {
+                            AssetPickerOption opt = options[i];
+                            bool isSelected = matchedIndex == i;
+                            ImGui.PushID(i);
+                            try
+                            {
+                                string prefix = string.IsNullOrEmpty(opt.Icon) ? string.Empty : $"{opt.Icon}  ";
+                                string suffix = string.IsNullOrEmpty(opt.Badge) ? string.Empty : $"  [{opt.Badge}]";
+                                string itemLabel = ImGuiFieldHelpers.AppendId($"{prefix}{opt.DisplayLabel}{suffix}", "###PickerOpt");
+                                if (ImGui.Selectable(itemLabel, isSelected))
+                                {
+                                    if (!isSelected || !string.Equals(trimmed, opt.Value, StringComparison.Ordinal))
+                                    {
+                                        changed = true;
+                                        newValue = opt.Value;
+                                        status = AssetPickerValueStatus.MatchedOption;
+                                        matchedIndex = i;
+                                    }
+                                }
+
+                                if (!string.IsNullOrEmpty(opt.Tooltip))
+                                {
+                                    Tooltip(opt.Tooltip);
+                                }
+
+                                if (isSelected)
+                                {
+                                    ImGui.SetItemDefaultFocus();
+                                }
+                            }
+                            finally
+                            {
+                                ImGui.PopID();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ImGuiFieldHelpers.TextDisabledUnformatted(emptyListHint);
+                    }
+                }
+                finally
+                {
+                    ImGui.EndCombo();
+                }
+            }
+            else
+            {
+                string? comboTooltip;
+                if (isMissing)
+                {
+                    comboTooltip = !string.IsNullOrEmpty(missingTooltip)
+                        ? missingTooltip
+                        : $"Missing or unresolved asset: '{trimmed}'.\nValue is preserved; pick another asset or {emptyDisplayLabel} to replace it.";
+                }
+                else if (!string.IsNullOrEmpty(valueTooltip))
+                {
+                    comboTooltip = valueTooltip;
+                }
+                else if (matchedIndex >= 0 && options != null && !string.IsNullOrEmpty(options[matchedIndex].Tooltip))
+                {
+                    comboTooltip = options[matchedIndex].Tooltip;
+                }
+                else if (status == AssetPickerValueStatus.None)
+                {
+                    comboTooltip = !string.IsNullOrEmpty(rowTooltip)
+                        ? rowTooltip
+                        : $"Using {emptyDisplayLabel}.";
+                }
+                else
+                {
+                    comboTooltip = $"Asset: '{displayLabel}'";
+                }
+
+                Tooltip(comboTooltip);
+            }
+
+            if (actionButton.HasValue)
+            {
+                AssetPickerActionButton btn = actionButton.Value;
+                ImGui.SameLine(0f, Gap);
+                if (ToolbarButton(
+                    btn.Id,
+                    btn.Icon,
+                    effectiveBtnLabel,
+                    btn.Tooltip,
+                    enabled: btn.Enabled,
+                    height: ImGui.GetFrameHeight()))
+                {
+                    actionClicked = true;
+                }
+            }
+        }
+        finally
+        {
+            ImGui.PopID();
+        }
+
+        return new AssetPickerResult(changed, newValue, actionClicked, status, matchedIndex);
     }
 }

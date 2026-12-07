@@ -144,6 +144,37 @@ public sealed unsafe class PreviewStageAssets
     public const string CheckerTextureName = "__editor_checker__";
     public const string DefaultFontName = "__editor_font__";
 
+    public static bool IsBuiltInModelKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return false;
+        }
+
+        return string.Equals(key, PreviewBoxAsset, StringComparison.Ordinal) ||
+               string.Equals(key, PreviewCrystalAsset, StringComparison.Ordinal) ||
+               string.Equals(key, PreviewSphereAsset, StringComparison.Ordinal) ||
+               string.Equals(key, PreviewPillarAsset, StringComparison.Ordinal);
+    }
+
+    public static bool IsBuiltInTextureKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return false;
+        }
+
+        return string.Equals(key, GlowTextureName, StringComparison.Ordinal) ||
+               string.Equals(key, WhiteTextureName, StringComparison.Ordinal) ||
+               string.Equals(key, CheckerTextureName, StringComparison.Ordinal);
+    }
+
+    public static bool IsBuiltInFontKey(string? key)
+    {
+        return !string.IsNullOrEmpty(key) &&
+               string.Equals(key, DefaultFontName, StringComparison.Ordinal);
+    }
+
     private const nuint DefaultProjectArenaBytes = 8u * 1024u * 1024u;
     private const int MaxIndexScanDepth = 10;
     private const int MaxIndexedFilesPerBundle = 8192;

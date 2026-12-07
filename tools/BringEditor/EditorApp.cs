@@ -1439,20 +1439,19 @@ public sealed unsafe class EditorApp
         // 3. Right Inspector panel
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
-            _vfxWorkspace.DrawInspectorPanel(ref world, projectRoot, ref alloc, _stageAssets);
+            _vfxWorkspace.DrawInspectorPanel(ref world, projectRoot, ref alloc, _stageAssets, _assetBrowser);
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
             LevelInspectorAction inspAction = _levelWorkspace.DrawInspectorPanel(
                 ref world,
                 _console,
-                _assetBrowser.LookAssets,
-                _assetBrowser.Revision);
+                _assetBrowser);
             HandleLevelInspectorAction(inspAction, ref world, ref alloc, projectRoot);
         }
         else
         {
-            _uiWorkspace.DrawInspectorPanel();
+            _uiWorkspace.DrawInspectorPanel(in world, _assetBrowser);
         }
     }
 
@@ -3121,6 +3120,40 @@ public sealed unsafe class EditorApp
         {
             OpenLookPresetInLookDev(action.TargetPath, ref world, ref alloc, projectRoot);
         }
+        else if (action.Kind == LevelInspectorActionKind.OpenVfxPreset)
+        {
+            OpenVfxPresetInVfxWorkspace(action.TargetPath, ref world, ref alloc, projectRoot);
+        }
+    }
+
+    internal bool OpenVfxPresetInVfxWorkspace(string? path, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        if (!LevelWorkspace.TryResolveVfxFilePath(projectRoot, path, out string fullPath, out string pathErr))
+        {
+            _console.Error(pathErr);
+            return false;
+        }
+
+        if (_vfxWorkspace.VfxDoc.IsDirty && AreSameFilePath(_vfxWorkspace.VfxDoc.FilePath, fullPath))
+        {
+            _vfxWorkspace.SelectVfxTab();
+            SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+            _console.Info($"Focused open VFX preset in VFX & Look-Dev: '{fullPath}'");
+            return true;
+        }
+
+        if (!VfxDataSystem.TryLoadFromFile(fullPath, out _, out string parseErr))
+        {
+            _console.Error($"Failed to open VFX preset: {parseErr}");
+            return false;
+        }
+
+        return RequestGuardedAction(
+            PendingDestructiveActionKind.OpenDocument,
+            ref world,
+            ref alloc,
+            projectRoot,
+            targetPath: fullPath);
     }
 
     internal bool OpenLookPresetInLookDev(string? path, ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
@@ -3195,7 +3228,7 @@ public sealed unsafe class EditorApp
             return;
         }
 
-        if (allowBrowserRefresh && !_assetBrowser.ContainsAssetPath(savedPath))
+        if (allowBrowserRefresh && !_assetBrowser.ContainsVfxPath(savedPath))
         {
             _assetBrowser.Refresh();
         }
@@ -3317,6 +3350,14 @@ public sealed unsafe class EditorApp
                 _levelWorkspace.SetSceneLookPreset(_levelWorkspace.ActiveSceneIndex, action.Item.RelativePath, ref world, _console);
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 _console.Info($"Assigned Look preset '{action.Item.RelativePath}' to '{_levelWorkspace.ActiveScene.Doc.DisplayName}'.");
+                break;
+
+            case AssetBrowserActionKind.AssignToUi:
+                if (_uiWorkspace.AssignAssetFromBrowser(action.Item, _console))
+                {
+                    SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+                }
+
                 break;
         }
     }
@@ -8238,7 +8279,10 @@ public sealed unsafe class EditorApp
                 // 12. Wave 2: Full "*" Hot-Reload, Late Watch Attachment, VFX/UI/Tilemap Live Sync & Thumbnail/Preview Invalidation
                 RunHotReloadAndCacheInvalidationSelfTest(tempDir);
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation verified.");
+                // 13. Wave 3: Generalized Event-Driven Asset Pickers Across Level, VFX, and UI Inspectors
+                RunGeneralizedAssetPickersSelfTest(tempDir);
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation, GeneralizedPickers verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -11575,6 +11619,1326 @@ public sealed unsafe class EditorApp
         {
             throw new InvalidOperationException($"RunHotReloadAndCacheInvalidationSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
+    }
+
+    private static void RunGeneralizedAssetPickersSelfTest(string tempDir)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+
+        string proj = Path.Combine(tempDir, "wave3_pickers_proj");
+        string rawCommon = Path.Combine(proj, "raw_assets", "common");
+        string rawExtra = Path.Combine(proj, "raw_assets", "extra");
+        string rawUi = Path.Combine(rawCommon, "ui");
+        string rawVfx = Path.Combine(rawCommon, "vfx");
+        string rawExtraVfx = Path.Combine(rawExtra, "vfx");
+        string rawTex = Path.Combine(rawCommon, "textures");
+        string rawProps = Path.Combine(rawCommon, "props");
+        string rawRigs = Path.Combine(rawCommon, "rigs");
+        string rawParts = Path.Combine(rawCommon, "parts");
+        string rawFonts = Path.Combine(rawCommon, "fonts");
+        string rawShaders = Path.Combine(rawCommon, "shaders");
+        string assetsVfx = Path.Combine(proj, "assets", "vfx");
+        string assetsLooks = Path.Combine(proj, "assets", "looks");
+        string assetsScenes = Path.Combine(proj, "assets", "scenes");
+        string assetsTilemaps = Path.Combine(proj, "assets", "tilemaps");
+        string assetsShaders = Path.Combine(proj, "assets", "shaders");
+        string assetsPostFxShaders = Path.Combine(assetsShaders, "postfx");
+        string extVfxDir = Path.Combine(proj, "ext_vfx");
+        string extTileDir = Path.Combine(proj, "ext_tilemaps");
+        string bundlesDir = Path.Combine(proj, "bundles");
+
+        Directory.CreateDirectory(rawUi);
+        Directory.CreateDirectory(rawVfx);
+        Directory.CreateDirectory(rawExtraVfx);
+        Directory.CreateDirectory(rawTex);
+        Directory.CreateDirectory(rawProps);
+        Directory.CreateDirectory(rawRigs);
+        Directory.CreateDirectory(rawParts);
+        Directory.CreateDirectory(rawFonts);
+        Directory.CreateDirectory(rawShaders);
+        Directory.CreateDirectory(assetsVfx);
+        Directory.CreateDirectory(assetsLooks);
+        Directory.CreateDirectory(assetsScenes);
+        Directory.CreateDirectory(assetsTilemaps);
+        Directory.CreateDirectory(assetsPostFxShaders);
+        Directory.CreateDirectory(extVfxDir);
+        Directory.CreateDirectory(extTileDir);
+        Directory.CreateDirectory(bundlesDir);
+
+        // 1. Author test media & documents covering every picker category
+        WriteSolidTestPng(Path.Combine(rawUi, "panel.png"), 16, 16, 40, 120, 220, 255);
+        WriteSolidTestPng(Path.Combine(rawVfx, "spark.png"), 16, 16, 255, 200, 60, 255);
+        WriteSolidTestPng(Path.Combine(rawExtraVfx, "spark.png"), 16, 16, 220, 90, 40, 255);
+        WriteSolidTestPng(Path.Combine(rawTex, "noise.png"), 16, 16, 160, 160, 160, 255);
+        WriteSolidTestPng(Path.Combine(rawParts, "body.png"), 16, 16, 90, 210, 110, 255);
+
+        byte[] crateGlb = GlbBuilder.BuildGlb(GlbBuilder.CreateBoxSpec(Vec3.One, ColorF.White, metallic: 0.1f, roughness: 0.6f));
+        File.WriteAllBytes(Path.Combine(rawProps, "crate.glb"), crateGlb);
+
+        string extGltfPath = Path.Combine(rawProps, "ext_model.gltf");
+        string extBinPath = Path.Combine(rawProps, "ext_model.bin");
+        string extAlbedoPath = Path.Combine(rawProps, "ext_albedo.png");
+        WriteSolidTestPng(extAlbedoPath, 16, 16, 200, 50, 180, 255);
+        WriteExternalTestGltf(extGltfPath, extBinPath, "ext_model.bin", "ext_albedo.png", scale: 1.0f);
+
+        string mainFontPath = Path.Combine(rawFonts, "main.ttf");
+        string bodyFontPath = Path.Combine(rawFonts, "body.ttf");
+        string looseFontPath = Path.Combine(proj, "assets", "loose_font.ttf");
+        using (Stream? fontStream = typeof(EditorApp).Assembly.GetManifestResourceStream("BringEditor.Fonts.Inter-Regular.ttf"))
+        {
+            if (fontStream == null)
+            {
+                throw new InvalidOperationException("Embedded Inter-Regular.ttf missing for Wave 3 self-test.");
+            }
+
+            using var ms = new MemoryStream();
+            fontStream.CopyTo(ms);
+            byte[] fontBytes = ms.ToArray();
+            File.WriteAllBytes(mainFontPath, fontBytes);
+            File.WriteAllBytes(bodyFontPath, fontBytes);
+            File.WriteAllBytes(looseFontPath, fontBytes);
+        }
+
+        string rigPath = Path.Combine(rawRigs, "hero.rig2d.json");
+        const string HeroRigV1 = """
+            {
+              "name": "hero",
+              "pixelsPerUnit": 100,
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 }
+              ],
+              "slots": [
+                { "name": "body_slot", "bone": "root", "attachment": "body_att" }
+              ],
+              "skins": {
+                "default": {
+                  "body_slot": {
+                    "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                  }
+                },
+                "armored": {
+                  "body_slot": {
+                    "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                  }
+                },
+                "idle": {
+                  "body_slot": {
+                    "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                  }
+                }
+              },
+              "animations": {
+                "idle": { "duration": 0.5 },
+                "attack": { "duration": 0.35 }
+              }
+            }
+            """;
+        File.WriteAllText(rigPath, HeroRigV1, new UTF8Encoding(false));
+
+        const string CommonPackJson = """
+            {
+              "compression": "lz4",
+              "sprites": [
+                { "path": "ui/panel.png", "name": "hud_panel", "slice": [4, 4, 4, 4] },
+                { "path": "textures/noise.png", "name": "tile_noise", "atlas": false }
+              ],
+              "fonts": [
+                { "path": "fonts/main.ttf", "name": "game_font", "pixelSize": 48, "atlasSize": 512, "sdfPadding": 6 }
+              ]
+            }
+            """;
+        File.WriteAllText(Path.Combine(rawCommon, "pack.json"), CommonPackJson, new UTF8Encoding(false));
+
+        File.WriteAllText(Path.Combine(assetsShaders, "hologram_energy.hlsl"), "// dummy shader\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(assetsPostFxShaders, "filmic_grade.hlsl"), "// dummy postfx shader\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(rawShaders, "spark_custom.hlsl"), "// dummy raw shader\n", new UTF8Encoding(false));
+
+        VfxPresetData firePreset = VfxPresetData.Default;
+        firePreset.Name = FixedString64.From("fire");
+        firePreset.EmitRate = 55f;
+        string fireVfxPath = Path.Combine(assetsVfx, "fire.vfx.json");
+        VfxDataSystem.SaveToFile(fireVfxPath, in firePreset, indented: true);
+
+        VfxPresetData icePreset = VfxPresetData.Default;
+        icePreset.Name = FixedString64.From("ice");
+        icePreset.EmitRate = 28f;
+        string iceVfxPath = Path.Combine(assetsVfx, "ice.vfx.json");
+        VfxDataSystem.SaveToFile(iceVfxPath, in icePreset, indented: true);
+
+        string corruptVfxPath = Path.Combine(assetsVfx, "corrupt.vfx.json");
+        File.WriteAllText(corruptVfxPath, "{ broken vfx json", new UTF8Encoding(false));
+
+        VfxPresetData strayRawVfx = VfxPresetData.Default;
+        strayRawVfx.Name = FixedString64.From("stray");
+        VfxDataSystem.SaveToFile(Path.Combine(rawCommon, "stray.vfx.json"), in strayRawVfx, indented: true);
+
+        VfxPresetData extVfxPreset = VfxPresetData.Default;
+        extVfxPreset.Name = FixedString64.From("ext_custom");
+        extVfxPreset.EmitRate = 42f;
+        string extVfxPath = Path.Combine(extVfxDir, "custom.vfx.json");
+        VfxDataSystem.SaveToFile(extVfxPath, in extVfxPreset, indented: true);
+
+        VfxPresetData outsideVfx = VfxPresetData.Default;
+        outsideVfx.Name = FixedString64.From("outside");
+        string outsideVfxPath = Path.Combine(tempDir, "outside_vfx.vfx.json");
+        VfxDataSystem.SaveToFile(outsideVfxPath, in outsideVfx, indented: true);
+
+        LookPresetData dayLook = LookPresetData.Default;
+        dayLook.Name = FixedString64.From("day");
+        string dayLookPath = Path.Combine(assetsLooks, "day.look.json");
+        LookDataSystem.SaveToFile(dayLookPath, in dayLook, indented: true);
+
+        const string MinimalTmj = """
+            {
+              "type": "map",
+              "width": 2,
+              "height": 2,
+              "tilewidth": 16,
+              "tileheight": 16,
+              "layers": [
+                { "name": "solid", "type": "tilelayer", "width": 2, "height": 2, "data": [1, 0, 0, 1] }
+              ]
+            }
+            """;
+        const string MinimalLdtk = """
+            {
+              "jsonVersion": "1.5.3",
+              "levels": [
+                {
+                  "identifier": "L0",
+                  "pxWid": 32,
+                  "pxHei": 32,
+                  "layerInstances": [
+                    { "__identifier": "Collisions", "__type": "IntGrid", "__cWid": 2, "__cHei": 2, "__gridSize": 16, "intGridCsv": [1, 0, 0, 1] }
+                  ]
+                }
+              ]
+            }
+            """;
+        string dungeonTmjPath = Path.Combine(assetsTilemaps, "dungeon.tmj");
+        string overworldLdtkPath = Path.Combine(assetsTilemaps, "overworld.ldtk");
+        string extTmjPath = Path.Combine(extTileDir, "legacy.tmj");
+        File.WriteAllText(dungeonTmjPath, MinimalTmj, new UTF8Encoding(false));
+        File.WriteAllText(overworldLdtkPath, MinimalLdtk, new UTF8Encoding(false));
+        File.WriteAllText(extTmjPath, MinimalTmj, new UTF8Encoding(false));
+
+        // Stray non-pack-indexed media & stray raw_assets/ tilemap must be excluded from packed-key & tilemap pickers
+        WriteSolidTestPng(Path.Combine(proj, "assets", "loose_sheet.png"), 16, 16, 180, 40, 90, 255);
+        File.WriteAllBytes(Path.Combine(proj, "assets", "loose_model.glb"), crateGlb);
+        File.WriteAllText(Path.Combine(proj, "assets", "loose_rig.rig2d.json"), HeroRigV1, new UTF8Encoding(false));
+        WriteSolidTestPng(Path.Combine(proj, "raw_assets", "unbundled.png"), 16, 16, 50, 180, 190, 255);
+        File.WriteAllText(Path.Combine(rawCommon, "stray_map.tmj"), MinimalTmj, new UTF8Encoding(false));
+
+        // Stray .bpack files must remain excluded everywhere
+        File.WriteAllBytes(Path.Combine(proj, "assets", "stray.bpack"), new byte[] { 0x42, 0x50, 0x4B, 0x31 });
+        File.WriteAllBytes(Path.Combine(bundlesDir, "common.bpack"), new byte[] { 0x42, 0x50, 0x4B, 0x31 });
+
+        // Built-in model key contract: only the 4 built-in glTF keys are valid models (CheckerFloorAsset is a MeshAssetData only)
+        if (!PreviewStageAssets.IsBuiltInModelKey(PreviewStageAssets.PreviewBoxAsset) ||
+            !PreviewStageAssets.IsBuiltInModelKey(PreviewStageAssets.PreviewCrystalAsset) ||
+            !PreviewStageAssets.IsBuiltInModelKey(PreviewStageAssets.PreviewSphereAsset) ||
+            !PreviewStageAssets.IsBuiltInModelKey(PreviewStageAssets.PreviewPillarAsset) ||
+            PreviewStageAssets.IsBuiltInModelKey(PreviewStageAssets.CheckerFloorAsset))
+        {
+            throw new InvalidOperationException("PreviewStageAssets.IsBuiltInModelKey contract mismatch (CheckerFloorAsset must not be a built-in model key).");
+        }
+
+        // 2. Verify AssetBrowserPanel.TryClassify & typed cached picker lists (ZERO per-frame disk I/O)
+        if (!AssetBrowserPanel.TryClassify("fonts/main.ttf", out AssetCategory ttfCat) || ttfCat != AssetCategory.Fonts ||
+            !AssetBrowserPanel.TryClassify("assets/shaders/hologram_energy.hlsl", out AssetCategory hlslCat) || hlslCat != AssetCategory.Shaders ||
+            AssetBrowserPanel.TryClassify("bundles/common.bpack", out _))
+        {
+            throw new InvalidOperationException("AssetBrowserPanel.TryClassify failed for .ttf, .hlsl, or .bpack exclusion.");
+        }
+
+        EngineAllocators localAlloc = EngineAllocators.Create(
+            persistentBytes: 16 * 1024 * 1024,
+            frameBytes: 2 * 1024 * 1024,
+            scratchBytes: 8 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld localWorld = EngineWorld.Create(ref localAlloc.Persistent, maxEntities: 2048, maxParticles: 4096);
+        var app = new EditorApp(new EditorLaunchOptions { Headless = true, ProjectDir = proj });
+        try
+        {
+            app._stageAssets.Initialize(ref localWorld, ref localAlloc);
+            app._vfxWorkspace.Initialize(ref localWorld, ref localAlloc, app._stageAssets);
+            app._levelWorkspace.Initialize(ref localWorld, ref localAlloc, app._stageAssets, proj);
+            app._uiWorkspace.Initialize(ref localWorld, ref localAlloc, app._stageAssets, proj);
+            app._assetBrowser.SetProjectRoot(proj);
+            app._stageAssets.RefreshProjectIndex(proj);
+
+            AssetBrowserPanel browser = app._assetBrowser;
+            for (int i = 0; i < browser.Items.Count; i++)
+            {
+                if (browser.Items[i].FileName.EndsWith(".bpack", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"Compiled .bpack leaked into AssetBrowserPanel.Items: '{browser.Items[i].RelativePath}'.");
+                }
+            }
+
+            // Reference stability proves cached lists/options are built once in Refresh() with zero per-frame allocations
+            if (!ReferenceEquals(browser.ModelPickerOptions, browser.ModelPickerOptions) ||
+                !ReferenceEquals(browser.SpriteRegionPickerOptions, browser.SpriteRegionPickerOptions) ||
+                !ReferenceEquals(browser.StandaloneTexturePickerOptions, browser.StandaloneTexturePickerOptions) ||
+                !ReferenceEquals(browser.AllSpritePickerOptions, browser.AllSpritePickerOptions) ||
+                !ReferenceEquals(browser.Rig2DPickerOptions, browser.Rig2DPickerOptions) ||
+                !ReferenceEquals(browser.VfxPickerOptions, browser.VfxPickerOptions) ||
+                !ReferenceEquals(browser.LookPickerOptions, browser.LookPickerOptions) ||
+                !ReferenceEquals(browser.TilemapPickerOptions, browser.TilemapPickerOptions) ||
+                !ReferenceEquals(browser.FontPickerOptions, browser.FontPickerOptions) ||
+                !ReferenceEquals(browser.ShaderPickerOptions, browser.ShaderPickerOptions))
+            {
+                throw new InvalidOperationException("AssetBrowserPanel picker option arrays are not cached stably across reads.");
+            }
+
+            AssertPickerOptionValues(browser.ModelPickerOptions, new[] { "props/crate", "props/ext_model" }, "ModelPickerOptions");
+            AssertPickerOptionValues(browser.SpriteRegionPickerOptions, new[] { "hud_panel", "parts/body", "vfx/spark" }, "SpriteRegionPickerOptions");
+            AssertPickerOptionValues(browser.StandaloneTexturePickerOptions, new[] { "tile_noise" }, "StandaloneTexturePickerOptions");
+            AssertPickerOptionValues(browser.AllSpritePickerOptions, new[] { "hud_panel", "parts/body", "tile_noise", "vfx/spark" }, "AllSpritePickerOptions");
+            AssertPickerOptionValues(browser.Rig2DPickerOptions, new[] { "rigs/hero" }, "Rig2DPickerOptions");
+            AssertPickerOptionValues(browser.VfxPickerOptions, new[] { "assets/vfx/corrupt.vfx.json", "assets/vfx/fire.vfx.json", "assets/vfx/ice.vfx.json" }, "VfxPickerOptions");
+            AssertPickerOptionValues(browser.LookPickerOptions, new[] { "assets/looks/day.look.json" }, "LookPickerOptions");
+            AssertPickerOptionValues(browser.TilemapPickerOptions, new[] { "assets/tilemaps/dungeon.tmj", "assets/tilemaps/overworld.ldtk" }, "TilemapPickerOptions");
+            AssertPickerOptionValues(browser.FontPickerOptions, new[] { "fonts/body", "game_font" }, "FontPickerOptions");
+            AssertPickerOptionValues(browser.ShaderPickerOptions, new[] { "hologram_energy", "postfx/filmic_grade", "spark_custom" }, "ShaderPickerOptions");
+
+            // Verify stray non-pack-indexed media & raw_assets/ tilemap were scanned into Items yet excluded from picker lists
+            ProjectAssetItem looseSheetItem = FindItemByRelativePath(browser.Items, "assets/loose_sheet.png");
+            ProjectAssetItem looseModelItem = FindItemByRelativePath(browser.Items, "assets/loose_model.glb");
+            ProjectAssetItem looseRigItem = FindItemByRelativePath(browser.Items, "assets/loose_rig.rig2d.json");
+            ProjectAssetItem looseFontItem = FindItemByRelativePath(browser.Items, "assets/loose_font.ttf");
+            ProjectAssetItem unbundledPngItem = FindItemByRelativePath(browser.Items, "raw_assets/unbundled.png");
+            _ = FindItemByRelativePath(browser.Items, "raw_assets/common/stray_map.tmj");
+            if (looseSheetItem.IsPackIndexed ||
+                looseModelItem.IsPackIndexed ||
+                looseRigItem.IsPackIndexed ||
+                looseFontItem.IsPackIndexed ||
+                unbundledPngItem.IsPackIndexed)
+            {
+                throw new InvalidOperationException("Stray assets/ or unbundled raw_assets/ media was unexpectedly marked IsPackIndexed.");
+            }
+
+            // Verify 9-Slice and Standalone badges
+            if (browser.SpriteRegionPickerOptions[0].Badge != "9-Slice" ||
+                browser.StandaloneTexturePickerOptions[0].Badge != "Standalone")
+            {
+                throw new InvalidOperationException("Expected 9-Slice and Standalone picker badges on indexed sprite options.");
+            }
+
+            // 3. LevelWorkspace kind-filtered asset visibility rules
+            if (LevelWorkspace.KindUsesAssetName(LevelObjectKind.Empty) ||
+                LevelWorkspace.KindUsesAssetName(LevelObjectKind.PointLight) ||
+                LevelWorkspace.KindUsesAssetName(LevelObjectKind.Camera) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.GltfModel) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.Sprite) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.Rig2D) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.ParticleEmitter) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.Text) ||
+                !LevelWorkspace.KindUsesAssetName(LevelObjectKind.Tilemap))
+            {
+                throw new InvalidOperationException("LevelWorkspace.KindUsesAssetName visibility matrix mismatch.");
+            }
+
+            for (int k = 0; k <= (int)LevelObjectKind.Tilemap; k++)
+            {
+                LevelObjectKind kind = (LevelObjectKind)k;
+                bool expectedSec = kind == LevelObjectKind.Rig2D;
+                if (LevelWorkspace.KindUsesSecondaryAssetName(kind) != expectedSec)
+                {
+                    throw new InvalidOperationException($"LevelWorkspace.KindUsesSecondaryAssetName mismatch for {kind}.");
+                }
+            }
+
+            // 4. LevelWorkspace pickers, Undo/Redo, standalone sprite draw-mode clamp, VFX & Tilemap cache + path safety
+            LevelWorkspace lv = app._levelWorkspace;
+            lv.ResetToSingleNewScene(withStarterContent: false);
+
+            var spriteObj = LevelObjectData.Default;
+            spriteObj.Name = FixedString64.From("PanelSprite");
+            spriteObj.Kind = LevelObjectKind.Sprite;
+            spriteObj.SpriteDrawMode = SpriteDrawMode.Sliced;
+            spriteObj.AssetName = FixedString256.From("hud_panel");
+            lv.ActiveScene.Doc.Objects.Add(spriteObj);
+
+            var rigObj = LevelObjectData.Default;
+            rigObj.Name = FixedString64.From("HeroRig");
+            rigObj.Kind = LevelObjectKind.Rig2D;
+            rigObj.AssetName = FixedString256.From("rigs/hero");
+            rigObj.SecondaryAssetName = FixedString256.From("idle");
+            lv.ActiveScene.Doc.Objects.Add(rigObj);
+
+            var vfxObj = LevelObjectData.Default;
+            vfxObj.Name = FixedString64.From("FireEmitter");
+            vfxObj.Kind = LevelObjectKind.ParticleEmitter;
+            vfxObj.AssetName = FixedString256.From("assets/vfx/fire.vfx.json");
+            lv.ActiveScene.Doc.Objects.Add(vfxObj);
+
+            lv.ActiveScene.Doc.CommitUndo();
+            lv.ActiveScene.Doc.IsDirty = false;
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref localWorld, ref localAlloc, app._stageAssets, proj);
+
+            // No-op SetObjectAssetName does not dirty or push undo
+            if (lv.SetObjectAssetName(0, 0, "hud_panel") || lv.ActiveScene.Doc.IsDirty)
+            {
+                throw new InvalidOperationException("No-op SetObjectAssetName dirtied level document.");
+            }
+
+            // Switching Sprite to standalone texture clamps Sliced -> Simple + Undo/Redo restores cleanly
+            if (!lv.SetObjectAssetName(0, 0, "tile_noise", isStandaloneSprite: true) ||
+                lv.ActiveScene.Doc.Objects[0].AssetName.ToString() != "tile_noise" ||
+                lv.ActiveScene.Doc.Objects[0].SpriteDrawMode != SpriteDrawMode.Simple ||
+                !lv.ActiveScene.Doc.IsDirty)
+            {
+                throw new InvalidOperationException("SetObjectAssetName failed to switch Sprite to standalone texture or clamp Sliced -> Simple.");
+            }
+
+            if (!lv.TryUndo() ||
+                lv.ActiveScene.Doc.Objects[0].AssetName.ToString() != "hud_panel" ||
+                lv.ActiveScene.Doc.Objects[0].SpriteDrawMode != SpriteDrawMode.Sliced)
+            {
+                throw new InvalidOperationException("LevelWorkspace Undo failed to restore Sprite AssetName and SpriteDrawMode.");
+            }
+
+            if (!lv.TryRedo() ||
+                lv.ActiveScene.Doc.Objects[0].AssetName.ToString() != "tile_noise" ||
+                lv.ActiveScene.Doc.Objects[0].SpriteDrawMode != SpriteDrawMode.Simple)
+            {
+                throw new InvalidOperationException("LevelWorkspace Redo failed to re-apply Sprite AssetName.");
+            }
+
+            lv.TryUndo();
+
+            // Rig2D SecondaryAssetName clip/skin discovery (clips first, clip-shadowed 'idle' skin omitted, handle-cached)
+            IReadOnlyList<AssetPickerOption> rigSecOpts1 = lv.GetRig2DSecondaryOptions(in localWorld, "rigs/hero", out bool rigLoaded1);
+            IReadOnlyList<AssetPickerOption> rigSecOpts2 = lv.GetRig2DSecondaryOptions(in localWorld, "rigs/hero", out bool rigLoaded2);
+            if (!rigLoaded1 || !rigLoaded2 || !ReferenceEquals(rigSecOpts1, rigSecOpts2))
+            {
+                throw new InvalidOperationException("GetRig2DSecondaryOptions did not cache options for loaded Rig2D handle.");
+            }
+
+            AssertPickerOptionValues(rigSecOpts1, new[] { "attack", "idle", "armored", "default" }, "Rig2DSecondaryOptions");
+            if (rigSecOpts1[0].Badge != "Clip" ||
+                rigSecOpts1[1].Badge != "Clip" ||
+                rigSecOpts1[2].Badge != "Skin" ||
+                rigSecOpts1[3].Badge != "Skin")
+            {
+                throw new InvalidOperationException("Rig2DSecondaryOptions badges did not order Clips before Skins.");
+            }
+
+            IReadOnlyList<AssetPickerOption> missingRigSec = lv.GetRig2DSecondaryOptions(in localWorld, "rigs/missing_rig", out bool missingRigLoaded);
+            if (missingRigLoaded || missingRigSec.Count != 0)
+            {
+                throw new InvalidOperationException("Unloaded Rig2D unexpectedly reported loaded secondary options.");
+            }
+
+            // World-swap / handle-reuse regression: a fresh EngineWorld with a different Rig2D having identical (clipCount, skinCount)
+            // at the exact same slot 0 / gen 1 handle must NOT serve stale cached clip/skin options.
+            EngineAllocators altRigAlloc = EngineAllocators.Create(
+                persistentBytes: 4 * 1024 * 1024,
+                frameBytes: 512 * 1024,
+                scratchBytes: 1 * 1024 * 1024,
+                dynamicBytes: 256 * 1024);
+            try
+            {
+                EngineWorld altRigWorld = EngineWorld.Create(ref altRigAlloc.Persistent, maxEntities: 64, maxParticles: 64);
+                const string AltRigSameCounts = """
+                    {
+                      "name": "hero_alt",
+                      "pixelsPerUnit": 100,
+                      "bones": [
+                        { "name": "root", "x": 0, "y": 0 }
+                      ],
+                      "slots": [
+                        { "name": "body_slot", "bone": "root", "attachment": "body_att" }
+                      ],
+                      "skins": {
+                        "default": {
+                          "body_slot": {
+                            "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                          }
+                        },
+                        "shadow": {
+                          "body_slot": {
+                            "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                          }
+                        },
+                        "dash": {
+                          "body_slot": {
+                            "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                          }
+                        }
+                      },
+                      "animations": {
+                        "dash": { "duration": 0.25 },
+                        "jump": { "duration": 0.45 }
+                      }
+                    }
+                    """;
+                byte[] altRigBrig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(AltRigSameCounts), "hero_alt");
+                Rig2DAssetHandle altRigHandle = Rig2DLoader.LoadFromMemory(
+                    altRigBrig,
+                    ref altRigAlloc.Persistent,
+                    ref altRigWorld.Rigs,
+                    BundleId.Invalid,
+                    nameOverride: StringId.Hash("rigs/hero"));
+                Rig2DAssetHandle origRigHandle = Rig2DSystem.FindAsset(in localWorld.Rigs, StringId.Hash("rigs/hero"));
+                if (!altRigHandle.IsValid || altRigHandle != origRigHandle)
+                {
+                    throw new InvalidOperationException($"Expected fresh-world Rig2D handle collision (orig={origRigHandle}, alt={altRigHandle}).");
+                }
+
+                IReadOnlyList<AssetPickerOption> altRigOpts = lv.GetRig2DSecondaryOptions(in altRigWorld, "rigs/hero", out bool altRigLoaded);
+                if (!altRigLoaded)
+                {
+                    throw new InvalidOperationException("GetRig2DSecondaryOptions failed to detect Rig2D in fresh EngineWorld.");
+                }
+
+                AssertPickerOptionValues(altRigOpts, new[] { "dash", "jump", "default", "shadow" }, "Rig2DSecondaryOptionsFreshWorld");
+                if (altRigOpts[0].Badge != "Clip" ||
+                    altRigOpts[1].Badge != "Clip" ||
+                    altRigOpts[2].Badge != "Skin" ||
+                    altRigOpts[3].Badge != "Skin")
+                {
+                    throw new InvalidOperationException("Fresh-world Rig2DSecondaryOptions badges did not order Clips before Skins.");
+                }
+
+                lv.InvalidateLookResolutionCache();
+                IReadOnlyList<AssetPickerOption> restoredRigOpts = lv.GetRig2DSecondaryOptions(in localWorld, "rigs/hero", out bool restoredRigLoaded);
+                if (!restoredRigLoaded)
+                {
+                    throw new InvalidOperationException("GetRig2DSecondaryOptions failed to rebuild after InvalidateLookResolutionCache.");
+                }
+
+                AssertPickerOptionValues(restoredRigOpts, new[] { "attack", "idle", "armored", "default" }, "Rig2DSecondaryOptionsRestored");
+            }
+            finally
+            {
+                altRigAlloc.Dispose();
+            }
+
+            // SecondaryAssetName Undo/Redo
+            if (lv.SetObjectSecondaryAssetName(0, 1, "idle") ||
+                !lv.SetObjectSecondaryAssetName(0, 1, "attack") ||
+                lv.ActiveScene.Doc.Objects[1].SecondaryAssetName.ToString() != "attack" ||
+                !lv.TryUndo() ||
+                lv.ActiveScene.Doc.Objects[1].SecondaryAssetName.ToString() != "idle" ||
+                !lv.TryRedo() ||
+                lv.ActiveScene.Doc.Objects[1].SecondaryAssetName.ToString() != "attack")
+            {
+                throw new InvalidOperationException("SetObjectSecondaryAssetName Undo/Redo verification failed.");
+            }
+
+            // Rig2D hot-reload adds new clip 'run' -> generational handle change automatically refreshes cached secondary options
+            const string HeroRigV2 = """
+                {
+                  "name": "hero",
+                  "pixelsPerUnit": 100,
+                  "bones": [
+                    { "name": "root", "x": 0, "y": 0 }
+                  ],
+                  "slots": [
+                    { "name": "body_slot", "bone": "root", "attachment": "body_att" }
+                  ],
+                  "skins": {
+                    "default": {
+                      "body_slot": {
+                        "body_att": { "type": "region", "image": "parts/body", "width": 32, "height": 32 }
+                      }
+                    }
+                  },
+                  "animations": {
+                    "idle": { "duration": 0.5 },
+                    "attack": { "duration": 0.35 },
+                    "run": { "duration": 0.4 }
+                  }
+                }
+                """;
+            File.WriteAllText(rigPath, HeroRigV2, new UTF8Encoding(false));
+            app.ProcessHotReloadPaths(new[] { rigPath }, proj, ref localWorld);
+            lv.EnsureSynced(ref localWorld, ref localAlloc, app._stageAssets, proj);
+            IReadOnlyList<AssetPickerOption> rigSecReloaded = lv.GetRig2DSecondaryOptions(in localWorld, "rigs/hero", out bool rigLoadedAfter);
+            if (!rigLoadedAfter)
+            {
+                throw new InvalidOperationException("Reloaded Rig2D did not report loaded secondary options.");
+            }
+
+            AssertPickerOptionValues(rigSecReloaded, new[] { "attack", "idle", "run", "default" }, "Rig2DSecondaryOptionsReloaded");
+
+            // Event-driven VFX & Tilemap resolution cache proof (zero per-frame File.Exists) + path safety
+            VfxPresetResolution projVfxRes = lv.ResolveVfxPreset("assets/vfx/fire.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution extVfxRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution travVfxRes = lv.ResolveVfxPreset("../outside_vfx.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution nonVfxRes = lv.ResolveVfxPreset("assets/looks/day.look.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution rootedAbsVfxRes = lv.ResolveVfxPreset(fireVfxPath, browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution leadingSlashVfxRes = lv.ResolveVfxPreset("/assets/vfx/fire.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution leadingBackslashVfxRes = lv.ResolveVfxPreset("\\assets\\vfx\\fire.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution driveRelVfxRes = lv.ResolveVfxPreset("C:assets/vfx/fire.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            if (projVfxRes.Kind != LookPresetResolutionKind.ProjectAsset || !projVfxRes.CanOpenInVfx ||
+                extVfxRes.Kind != LookPresetResolutionKind.ExternalResolved || !extVfxRes.CanOpenInVfx ||
+                travVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || travVfxRes.CanOpenInVfx ||
+                nonVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || nonVfxRes.CanOpenInVfx ||
+                rootedAbsVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || rootedAbsVfxRes.CanOpenInVfx ||
+                leadingSlashVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || leadingSlashVfxRes.CanOpenInVfx ||
+                leadingBackslashVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || leadingBackslashVfxRes.CanOpenInVfx ||
+                driveRelVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || driveRelVfxRes.CanOpenInVfx)
+            {
+                throw new InvalidOperationException(
+                    $"ResolveVfxPreset classification mismatch (proj={projVfxRes.Kind}, ext={extVfxRes.Kind}, trav={travVfxRes.Kind}, nonVfx={nonVfxRes.Kind}, abs={rootedAbsVfxRes.Kind}, slash={leadingSlashVfxRes.Kind}, bslash={leadingBackslashVfxRes.Kind}, drive={driveRelVfxRes.Kind}).");
+            }
+
+            // Delete ext_vfx/custom.vfx.json without refreshing -> cache hit still returns ExternalResolved (proves 0 disk I/O)
+            File.Delete(extVfxPath);
+            VfxPresetResolution cachedExtVfxRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            if (cachedExtVfxRes.Kind != LookPresetResolutionKind.ExternalResolved)
+            {
+                throw new InvalidOperationException("ResolveVfxPreset hit disk instead of serving cached resolution.");
+            }
+
+            browser.Refresh();
+            VfxPresetResolution afterDeleteVfxRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            if (afterDeleteVfxRes.Kind != LookPresetResolutionKind.MissingOrInvalid || afterDeleteVfxRes.CanOpenInVfx)
+            {
+                throw new InvalidOperationException("ResolveVfxPreset did not invalidate cache after AssetBrowserPanel.Refresh().");
+            }
+
+            VfxDataSystem.SaveToFile(extVfxPath, in extVfxPreset, indented: true);
+            browser.Refresh();
+
+            TilemapAssetResolution projTileRes = lv.ResolveTilemapAsset("assets/tilemaps/dungeon.tmj", browser.TilemapAssets, browser.Revision, proj);
+            TilemapAssetResolution extTileRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, proj);
+            TilemapAssetResolution travTileRes = lv.ResolveTilemapAsset("../outside_tilemap.tmj", browser.TilemapAssets, browser.Revision, proj);
+            if (projTileRes.Kind != LookPresetResolutionKind.ProjectAsset ||
+                extTileRes.Kind != LookPresetResolutionKind.ExternalResolved ||
+                travTileRes.Kind != LookPresetResolutionKind.MissingOrInvalid)
+            {
+                throw new InvalidOperationException($"ResolveTilemapAsset classification mismatch (proj={projTileRes.Kind}, ext={extTileRes.Kind}, trav={travTileRes.Kind}).");
+            }
+
+            File.Delete(extTmjPath);
+            TilemapAssetResolution cachedTileRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, proj);
+            if (cachedTileRes.Kind != LookPresetResolutionKind.ExternalResolved)
+            {
+                throw new InvalidOperationException("ResolveTilemapAsset hit disk instead of serving cached resolution.");
+            }
+
+            browser.Refresh();
+            TilemapAssetResolution afterDeleteTileRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, proj);
+            if (afterDeleteTileRes.Kind != LookPresetResolutionKind.MissingOrInvalid)
+            {
+                throw new InvalidOperationException("ResolveTilemapAsset did not invalidate cache after Refresh().");
+            }
+
+            File.WriteAllText(extTmjPath, MinimalTmj, new UTF8Encoding(false));
+            browser.Refresh();
+
+            // Cache invalidation on projectRoot change + bounded cache growth (> 64 distinct keys) for VFX & Tilemap
+            string altProjRoot = Path.Combine(tempDir, "wave3_alt_root");
+            Directory.CreateDirectory(altProjRoot);
+            VfxPresetResolution vfxPrimeRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            VfxPresetResolution vfxAltRootRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, altProjRoot);
+            VfxPresetResolution vfxBackRootRes = lv.ResolveVfxPreset("ext_vfx/custom.vfx.json", browser.VfxAssets, browser.Revision, proj);
+            if (vfxPrimeRes.Kind != LookPresetResolutionKind.ExternalResolved ||
+                vfxAltRootRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                vfxBackRootRes.Kind != LookPresetResolutionKind.ExternalResolved)
+            {
+                throw new InvalidOperationException(
+                    $"ResolveVfxPreset failed to invalidate cache on projectRoot change (prime={vfxPrimeRes.Kind}, alt={vfxAltRootRes.Kind}, back={vfxBackRootRes.Kind}).");
+            }
+
+            TilemapAssetResolution tilePrimeRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, proj);
+            TilemapAssetResolution tileAltRootRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, altProjRoot);
+            TilemapAssetResolution tileBackRootRes = lv.ResolveTilemapAsset("ext_tilemaps/legacy.tmj", browser.TilemapAssets, browser.Revision, proj);
+            if (tilePrimeRes.Kind != LookPresetResolutionKind.ExternalResolved ||
+                tileAltRootRes.Kind != LookPresetResolutionKind.MissingOrInvalid ||
+                tileBackRootRes.Kind != LookPresetResolutionKind.ExternalResolved)
+            {
+                throw new InvalidOperationException(
+                    $"ResolveTilemapAsset failed to invalidate cache on projectRoot change (prime={tilePrimeRes.Kind}, alt={tileAltRootRes.Kind}, back={tileBackRootRes.Kind}).");
+            }
+
+            for (int i = 0; i < 80; i++)
+            {
+                _ = lv.ResolveVfxPreset($"assets/vfx/bounded_{i}.vfx.json", browser.VfxAssets, browser.Revision, proj);
+                _ = lv.ResolveTilemapAsset($"assets/tilemaps/bounded_{i}.tmj", browser.TilemapAssets, browser.Revision, proj);
+                if (lv.CachedVfxResolutionCount > 64 || lv.CachedTilemapResolutionCount > 64)
+                {
+                    throw new InvalidOperationException(
+                        $"Resolution cache exceeded 64-entry bound at iteration {i} (vfx={lv.CachedVfxResolutionCount}, tilemap={lv.CachedTilemapResolutionCount}).");
+                }
+            }
+
+            if (lv.CachedVfxResolutionCount == 0 || lv.CachedTilemapResolutionCount == 0)
+            {
+                throw new InvalidOperationException("Resolution caches unexpectedly empty after bounded-growth lookups.");
+            }
+
+            // 5. "Open in VFX" action workflow (clean, same clean file, project-contained full path, edge rejections, dirty guard, same dirty file focus, corrupt rejection, non-active additive scene)
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            if (!app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                app._vfxWorkspace.ActiveInspectorTab != 0 ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath) ||
+                app._vfxWorkspace.VfxDoc.IsDirty)
+            {
+                throw new InvalidOperationException("Clean OpenVfxPresetInVfxWorkspace failed to open fire.vfx.json in VFX tab.");
+            }
+
+            // 5.0a Already-open CLEAN same .vfx.json -> switches cleanly without prompting or dirtying
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            if (!app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                app._vfxWorkspace.ActiveInspectorTab != 0 ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath) ||
+                app._vfxWorkspace.VfxDoc.IsDirty)
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace on already-open clean file failed.");
+            }
+
+            // 5.0b Project-contained full/absolute path still opens cleanly in OpenVfxPresetInVfxWorkspace (while ResolveVfxPreset rejected it above)
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            if (!app.OpenVfxPresetInVfxWorkspace(fireVfxPath, ref localWorld, ref localAlloc, proj) ||
+                app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                app._vfxWorkspace.ActiveInspectorTab != 0 ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath))
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace failed to open project-contained full path.");
+            }
+
+            // 5.0c Invalid/unsafe OpenVfxPresetInVfxWorkspace inputs (non-.vfx.json, traversal, NUL, leading backslash, UNC, empty projectRoot)
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            int errBeforeEdgeVfxOpen = app._console.ErrorCount;
+            if (app.OpenVfxPresetInVfxWorkspace("assets/looks/day.look.json", ref localWorld, ref localAlloc, proj) ||
+                app.OpenVfxPresetInVfxWorkspace("../outside_vfx.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json\0", ref localWorld, ref localAlloc, proj) ||
+                app.OpenVfxPresetInVfxWorkspace("\\assets\\vfx\\fire.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app.OpenVfxPresetInVfxWorkspace("//host/share/a.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json", ref localWorld, ref localAlloc, string.Empty) ||
+                app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.Level ||
+                app._console.ErrorCount < errBeforeEdgeVfxOpen + 6)
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace did not reject invalid/unsafe path edge cases cleanly.");
+            }
+
+            // Dirty fire.vfx.json and return to Level
+            app._vfxWorkspace.VfxDoc.Preset.EmitRate = 123f;
+            app._vfxWorkspace.VfxDoc.CommitUndo();
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+
+            // 5a. Same dirty file -> focuses VFX tab directly WITHOUT prompting or clobbering unsaved edits
+            if (!app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                app._vfxWorkspace.ActiveInspectorTab != 0 ||
+                MathF.Abs(app._vfxWorkspace.VfxDoc.Preset.EmitRate - 123f) > 1e-3f ||
+                !app._vfxWorkspace.VfxDoc.IsDirty)
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace on already-open dirty file prompted or clobbered edits.");
+            }
+
+            // 5b. Corrupt .vfx.json while VfxDoc is dirty -> rejected cleanly WITHOUT unsaved prompt or mutating VfxDoc/workspace
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            int errBeforeDirtyCorrupt = app._console.ErrorCount;
+            if (app.OpenVfxPresetInVfxWorkspace("assets/vfx/corrupt.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app._confirmActionModal ||
+                app._console.ErrorCount <= errBeforeDirtyCorrupt ||
+                app._activeWorkspace != EditorWorkspaceKind.Level ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath) ||
+                MathF.Abs(app._vfxWorkspace.VfxDoc.Preset.EmitRate - 123f) > 1e-3f)
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace on corrupt .vfx.json with dirty VfxDoc failed to reject cleanly.");
+            }
+
+            // 5c. Different valid .vfx.json while VfxDoc is dirty -> dirty guard triggers; Cancel keeps fire dirty; Save & Continue saves fire (refreshing level) & opens ice
+            if (app.OpenVfxPresetInVfxWorkspace("assets/vfx/ice.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                !app._confirmActionModal)
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace did not trigger dirty-VFX guard for different valid target.");
+            }
+
+            app.CancelPendingAction();
+            if (app._confirmActionModal || !app._vfxWorkspace.VfxDoc.IsDirty || app._activeWorkspace != EditorWorkspaceKind.Level)
+            {
+                throw new InvalidOperationException("CancelPendingAction did not preserve dirty VFX and Level workspace.");
+            }
+
+            lv.EnsureSynced(ref localWorld, ref localAlloc, app._stageAssets, proj);
+            _ = app.OpenVfxPresetInVfxWorkspace("assets/vfx/ice.vfx.json", ref localWorld, ref localAlloc, proj);
+            app.BeginSaveAndContinuePendingAction(ref localWorld, ref localAlloc, proj);
+            if (app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                app._vfxWorkspace.ActiveInspectorTab != 0 ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, iceVfxPath) ||
+                !lv.IsSceneDirty)
+            {
+                throw new InvalidOperationException("Save & Continue on OpenVfxPresetInVfxWorkspace failed to save fire, dirty referencing Level, and open ice.");
+            }
+
+            // Confirm fire.vfx.json on disk actually persisted EmitRate == 123
+            if (!VfxDataSystem.TryLoadFromFile(fireVfxPath, out VfxPresetData savedFire, out _) ||
+                MathF.Abs(savedFire.EmitRate - 123f) > 1e-3f)
+            {
+                throw new InvalidOperationException("Save & Continue did not persist dirty fire.vfx.json edits.");
+            }
+
+            // 5d. Discard & Continue discards dirty ice edits and opens fire
+            app._vfxWorkspace.VfxDoc.Preset.EmitRate = 321f;
+            app._vfxWorkspace.VfxDoc.CommitUndo();
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            _ = app.OpenVfxPresetInVfxWorkspace("assets/vfx/fire.vfx.json", ref localWorld, ref localAlloc, proj);
+            if (!app._confirmActionModal)
+            {
+                throw new InvalidOperationException("Expected pending action before Discard & Continue.");
+            }
+
+            app.DiscardAndContinuePendingAction(ref localWorld, ref localAlloc, proj);
+            if (app._confirmActionModal ||
+                app._activeWorkspace != EditorWorkspaceKind.VfxLook ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath) ||
+                app._vfxWorkspace.VfxDoc.IsDirty)
+            {
+                throw new InvalidOperationException("Discard & Continue failed to discard dirty VFX and open fire.vfx.json.");
+            }
+
+            // 5e. Corrupt .vfx.json while VfxDoc is clean -> rejected cleanly
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            int errBeforeCleanCorrupt = app._console.ErrorCount;
+            if (app.OpenVfxPresetInVfxWorkspace("assets/vfx/corrupt.vfx.json", ref localWorld, ref localAlloc, proj) ||
+                app._console.ErrorCount <= errBeforeCleanCorrupt ||
+                app._activeWorkspace != EditorWorkspaceKind.Level ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, fireVfxPath))
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace on corrupt .vfx.json with clean VfxDoc failed.");
+            }
+
+            // 5f. Non-active additive scene ParticleEmitter -> Open in VFX works cleanly
+            var addDoc = new LevelDocument();
+            addDoc.NewEmpty("additive_vfx");
+            var addVfxObj = LevelObjectData.Default;
+            addVfxObj.Name = FixedString64.From("AdditiveIceVfx");
+            addVfxObj.Kind = LevelObjectKind.ParticleEmitter;
+            addVfxObj.AssetName = FixedString256.From("assets/vfx/ice.vfx.json");
+            addDoc.Objects.Add(addVfxObj);
+            string addScenePath = Path.Combine(assetsScenes, "additive_vfx.blevel.json");
+            if (!addDoc.SaveAs(addScenePath, out string addSaveErr))
+            {
+                throw new InvalidOperationException($"Failed to save additive scene: {addSaveErr}");
+            }
+
+            if (!app.OpenSceneAdditiveFile(addScenePath, ref localWorld, proj) || lv.Scenes.Count < 2)
+            {
+                throw new InvalidOperationException("Failed to open additive scene for Open in VFX test.");
+            }
+
+            lv.SetActiveScene(0);
+            lv.Select(1, LevelSelectionKind.Object, 0);
+            string addObjAsset = lv.Scenes[1].Doc.Objects[0].AssetName.ToString();
+            VfxPresetResolution addObjVfxRes = lv.ResolveVfxPreset(addObjAsset, browser.VfxAssets, browser.Revision, proj);
+            if (!addObjVfxRes.CanOpenInVfx ||
+                !app.OpenVfxPresetInVfxWorkspace(addObjVfxRes.ResolvedFullPath, ref localWorld, ref localAlloc, proj) ||
+                !AreSameFilePath(app._vfxWorkspace.VfxDoc.FilePath, iceVfxPath))
+            {
+                throw new InvalidOperationException("OpenVfxPresetInVfxWorkspace failed for ParticleEmitter in non-active additive scene.");
+            }
+
+            // Font "+Level" browser insertion creates Text object with canonical key
+            ProjectAssetItem gameFontItem = FindItemByCanonicalKey(browser.FontAssets, "game_font");
+            int countBeforeFontInsert = lv.ActiveScene.Doc.Objects.Count;
+            lv.Select(0, LevelSelectionKind.None, -1);
+            lv.InsertAssetFromBrowser(gameFontItem, app._console);
+            if (lv.ActiveScene.Doc.Objects.Count != countBeforeFontInsert + 1 ||
+                lv.ActiveScene.Doc.Objects[countBeforeFontInsert].Kind != LevelObjectKind.Text ||
+                lv.ActiveScene.Doc.Objects[countBeforeFontInsert].AssetName.ToString() != "game_font")
+            {
+                throw new InvalidOperationException("InsertAssetFromBrowser for .ttf font did not insert Text object with canonical font key.");
+            }
+
+            // 6. VfxLookWorkspace pickers (SpriteRegionName, TextureName, CustomShaderName, CustomPostFxShaderName)
+            VfxLookWorkspace vfxWs = app._vfxWorkspace;
+            vfxWs.SelectVfxTab();
+            vfxWs.VfxDoc.NewDefault();
+            vfxWs.LookDoc.NewDefault();
+
+            if (!vfxWs.SetVfxSpriteRegionName("hud_panel", ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.SetVfxSpriteRegionName("hud_panel", ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.VfxDoc.Preset.SpriteRegionName.ToString() != "hud_panel" ||
+                !vfxWs.VfxDoc.IsDirty)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace.SetVfxSpriteRegionName failed or did not guard no-op.");
+            }
+
+            if (!vfxWs.SetVfxTextureName("tile_noise", ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.VfxDoc.Preset.TextureName.ToString() != "tile_noise" ||
+                !vfxWs.SetVfxCustomShaderName("hologram_energy", ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.VfxDoc.Preset.CustomShaderName.ToString() != "hologram_energy")
+            {
+                throw new InvalidOperationException("VfxLookWorkspace TextureName or CustomShaderName setter failed.");
+            }
+
+            if (!vfxWs.TryUndo(ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.VfxDoc.Preset.CustomShaderName.Length != 0 ||
+                !vfxWs.TryRedo(ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.VfxDoc.Preset.CustomShaderName.ToString() != "hologram_energy")
+            {
+                throw new InvalidOperationException("VfxLookWorkspace VFX picker Undo/Redo failed.");
+            }
+
+            vfxWs.SelectPostFxTab();
+            if (!vfxWs.SetLookCustomPostFxShaderName("postfx/filmic_grade") ||
+                vfxWs.SetLookCustomPostFxShaderName("postfx/filmic_grade") ||
+                vfxWs.LookDoc.Preset.CustomPostFxShaderName.ToString() != "postfx/filmic_grade" ||
+                !vfxWs.LookDoc.IsDirty ||
+                !vfxWs.TryUndo(ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.LookDoc.Preset.CustomPostFxShaderName.Length != 0 ||
+                !vfxWs.TryRedo(ref localWorld, proj, ref localAlloc, app._stageAssets) ||
+                vfxWs.LookDoc.Preset.CustomPostFxShaderName.ToString() != "postfx/filmic_grade")
+            {
+                throw new InvalidOperationException("VfxLookWorkspace Look CustomPostFxShaderName picker Undo/Redo failed.");
+            }
+
+            // 7. UiWorkspace pickers + AssetBrowserActionKind.AssignToUi
+            if (!UiWorkspace.KindUsesFont(UiNodeKind.Label) ||
+                !UiWorkspace.KindUsesFont(UiNodeKind.Button) ||
+                !UiWorkspace.KindUsesFont(UiNodeKind.Toggle) ||
+                !UiWorkspace.KindUsesFont(UiNodeKind.TextInput) ||
+                UiWorkspace.KindUsesFont(UiNodeKind.Container) ||
+                UiWorkspace.KindUsesFont(UiNodeKind.ScrollArea) ||
+                UiWorkspace.KindUsesFont(UiNodeKind.Image) ||
+                UiWorkspace.KindUsesFont(UiNodeKind.Slider) ||
+                UiWorkspace.KindUsesFont(UiNodeKind.ProgressBar))
+            {
+                throw new InvalidOperationException("UiWorkspace.KindUsesFont matrix mismatch.");
+            }
+
+            UiWorkspace uiWs = app._uiWorkspace;
+            uiWs.Doc.Nodes.Clear();
+            var uiRoot = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("root"),
+                IdText = FixedString64.From("root"),
+                Name = FixedString64.From("Root"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Container,
+                Style = UiStyle.DefaultContainer(),
+                Visible = 1,
+            };
+            var uiImg = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("banner"),
+                IdText = FixedString64.From("banner"),
+                Name = FixedString64.From("Banner"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Image,
+                Style = UiStyle.DefaultContainer(),
+                Visible = 1,
+            };
+            var uiLabel = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("title"),
+                IdText = FixedString64.From("title"),
+                Name = FixedString64.From("Title"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Label,
+                Style = UiStyle.DefaultLabel(default, 0.45f),
+                Text = FixedString256.From("Hello"),
+                Visible = 1,
+            };
+            var uiBtn = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("play"),
+                IdText = FixedString64.From("play"),
+                Name = FixedString64.From("Play"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Button,
+                Style = UiStyle.DefaultButton(default),
+                Text = FixedString256.From("Play"),
+                Visible = 1,
+            };
+            var uiSlider = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("vol"),
+                IdText = FixedString64.From("vol"),
+                Name = FixedString64.From("Volume"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Slider,
+                Style = UiStyle.DefaultContainer(),
+                MinValue = 0f,
+                MaxValue = 1f,
+                DefaultFloat = 0.5f,
+                Visible = 1,
+            };
+            uiWs.Doc.Nodes.Add(uiRoot);
+            uiWs.Doc.Nodes.Add(uiImg);
+            uiWs.Doc.Nodes.Add(uiLabel);
+            uiWs.Doc.Nodes.Add(uiBtn);
+            uiWs.Doc.Nodes.Add(uiSlider);
+            uiWs.Doc.CommitUndo();
+            uiWs.Doc.IsDirty = false;
+            uiWs.PreloadReferencedAssets(ref localWorld, ref localAlloc, proj);
+
+            ProjectAssetItem hudPanelItem = FindItemByCanonicalKey(browser.SpriteRegionAssets, "hud_panel");
+            ProjectAssetItem tileNoiseItem = FindItemByCanonicalKey(browser.StandaloneTextureAssets, "tile_noise");
+            ProjectAssetItem modelItem = FindItemByCanonicalKey(browser.ModelAssets, "props/crate");
+            ProjectAssetItem? gltfExtTexItem = null;
+            for (int i = 0; i < browser.Items.Count; i++)
+            {
+                if (browser.Items[i].IsGltfExternalTexture)
+                {
+                    gltfExtTexItem = browser.Items[i];
+                    break;
+                }
+            }
+
+            if (!gltfExtTexItem.HasValue)
+            {
+                throw new InvalidOperationException("Expected glTF external companion texture ext_albedo.png to be flagged IsGltfExternalTexture.");
+            }
+
+            // 7a. AssignToUi with atlased sprite -> succeeds, switches to UI, sets AtlasRegionName, commits Undo, marks dirty
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            uiWs.SelectNodeForTest(1); // Image
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, hudPanelItem), ref localWorld, ref localAlloc, proj);
+            if (app._activeWorkspace != EditorWorkspaceKind.Ui ||
+                uiWs.Doc.Nodes[1].AtlasRegionName.ToString() != "hud_panel" ||
+                !uiWs.Doc.IsDirty ||
+                !uiWs.IsLayoutDirty ||
+                !uiWs.IsAssetsDirty)
+            {
+                throw new InvalidOperationException("AssignToUi failed for atlased sprite on Image widget.");
+            }
+
+            uiWs.PreloadReferencedAssets(ref localWorld, ref localAlloc, proj);
+            if (!uiWs.TryUndo() ||
+                uiWs.Doc.Nodes[1].AtlasRegionName.Length != 0 ||
+                !uiWs.IsAssetsDirty ||
+                !uiWs.TryRedo() ||
+                uiWs.Doc.Nodes[1].AtlasRegionName.ToString() != "hud_panel" ||
+                !uiWs.IsAssetsDirty)
+            {
+                throw new InvalidOperationException("UiWorkspace Undo/Redo after AssignToUi failed or did not mark assets dirty.");
+            }
+
+            // 7b. AssignToUi with .ttf font on Label -> succeeds
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            uiWs.SelectNodeForTest(2); // Label
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, gameFontItem), ref localWorld, ref localAlloc, proj);
+            if (app._activeWorkspace != EditorWorkspaceKind.Ui ||
+                uiWs.Doc.Nodes[2].FontName.ToString() != "game_font")
+            {
+                throw new InvalidOperationException("AssignToUi failed for .ttf font on Label widget.");
+            }
+
+            // 7c. Rejections: font on non-text Image, standalone texture, glTF companion texture, non-UI category, no selection, and non-pack-indexed loose media
+            app.SwitchWorkspace(EditorWorkspaceKind.Level, ref localWorld);
+            uiWs.SelectNodeForTest(1); // Image (does not use font)
+            int warnsBeforeUiReject = app._console.WarnCount;
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, gameFontItem), ref localWorld, ref localAlloc, proj);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, tileNoiseItem), ref localWorld, ref localAlloc, proj);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, gltfExtTexItem.Value), ref localWorld, ref localAlloc, proj);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, modelItem), ref localWorld, ref localAlloc, proj);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, looseSheetItem), ref localWorld, ref localAlloc, proj);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, unbundledPngItem), ref localWorld, ref localAlloc, proj);
+            uiWs.SelectNodeForTest(2); // Label (uses font, so rejection proves !IsPackIndexed check)
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, looseFontItem), ref localWorld, ref localAlloc, proj);
+            uiWs.SelectNodeForTest(-1);
+            app.HandleAssetBrowserAction(new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, hudPanelItem), ref localWorld, ref localAlloc, proj);
+            if (app._activeWorkspace != EditorWorkspaceKind.Level ||
+                app._console.WarnCount < warnsBeforeUiReject + 8 ||
+                uiWs.Doc.Nodes[1].AtlasRegionName.ToString() != "hud_panel" ||
+                uiWs.Doc.Nodes[1].FontName.Length != 0 ||
+                uiWs.Doc.Nodes[2].FontName.ToString() != "game_font")
+            {
+                throw new InvalidOperationException("AssignToUi did not reject invalid or non-pack-indexed UI assignments cleanly with warnings.");
+            }
+
+            // 8. Narrow-inspector headless ImGui draw verification across ALL 3 workspaces + AssetBrowser (0 ImGui stack imbalances)
+            lv.ResetToSingleNewScene(withStarterContent: false);
+            LevelObjectKind[] allKinds =
+            {
+                LevelObjectKind.Empty,
+                LevelObjectKind.GltfModel,
+                LevelObjectKind.Sprite,
+                LevelObjectKind.Rig2D,
+                LevelObjectKind.PointLight,
+                LevelObjectKind.Camera,
+                LevelObjectKind.ParticleEmitter,
+                LevelObjectKind.Text,
+                LevelObjectKind.Tilemap,
+            };
+            string[] validAssetsByKind =
+            {
+                string.Empty,
+                "props/crate",
+                "hud_panel",
+                "rigs/hero",
+                string.Empty,
+                string.Empty,
+                "assets/vfx/fire.vfx.json",
+                "game_font",
+                "assets/tilemaps/dungeon.tmj",
+            };
+            string[] edgeAssetsByKind =
+            {
+                "ignored_empty",
+                "missing/model_key",
+                "__editor_glow__",
+                "rigs/missing_rig",
+                "ignored_light",
+                "ignored_cam",
+                "assets/vfx/missing_vfx.vfx.json",
+                "missing_font_key",
+                "assets/tilemaps/missing_map.tmj",
+            };
+
+            for (int k = 0; k < allKinds.Length; k++)
+            {
+                var o = LevelObjectData.Default;
+                o.Name = FixedString64.From($"Obj_{allKinds[k]}");
+                o.Kind = allKinds[k];
+                o.AssetName = FixedString256.From(validAssetsByKind[k]);
+                if (allKinds[k] == LevelObjectKind.Rig2D)
+                {
+                    o.SecondaryAssetName = FixedString256.From("idle");
+                }
+
+                lv.ActiveScene.Doc.Objects.Add(o);
+            }
+
+            lv.MarkSceneDirty();
+            lv.EnsureSynced(ref localWorld, ref localAlloc, app._stageAssets, proj);
+
+            float[] narrowWidths = { 400f, 240f, 200f };
+            ImGuiContextPtr ctx = ImGui.CreateContext();
+            try
+            {
+                ImGui.SetCurrentContext(ctx);
+                ImGuiSdl3Input.ConfigureContext();
+                ImGuiIOPtr io = ImGui.GetIO();
+                io.DisplaySize = new Vector2(1280f, 720f);
+                io.DeltaTime = 1f / 60f;
+
+                for (int w = 0; w < narrowWidths.Length; w++)
+                {
+                    float inspW = narrowWidths[w];
+
+                    // 8a. Level Inspector across all 9 kinds (valid + edge/missing + empty)
+                    for (int k = 0; k < allKinds.Length; k++)
+                    {
+                        for (int pass = 0; pass < 3; pass++)
+                        {
+                            LevelObjectData obj = lv.ActiveScene.Doc.Objects[k];
+                            obj.AssetName = pass switch
+                            {
+                                0 => FixedString256.From(validAssetsByKind[k]),
+                                1 => FixedString256.From(edgeAssetsByKind[k]),
+                                _ => default,
+                            };
+                            if (allKinds[k] == LevelObjectKind.Rig2D)
+                            {
+                                obj.SecondaryAssetName = pass switch
+                                {
+                                    0 => FixedString256.From("idle"),
+                                    1 => FixedString256.From("missing_clip_name"),
+                                    _ => default,
+                                };
+                            }
+
+                            lv.ActiveScene.Doc.Objects[k] = obj;
+                            lv.Select(0, LevelSelectionKind.Object, k);
+
+                            ImGui.NewFrame();
+                            ImGui.SetNextWindowPos(new Vector2(820f, 40f), ImGuiCond.Always);
+                            ImGui.SetNextWindowSize(new Vector2(inspW, 620f), ImGuiCond.Always);
+                            _ = lv.DrawInspectorPanel(ref localWorld, app._console, browser);
+                            ImGui.Render();
+                        }
+                    }
+
+                    // 8b. VFX & Look-Dev Inspector (VFX Flipbook open + PostFxCustom open, valid / missing / empty)
+                    for (int pass = 0; pass < 3; pass++)
+                    {
+                        vfxWs.VfxDoc.Preset.SpriteRegionName = pass switch
+                        {
+                            0 => FixedString256.From("hud_panel"),
+                            1 => FixedString256.From("missing_region"),
+                            _ => default,
+                        };
+                        vfxWs.VfxDoc.Preset.TextureName = pass switch
+                        {
+                            0 => FixedString256.From("tile_noise"),
+                            1 => FixedString256.From("__editor_glow__"),
+                            _ => FixedString256.From("missing_tex"),
+                        };
+                        vfxWs.VfxDoc.Preset.CustomShaderName = pass switch
+                        {
+                            0 => FixedString256.From("hologram_energy"),
+                            1 => FixedString256.From("missing_vfx_shader"),
+                            _ => default,
+                        };
+                        vfxWs.LookDoc.Preset.CustomPostFxShaderName = pass switch
+                        {
+                            0 => FixedString256.From("postfx/filmic_grade"),
+                            1 => FixedString256.From("missing_postfx_shader"),
+                            _ => default,
+                        };
+
+                        // Draw VFX tab with VfxFlipbook forced open
+                        vfxWs.SelectVfxTab();
+                        ImGui.NewFrame();
+                        ImGui.SetNextWindowPos(new Vector2(820f, 40f), ImGuiCond.Always);
+                        ImGui.SetNextWindowSize(new Vector2(inspW, 620f), ImGuiCond.Always);
+                        if (ImGui.Begin(EditorPanels.Inspector))
+                        {
+                            ImGui.GetStateStorage().SetBool(ImGui.GetID("VfxFlipbook"), true);
+                        }
+
+                        ImGui.End();
+                        vfxWs.DrawInspectorPanel(ref localWorld, proj, ref localAlloc, app._stageAssets, browser);
+                        ImGui.Render();
+
+                        // Draw Post-FX tab with PostFxCustom forced open
+                        vfxWs.SelectPostFxTab();
+                        ImGui.NewFrame();
+                        ImGui.SetNextWindowPos(new Vector2(820f, 40f), ImGuiCond.Always);
+                        ImGui.SetNextWindowSize(new Vector2(inspW, 620f), ImGuiCond.Always);
+                        if (ImGui.Begin(EditorPanels.Inspector))
+                        {
+                            ImGui.GetStateStorage().SetBool(ImGui.GetID("PostFxCustom"), true);
+                        }
+
+                        ImGui.End();
+                        vfxWs.DrawInspectorPanel(ref localWorld, proj, ref localAlloc, app._stageAssets, browser);
+                        ImGui.Render();
+                    }
+
+                    // 8c. UI Inspector across Container, Image, Label, Button, Slider (valid / missing / empty)
+                    for (int n = 0; n < uiWs.Doc.Nodes.Count; n++)
+                    {
+                        for (int pass = 0; pass < 3; pass++)
+                        {
+                            UiLayoutNodeData uNode = uiWs.Doc.Nodes[n];
+                            uNode.AtlasRegionName = pass switch
+                            {
+                                0 => FixedString256.From("hud_panel"),
+                                1 => FixedString256.From("missing_ui_region"),
+                                _ => default,
+                            };
+                            uNode.FontName = pass switch
+                            {
+                                0 => FixedString256.From("game_font"),
+                                1 => FixedString256.From("missing_ui_font"),
+                                _ => default,
+                            };
+                            uiWs.Doc.Nodes[n] = uNode;
+                            uiWs.SelectNodeForTest(n);
+
+                            ImGui.NewFrame();
+                            ImGui.SetNextWindowPos(new Vector2(820f, 40f), ImGuiCond.Always);
+                            ImGui.SetNextWindowSize(new Vector2(inspW, 620f), ImGuiCond.Always);
+                            uiWs.DrawInspectorPanel(in localWorld, browser);
+                            ImGui.Render();
+                        }
+                    }
+                }
+
+                // 8d. AssetBrowserPanel headless ImGui draw in Grid + List mode with Fonts & Shaders categories
+                browser.GridView = true;
+                ImGui.NewFrame();
+                ImGui.SetNextWindowPos(new Vector2(20f, 460f), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(760f, 220f), ImGuiCond.Always);
+                _ = browser.DrawPanel();
+                ImGui.Render();
+
+                browser.GridView = false;
+                ImGui.NewFrame();
+                ImGui.SetNextWindowPos(new Vector2(20f, 460f), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(760f, 220f), ImGuiCond.Always);
+                _ = browser.DrawPanel();
+                ImGui.Render();
+            }
+            finally
+            {
+                ImGui.DestroyContext(ctx);
+                EditorTheme.ResetFontRefs();
+            }
+        }
+        finally
+        {
+            app._playController.Dispose();
+            app._packController.Dispose();
+            app._vfxWorkspace.Dispose(ref localWorld, ref localAlloc);
+            app._levelWorkspace.Dispose(ref localWorld, ref localAlloc);
+            app._uiWorkspace.Dispose();
+            app._thumbnailCache.Dispose(app._imguiRenderer);
+            app._stageAssets.Dispose(ref localWorld);
+            localAlloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunGeneralizedAssetPickersSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void AssertPickerOptionValues(IReadOnlyList<AssetPickerOption> options, string[] expectedValues, string listName)
+    {
+        if (options.Count != expectedValues.Length)
+        {
+            string actual = string.Join(", ", GetOptionValues(options));
+            string expected = string.Join(", ", expectedValues);
+            throw new InvalidOperationException($"{listName} count mismatch: expected [{expected}] ({expectedValues.Length}), got [{actual}] ({options.Count}).");
+        }
+
+        for (int i = 0; i < expectedValues.Length; i++)
+        {
+            if (!string.Equals(options[i].Value, expectedValues[i], StringComparison.Ordinal))
+            {
+                string actual = string.Join(", ", GetOptionValues(options));
+                string expected = string.Join(", ", expectedValues);
+                throw new InvalidOperationException($"{listName}[{i}] mismatch: expected [{expected}], got [{actual}].");
+            }
+        }
+    }
+
+    private static string[] GetOptionValues(IReadOnlyList<AssetPickerOption> options)
+    {
+        var values = new string[options.Count];
+        for (int i = 0; i < options.Count; i++)
+        {
+            values[i] = options[i].Value;
+        }
+
+        return values;
+    }
+
+    private static ProjectAssetItem FindItemByCanonicalKey(IReadOnlyList<ProjectAssetItem> items, string canonicalKey)
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i].CanonicalKey, canonicalKey, StringComparison.Ordinal))
+            {
+                return items[i];
+            }
+        }
+
+        throw new InvalidOperationException($"Expected indexed asset with canonical key '{canonicalKey}'.");
+    }
+
+    private static ProjectAssetItem FindItemByRelativePath(IReadOnlyList<ProjectAssetItem> items, string relativePath)
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i].RelativePath, relativePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return items[i];
+            }
+        }
+
+        throw new InvalidOperationException($"Expected scanned asset with relative path '{relativePath}'.");
     }
 
     private static bool TryFindSceneEmitterRate(in EngineWorld world, SceneId sceneId, out float emitRate)

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using BringEditor.Core;
 using BringEditor.UI;
+using BringEngine.Assets;
 using BringEngine.Assets.Data;
 using BringEngine.Assets.Gltf;
 using BringEngine.Core.Handles;
@@ -116,6 +118,12 @@ public sealed unsafe class VfxLookWorkspace
     {
         _activeInspectorTab = 1;
         _pendingInspectorTab = 1;
+    }
+
+    public void SelectPostFxTab()
+    {
+        _activeInspectorTab = 2;
+        _pendingInspectorTab = 2;
     }
 
     public bool IsPlaying
@@ -510,7 +518,12 @@ public sealed unsafe class VfxLookWorkspace
         ImGui.End();
     }
 
-    public void DrawInspectorPanel(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    public void DrawInspectorPanel(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        AssetBrowserPanel? assetBrowser = null)
     {
         if (!ImGui.Begin(EditorPanels.Inspector))
         {
@@ -525,7 +538,7 @@ public sealed unsafe class VfxLookWorkspace
             {
                 _activeInspectorTab = 0;
                 ImGui.Dummy(new Vector2(0f, 3f));
-                DrawVfxInspector(ref world, projectRoot, ref alloc, stageAssets);
+                DrawVfxInspector(ref world, projectRoot, ref alloc, stageAssets, assetBrowser);
                 ImGui.EndTabItem();
             }
 
@@ -543,7 +556,7 @@ public sealed unsafe class VfxLookWorkspace
             {
                 _activeInspectorTab = 2;
                 ImGui.Dummy(new Vector2(0f, 3f));
-                DrawPostFxInspector();
+                DrawPostFxInspector(assetBrowser);
                 ImGui.EndTabItem();
             }
 
@@ -552,6 +565,80 @@ public sealed unsafe class VfxLookWorkspace
         }
 
         ImGui.End();
+    }
+
+    public bool SetVfxSpriteRegionName(
+        string? value,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        string current = VfxDoc.Preset.SpriteRegionName.Length > 0 ? VfxDoc.Preset.SpriteRegionName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        VfxDoc.Preset.SpriteRegionName = FixedString256.From(normalized);
+        VfxDoc.CommitUndo();
+        SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+        return true;
+    }
+
+    public bool SetVfxTextureName(
+        string? value,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        string current = VfxDoc.Preset.TextureName.Length > 0 ? VfxDoc.Preset.TextureName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        VfxDoc.Preset.TextureName = FixedString256.From(normalized);
+        VfxDoc.CommitUndo();
+        SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+        return true;
+    }
+
+    public bool SetVfxCustomShaderName(
+        string? value,
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets)
+    {
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        string current = VfxDoc.Preset.CustomShaderName.Length > 0 ? VfxDoc.Preset.CustomShaderName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        VfxDoc.Preset.CustomShaderName = FixedString256.From(normalized);
+        VfxDoc.CommitUndo();
+        SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+        return true;
+    }
+
+    public bool SetLookCustomPostFxShaderName(string? value)
+    {
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        string current = LookDoc.Preset.CustomPostFxShaderName.Length > 0 ? LookDoc.Preset.CustomPostFxShaderName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        LookDoc.Preset.CustomPostFxShaderName = FixedString256.From(normalized);
+        LookDoc.CommitUndo();
+        return true;
     }
 
     public bool TryUndo(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
@@ -648,7 +735,12 @@ public sealed unsafe class VfxLookWorkspace
         SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
     }
 
-    private void DrawVfxInspector(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
+    private void DrawVfxInspector(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        AssetBrowserPanel? assetBrowser)
     {
         ref VfxPresetData p = ref VfxDoc.Preset;
         bool changed = false;
@@ -879,14 +971,75 @@ public sealed unsafe class VfxLookWorkspace
                 changed |= ImGuiFieldHelpers.DragVec4("##BaseUv", ref p.BaseUvRect, 0.01f, 0f, 1f);
                 commit |= ImGui.IsItemDeactivatedAfterEdit();
 
-                changed |= EditorUi.PropertyText("Texture Name", ref p.TextureName, out bool c5);
-                commit |= c5;
+                string curRegion = p.SpriteRegionName.Length > 0 ? p.SpriteRegionName.ToString() : string.Empty;
+                IReadOnlyList<AssetPickerOption>? regionOptions = assetBrowser?.SpriteRegionPickerOptions;
+                AssetPickerValueStatus regionStatus = ResolveSpriteRegionStatus(in world, curRegion, regionOptions, out int regionMatchIdx, out string? regionCustomBadge);
+                AssetPickerResult regionPick = EditorUi.AssetPickerCombo(
+                    "VfxSpriteRegionPicker",
+                    "Sprite Region",
+                    curRegion,
+                    regionOptions,
+                    emptyDisplayLabel: "(None / Use Texture)",
+                    emptyListHint: "No atlased sprite regions found in raw_assets/",
+                    rowTooltip: "Atlased sprite region key (recommended for GPU-batched VFX flipbooks; takes priority over Texture Name)",
+                    missingTooltip: $"Sprite region '{curRegion.Trim()}' was not found in indexed atlased raw_assets/.\nValue is preserved; pick an atlased sprite or (None / Use Texture) to clear.",
+                    customIcon: EditorIcons.Image,
+                    customBadge: regionCustomBadge,
+                    statusOverride: regionStatus,
+                    matchedIndexOverride: regionMatchIdx,
+                    caseSensitiveMatch: true);
+                if (regionPick.Changed)
+                {
+                    p.SpriteRegionName = FixedString256.From(regionPick.NewValue);
+                    changed = true;
+                    commit = true;
+                }
 
-                changed |= EditorUi.PropertyText("Sprite Region", ref p.SpriteRegionName, out bool c6);
-                commit |= c6;
+                string curTexture = p.TextureName.Length > 0 ? p.TextureName.ToString() : string.Empty;
+                IReadOnlyList<AssetPickerOption>? standaloneOptions = assetBrowser?.StandaloneTexturePickerOptions;
+                AssetPickerValueStatus texStatus = ResolveStandaloneTextureStatus(in world, curTexture, standaloneOptions, out int texMatchIdx, out string? texCustomBadge);
+                AssetPickerResult texPick = EditorUi.AssetPickerCombo(
+                    "VfxTexturePicker",
+                    "Texture Name",
+                    curTexture,
+                    standaloneOptions,
+                    emptyDisplayLabel: "(None / Default Glow)",
+                    emptyListHint: "No standalone textures (atlas: false) found in raw_assets/",
+                    rowTooltip: p.SpriteRegionName.Length > 0
+                        ? "Standalone texture key (used only when Sprite Region is empty)"
+                        : "Standalone texture key (raw_assets with \"atlas\": false or built-in texture)",
+                    missingTooltip: $"Texture '{curTexture.Trim()}' was not found among standalone (\"atlas\": false) raw_assets/ or loaded runtime textures.\nLegacy/custom value is preserved; pick a standalone texture or (None / Default Glow) to clear.",
+                    customIcon: EditorIcons.Image,
+                    customBadge: texCustomBadge,
+                    statusOverride: texStatus,
+                    matchedIndexOverride: texMatchIdx,
+                    caseSensitiveMatch: true);
+                if (texPick.Changed)
+                {
+                    p.TextureName = FixedString256.From(texPick.NewValue);
+                    changed = true;
+                    commit = true;
+                }
 
-                changed |= EditorUi.PropertyText("Custom Shader", ref p.CustomShaderName, out bool c7);
-                commit |= c7;
+                string curVfxShader = p.CustomShaderName.Length > 0 ? p.CustomShaderName.ToString() : string.Empty;
+                IReadOnlyList<AssetPickerOption>? shaderOptions = assetBrowser?.ShaderPickerOptions;
+                AssetPickerResult shaderPick = EditorUi.AssetPickerCombo(
+                    "VfxCustomShaderPicker",
+                    "Custom Shader",
+                    curVfxShader,
+                    shaderOptions,
+                    emptyDisplayLabel: "(None / Built-in Particle)",
+                    emptyListHint: "No .hlsl shaders found in assets/ or raw_assets/",
+                    rowTooltip: "Optional custom particle HLSL shader key registered with ShaderSystem (empty = built-in particle shader)",
+                    missingTooltip: $"Shader '{curVfxShader.Trim()}' was not found among project .hlsl files under assets/ or raw_assets/.\nCustom runtime shader key is preserved; pick a project shader or (None / Built-in Particle) to clear.",
+                    customIcon: EditorIcons.FileCode,
+                    caseSensitiveMatch: true);
+                if (shaderPick.Changed)
+                {
+                    p.CustomShaderName = FixedString256.From(shaderPick.NewValue);
+                    changed = true;
+                    commit = true;
+                }
 
                 EditorUi.EndPropertyGrid();
             }
@@ -1159,7 +1312,7 @@ public sealed unsafe class VfxLookWorkspace
         return commit;
     }
 
-    private void DrawPostFxInspector()
+    private void DrawPostFxInspector(AssetBrowserPanel? assetBrowser)
     {
         ref PostFxSettings p = ref LookDoc.Preset.PostFx;
         bool commit = false;
@@ -1295,12 +1448,26 @@ public sealed unsafe class VfxLookWorkspace
         {
             if (EditorUi.BeginPropertyGrid("PostFxCustomGrid"))
             {
-                if (EditorUi.PropertyText("Shader Name", ref LookDoc.Preset.CustomPostFxShaderName, out bool c1))
+                string curPostShader = LookDoc.Preset.CustomPostFxShaderName.Length > 0
+                    ? LookDoc.Preset.CustomPostFxShaderName.ToString()
+                    : string.Empty;
+                AssetPickerResult postShaderPick = EditorUi.AssetPickerCombo(
+                    "LookCustomPostFxShaderPicker",
+                    "Shader Name",
+                    curPostShader,
+                    assetBrowser?.ShaderPickerOptions,
+                    emptyDisplayLabel: "(None / Built-in Post-FX)",
+                    emptyListHint: "No .hlsl shaders found in assets/ or raw_assets/",
+                    rowTooltip: "Optional custom FullscreenPostFx HLSL shader key registered with ShaderSystem (empty = built-in Post-FX)",
+                    missingTooltip: $"Post-FX shader '{curPostShader.Trim()}' was not found among project .hlsl files under assets/ or raw_assets/.\nCustom runtime shader key is preserved; pick a project shader or (None / Built-in Post-FX) to clear.",
+                    customIcon: EditorIcons.FileCode,
+                    caseSensitiveMatch: true);
+                if (postShaderPick.Changed)
                 {
+                    LookDoc.Preset.CustomPostFxShaderName = FixedString256.From(postShaderPick.NewValue);
                     LookDoc.IsDirty = true;
+                    commit = true;
                 }
-
-                commit |= c1;
 
                 EditorUi.PropertyRow("Params 0");
                 if (ImGuiFieldHelpers.DragVec4("##CustomP0", ref p.CustomParams0, 0.02f))
@@ -1328,6 +1495,86 @@ public sealed unsafe class VfxLookWorkspace
         {
             LookDoc.CommitUndo();
         }
+    }
+
+    private static AssetPickerValueStatus ResolveSpriteRegionStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (world.Assets.SpriteRegionByName.Capacity > 0 &&
+            AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash(trimmed), out _))
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
+    }
+
+    private static AssetPickerValueStatus ResolveStandaloneTextureStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (PreviewStageAssets.IsBuiltInTextureKey(trimmed))
+        {
+            customBadge = "Built-in";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        if (world.Assets.TextureByName.Capacity > 0 &&
+            AssetSystem.FindTexture(in world.Assets, StringId.Hash(trimmed)).IsValid)
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
     }
 
     private void ApplyVfxTemplate(string template, ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)

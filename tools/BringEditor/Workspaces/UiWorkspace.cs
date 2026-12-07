@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using BringEditor.Core;
 using BringEditor.UI;
+using BringEngine.Assets;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -722,7 +724,157 @@ public sealed unsafe class UiWorkspace
         ImGui.End();
     }
 
+    public static bool KindUsesAtlasRegion(UiNodeKind kind)
+    {
+        _ = kind;
+        return true;
+    }
+
+    public static bool KindUsesFont(UiNodeKind kind)
+    {
+        return kind is UiNodeKind.Label or UiNodeKind.Button or UiNodeKind.Toggle or UiNodeKind.TextInput;
+    }
+
+    public bool SetNodeAtlasRegionName(int nodeIndex, string? value)
+    {
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        string current = node.AtlasRegionName.Length > 0 ? node.AtlasRegionName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        node.AtlasRegionName = FixedString256.From(normalized);
+        Doc.Nodes[nodeIndex] = node;
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        _assetsPreloadDirty = true;
+        return true;
+    }
+
+    public bool SetNodeFontName(int nodeIndex, string? value)
+    {
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        string current = node.FontName.Length > 0 ? node.FontName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        node.FontName = FixedString256.From(normalized);
+        Doc.Nodes[nodeIndex] = node;
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        _assetsPreloadDirty = true;
+        return true;
+    }
+
+    public bool AssignAssetFromBrowser(ProjectAssetItem item, EditorConsoleLog log)
+    {
+        if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            log.Warn("Select a UI widget in the UI Layout workspace before assigning an asset.");
+            return false;
+        }
+
+        UiLayoutNodeData node = Doc.Nodes[_selectedNodeIndex];
+        string nodeLabel = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
+
+        if (item.Category == AssetCategory.Fonts)
+        {
+            if (!item.IsPackIndexed)
+            {
+                log.Warn($"Cannot assign non-pack-indexed font '{item.RelativePath}' to UI widget '{nodeLabel}'. Place .ttf fonts inside a raw_assets/<bundle>/ folder.");
+                return false;
+            }
+
+            if (!KindUsesFont(node.Kind))
+            {
+                log.Warn($"UI widget '{nodeLabel}' ({node.Kind}) does not use a font (only Label, Button, Toggle, and TextInput support fonts).");
+                return false;
+            }
+
+            string fontKey = !string.IsNullOrWhiteSpace(item.CanonicalKey) ? item.CanonicalKey.Trim() : item.RelativePath;
+            if (string.IsNullOrEmpty(fontKey))
+            {
+                log.Warn($"Font asset '{item.FileName}' has no valid key.");
+                return false;
+            }
+
+            if (SetNodeFontName(_selectedNodeIndex, fontKey))
+            {
+                log.Info($"Assigned UI font '{fontKey}' to '{nodeLabel}'.");
+            }
+            else
+            {
+                log.Info($"UI widget '{nodeLabel}' already uses font '{fontKey}'.");
+            }
+
+            return true;
+        }
+
+        if (item.IsImage2D)
+        {
+            if (item.IsGltfExternalTexture)
+            {
+                log.Warn($"Cannot assign glTF model texture '{item.FileName}' to UI widget '{nodeLabel}'. UI requires an atlased sprite region.");
+                return false;
+            }
+
+            if (!item.IsPackIndexed)
+            {
+                log.Warn($"Cannot assign non-pack-indexed image '{item.RelativePath}' to UI widget '{nodeLabel}'. Place UI sprites inside a raw_assets/<bundle>/ folder.");
+                return false;
+            }
+
+            if (item.IsStandaloneTexture)
+            {
+                log.Warn($"Cannot assign standalone texture '{item.CanonicalKey}' (\"atlas\": false) to UI widget '{nodeLabel}'. UI requires an atlased sprite region.");
+                return false;
+            }
+
+            string regionKey = !string.IsNullOrWhiteSpace(item.CanonicalKey) ? item.CanonicalKey.Trim() : item.RelativePath;
+            if (string.IsNullOrEmpty(regionKey))
+            {
+                log.Warn($"Sprite asset '{item.FileName}' has no valid canonical key.");
+                return false;
+            }
+
+            if (SetNodeAtlasRegionName(_selectedNodeIndex, regionKey))
+            {
+                log.Info($"Assigned UI atlas region '{regionKey}' to '{nodeLabel}'.");
+            }
+            else
+            {
+                log.Info($"UI widget '{nodeLabel}' already uses atlas region '{regionKey}'.");
+            }
+
+            return true;
+        }
+
+        log.Warn($"Asset '{item.FileName}' ({item.Category}) cannot be assigned to a UI widget. Pick an atlased sprite region or .ttf font.");
+        return false;
+    }
+
     public void DrawInspectorPanel()
+    {
+        EngineWorld emptyWorld = default;
+        DrawInspectorPanel(in emptyWorld, null);
+    }
+
+    public void DrawInspectorPanel(in EngineWorld world, AssetBrowserPanel? assetBrowser = null)
     {
         if (!ImGui.Begin(EditorPanels.Inspector))
         {
@@ -866,14 +1018,67 @@ public sealed unsafe class UiWorkspace
         {
             if (EditorUi.BeginPropertyGrid("UiContentGrid"))
             {
-                changed |= EditorUi.PropertyText("Text", ref node.Text, out bool c1);
-                commit |= c1;
+                if (KindUsesFont(node.Kind))
+                {
+                    changed |= EditorUi.PropertyText("Text", ref node.Text, out bool c1);
+                    commit |= c1;
+                }
 
-                changed |= EditorUi.PropertyText("Atlas Region", ref node.AtlasRegionName, out bool c2);
-                commit |= c2;
+                if (KindUsesAtlasRegion(node.Kind))
+                {
+                    string curRegion = node.AtlasRegionName.Length > 0 ? node.AtlasRegionName.ToString() : string.Empty;
+                    IReadOnlyList<AssetPickerOption>? regionOptions = assetBrowser?.SpriteRegionPickerOptions;
+                    AssetPickerValueStatus regionStatus = ResolveSpriteRegionStatus(in world, curRegion, regionOptions, out int regionMatchIdx, out string? regionCustomBadge);
+                    AssetPickerResult regionPick = EditorUi.AssetPickerCombo(
+                        "UiNodeAtlasRegionPicker",
+                        "Atlas Region",
+                        curRegion,
+                        regionOptions,
+                        emptyDisplayLabel: node.Kind == UiNodeKind.Image ? "(None / Solid Rect)" : "(None / Solid Fill)",
+                        emptyListHint: "No atlased sprite regions found in raw_assets/",
+                        rowTooltip: node.Kind == UiNodeKind.Image
+                            ? "Atlased sprite region rendered by this Image widget (supports 9-slice)"
+                            : "Optional atlased 9-slice sprite region used as widget background",
+                        missingTooltip: $"Atlas region '{curRegion.Trim()}' was not found in indexed atlased raw_assets/.\nStandalone textures (\"atlas\": false) cannot be used as UI atlas regions.\nValue is preserved; pick an atlased sprite or clear to default.",
+                        customIcon: EditorIcons.Image,
+                        customBadge: regionCustomBadge,
+                        statusOverride: regionStatus,
+                        matchedIndexOverride: regionMatchIdx,
+                        caseSensitiveMatch: true);
+                    if (regionPick.Changed)
+                    {
+                        node.AtlasRegionName = FixedString256.From(regionPick.NewValue);
+                        changed = true;
+                        commit = true;
+                    }
+                }
 
-                changed |= EditorUi.PropertyText("Font Name", ref node.FontName, out bool c3);
-                commit |= c3;
+                if (KindUsesFont(node.Kind))
+                {
+                    string curFont = node.FontName.Length > 0 ? node.FontName.ToString() : string.Empty;
+                    IReadOnlyList<AssetPickerOption>? fontOptions = assetBrowser?.FontPickerOptions;
+                    AssetPickerValueStatus fontStatus = ResolveFontStatus(in world, curFont, fontOptions, out int fontMatchIdx, out string? fontCustomBadge);
+                    AssetPickerResult fontPick = EditorUi.AssetPickerCombo(
+                        "UiNodeFontPicker",
+                        "Font Name",
+                        curFont,
+                        fontOptions,
+                        emptyDisplayLabel: "(None / Default Font)",
+                        emptyListHint: "No .ttf fonts found in raw_assets/",
+                        rowTooltip: "SDF font canonical key (empty = default UI font)",
+                        missingTooltip: $"Font '{curFont.Trim()}' was not found in indexed .ttf fonts or loaded runtime fonts.\nValue is preserved; pick a .ttf font or (None / Default Font) to clear.",
+                        customIcon: EditorIcons.Type,
+                        customBadge: fontCustomBadge,
+                        statusOverride: fontStatus,
+                        matchedIndexOverride: fontMatchIdx,
+                        caseSensitiveMatch: true);
+                    if (fontPick.Changed)
+                    {
+                        node.FontName = FixedString256.From(fontPick.NewValue);
+                        changed = true;
+                        commit = true;
+                    }
+                }
 
                 if (node.Kind is UiNodeKind.Slider or UiNodeKind.ProgressBar)
                 {
@@ -1118,6 +1323,7 @@ public sealed unsafe class UiWorkspace
         }
 
         _layoutDirty = true;
+        _assetsPreloadDirty = true;
         return true;
     }
 
@@ -1134,7 +1340,88 @@ public sealed unsafe class UiWorkspace
         }
 
         _layoutDirty = true;
+        _assetsPreloadDirty = true;
         return true;
+    }
+
+    private static AssetPickerValueStatus ResolveSpriteRegionStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (world.Assets.SpriteRegionByName.Capacity > 0 &&
+            AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash(trimmed), out _))
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
+    }
+
+    private static AssetPickerValueStatus ResolveFontStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (PreviewStageAssets.IsBuiltInFontKey(trimmed))
+        {
+            customBadge = "Built-in";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        if (world.Assets.FontByName.Capacity > 0 &&
+            AssetSystem.FindFont(in world.Assets, StringId.Hash(trimmed)).IsValid)
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
     }
 
     public void Dispose()

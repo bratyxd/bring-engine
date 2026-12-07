@@ -19,6 +19,8 @@ public enum AssetCategory : byte
     Models3D = 5,
     Art2D = 6,
     Tilemaps = 7,
+    Fonts = 8,
+    Shaders = 9,
 }
 
 public readonly struct ProjectAssetItem
@@ -34,6 +36,13 @@ public readonly struct ProjectAssetItem
     public readonly bool HasPackSlice;
     public readonly bool HasPackPivot;
     public readonly Vec2 PackPivot;
+    public readonly bool IsGltfExternalTexture;
+    public readonly bool IsPackIndexed;
+
+    public bool IsRig2D => Category == AssetCategory.Art2D &&
+                           FileName.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsImage2D => Category == AssetCategory.Art2D && !IsRig2D;
 
     public ProjectAssetItem(
         string fullPath,
@@ -45,7 +54,9 @@ public readonly struct ProjectAssetItem
         bool isStandaloneTexture = false,
         bool hasPackSlice = false,
         bool hasPackPivot = false,
-        Vec2 packPivot = default)
+        Vec2 packPivot = default,
+        bool isGltfExternalTexture = false,
+        bool isPackIndexed = false)
     {
         FullPath = fullPath;
         RelativePath = relativePath;
@@ -59,6 +70,8 @@ public readonly struct ProjectAssetItem
         HasPackSlice = hasPackSlice;
         HasPackPivot = hasPackPivot;
         PackPivot = hasPackPivot ? packPivot : new Vec2(0.5f, 0.5f);
+        IsGltfExternalTexture = isGltfExternalTexture;
+        IsPackIndexed = isPackIndexed;
     }
 }
 
@@ -87,6 +100,7 @@ public enum AssetBrowserActionKind : byte
     OpenDocumentAdditive = 5,
     EditSpriteSlice = 6,
     AssignLookToLevel = 7,
+    AssignToUi = 8,
 }
 
 public readonly struct AssetBrowserAction
@@ -129,10 +143,33 @@ public sealed class AssetBrowserPanel
         "3D",
         "2D",
         "Tiles",
+        "Fonts",
+        "Shaders",
     };
 
     private readonly List<ProjectAssetItem> _items = new(128);
+    private readonly List<ProjectAssetItem> _modelAssets = new(32);
+    private readonly List<ProjectAssetItem> _spriteRegionAssets = new(64);
+    private readonly List<ProjectAssetItem> _standaloneTextureAssets = new(16);
+    private readonly List<ProjectAssetItem> _allSpriteAssets = new(64);
+    private readonly List<ProjectAssetItem> _rig2DAssets = new(16);
+    private readonly List<ProjectAssetItem> _vfxAssets = new(16);
     private readonly List<ProjectAssetItem> _lookAssets = new(16);
+    private readonly List<ProjectAssetItem> _tilemapAssets = new(16);
+    private readonly List<ProjectAssetItem> _fontAssets = new(16);
+    private readonly List<ProjectAssetItem> _shaderAssets = new(16);
+
+    private AssetPickerOption[] _modelPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _spriteRegionPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _standaloneTexturePickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _allSpritePickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _rig2DPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _vfxPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _lookPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _tilemapPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _fontPickerOptions = Array.Empty<AssetPickerOption>();
+    private AssetPickerOption[] _shaderPickerOptions = Array.Empty<AssetPickerOption>();
+
     private AssetFolderNode _rootFolder = new("Project", string.Empty);
     private string _projectRoot = string.Empty;
     private string _selectedFolderRel = string.Empty;
@@ -150,7 +187,45 @@ public sealed class AssetBrowserPanel
 
     public IReadOnlyList<ProjectAssetItem> Items => _items;
 
+    public IReadOnlyList<ProjectAssetItem> ModelAssets => _modelAssets;
+
+    public IReadOnlyList<ProjectAssetItem> SpriteRegionAssets => _spriteRegionAssets;
+
+    public IReadOnlyList<ProjectAssetItem> StandaloneTextureAssets => _standaloneTextureAssets;
+
+    public IReadOnlyList<ProjectAssetItem> AllSpriteAssets => _allSpriteAssets;
+
+    public IReadOnlyList<ProjectAssetItem> Rig2DAssets => _rig2DAssets;
+
+    public IReadOnlyList<ProjectAssetItem> VfxAssets => _vfxAssets;
+
     public IReadOnlyList<ProjectAssetItem> LookAssets => _lookAssets;
+
+    public IReadOnlyList<ProjectAssetItem> TilemapAssets => _tilemapAssets;
+
+    public IReadOnlyList<ProjectAssetItem> FontAssets => _fontAssets;
+
+    public IReadOnlyList<ProjectAssetItem> ShaderAssets => _shaderAssets;
+
+    public IReadOnlyList<AssetPickerOption> ModelPickerOptions => _modelPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> SpriteRegionPickerOptions => _spriteRegionPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> StandaloneTexturePickerOptions => _standaloneTexturePickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> AllSpritePickerOptions => _allSpritePickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> Rig2DPickerOptions => _rig2DPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> VfxPickerOptions => _vfxPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> LookPickerOptions => _lookPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> TilemapPickerOptions => _tilemapPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> FontPickerOptions => _fontPickerOptions;
+
+    public IReadOnlyList<AssetPickerOption> ShaderPickerOptions => _shaderPickerOptions;
 
     public int Revision => _revision;
 
@@ -162,6 +237,12 @@ public sealed class AssetBrowserPanel
     {
         get => _includeSubfolders;
         set => _includeSubfolders = value;
+    }
+
+    internal bool GridView
+    {
+        get => _gridView;
+        set => _gridView = value;
     }
 
     public bool ConsumeManualRefreshSignal()
@@ -190,7 +271,7 @@ public sealed class AssetBrowserPanel
             : null;
 
         _items.Clear();
-        _lookAssets.Clear();
+        ClearTypedAssetCaches();
         _revision++;
         _selectedIndex = -1;
         _hasAssetsDir = false;
@@ -230,13 +311,8 @@ public sealed class AssetBrowserPanel
             int cmp = string.Compare(a.RelativePath, b.RelativePath, StringComparison.OrdinalIgnoreCase);
             return cmp != 0 ? cmp : s_pathComparer.Compare(a.RelativePath, b.RelativePath);
         });
-        for (int i = 0; i < _items.Count; i++)
-        {
-            if (_items[i].Category == AssetCategory.Look)
-            {
-                _lookAssets.Add(_items[i]);
-            }
-        }
+
+        RebuildTypedAssetCaches();
 
         RebuildFolderTree();
 
@@ -263,9 +339,237 @@ public sealed class AssetBrowserPanel
         return ContainsPathInList(_lookAssets, fullOrRelativePath);
     }
 
+    public bool ContainsVfxPath(string? fullOrRelativePath)
+    {
+        return ContainsPathInList(_vfxAssets, fullOrRelativePath);
+    }
+
+    public bool ContainsTilemapPath(string? fullOrRelativePath)
+    {
+        return ContainsPathInList(_tilemapAssets, fullOrRelativePath);
+    }
+
     public bool ContainsAssetPath(string? fullOrRelativePath)
     {
         return ContainsPathInList(_items, fullOrRelativePath);
+    }
+
+    private void ClearTypedAssetCaches()
+    {
+        _modelAssets.Clear();
+        _spriteRegionAssets.Clear();
+        _standaloneTextureAssets.Clear();
+        _allSpriteAssets.Clear();
+        _rig2DAssets.Clear();
+        _vfxAssets.Clear();
+        _lookAssets.Clear();
+        _tilemapAssets.Clear();
+        _fontAssets.Clear();
+        _shaderAssets.Clear();
+
+        _modelPickerOptions = Array.Empty<AssetPickerOption>();
+        _spriteRegionPickerOptions = Array.Empty<AssetPickerOption>();
+        _standaloneTexturePickerOptions = Array.Empty<AssetPickerOption>();
+        _allSpritePickerOptions = Array.Empty<AssetPickerOption>();
+        _rig2DPickerOptions = Array.Empty<AssetPickerOption>();
+        _vfxPickerOptions = Array.Empty<AssetPickerOption>();
+        _lookPickerOptions = Array.Empty<AssetPickerOption>();
+        _tilemapPickerOptions = Array.Empty<AssetPickerOption>();
+        _fontPickerOptions = Array.Empty<AssetPickerOption>();
+        _shaderPickerOptions = Array.Empty<AssetPickerOption>();
+    }
+
+    private void RebuildTypedAssetCaches()
+    {
+        var seenModelKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenSpriteKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenRigKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenFontKeys = new HashSet<string>(StringComparer.Ordinal);
+        var seenShaderKeys = new HashSet<string>(StringComparer.Ordinal);
+
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ProjectAssetItem item = _items[i];
+            switch (item.Category)
+            {
+                case AssetCategory.Models3D:
+                    if (item.IsPackIndexed && seenModelKeys.Add(item.CanonicalKey))
+                    {
+                        _modelAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Art2D:
+                    if (item.IsRig2D)
+                    {
+                        if (item.IsPackIndexed && seenRigKeys.Add(item.CanonicalKey))
+                        {
+                            _rig2DAssets.Add(item);
+                        }
+                    }
+                    else if (item.IsPackIndexed && !item.IsGltfExternalTexture && seenSpriteKeys.Add(item.CanonicalKey))
+                    {
+                        if (item.IsStandaloneTexture)
+                        {
+                            _standaloneTextureAssets.Add(item);
+                        }
+                        else
+                        {
+                            _spriteRegionAssets.Add(item);
+                        }
+
+                        _allSpriteAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Vfx:
+                    if (item.RelativePath.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _vfxAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Look:
+                    if (item.RelativePath.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lookAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Tilemaps:
+                    if (item.RelativePath.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _tilemapAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Fonts:
+                    if (item.IsPackIndexed && seenFontKeys.Add(item.CanonicalKey))
+                    {
+                        _fontAssets.Add(item);
+                    }
+
+                    break;
+
+                case AssetCategory.Shaders:
+                    if (seenShaderKeys.Add(item.CanonicalKey))
+                    {
+                        _shaderAssets.Add(item);
+                    }
+
+                    break;
+            }
+        }
+
+        SortByCanonicalKey(_modelAssets);
+        SortByCanonicalKey(_spriteRegionAssets);
+        SortByCanonicalKey(_standaloneTextureAssets);
+        SortByCanonicalKey(_allSpriteAssets);
+        SortByCanonicalKey(_rig2DAssets);
+        SortByCanonicalKey(_fontAssets);
+        SortByCanonicalKey(_shaderAssets);
+
+        _modelPickerOptions = BuildCanonicalPickerOptions(_modelAssets, EditorIcons.Cuboid, badgeKind: 0);
+        _spriteRegionPickerOptions = BuildCanonicalPickerOptions(_spriteRegionAssets, EditorIcons.Image, badgeKind: 1);
+        _standaloneTexturePickerOptions = BuildCanonicalPickerOptions(_standaloneTextureAssets, EditorIcons.Image, badgeKind: 2);
+        _allSpritePickerOptions = BuildCanonicalPickerOptions(_allSpriteAssets, EditorIcons.Image, badgeKind: 3);
+        _rig2DPickerOptions = BuildCanonicalPickerOptions(_rig2DAssets, EditorIcons.Bone, badgeKind: 0);
+        _vfxPickerOptions = BuildPathPickerOptions(_vfxAssets, EditorIcons.Sparkles);
+        _lookPickerOptions = BuildPathPickerOptions(_lookAssets, EditorIcons.Sun);
+        _tilemapPickerOptions = BuildPathPickerOptions(_tilemapAssets, EditorIcons.Map);
+        _fontPickerOptions = BuildCanonicalPickerOptions(_fontAssets, EditorIcons.Type, badgeKind: 0);
+        _shaderPickerOptions = BuildCanonicalPickerOptions(_shaderAssets, EditorIcons.FileCode, badgeKind: 0);
+    }
+
+    private static void SortByCanonicalKey(List<ProjectAssetItem> list)
+    {
+        list.Sort(static (a, b) =>
+        {
+            int cmp = string.Compare(a.CanonicalKey, b.CanonicalKey, StringComparison.OrdinalIgnoreCase);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            cmp = string.Compare(a.CanonicalKey, b.CanonicalKey, StringComparison.Ordinal);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            return s_pathComparer.Compare(a.RelativePath, b.RelativePath);
+        });
+    }
+
+    private static AssetPickerOption[] BuildCanonicalPickerOptions(List<ProjectAssetItem> items, string icon, int badgeKind)
+    {
+        if (items.Count == 0)
+        {
+            return Array.Empty<AssetPickerOption>();
+        }
+
+        var result = new AssetPickerOption[items.Count];
+        for (int i = 0; i < items.Count; i++)
+        {
+            ProjectAssetItem item = items[i];
+            string? badge = badgeKind switch
+            {
+                1 => item.HasPackSlice ? "9-Slice" : null,
+                2 => "Standalone",
+                3 => item.IsStandaloneTexture ? "Standalone" : (item.HasPackSlice ? "9-Slice" : "Atlas"),
+                _ => null,
+            };
+
+            string tooltip = badgeKind switch
+            {
+                1 => item.HasPackSlice
+                    ? $"{item.RelativePath}\nKey: {item.CanonicalKey} (Atlased · 9-Slice)"
+                    : $"{item.RelativePath}\nKey: {item.CanonicalKey} (Atlased)",
+                2 => $"{item.RelativePath}\nKey: {item.CanonicalKey} (Standalone · atlas: false)",
+                3 => item.IsStandaloneTexture
+                    ? $"{item.RelativePath}\nKey: {item.CanonicalKey} (Standalone · atlas: false)"
+                    : (item.HasPackSlice
+                        ? $"{item.RelativePath}\nKey: {item.CanonicalKey} (Atlased · 9-Slice)"
+                        : $"{item.RelativePath}\nKey: {item.CanonicalKey} (Atlased)"),
+                _ => $"{item.RelativePath}\nKey: {item.CanonicalKey}",
+            };
+
+            result[i] = new AssetPickerOption(
+                value: item.CanonicalKey,
+                displayLabel: item.CanonicalKey,
+                icon: icon,
+                badge: badge,
+                tooltip: tooltip);
+        }
+
+        return result;
+    }
+
+    private static AssetPickerOption[] BuildPathPickerOptions(List<ProjectAssetItem> items, string icon)
+    {
+        if (items.Count == 0)
+        {
+            return Array.Empty<AssetPickerOption>();
+        }
+
+        var result = new AssetPickerOption[items.Count];
+        for (int i = 0; i < items.Count; i++)
+        {
+            ProjectAssetItem item = items[i];
+            result[i] = new AssetPickerOption(
+                value: item.RelativePath,
+                displayLabel: item.RelativePath,
+                icon: icon,
+                badge: null,
+                tooltip: item.RelativePath);
+        }
+
+        return result;
     }
 
     private bool ContainsPathInList(List<ProjectAssetItem> list, string? fullOrRelativePath)
@@ -726,7 +1030,7 @@ public sealed class AssetBrowserPanel
             ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 82f);
             ImGui.TableSetupColumn("Asset Path", ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, 76f);
-            ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 210f);
+            ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 236f);
             ImGui.TableHeadersRow();
 
             for (int i = 0; i < _items.Count; i++)
@@ -856,6 +1160,32 @@ public sealed class AssetBrowserPanel
                         {
                             pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToVfx, item);
                         }
+
+                        if (item.IsPackIndexed && !item.IsStandaloneTexture && !item.IsGltfExternalTexture)
+                        {
+                            ImGui.SameLine();
+                            if (ImGui.SmallButton("UI"))
+                            {
+                                pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+                            }
+                        }
+                    }
+                }
+                else if (item.Category == AssetCategory.Fonts)
+                {
+                    if (item.IsPackIndexed)
+                    {
+                        if (ImGui.SmallButton("UI"))
+                        {
+                            pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+                        }
+
+                        ImGui.SameLine();
+                    }
+
+                    if (ImGui.SmallButton("+Level"))
+                    {
+                        pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
                     }
                 }
                 else
@@ -970,6 +1300,34 @@ public sealed class AssetBrowserPanel
             {
                 act = new AssetBrowserAction(AssetBrowserActionKind.AssignToVfx, item);
             }
+
+            if (item.Category == AssetCategory.Art2D &&
+                EditorThumbnailCache.IsSupportedImageFile(item.FullPath) &&
+                item.IsPackIndexed &&
+                !item.IsStandaloneTexture &&
+                !item.IsGltfExternalTexture &&
+                ImGui.MenuItem(EditorIcons.LayoutTemplate + " Assign to Selected UI Node"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+            }
+        }
+        else if (item.Category == AssetCategory.Fonts)
+        {
+            if (item.IsPackIndexed &&
+                ImGui.MenuItem(EditorIcons.LayoutTemplate + " Assign Font to Selected UI Node"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+            }
+
+            if (ImGui.MenuItem(EditorIcons.Plus + " Insert Text into Active Level"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
+            }
+        }
+        else if (item.Category == AssetCategory.Shaders)
+        {
+            ImGuiFieldHelpers.TextDisabledUnformatted($"Shader key: {item.CanonicalKey}");
+            ImGuiFieldHelpers.TextDisabledUnformatted("Select in VFX or Post-FX Inspector");
         }
         else
         {
@@ -1126,6 +1484,8 @@ public sealed class AssetBrowserPanel
             new AssetBrowserAction(AssetBrowserActionKind.ImportTilemap, item),
         AssetCategory.Models3D or AssetCategory.Art2D =>
             new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item),
+        AssetCategory.Fonts =>
+            item.IsPackIndexed ? new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item) : default,
         _ => default,
     };
 
@@ -1152,15 +1512,21 @@ public sealed class AssetBrowserPanel
                     }
 
                     string rel = Path.GetRelativePath(_projectRoot, file).Replace('\\', '/');
+                    string fullFile = Path.GetFullPath(file);
                     string canonicalKey = rel;
                     bool isStandalone = false;
                     bool hasPackSlice = false;
                     bool hasPackPivot = false;
                     Vec2 packPivot = new Vec2(0.5f, 0.5f);
+                    bool isGltfExternalTexture = false;
+                    bool isPackIndexed = false;
 
-                    if (packIndex != null)
+                    if (cat == AssetCategory.Shaders)
                     {
-                        string fullFile = Path.GetFullPath(file);
+                        canonicalKey = DeriveShaderCanonicalKey(rel, fullFile, packIndex);
+                    }
+                    else if (packIndex != null)
+                    {
                         if (packIndex.ByFullPath.TryGetValue(fullFile, out IndexedProjectAsset indexed) ||
                             packIndex.ByProjectRelPath.TryGetValue(rel, out indexed))
                         {
@@ -1169,6 +1535,13 @@ public sealed class AssetBrowserPanel
                             hasPackSlice = !isStandalone && indexed.HasSliceBorders;
                             hasPackPivot = !isStandalone && indexed.HasPivot;
                             packPivot = hasPackPivot ? indexed.Pivot : new Vec2(0.5f, 0.5f);
+                            isPackIndexed = true;
+                        }
+                        else if (cat == AssetCategory.Art2D &&
+                                 !Path.GetFileName(file).EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase) &&
+                                 IsInsideAnyBundleRoot(fullFile, packIndex.IndexedBundleRoots))
+                        {
+                            isGltfExternalTexture = true;
                         }
                     }
 
@@ -1182,7 +1555,9 @@ public sealed class AssetBrowserPanel
                         isStandalone,
                         hasPackSlice,
                         hasPackPivot,
-                        packPivot));
+                        packPivot,
+                        isGltfExternalTexture,
+                        isPackIndexed));
                     if (_items.Count >= 4096)
                     {
                         return;
@@ -1282,8 +1657,89 @@ public sealed class AssetBrowserPanel
             return true;
         }
 
+        if (ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase))
+        {
+            category = AssetCategory.Fonts;
+            return true;
+        }
+
+        if (ext.Equals(".hlsl", StringComparison.OrdinalIgnoreCase))
+        {
+            category = AssetCategory.Shaders;
+            return true;
+        }
+
         // Compiled .bpack archives and other non-authoring files are intentionally excluded.
         category = AssetCategory.All;
+        return false;
+    }
+
+    internal static string DeriveShaderCanonicalKey(string relativePath, string fullPath, ProjectAssetIndex? packIndex)
+    {
+        string normalized = relativePath.Replace('\\', '/').Trim();
+        string candidate = normalized;
+
+        if (normalized.StartsWith("assets/shaders/", StringComparison.OrdinalIgnoreCase) &&
+            normalized.Length > "assets/shaders/".Length)
+        {
+            candidate = normalized.Substring("assets/shaders/".Length);
+        }
+        else if (normalized.StartsWith("assets/", StringComparison.OrdinalIgnoreCase) &&
+                 normalized.Length > "assets/".Length)
+        {
+            candidate = normalized.Substring("assets/".Length);
+        }
+        else if (packIndex != null && TryGetBundleRelativePath(fullPath, packIndex.IndexedBundleRoots, out string bundleRel))
+        {
+            candidate = bundleRel.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) &&
+                        bundleRel.Length > "shaders/".Length
+                ? bundleRel.Substring("shaders/".Length)
+                : bundleRel;
+        }
+        else if (normalized.StartsWith("raw_assets/", StringComparison.OrdinalIgnoreCase) &&
+                 normalized.Length > "raw_assets/".Length)
+        {
+            string afterRaw = normalized.Substring("raw_assets/".Length);
+            candidate = afterRaw.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) &&
+                        afterRaw.Length > "shaders/".Length
+                ? afterRaw.Substring("shaders/".Length)
+                : afterRaw;
+        }
+
+        if (candidate.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase) &&
+            candidate.Length > ".hlsl".Length)
+        {
+            candidate = candidate.Substring(0, candidate.Length - ".hlsl".Length);
+        }
+
+        return string.IsNullOrWhiteSpace(candidate) ? normalized : candidate;
+    }
+
+    private static bool IsInsideAnyBundleRoot(string fullFilePath, List<string> bundleRoots)
+    {
+        for (int i = 0; i < bundleRoots.Count; i++)
+        {
+            if (fullFilePath.StartsWith(bundleRoots[i], s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryGetBundleRelativePath(string fullFilePath, List<string> bundleRoots, out string bundleRel)
+    {
+        for (int i = 0; i < bundleRoots.Count; i++)
+        {
+            if (fullFilePath.StartsWith(bundleRoots[i], s_pathComparison))
+            {
+                bundleRel = Path.GetRelativePath(bundleRoots[i], fullFilePath).Replace('\\', '/');
+                return true;
+            }
+        }
+
+        bundleRel = string.Empty;
         return false;
     }
 
@@ -1296,6 +1752,8 @@ public sealed class AssetBrowserPanel
         AssetCategory.Models3D => "3D",
         AssetCategory.Art2D => "2D",
         AssetCategory.Tilemaps => "TILE",
+        AssetCategory.Fonts => "FONT",
+        AssetCategory.Shaders => "HLSL",
         _ => "ALL",
     };
 
@@ -1308,6 +1766,8 @@ public sealed class AssetBrowserPanel
         AssetCategory.Models3D => EditorIcons.Cuboid,
         AssetCategory.Art2D => EditorIcons.Image,
         AssetCategory.Tilemaps => EditorIcons.Map,
+        AssetCategory.Fonts => EditorIcons.Type,
+        AssetCategory.Shaders => EditorIcons.FileCode,
         _ => EditorIcons.Folder,
     };
 
@@ -1320,6 +1780,8 @@ public sealed class AssetBrowserPanel
         AssetCategory.Models3D => EditorTheme.KindRig2D,
         AssetCategory.Art2D => EditorTheme.KindSprite2D,
         AssetCategory.Tilemaps => EditorTheme.KindCamera,
+        AssetCategory.Fonts => EditorTheme.KindText,
+        AssetCategory.Shaders => EditorTheme.AccentBright,
         _ => EditorTheme.TextPrimary,
     };
 
