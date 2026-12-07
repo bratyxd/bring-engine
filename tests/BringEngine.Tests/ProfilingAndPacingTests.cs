@@ -90,12 +90,53 @@ public static unsafe class ProfilingAndPacingTests
         var overlay = ProfilerOverlaySystem.Create(ref world, font, white, 1280, 720, ProfilerAnchor.TopRight, startVisible: true);
         RenderStats fakeStats = new RenderStats { DrawCalls = 12, SetPassCalls = 9, RenderPasses = 2, CopyPasses = 1, MeshInstances = 40, Triangles = 1200, FrameArenaUsedBytes = 128 * 1024 };
 
-        // Verify separate Logic, Render, and GPU bars exist with strictly unique OrderInLayer
+        // Verify backdrop, accent, track, and 3 separate stage bars exist with DepthTest=0 and strictly ascending OverlayOrder
+        var bgSprite = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.BgSprite);
+        var accentSprite = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.AccentSprite);
+        var logicTrack = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.LogicTrackSprite);
         var logicBar = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.LogicBarSprite);
         var renderBar = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.RenderBarSprite);
         var gpuBar = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetSprite(in world.RenderComponents, overlay.GpuBarSprite);
+        Assert.True(bgSprite != null && accentSprite != null && logicTrack != null, "Backdrop, accent, and logic track sprites created");
         Assert.True(logicBar != null && renderBar != null && gpuBar != null, "All 3 separate stage bars created");
-        Assert.True(logicBar->OrderInLayer < renderBar->OrderInLayer && renderBar->OrderInLayer < gpuBar->OrderInLayer, "Separate stage bars have strictly unique OrderInLayer");
+        Assert.True(
+            bgSprite->DepthTest == 0 && accentSprite->DepthTest == 0 && logicTrack->DepthTest == 0 &&
+            logicBar->DepthTest == 0 && renderBar->DepthTest == 0 && gpuBar->DepthTest == 0,
+            "Profiler sprites render as DepthTest=0 overlays");
+        Assert.True(
+            bgSprite->OverlayOrder < accentSprite->OverlayOrder &&
+            accentSprite->OverlayOrder < logicTrack->OverlayOrder &&
+            logicTrack->OverlayOrder < logicBar->OverlayOrder &&
+            logicBar->OverlayOrder < renderBar->OverlayOrder &&
+            renderBar->OverlayOrder < gpuBar->OverlayOrder,
+            "Profiler backdrop, accent, track, and stage bars have strictly ascending OverlayOrder");
+
+        // Verify all 8 telemetry text rows render as DepthTest=0 overlays with strictly ascending OverlayOrder
+        var headerText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.HeaderText);
+        var fpsText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.FpsText);
+        var logicRowText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.LogicRowText);
+        var renderRowText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.RenderRowText);
+        var gpuRowText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.GpuRowText);
+        var drawsText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.DrawsText);
+        var objectsText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.ObjectsText);
+        var scopesText = BringEngine.Simulation.RenderData.RenderComponentSystem.TryGetText(in world.RenderComponents, overlay.ScopesText);
+        Assert.True(
+            headerText != null && fpsText != null && logicRowText != null && renderRowText != null &&
+            gpuRowText != null && drawsText != null && objectsText != null && scopesText != null,
+            "All 8 profiler telemetry text rows created");
+        Assert.True(
+            headerText->DepthTest == 0 && fpsText->DepthTest == 0 && logicRowText->DepthTest == 0 && renderRowText->DepthTest == 0 &&
+            gpuRowText->DepthTest == 0 && drawsText->DepthTest == 0 && objectsText->DepthTest == 0 && scopesText->DepthTest == 0,
+            "All 8 profiler telemetry text rows render as DepthTest=0 overlays");
+        Assert.True(
+            headerText->OverlayOrder < fpsText->OverlayOrder &&
+            fpsText->OverlayOrder < logicRowText->OverlayOrder &&
+            logicRowText->OverlayOrder < renderRowText->OverlayOrder &&
+            renderRowText->OverlayOrder < gpuRowText->OverlayOrder &&
+            gpuRowText->OverlayOrder < drawsText->OverlayOrder &&
+            drawsText->OverlayOrder < objectsText->OverlayOrder &&
+            objectsText->OverlayOrder < scopesText->OverlayOrder,
+            "All 8 profiler telemetry text rows have strictly ascending OverlayOrder");
 
         // Warmup 2 frames
         for (int f = 0; f < 2; f++)

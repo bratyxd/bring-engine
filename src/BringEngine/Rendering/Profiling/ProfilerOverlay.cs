@@ -51,7 +51,7 @@ public struct ProfilerOverlay
     public byte Visible;
     public byte Initialized;
 
-    // 100% opaque backdrop + solid frame borders (strictly distinct OrderInLayer = 0..5)
+    // 100% opaque backdrop + solid frame borders (strictly distinct OverlayOrder = 0..4)
     public EntityId BgEntity;
     public SpriteHandle BgSprite;
     public EntityId AccentEntity;
@@ -63,7 +63,7 @@ public struct ProfilerOverlay
     public EntityId BorderRightEntity;
     public SpriteHandle BorderRightSprite;
 
-    // 3 SEPARATE horizontal fill bars + tracks (strictly distinct OrderInLayer = 10..15)
+    // 3 SEPARATE horizontal fill bars + tracks (strictly distinct OverlayOrder = 10..15)
     public EntityId LogicTrackEntity;
     public SpriteHandle LogicTrackSprite;
     public EntityId LogicBarEntity;
@@ -137,7 +137,7 @@ public static unsafe class ProfilerOverlaySystem
             depthOrder: ProfilerOverlay.OverlayDepthOrder,
             layerMask: ProfilerOverlay.OverlayLayerMask);
 
-        // 100% opaque solid dark card + crisp frame borders (strictly unique OrderInLayer -> zero sort flicker!)
+        // 100% opaque solid dark card + crisp frame borders (strictly unique OverlayOrder -> zero sort flicker!)
         ColorF cardBg = new ColorF(0.04f, 0.06f, 0.11f, 1.0f);
         ColorF borderCol = new ColorF(0.22f, 0.44f, 0.66f, 1.0f);
         ColorF trackBg = new ColorF(0.14f, 0.19f, 0.29f, 1.0f);
@@ -158,15 +158,15 @@ public static unsafe class ProfilerOverlaySystem
         ov.GpuTrackEntity = SpawnSprite(ref world, whiteTexture, new Vec2(ProfilerOverlay.BarTrackWidth, ProfilerOverlay.BarHeight), trackBg, 14, out ov.GpuTrackSprite);
         ov.GpuBarEntity = SpawnSprite(ref world, whiteTexture, new Vec2(4f, ProfilerOverlay.BarHeight), new ColorF(1.0f, 0.80f, 0.18f, 1.0f), 15, out ov.GpuBarSprite);
 
-        // 100% opaque high-contrast SDF text rows
-        ov.HeaderEntity = SpawnRowText(ref world, font, ScaleForPx(19f), new ColorF(0.28f, 0.96f, 1.0f, 1.0f), "PROFILER [F1]  VSYNC:ON  CAP:60", out ov.HeaderText);
-        ov.FpsEntity = SpawnRowText(ref world, font, ScaleForPx(22f), new ColorF(1.0f, 0.96f, 0.50f, 1.0f), "FPS: 60.0   FRAME: 16.67 ms", out ov.FpsText);
-        ov.LogicRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.32f, 0.96f, 1.0f, 1.0f), "LOGIC:  0.00 ms", out ov.LogicRowText);
-        ov.RenderRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.36f, 0.98f, 0.60f, 1.0f), "RENDER: 0.00 ms", out ov.RenderRowText);
-        ov.GpuRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(1.0f, 0.84f, 0.28f, 1.0f), "GPU:    0.00 ms", out ov.GpuRowText);
-        ov.DrawsEntity = SpawnRowText(ref world, font, ScaleForPx(19f), ColorF.White, "DRAWS: 0  |  SETPASS: 0  |  PASSES: 0", out ov.DrawsText);
-        ov.ObjectsEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.92f, 0.96f, 1.0f, 1.0f), "OBJS: 0  |  TRIS: 0  |  ARENA: 0KB", out ov.ObjectsText);
-        ov.ScopesEntity = SpawnRowText(ref world, font, ScaleForPx(16f), new ColorF(0.84f, 0.92f, 1.0f, 1.0f), "SCOPES: --", out ov.ScopesText);
+        // 100% opaque high-contrast SDF text rows (strictly distinct OverlayOrder = 20..27)
+        ov.HeaderEntity = SpawnRowText(ref world, font, ScaleForPx(19f), new ColorF(0.28f, 0.96f, 1.0f, 1.0f), "PROFILER [F1]  VSYNC:ON  CAP:60", 20, out ov.HeaderText);
+        ov.FpsEntity = SpawnRowText(ref world, font, ScaleForPx(22f), new ColorF(1.0f, 0.96f, 0.50f, 1.0f), "FPS: 60.0   FRAME: 16.67 ms", 21, out ov.FpsText);
+        ov.LogicRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.32f, 0.96f, 1.0f, 1.0f), "LOGIC:  0.00 ms", 22, out ov.LogicRowText);
+        ov.RenderRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.36f, 0.98f, 0.60f, 1.0f), "RENDER: 0.00 ms", 23, out ov.RenderRowText);
+        ov.GpuRowEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(1.0f, 0.84f, 0.28f, 1.0f), "GPU:    0.00 ms", 24, out ov.GpuRowText);
+        ov.DrawsEntity = SpawnRowText(ref world, font, ScaleForPx(19f), ColorF.White, "DRAWS: 0  |  SETPASS: 0  |  PASSES: 0", 25, out ov.DrawsText);
+        ov.ObjectsEntity = SpawnRowText(ref world, font, ScaleForPx(18f), new ColorF(0.92f, 0.96f, 1.0f, 1.0f), "OBJS: 0  |  TRIS: 0  |  ARENA: 0KB", 26, out ov.ObjectsText);
+        ov.ScopesEntity = SpawnRowText(ref world, font, ScaleForPx(16f), new ColorF(0.84f, 0.92f, 1.0f, 1.0f), "SCOPES: --", 27, out ov.ScopesText);
 
         LayoutPanel(ref ov, ref world, screenWidth, screenHeight);
         SetVisible(ref ov, ref world, startVisible);
@@ -502,15 +502,14 @@ public static unsafe class ProfilerOverlaySystem
             Pivot = Vec2.Zero,
             Color = color,
             LayerMask = ProfilerOverlay.OverlayLayerMask,
-            SortingLayer = 100,
-            OrderInLayer = order,
+            OverlayOrder = order,
             DepthTest = 0,
             Visible = 1,
         });
         return e;
     }
 
-    private static EntityId SpawnRowText(ref EngineWorld world, FontHandle font, float scale, ColorF color, ReadOnlySpan<char> initial, out TextHandle handle)
+    private static EntityId SpawnRowText(ref EngineWorld world, FontHandle font, float scale, ColorF color, ReadOnlySpan<char> initial, short order, out TextHandle handle)
     {
         EntityId e = EntitySystem.Spawn(ref world.Entities, SceneId.Invalid);
         TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
@@ -524,6 +523,7 @@ public static unsafe class ProfilerOverlaySystem
         td.ShadowColor = ColorF.Transparent; // Clean razor-sharp opaque glyphs without fuzzy shadow blur
         td.ShadowOffset = Vec2.Zero;
         td.LayerMask = ProfilerOverlay.OverlayLayerMask;
+        td.OverlayOrder = order;
         td.DepthTest = 0;
         handle = RenderComponentSystem.AddText(ref world.RenderComponents, in td);
         return e;

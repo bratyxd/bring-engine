@@ -28,7 +28,7 @@ Need to generate real `.glb` files for tests or procedural assets? Use `GlbBuild
 ## Instanced 3D PBR Batching (Phase 6)
 All `MeshRendererData` components are automatically:
 1. Frustum-culled against the active camera's 6 planes using transformed `LocalBounds`.
-2. Sorted in `Scratch` arena by `(AlphaMode, DoubleSided, Shader, Texture, Mesh, OriginalIndex)`.
+2. Sorted in `Scratch` arena: `MaterialAlphaMode.Opaque` and `MaterialAlphaMode.Mask` meshes are state-batched by `(AlphaMode, Shader, DoubleSided, Texture, Mesh, OriginalIndex)` (relying on the hardware Z-buffer), while transparent `MaterialAlphaMode.Blend` meshes are sorted back-to-front by camera view-space depth (merging consecutive identical state/mesh runs).
 3. Merged into **instanced draw calls** sharing one storage buffer upload per frame (single `SDL_GPUCopyPass` before `SDL_GPURenderPass`).
 4. Skinned meshes automatically sample `AnimationTable.FrameJointPalette` uploaded to the GPU joint storage buffer (via `MeshRendererData.AnimPlayer` `AnimPlayerHandle`)!
 5. `MaterialAssetData.DoubleSided` (`!= 0`) automatically selects a `CullMode.None` pipeline variant in both the main 3D pass and the directional shadow pass.

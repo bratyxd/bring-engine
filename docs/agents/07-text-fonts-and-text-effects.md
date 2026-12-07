@@ -27,8 +27,9 @@ td.GlowIntensity = 0.2f;
 td.AnimFlags = TextAnimFlags.None; // keep static unless animation is explicitly requested
 TextHandle txt = RenderComponentSystem.AddText(ref world.RenderComponents, in td);
 
-// 2. 2D HUD text (LayerMask = 1u << 31 for UI orthographic camera; static & crisp)
+// 2. 2D HUD text (LayerMask = 1u << 31, DepthTest = 0; static & crisp; OverlayOrder controls HUD draw order)
 var hud = RenderComponentSystem.DefaultHudText(hudEntity, font, "SCORE: 1200", sceneId);
+hud.OverlayOrder = 20; // Used ONLY when DepthTest == 0; world text (DepthTest != 0) sorts back-to-front by camera view-space depth
 hud.OutlineColor = new ColorF(0.05f, 0.05f, 0.08f, 1f);
 hud.OutlineWidth = 0.1f;
 hud.AnimFlags = TextAnimFlags.None;

@@ -304,10 +304,9 @@ public static unsafe class Rig2DSystem
         Rig2DAssetHandle assetHandle,
         SceneId scene = default,
         uint layerMask = 1u,
-        short sortingLayer = 0,
-        short orderInLayer = 0,
         SpriteBillboardMode billboard = SpriteBillboardMode.None,
-        bool depthTest = true)
+        bool depthTest = true,
+        short overlayOrder = 0)
     {
         Rig2DAssetData* asset = TryGetAsset(in table, assetHandle);
         if (asset == null)
@@ -405,8 +404,7 @@ public static unsafe class Rig2DSystem
             CustomParams = Vec4.Zero,
             Scale = Vec2.One,
             LayerMask = layerMask,
-            SortingLayer = sortingLayer,
-            OrderInLayer = orderInLayer,
+            OverlayOrder = overlayOrder,
             Billboard = billboard,
             FlipX = 0,
             FlipY = 0,

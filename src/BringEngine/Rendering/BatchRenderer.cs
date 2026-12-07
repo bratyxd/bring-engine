@@ -129,14 +129,26 @@ public static unsafe class BatchRenderer
 
     private struct Rig2DSortItem
     {
-        public ulong SortKey;
+        public float ViewDepth;
         public int OriginalIndex;
         public int InstanceIndex;
+        public short OverlayOrder;
+        public byte Bucket; // 0 = World (DepthTest != 0), 1 = Overlay (DepthTest == 0)
+    }
+
+    private struct Draw3DKey
+    {
+        public ulong SortKey;
+        public uint ShaderRaw;
+        public float ViewDepth;
+        public int OriginalIndex;
+        public MaterialAlphaMode AlphaMode;
     }
 
     private struct Draw3DSortItem
     {
         public ulong SortKey;
+        public float ViewDepth;
         public int OriginalIndex;
         public int MeshGpuSlot;
         public uint MeshGpuGen;
@@ -162,20 +174,30 @@ public static unsafe class BatchRenderer
         public int AtlasTexGpuSlot;
         public uint AtlasTexGpuGen;
         public ShaderHandle Shader;
-        public short SortingOrder;
+        public float ViewDepth;
+        public short OverlayOrder;
+        public byte Bucket; // 0 = World (DepthTest != 0), 1 = Overlay (DepthTest == 0)
         public byte DepthTest;
         public byte HasClipRect;
         public Vec4 ClipRect;
     }
 
-    private struct SpriteSortItem
+    private struct SpriteSortKey
     {
-        public ulong SortKey;
-        public int OriginalIndex;
+        public float ViewDepth;
+        public uint ShaderRaw;
         public int TextureGpuSlot;
         public uint TextureGpuGen;
-        public ShaderHandle Shader;
+        public int OriginalIndex;
+        public short OverlayOrder;
         public SpriteBlendMode BlendMode;
+        public byte Bucket; // 0 = World AlphaCutout, 1 = World Transparent, 2 = Overlay/HUD (DepthTest == 0)
+    }
+
+    private struct SpriteSortItem
+    {
+        public SpriteSortKey Key;
+        public ShaderHandle Shader;
         public byte DepthTest;
         public byte HasClipRect;
         public Vec4 ClipRect;
@@ -2863,6 +2885,22 @@ public static unsafe class BatchRenderer
         }
     }
 
+    /// <summary>
+    /// Computes linear view-space depth along the camera's forward axis (larger = farther from camera).
+    /// Works uniformly for both perspective and orthographic right-handed cameras.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ComputeViewDepth(in CameraData cam, Vec3 worldPos)
+    {
+        // Right-handed ViewMatrix maps camera forward to -Z, so negating view-space Z yields
+        // monotonic distance along the view axis (larger values mean farther from the camera).
+        float depth = -(cam.ViewMatrix.C0.Z * worldPos.X
+                      + cam.ViewMatrix.C1.Z * worldPos.Y
+                      + cam.ViewMatrix.C2.Z * worldPos.Z
+                      + cam.ViewMatrix.C3.Z);
+        return float.IsFinite(depth) ? depth : 0f;
+    }
+
     private static void GatherAndBatch3D(
         in RenderShaderDefaults shaders,
         in EngineWorld world,
@@ -3013,10 +3051,13 @@ public static unsafe class BatchRenderer
                 float normScale = (mat != null && mat->NormalScale > 0f) ? mat->NormalScale : 1f;
                 float occStrength = (mat != null && mat->OcclusionStrength > 0f) ? mat->OcclusionStrength : 1f;
                 float packedPbrW = PackPbrExtraW(normScale, occStrength);
+                Vec3 depthPos = !worldBounds.IsEmpty ? worldBounds.Center : world.Transforms.WorldPosition[td];
+                float viewDepth = alphaMode == MaterialAlphaMode.Blend ? ComputeViewDepth(in cam, depthPos) : 0f;
 
                 items.Add(new Draw3DSortItem
                 {
                     SortKey = key,
+                    ViewDepth = viewDepth,
                     OriginalIndex = i,
                     MeshGpuSlot = mesh->GpuSlot,
                     MeshGpuGen = mesh->GpuSlotGen,
@@ -3231,14 +3272,32 @@ public static unsafe class BatchRenderer
 
                 ShaderHandle sh = sp.CustomShader.IsValid ? sp.CustomShader : shaders.Sprite;
                 byte depthTest = sp.DepthTest != 0 ? (byte)1 : (byte)0;
-                uint sortLayerU = (uint)(sp.SortingLayer + 32768);
-                uint orderU = (uint)(sp.OrderInLayer + 32768);
-                ulong key = ((ulong)sortLayerU << 48)
-                          | ((ulong)orderU << 32)
-                          | ((ulong)depthTest << 30)
-                          | ((ulong)sp.BlendMode << 28)
-                          | ((ulong)(sh.Raw & 0xFFFu) << 16)
-                          | ((ulong)((uint)(texSlot + 1) & 0xFFFFu));
+                byte bucket;
+                if (depthTest == 0)
+                {
+                    bucket = 2;
+                }
+                else if (sp.BlendMode == SpriteBlendMode.AlphaCutout)
+                {
+                    bucket = 0;
+                }
+                else
+                {
+                    bucket = 1;
+                }
+
+                float viewDepth = bucket == 1 ? ComputeViewDepth(in cam, pos) : 0f;
+                SpriteSortKey baseKey = new SpriteSortKey
+                {
+                    ViewDepth = viewDepth,
+                    ShaderRaw = sh.Raw,
+                    TextureGpuSlot = texSlot,
+                    TextureGpuGen = texGen,
+                    OriginalIndex = i * 9,
+                    OverlayOrder = bucket == 2 ? sp.OverlayOrder : (short)0,
+                    BlendMode = sp.BlendMode,
+                    Bucket = bucket,
+                };
 
                 Vec4 cp = sp.CustomParams;
                 if (sp.BlendMode == SpriteBlendMode.AlphaCutout && cp.X <= 0f)
@@ -3262,12 +3321,8 @@ public static unsafe class BatchRenderer
 
                     items.Add(new SpriteSortItem
                     {
-                        SortKey = key,
-                        OriginalIndex = i * 9,
-                        TextureGpuSlot = texSlot,
-                        TextureGpuGen = texGen,
+                        Key = baseKey,
                         Shader = sh,
-                        BlendMode = sp.BlendMode,
                         DepthTest = depthTest,
                         HasClipRect = sp.HasClipRect,
                         ClipRect = sp.ClipRect,
@@ -3282,7 +3337,7 @@ public static unsafe class BatchRenderer
                 }
                 else
                 {
-                    EmitNineSliceSubQuads(in sp, tex, origin, right, up, fwd, uv, cp, key, i * 9, texSlot, texGen, depthTest, sh, ref items);
+                    EmitNineSliceSubQuads(in sp, tex, origin, right, up, fwd, uv, cp, in baseKey, i * 9, depthTest, sh, ref items);
                 }
             }
 
@@ -3311,10 +3366,10 @@ public static unsafe class BatchRenderer
                 uint instCount = 0;
 
                 while (idx < items.Count &&
-                       items[idx].TextureGpuSlot == first.TextureGpuSlot &&
-                       items[idx].TextureGpuGen == first.TextureGpuGen &&
+                       items[idx].Key.TextureGpuSlot == first.Key.TextureGpuSlot &&
+                       items[idx].Key.TextureGpuGen == first.Key.TextureGpuGen &&
                        items[idx].Shader == first.Shader &&
-                       items[idx].BlendMode == first.BlendMode &&
+                       items[idx].Key.BlendMode == first.Key.BlendMode &&
                        items[idx].DepthTest == first.DepthTest &&
                        ClipRectsEqual(items[idx].HasClipRect, in items[idx].ClipRect, first.HasClipRect, in first.ClipRect) &&
                        outSprites.Count < outSprites.Capacity)
@@ -3328,10 +3383,10 @@ public static unsafe class BatchRenderer
                 {
                     outBatches.Add(new SpriteBatchCmd
                     {
-                        TextureGpuSlot = first.TextureGpuSlot,
-                        TextureGpuGen = first.TextureGpuGen,
+                        TextureGpuSlot = first.Key.TextureGpuSlot,
+                        TextureGpuGen = first.Key.TextureGpuGen,
                         Shader = first.Shader,
-                        BlendMode = first.BlendMode,
+                        BlendMode = first.Key.BlendMode,
                         DepthTest = first.DepthTest,
                         HasClipRect = first.HasClipRect,
                         ClipRect = first.ClipRect,
@@ -3349,8 +3404,8 @@ public static unsafe class BatchRenderer
     }
 
     /// <summary>
-    /// Expands a 9-sliced SpriteData into up to 9 sub-quads sharing the exact same SortKey/Texture/Pipeline
-    /// so all 9-slice panels using an atlas batch into ONE single instanced GPU draw call (0 GC allocations).
+    /// Expands a 9-sliced SpriteData into up to 9 sub-quads sharing the exact same SpriteSortKey (bucket/depth/overlay order/state)
+    /// so all 9-slice panels stay contiguous and batch into ONE single instanced GPU draw call (0 GC allocations).
     /// </summary>
     private static void EmitNineSliceSubQuads(
         in SpriteData sp,
@@ -3361,10 +3416,8 @@ public static unsafe class BatchRenderer
         Vec3 fwd,
         Vec4 uv,
         Vec4 customParams,
-        ulong sortKey,
+        in SpriteSortKey baseKey,
         int baseOrigIdx,
-        int texSlot,
-        uint texGen,
         byte depthTest,
         ShaderHandle sh,
         ref NativeList<SpriteSortItem> items)
@@ -3499,14 +3552,12 @@ public static unsafe class BatchRenderer
                     uLen[col] * uv.Z,
                     vLen[row] * uv.W);
 
+                SpriteSortKey subKey = baseKey;
+                subKey.OriginalIndex = baseOrigIdx + subIdx++;
                 items.Add(new SpriteSortItem
                 {
-                    SortKey = sortKey,
-                    OriginalIndex = baseOrigIdx + subIdx++,
-                    TextureGpuSlot = texSlot,
-                    TextureGpuGen = texGen,
+                    Key = subKey,
                     Shader = sh,
-                    BlendMode = sp.BlendMode,
                     DepthTest = depthTest,
                     HasClipRect = sp.HasClipRect,
                     ClipRect = sp.ClipRect,
@@ -3558,19 +3609,21 @@ public static unsafe class BatchRenderer
                     continue;
                 }
 
-                if (TransformSystem.GetDenseIndex(in world.Transforms, inst.Entity) < 0)
+                int td = TransformSystem.GetDenseIndex(in world.Transforms, inst.Entity);
+                if (td < 0)
                 {
                     continue;
                 }
 
-                uint sortLayerU = (uint)(inst.SortingLayer + 32768);
-                uint orderU = (uint)(inst.OrderInLayer + 32768);
-                ulong key = ((ulong)sortLayerU << 32) | (ulong)orderU;
+                byte bucket = inst.DepthTest != 0 ? (byte)0 : (byte)1;
+                float viewDepth = bucket == 0 ? ComputeViewDepth(in cam, world.Transforms.WorldPosition[td]) : 0f;
                 items.Add(new Rig2DSortItem
                 {
-                    SortKey = key,
+                    ViewDepth = viewDepth,
                     OriginalIndex = i,
                     InstanceIndex = i,
+                    OverlayOrder = bucket == 1 ? inst.OverlayOrder : (short)0,
+                    Bucket = bucket,
                 });
             }
 
@@ -3896,6 +3949,11 @@ public static unsafe class BatchRenderer
                     continue;
                 }
 
+                int tdIdx = TransformSystem.GetDenseIndex(in world.Transforms, td.Entity);
+                Vec3 worldPos = tdIdx >= 0 ? world.Transforms.WorldPosition[tdIdx] : Vec3.Zero;
+                byte depthTest = td.DepthTest != 0 ? (byte)1 : (byte)0;
+                byte bucket = depthTest != 0 ? (byte)0 : (byte)1;
+                float viewDepth = bucket == 0 ? ComputeViewDepth(in cam, worldPos) : 0f;
                 ShaderHandle sh = td.CustomShader.IsValid ? td.CustomShader : shaders.SdfText;
                 items.Add(new TextSortItem
                 {
@@ -3903,8 +3961,10 @@ public static unsafe class BatchRenderer
                     AtlasTexGpuSlot = atlas->GpuSlot,
                     AtlasTexGpuGen = atlas->GpuSlotGen,
                     Shader = sh,
-                    SortingOrder = td.SortingOrder,
-                    DepthTest = td.DepthTest != 0 ? (byte)1 : (byte)0,
+                    ViewDepth = viewDepth,
+                    OverlayOrder = bucket == 1 ? td.OverlayOrder : (short)0,
+                    Bucket = bucket,
+                    DepthTest = depthTest,
                     HasClipRect = td.HasClipRect,
                     ClipRect = td.ClipRect,
                 });
@@ -4759,31 +4819,80 @@ public static unsafe class BatchRenderer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Less3D(in Draw3DSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey < pivotKey || (a.SortKey == pivotKey && a.OriginalIndex < pivotIdx);
+    private static Draw3DKey Extract3DKey(in Draw3DSortItem item) => new Draw3DKey
+    {
+        SortKey = item.SortKey,
+        ShaderRaw = item.Shader.Raw,
+        ViewDepth = item.ViewDepth,
+        OriginalIndex = item.OriginalIndex,
+        AlphaMode = item.AlphaMode,
+    };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Greater3D(in Draw3DSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey > pivotKey || (a.SortKey == pivotKey && a.OriginalIndex > pivotIdx);
+    private static int Compare3DKey(in Draw3DKey a, in Draw3DKey b)
+    {
+        if (a.AlphaMode != b.AlphaMode)
+        {
+            return a.AlphaMode < b.AlphaMode ? -1 : 1;
+        }
+
+        if (a.AlphaMode == MaterialAlphaMode.Blend)
+        {
+            // Transparent 3D meshes sort back-to-front by view-space depth (larger = farther)
+            if (a.ViewDepth > b.ViewDepth)
+            {
+                return -1;
+            }
+
+            if (a.ViewDepth < b.ViewDepth)
+            {
+                return 1;
+            }
+        }
+
+        if (a.ShaderRaw != b.ShaderRaw)
+        {
+            return a.ShaderRaw < b.ShaderRaw ? -1 : 1;
+        }
+
+        if (a.SortKey != b.SortKey)
+        {
+            return a.SortKey < b.SortKey ? -1 : 1;
+        }
+
+        return a.OriginalIndex.CompareTo(b.OriginalIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Compare3DItem(in Draw3DSortItem a, in Draw3DKey b)
+    {
+        Draw3DKey ak = Extract3DKey(in a);
+        return Compare3DKey(in ak, in b);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int MedianOfThree3D(Draw3DSortItem* arr, int a, int b, int c)
     {
-        if (Less3D(in arr[a], arr[b].SortKey, arr[b].OriginalIndex))
+        Draw3DKey ka = Extract3DKey(in arr[a]);
+        Draw3DKey kb = Extract3DKey(in arr[b]);
+        Draw3DKey kc = Extract3DKey(in arr[c]);
+
+        if (Compare3DKey(in ka, in kb) < 0)
         {
-            if (Less3D(in arr[b], arr[c].SortKey, arr[c].OriginalIndex))
+            if (Compare3DKey(in kb, in kc) < 0)
             {
                 return b;
             }
 
-            return Less3D(in arr[a], arr[c].SortKey, arr[c].OriginalIndex) ? c : a;
+            return Compare3DKey(in ka, in kc) < 0 ? c : a;
         }
-        if (Less3D(in arr[a], arr[c].SortKey, arr[c].OriginalIndex))
+
+        if (Compare3DKey(in ka, in kc) < 0)
         {
             return a;
         }
 
-        return Less3D(in arr[b], arr[c].SortKey, arr[c].OriginalIndex) ? c : b;
+        return Compare3DKey(in kb, in kc) < 0 ? c : b;
     }
 
     private static void Sort3DItems(Draw3DSortItem* arr, int lo, int hi)
@@ -4792,17 +4901,17 @@ public static unsafe class BatchRenderer
         {
             int mid = lo + ((hi - lo) >> 1);
             int pPos = MedianOfThree3D(arr, lo, mid, hi);
-            ulong pKey = arr[pPos].SortKey;
-            int pIdx = arr[pPos].OriginalIndex;
-            int i = lo, j = hi;
+            Draw3DKey pivot = Extract3DKey(in arr[pPos]);
+            int i = lo;
+            int j = hi;
             while (i <= j)
             {
-                while (Less3D(in arr[i], pKey, pIdx))
+                while (Compare3DItem(in arr[i], in pivot) < 0)
                 {
                     i++;
                 }
 
-                while (Greater3D(in arr[j], pKey, pIdx))
+                while (Compare3DItem(in arr[j], in pivot) > 0)
                 {
                     j--;
                 }
@@ -4816,6 +4925,7 @@ public static unsafe class BatchRenderer
                     j--;
                 }
             }
+
             if (j - lo < hi - i)
             {
                 if (lo < j)
@@ -4840,34 +4950,46 @@ public static unsafe class BatchRenderer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CompareTextItem(in TextSortItem a, in TextSortItem b)
     {
-        int c = a.SortingOrder.CompareTo(b.SortingOrder);
-        if (c != 0)
+        if (a.Bucket != b.Bucket)
         {
-            return c;
+            return a.Bucket < b.Bucket ? -1 : 1;
         }
 
-        c = a.DepthTest.CompareTo(b.DepthTest);
-        if (c != 0)
+        if (a.Bucket == 0)
         {
-            return c;
+            // World text (DepthTest != 0): back-to-front by view-space depth (larger = farther)
+            if (a.ViewDepth > b.ViewDepth)
+            {
+                return -1;
+            }
+
+            if (a.ViewDepth < b.ViewDepth)
+            {
+                return 1;
+            }
+        }
+        else
+        {
+            // Overlay/HUD text (DepthTest == 0): OverlayOrder ascending
+            if (a.OverlayOrder != b.OverlayOrder)
+            {
+                return a.OverlayOrder < b.OverlayOrder ? -1 : 1;
+            }
         }
 
-        c = a.Shader.Raw.CompareTo(b.Shader.Raw);
-        if (c != 0)
+        if (a.Shader.Raw != b.Shader.Raw)
         {
-            return c;
+            return a.Shader.Raw < b.Shader.Raw ? -1 : 1;
         }
 
-        c = a.AtlasTexGpuSlot.CompareTo(b.AtlasTexGpuSlot);
-        if (c != 0)
+        if (a.AtlasTexGpuSlot != b.AtlasTexGpuSlot)
         {
-            return c;
+            return a.AtlasTexGpuSlot < b.AtlasTexGpuSlot ? -1 : 1;
         }
 
-        c = a.AtlasTexGpuGen.CompareTo(b.AtlasTexGpuGen);
-        if (c != 0)
+        if (a.AtlasTexGpuGen != b.AtlasTexGpuGen)
         {
-            return c;
+            return a.AtlasTexGpuGen < b.AtlasTexGpuGen ? -1 : 1;
         }
 
         return a.TextIndex.CompareTo(b.TextIndex);
@@ -4885,6 +5007,7 @@ public static unsafe class BatchRenderer
 
             return CompareTextItem(in arr[a], in arr[c]) < 0 ? c : a;
         }
+
         if (CompareTextItem(in arr[a], in arr[c]) < 0)
         {
             return a;
@@ -4900,7 +5023,8 @@ public static unsafe class BatchRenderer
             int mid = lo + ((hi - lo) >> 1);
             int pPos = MedianOfThreeText(arr, lo, mid, hi);
             TextSortItem pivot = arr[pPos];
-            int i = lo, j = hi;
+            int i = lo;
+            int j = hi;
             while (i <= j)
             {
                 while (CompareTextItem(in arr[i], in pivot) < 0)
@@ -4922,6 +5046,7 @@ public static unsafe class BatchRenderer
                     j--;
                 }
             }
+
             if (j - lo < hi - i)
             {
                 if (lo < j)
@@ -4944,31 +5069,82 @@ public static unsafe class BatchRenderer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool LessSprite(in SpriteSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey < pivotKey || (a.SortKey == pivotKey && a.OriginalIndex < pivotIdx);
+    private static int CompareSpriteKey(in SpriteSortKey a, in SpriteSortKey b)
+    {
+        if (a.Bucket != b.Bucket)
+        {
+            return a.Bucket < b.Bucket ? -1 : 1;
+        }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool GreaterSprite(in SpriteSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey > pivotKey || (a.SortKey == pivotKey && a.OriginalIndex > pivotIdx);
+        if (a.Bucket == 1)
+        {
+            // World transparent sprites: back-to-front by view-space depth (larger = farther)
+            if (a.ViewDepth > b.ViewDepth)
+            {
+                return -1;
+            }
+
+            if (a.ViewDepth < b.ViewDepth)
+            {
+                return 1;
+            }
+
+            if (a.BlendMode != b.BlendMode)
+            {
+                return a.BlendMode < b.BlendMode ? -1 : 1;
+            }
+        }
+        else if (a.Bucket == 2)
+        {
+            // Overlay/HUD sprites (DepthTest == 0): OverlayOrder ascending
+            if (a.OverlayOrder != b.OverlayOrder)
+            {
+                return a.OverlayOrder < b.OverlayOrder ? -1 : 1;
+            }
+
+            if (a.BlendMode != b.BlendMode)
+            {
+                return a.BlendMode < b.BlendMode ? -1 : 1;
+            }
+        }
+
+        if (a.ShaderRaw != b.ShaderRaw)
+        {
+            return a.ShaderRaw < b.ShaderRaw ? -1 : 1;
+        }
+
+        if (a.TextureGpuSlot != b.TextureGpuSlot)
+        {
+            return a.TextureGpuSlot < b.TextureGpuSlot ? -1 : 1;
+        }
+
+        if (a.TextureGpuGen != b.TextureGpuGen)
+        {
+            return a.TextureGpuGen < b.TextureGpuGen ? -1 : 1;
+        }
+
+        return a.OriginalIndex.CompareTo(b.OriginalIndex);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int MedianOfThreeSprite(SpriteSortItem* arr, int a, int b, int c)
     {
-        if (LessSprite(in arr[a], arr[b].SortKey, arr[b].OriginalIndex))
+        if (CompareSpriteKey(in arr[a].Key, in arr[b].Key) < 0)
         {
-            if (LessSprite(in arr[b], arr[c].SortKey, arr[c].OriginalIndex))
+            if (CompareSpriteKey(in arr[b].Key, in arr[c].Key) < 0)
             {
                 return b;
             }
 
-            return LessSprite(in arr[a], arr[c].SortKey, arr[c].OriginalIndex) ? c : a;
+            return CompareSpriteKey(in arr[a].Key, in arr[c].Key) < 0 ? c : a;
         }
-        if (LessSprite(in arr[a], arr[c].SortKey, arr[c].OriginalIndex))
+
+        if (CompareSpriteKey(in arr[a].Key, in arr[c].Key) < 0)
         {
             return a;
         }
 
-        return LessSprite(in arr[b], arr[c].SortKey, arr[c].OriginalIndex) ? c : b;
+        return CompareSpriteKey(in arr[b].Key, in arr[c].Key) < 0 ? c : b;
     }
 
     private static void SortSpriteItems(SpriteSortItem* arr, int lo, int hi)
@@ -4977,17 +5153,17 @@ public static unsafe class BatchRenderer
         {
             int mid = lo + ((hi - lo) >> 1);
             int pPos = MedianOfThreeSprite(arr, lo, mid, hi);
-            ulong pKey = arr[pPos].SortKey;
-            int pIdx = arr[pPos].OriginalIndex;
-            int i = lo, j = hi;
+            SpriteSortKey pivot = arr[pPos].Key;
+            int i = lo;
+            int j = hi;
             while (i <= j)
             {
-                while (LessSprite(in arr[i], pKey, pIdx))
+                while (CompareSpriteKey(in arr[i].Key, in pivot) < 0)
                 {
                     i++;
                 }
 
-                while (GreaterSprite(in arr[j], pKey, pIdx))
+                while (CompareSpriteKey(in arr[j].Key, in pivot) > 0)
                 {
                     j--;
                 }
@@ -5001,6 +5177,7 @@ public static unsafe class BatchRenderer
                     j--;
                 }
             }
+
             if (j - lo < hi - i)
             {
                 if (lo < j)
@@ -5023,29 +5200,76 @@ public static unsafe class BatchRenderer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool LessRig2D(in Rig2DSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey < pivotKey || (a.SortKey == pivotKey && a.OriginalIndex < pivotIdx);
+    private static int CompareRig2DItem(in Rig2DSortItem a, in Rig2DSortItem b)
+    {
+        if (a.Bucket != b.Bucket)
+        {
+            return a.Bucket < b.Bucket ? -1 : 1;
+        }
+
+        if (a.Bucket == 0)
+        {
+            // World Rig2D (DepthTest != 0): back-to-front by view-space depth (larger = farther)
+            if (a.ViewDepth > b.ViewDepth)
+            {
+                return -1;
+            }
+
+            if (a.ViewDepth < b.ViewDepth)
+            {
+                return 1;
+            }
+        }
+        else
+        {
+            // Overlay/HUD Rig2D (DepthTest == 0): OverlayOrder ascending
+            if (a.OverlayOrder != b.OverlayOrder)
+            {
+                return a.OverlayOrder < b.OverlayOrder ? -1 : 1;
+            }
+        }
+
+        return a.OriginalIndex.CompareTo(b.OriginalIndex);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool GreaterRig2D(in Rig2DSortItem a, ulong pivotKey, int pivotIdx)
-        => a.SortKey > pivotKey || (a.SortKey == pivotKey && a.OriginalIndex > pivotIdx);
+    private static int MedianOfThreeRig2D(Rig2DSortItem* arr, int a, int b, int c)
+    {
+        if (CompareRig2DItem(in arr[a], in arr[b]) < 0)
+        {
+            if (CompareRig2DItem(in arr[b], in arr[c]) < 0)
+            {
+                return b;
+            }
+
+            return CompareRig2DItem(in arr[a], in arr[c]) < 0 ? c : a;
+        }
+
+        if (CompareRig2DItem(in arr[a], in arr[c]) < 0)
+        {
+            return a;
+        }
+
+        return CompareRig2DItem(in arr[b], in arr[c]) < 0 ? c : b;
+    }
 
     private static void SortRig2DItems(Rig2DSortItem* arr, int lo, int hi)
     {
         while (lo < hi)
         {
             int mid = lo + ((hi - lo) >> 1);
-            ulong pKey = arr[mid].SortKey;
-            int pIdx = arr[mid].OriginalIndex;
-            int i = lo, j = hi;
+            int pPos = MedianOfThreeRig2D(arr, lo, mid, hi);
+            Rig2DSortItem pivot = arr[pPos];
+            int i = lo;
+            int j = hi;
             while (i <= j)
             {
-                while (LessRig2D(in arr[i], pKey, pIdx))
+                while (CompareRig2DItem(in arr[i], in pivot) < 0)
                 {
                     i++;
                 }
 
-                while (GreaterRig2D(in arr[j], pKey, pIdx))
+                while (CompareRig2DItem(in arr[j], in pivot) > 0)
                 {
                     j--;
                 }
@@ -5059,6 +5283,7 @@ public static unsafe class BatchRenderer
                     j--;
                 }
             }
+
             if (j - lo < hi - i)
             {
                 if (lo < j)

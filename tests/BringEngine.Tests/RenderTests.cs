@@ -34,7 +34,11 @@ public static unsafe class RenderTests
         Assert.Run("TextLayoutSystem_WordWrapShadowTypewriterAndAnimZeroGc", &TestTextLayoutHeadless);
         Assert.Run("TextLayoutSystem_WordWrapSkipsLeadingSpace_And_SingleText512Glyphs", &TestTextWordWrapAndGlyphBudget);
         Assert.Run("TextLayoutSystem_TrailingSpaceWrapAndMultiByteUtf8Typewriter", &TestTextTrailingSpaceAndUtf8Typewriter);
-        Assert.Run("BatchRenderer_CapacityCap_CastShadow0_SortingOrder_ShaderGen_DoubleSided", &TestBatchRendererRulesAndCapacityCap);
+        Assert.Run("BatchRenderer_CapacityCap_CastShadow0_OverlayOrder_ShaderGen_DoubleSided", &TestBatchRendererRulesAndCapacityCap);
+        Assert.Run("BatchRenderer_OptionB_WorldSpritesCutoutBatchingAndDepthSorting", &TestOptionBWorldSpritesCutoutAndDepthSorting);
+        Assert.Run("BatchRenderer_OptionB_Transparent3DMeshDepthSort_AndOpaqueStateBatching", &TestOptionBTransparent3DMeshDepthSorting);
+        Assert.Run("BatchRenderer_OptionB_WorldTextDepthSort_AndOverlayOrder", &TestOptionBWorldAndOverlayTextSorting);
+        Assert.Run("BatchRenderer_OptionB_HudOverlayOrder_SpritesAndText", &TestOptionBHudOverlayOrderSpritesAndText);
         Assert.Run("BatchRenderer_ShadowTexelSnapping_And_SmallShadowDistance", &TestShadowSnappingAndDistance);
         Assert.Run("BatchRenderer_DirectionalLightViewProj_NaNAndSmallShadowDistance", &TestDirectionalLightNaNAndSmallDistance);
         Assert.Run("BatchRenderer_ComputeUploadBudget_ElementAlignedClamping", &TestComputeUploadBudgetClamping);
@@ -543,19 +547,19 @@ public static unsafe class RenderTests
             int mr3 = RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, e3, meshH, matDouble, default, ColorF.White, 1u, AnimPlayerHandle.Invalid);
             world.RenderComponents.MeshRenderers[mr3].CastShadow = 0;
 
-            // F5: SortingOrder test with RemoveText swap-back
+            // F5: OverlayOrder test with RemoveText swap-back (DepthTest = 0 HUD texts)
             EntityId te = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, te, Vec3.Zero);
             var td10 = RenderComponentSystem.DefaultHudText(te, fontH, "Z", default);
-            td10.SortingOrder = 10;
+            td10.OverlayOrder = 10;
             td10.ShadowColor = ColorF.Transparent;
             td10.ShadowOffset = Vec2.Zero;
             var td5 = RenderComponentSystem.DefaultHudText(te, fontH, "MM", default);
-            td5.SortingOrder = 5;
+            td5.OverlayOrder = 5;
             td5.ShadowColor = ColorF.Transparent;
             td5.ShadowOffset = Vec2.Zero;
             var td1 = RenderComponentSystem.DefaultHudText(te, fontH, "AAA", default);
-            td1.SortingOrder = 1;
+            td1.OverlayOrder = 1;
             td1.ShadowColor = ColorF.Transparent;
             td1.ShadowOffset = Vec2.Zero;
             RenderComponentSystem.AddText(ref world.RenderComponents, in td10);
@@ -563,7 +567,7 @@ public static unsafe class RenderTests
             RenderComponentSystem.AddText(ref world.RenderComponents, in td1);
             RenderComponentSystem.RemoveText(ref world.RenderComponents, hMid);
             var td2 = RenderComponentSystem.DefaultHudText(te, fontH, "BBBB", default);
-            td2.SortingOrder = 2;
+            td2.OverlayOrder = 2;
             td2.ShadowColor = ColorF.Transparent;
             td2.ShadowOffset = Vec2.Zero;
             RenderComponentSystem.AddText(ref world.RenderComponents, in td2);
@@ -579,11 +583,11 @@ public static unsafe class RenderTests
 
             Assert.Equal(0, packetSmall.ShadowBatches3D.Count, "CastShadow = 0 excludes all meshes from ShadowBatches3D");
             Assert.Equal(3, packetSmall.Batches3D.Count, "Distinct ShaderHandle generations and DoubleSided do not merge batches");
-            // Text order must be SortingOrder 1 ("AAA", 3 glyphs), 2 ("BBBB", 4 glyphs), 10 ("Z", 1 glyph) -> UVRect checks or glyph count 8
+            // Text order must be OverlayOrder 1 ("AAA", 3 glyphs), 2 ("BBBB", 4 glyphs), 10 ("Z", 1 glyph) -> UVRect checks or glyph count 8
             Assert.Equal(8, packetSmall.Glyphs.Count, "Sorted texts emit 8 glyphs total");
-            Assert.True(packetSmall.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['A' - 32].UvRect), "First text glyphs match SortingOrder=1 ('A')");
-            Assert.True(packetSmall.Glyphs[3].UvRect.Equals(fontPtr->AsciiGlyphs['B' - 32].UvRect), "Second text glyphs match SortingOrder=2 ('B')");
-            Assert.True(packetSmall.Glyphs[7].UvRect.Equals(fontPtr->AsciiGlyphs['Z' - 32].UvRect), "Last text glyph matches SortingOrder=10 ('Z')");
+            Assert.True(packetSmall.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['A' - 32].UvRect), "First text glyphs match OverlayOrder=1 ('A')");
+            Assert.True(packetSmall.Glyphs[3].UvRect.Equals(fontPtr->AsciiGlyphs['B' - 32].UvRect), "Second text glyphs match OverlayOrder=2 ('B')");
+            Assert.True(packetSmall.Glyphs[7].UvRect.Equals(fontPtr->AsciiGlyphs['Z' - 32].UvRect), "Last text glyph matches OverlayOrder=10 ('Z')");
 
             // 6.1: Capacity cap overflow on a tight packetArena must truncate cleanly without hanging or throwing!
             for (int i = 3; i < 16600; i++)
@@ -1417,7 +1421,10 @@ public static unsafe class RenderTests
             TransformSystem.PropagateHierarchy(ref world.Transforms);
             CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
 
-            var shaders = new RenderShaderDefaults { Pbr = ShaderHandle.Create(1, 1) };
+            var shaders = new RenderShaderDefaults
+            {
+                Pbr = ShaderHandle.Create(1, 1),
+            };
             alloc.BeginFrame();
             BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket packet);
 
@@ -1467,19 +1474,20 @@ public static unsafe class RenderTests
                     for (int i = 0; i < N; i++)
                     {
                         EntityId e = EntitySystem.Spawn(ref world.Entities);
-                        TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
-                        // Alternating / anti-quicksort pattern across keys
+                        float depthZ = ((i & 1) == 0 ? (N - i) % 1024 : (i % 1024)) * 0.001f;
+                        TransformSystem.Add(ref world.Transforms, e, new Vec3(0f, 0f, depthZ));
+                        // Alternating / anti-quicksort pattern across keys & view-space depths
                         MaterialHandle mh = ((i & 1) == 0) ? mat1 : mat0;
                         RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, e, meshH, mh, default, ColorF.White, 1u, AnimPlayerHandle.Invalid);
-                        short layer = (short)((i & 1) == 0 ? (N - i) % 1024 : (i % 1024));
+                        short overlayOrder = (short)((i & 1) == 0 ? (N - i) % 1024 : (i % 1024));
                         RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
                         {
                             Entity = e,
                             Texture = texH,
                             Size = Vec2.One,
                             Color = ColorF.White,
-                            SortingLayer = layer,
-                            OrderInLayer = (short)(N - i),
+                            OverlayOrder = overlayOrder,
+                            DepthTest = (byte)(i & 1),
                             LayerMask = 1u,
                             Visible = 1,
                         });
@@ -1553,8 +1561,7 @@ public static unsafe class RenderTests
                 Texture = texH,
                 Size = Vec2.One,
                 Color = ColorF.White,
-                SortingLayer = 0,
-                OrderInLayer = 0,
+                OverlayOrder = 100,
                 BlendMode = SpriteBlendMode.AlphaBlend,
                 DepthTest = 1,
                 LayerMask = 1u,
@@ -1566,8 +1573,7 @@ public static unsafe class RenderTests
                 Texture = texH,
                 Size = Vec2.One,
                 Color = ColorF.White,
-                SortingLayer = 0,
-                OrderInLayer = 0,
+                OverlayOrder = -50,
                 BlendMode = SpriteBlendMode.AlphaBlend,
                 DepthTest = 255,
                 LayerMask = 1u,
@@ -1632,7 +1638,10 @@ public static unsafe class RenderTests
             TransformSystem.PropagateHierarchy(ref world.Transforms);
             CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
 
-            var shaders = new RenderShaderDefaults { Pbr = ShaderHandle.Create(1, 1) };
+            var shaders = new RenderShaderDefaults
+            {
+                Pbr = ShaderHandle.Create(1, 1),
+            };
             SceneLighting lit = SceneLighting.Default;
             lit.ShadowsEnabled = 0;
 
@@ -1689,7 +1698,10 @@ public static unsafe class RenderTests
             TransformSystem.PropagateHierarchy(ref world.Transforms);
             CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
 
-            var shaders = new RenderShaderDefaults { Pbr = ShaderHandle.Create(1, 1) };
+            var shaders = new RenderShaderDefaults
+            {
+                Pbr = ShaderHandle.Create(1, 1),
+            };
 
             // Frame 1: Step animations into alloc.Frame -> JointPalette must be fresh and copied
             alloc.BeginFrame();
@@ -2372,5 +2384,1023 @@ public static unsafe class RenderTests
         Assert.True(GpuSystem.TryLatchTargetFailLog(ref mask, ref shadowDim, GpuSystem.TargetFailLatchShadow, 2048u, 2048u), "Cleared shadow latch re-fires");
         Assert.True(!GpuSystem.TryLatchTargetFailLog(ref mask, ref bloomDim, GpuSystem.TargetFailLatchBloom, 640u, 360u), "Clearing shadow did not clear bloom latch");
         Assert.Equal(0x1FFu, mask & 0x1FFu, "BatchRenderer warning bits 0..8 remained intact");
+    }
+
+    private static void TestOptionBWorldSpritesCutoutAndDepthSorting()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var bundleId = BundleId.Create(81, 1);
+
+        try
+        {
+            TextureHandle texA = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_texA"));
+            TextureHandle texB = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_texB"));
+            TextureAssetData* ptrA = AssetSystem.TryGetTexture(in world.Assets, texA);
+            TextureAssetData* ptrB = AssetSystem.TryGetTexture(in world.Assets, texB);
+            ptrA->GpuSlot = 1;
+            ptrA->GpuSlotGen = 1u;
+            ptrB->GpuSlot = 2;
+            ptrB->GpuSlotGen = 1u;
+
+            var shaders = new RenderShaderDefaults
+            {
+                Sprite = ShaderHandle.Create(2, 1),
+                SdfText = ShaderHandle.Create(3, 1),
+            };
+
+            // --- Part 1: 3-bucket ordering (AlphaCutout state-batched -> World transparent back-to-front -> OverlayOrder) ---
+            CameraHandle camH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 12f), Vec3.Zero, layerMask: 1u);
+
+            EntityId eBlendFar = EntitySystem.Spawn(ref world.Entities);
+            EntityId eCutoutA1 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eCutoutB1 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eBlendNear = EntitySystem.Spawn(ref world.Entities);
+            EntityId eCutoutA2 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eAddMid = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOvHigh = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOvLow = EntitySystem.Spawn(ref world.Entities);
+
+            TransformSystem.Add(ref world.Transforms, eBlendFar, new Vec3(0f, 0f, -4f));
+            TransformSystem.Add(ref world.Transforms, eCutoutA1, new Vec3(0f, 0f, 2f));
+            TransformSystem.Add(ref world.Transforms, eCutoutB1, new Vec3(0f, 0f, -3f));
+            TransformSystem.Add(ref world.Transforms, eBlendNear, new Vec3(0f, 0f, 3f));
+            TransformSystem.Add(ref world.Transforms, eCutoutA2, new Vec3(0f, 0f, -5f));
+            TransformSystem.Add(ref world.Transforms, eAddMid, new Vec3(0f, 0f, 0f));
+            TransformSystem.Add(ref world.Transforms, eOvHigh, new Vec3(0f, 0f, -9f));
+            TransformSystem.Add(ref world.Transforms, eOvLow, new Vec3(0f, 0f, 9f));
+
+            // Conflicting OverlayOrder values on DepthTest=1 sprites must be ignored in world space
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eBlendFar,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.1f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    OverlayOrder = 999,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eCutoutA1,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.2f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaCutout,
+                    DepthTest = 1,
+                    OverlayOrder = 500,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eCutoutB1,
+                    Texture = texB,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.3f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaCutout,
+                    DepthTest = 1,
+                    OverlayOrder = -500,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eBlendNear,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.4f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    OverlayOrder = -999,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eCutoutA2,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.5f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaCutout,
+                    DepthTest = 1,
+                    OverlayOrder = 0,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eAddMid,
+                    Texture = texB,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.6f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.Additive,
+                    DepthTest = 1,
+                    OverlayOrder = -100,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eOvHigh,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.8f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 0,
+                    OverlayOrder = 10,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = eOvLow,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Pivot = new Vec2(0.5f, 0.5f),
+                    Color = new ColorF(0.7f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 0,
+                    OverlayOrder = -5,
+                    LayerMask = 1u,
+                    Visible = 1,
+                });
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            CameraData* perspCam = CameraSystem.TryGetPtr(in world.Cameras, camH);
+            Assert.True(
+                BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(0f, 0f, -4f)) > BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(0f, 0f, 3f)),
+                "ComputeViewDepth returns larger depth for farther world point");
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(float.NaN, 0f, 0f)), 1e-6f, "ComputeViewDepth sanitizes NaN position to 0");
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(0f, 0f, float.PositiveInfinity)), 1e-6f, "ComputeViewDepth sanitizes +Infinity position to 0");
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(0f, 0f, float.NegativeInfinity)), 1e-6f, "ComputeViewDepth sanitizes -Infinity position to 0");
+            Assert.True(float.IsFinite(BatchRenderer.ComputeViewDepth(in *perspCam, new Vec3(float.MaxValue, float.MaxValue, float.MaxValue))), "ComputeViewDepth returns finite depth for non-overflowing axis-aligned float.MaxValue");
+
+            CameraData badMatCam = *perspCam;
+            badMatCam.ViewMatrix.C3.Z = float.NaN;
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in badMatCam, Vec3.Zero), 1e-6f, "ComputeViewDepth sanitizes non-finite ViewMatrix (NaN) to 0");
+            badMatCam.ViewMatrix.C3.Z = float.PositiveInfinity;
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in badMatCam, Vec3.Zero), 1e-6f, "ComputeViewDepth sanitizes non-finite ViewMatrix (+Inf) to 0");
+
+            // Tilted + trauma-shaken camera: ComputeViewDepth must use shaken ViewMatrix/ShakenPosition and stay strictly monotonic
+            CameraHandle tiltedCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(4f, 6f, 10f), new Vec3(-1f, 0.5f, -2f), layerMask: 1u << 5);
+            CameraData* tiltedCam = CameraSystem.TryGetPtr(in world.Cameras, tiltedCamH);
+            tiltedCam->Up = new Vec3(0.15f, 1f, -0.1f).Normalized();
+            CameraSystem.AddTrauma(ref world.Cameras, tiltedCamH, 0.9f);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 30f, 1280, 720);
+            Assert.True((tiltedCam->ShakenPosition - tiltedCam->Position).LengthSq() > 1e-6f, "Trauma shake offsets ShakenPosition from unshaken Position");
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in *tiltedCam, tiltedCam->ShakenPosition), 1e-4f, "ComputeViewDepth at ShakenPosition is 0");
+            float expectedUnshakenDepth = Vec3.Dot(tiltedCam->Position - tiltedCam->ShakenPosition, tiltedCam->Forward);
+            Assert.Near(expectedUnshakenDepth, BatchRenderer.ComputeViewDepth(in *tiltedCam, tiltedCam->Position), 1e-4f, "ComputeViewDepth uses shaken ViewMatrix rather than unshaken Position");
+            float td1 = BatchRenderer.ComputeViewDepth(in *tiltedCam, tiltedCam->ShakenPosition + tiltedCam->Forward * 2.0f);
+            float td2 = BatchRenderer.ComputeViewDepth(in *tiltedCam, tiltedCam->ShakenPosition + tiltedCam->Forward * 5.5f);
+            float td3 = BatchRenderer.ComputeViewDepth(in *tiltedCam, tiltedCam->ShakenPosition + tiltedCam->Forward * 11.0f);
+            Assert.Near(2.0f, td1, 1e-3f, "Tilted/shaken depth at +2.0 forward");
+            Assert.Near(5.5f, td2, 1e-3f, "Tilted/shaken depth at +5.5 forward");
+            Assert.Near(11.0f, td3, 1e-3f, "Tilted/shaken depth at +11.0 forward");
+            Assert.True(td1 < td2 && td2 < td3, "Tilted/shaken ComputeViewDepth is strictly monotonic along Forward");
+            Assert.Near(0f, BatchRenderer.ComputeViewDepth(in *tiltedCam, new Vec3(float.MaxValue, float.MaxValue, float.MaxValue)), 1e-6f, "Tilted camera sanitizes overflowing float.MaxValue to 0");
+            CameraSystem.Destroy(ref world.Cameras, tiltedCamH);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pkt);
+
+            Assert.Equal(8, pkt.Sprites.Count, "All 8 sprites extracted");
+            // Bucket 0: first 2 batches are AlphaCutout state-batched (texA x2 merged despite differing Zs, texB x1)
+            Assert.True(pkt.SpriteBatches.Count >= 5, $"Expected >= 5 sprite batches (got {pkt.SpriteBatches.Count})");
+            Assert.Equal((byte)SpriteBlendMode.AlphaCutout, (byte)pkt.SpriteBatches[0].BlendMode, "Batch 0 is Bucket 0 AlphaCutout");
+            Assert.Equal((byte)1, pkt.SpriteBatches[0].DepthTest, "Batch 0 AlphaCutout has DepthTest=1");
+            Assert.Equal(1, pkt.SpriteBatches[0].TextureGpuSlot, "Batch 0 merges both texA cutouts");
+            Assert.Equal(2u, pkt.SpriteBatches[0].InstanceCount, "Both texA cutouts at Z=+2 and Z=-5 merge into 1 batch");
+            Assert.Equal((byte)SpriteBlendMode.AlphaCutout, (byte)pkt.SpriteBatches[1].BlendMode, "Batch 1 is Bucket 0 AlphaCutout (texB)");
+            Assert.Equal(2, pkt.SpriteBatches[1].TextureGpuSlot, "Batch 1 is texB cutout");
+            Assert.Equal(1u, pkt.SpriteBatches[1].InstanceCount, "texB cutout has 1 instance");
+
+            // Bucket 1: indices 3, 4, 5 strictly back-to-front by view-space depth (-4 -> 0 -> +3)
+            Assert.Near(0.1f, pkt.Sprites[3].Color.R, 1e-4f, "Bucket 1 sprite 0 is blendFar (Z=-4, depth=16)");
+            Assert.Near(0.6f, pkt.Sprites[4].Color.R, 1e-4f, "Bucket 1 sprite 1 is additiveMid (Z=0, depth=12)");
+            Assert.Near(0.4f, pkt.Sprites[5].Color.R, 1e-4f, "Bucket 1 sprite 2 is blendNear (Z=+3, depth=9)");
+
+            // Bucket 2: indices 6, 7 strictly by OverlayOrder ascending (-5 before 10, ignoring Z=+9 vs Z=-9)
+            Assert.Near(0.7f, pkt.Sprites[6].Color.R, 1e-4f, "Bucket 2 overlay 0 is OverlayOrder=-5 (Z=+9)");
+            Assert.Near(0.8f, pkt.Sprites[7].Color.R, 1e-4f, "Bucket 2 overlay 1 is OverlayOrder=10 (Z=-9)");
+            Assert.Equal((byte)0, pkt.SpriteBatches[pkt.SpriteBatches.Count - 1].DepthTest, "Final batch is Bucket 2 Overlay (DepthTest=0)");
+
+            // --- Part 2: Camera facing opposite direction reverses world transparent order, leaves cutout state-batched & overlay intact ---
+            CameraSystem.SetPositionAndTarget(ref world.Cameras, camH, new Vec3(0f, 0f, -12f), Vec3.Zero);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktFlip);
+
+            Assert.Equal((byte)SpriteBlendMode.AlphaCutout, (byte)pktFlip.SpriteBatches[0].BlendMode, "Flipped camera still renders Bucket 0 AlphaCutout first");
+            Assert.Equal(2u, pktFlip.SpriteBatches[0].InstanceCount, "Flipped camera still state-batches texA cutouts");
+            Assert.Near(0.4f, pktFlip.Sprites[3].Color.R, 1e-4f, "Flipped camera draws blendNear (Z=+3, now farthest) first");
+            Assert.Near(0.6f, pktFlip.Sprites[4].Color.R, 1e-4f, "Flipped camera draws additiveMid (Z=0) second");
+            Assert.Near(0.1f, pktFlip.Sprites[5].Color.R, 1e-4f, "Flipped camera draws blendFar (Z=-4, now closest) last");
+            Assert.Near(0.7f, pktFlip.Sprites[6].Color.R, 1e-4f, "Flipped camera preserves OverlayOrder=-5 first");
+            Assert.Near(0.8f, pktFlip.Sprites[7].Color.R, 1e-4f, "Flipped camera preserves OverlayOrder=10 second");
+
+            // --- Part 3: Orbited sideways camera looking along -X sorts by true camera view-space depth (not world Z) ---
+            SceneId sideScene = SceneId.Create(81, 2);
+            CameraHandle sideCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(12f, 0f, 0f), Vec3.Zero, ownerScene: sideScene, layerMask: 1u << 2);
+            EntityId sxNear = EntitySystem.Spawn(ref world.Entities, sideScene);
+            EntityId sxFar = EntitySystem.Spawn(ref world.Entities, sideScene);
+            EntityId sxMid = EntitySystem.Spawn(ref world.Entities, sideScene);
+            TransformSystem.Add(ref world.Transforms, sxNear, new Vec3(3f, 0f, 0f));
+            TransformSystem.Add(ref world.Transforms, sxFar, new Vec3(-3f, 0f, 0f));
+            TransformSystem.Add(ref world.Transforms, sxMid, new Vec3(0f, 0f, 0f));
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = sxNear,
+                    OwnerScene = sideScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.9f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 2,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = sxFar,
+                    OwnerScene = sideScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.2f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 2,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = sxMid,
+                    OwnerScene = sideScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.5f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 2,
+                    Visible = 1,
+                });
+
+            CameraSystem.Destroy(ref world.Cameras, camH);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktSide);
+            Assert.Equal(3, pktSide.Sprites.Count, "Sideways camera extracted 3 X-axis sprites");
+            Assert.Near(0.2f, pktSide.Sprites[0].Color.R, 1e-4f, "Camera at +X looking -X draws X=-3 farthest first");
+            Assert.Near(0.5f, pktSide.Sprites[1].Color.R, 1e-4f, "Camera at +X looking -X draws X=0 second");
+            Assert.Near(0.9f, pktSide.Sprites[2].Color.R, 1e-4f, "Camera at +X looking -X draws X=+3 closest last");
+
+            EngineWorldSystem.DestroySceneObjects(ref world, sideScene, ref alloc.Scratch);
+            _ = sideCamH;
+
+            // --- Part 4: Orthographic 2D world camera with 0.001f Z offsets & contiguous world 9-slice sub-quads ---
+            SceneId orthoScene = SceneId.Create(81, 3);
+            CameraHandle orthoCamH = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, ownerScene: orthoScene, layerMask: 1u << 3);
+            CameraData* orthoCam = CameraSystem.TryGetPtr(in world.Cameras, orthoCamH);
+            orthoCam->Position = new Vec3(0f, 0f, 10f);
+            orthoCam->LookTarget = Vec3.Zero;
+            orthoCam->OrthoHeight = 10f;
+            orthoCam->ClearFlags = CameraClearFlags.SolidColor;
+
+            EntityId oFront = EntitySystem.Spawn(ref world.Entities, orthoScene);
+            EntityId oBack = EntitySystem.Spawn(ref world.Entities, orthoScene);
+            EntityId oMidSliced = EntitySystem.Spawn(ref world.Entities, orthoScene);
+            TransformSystem.Add(ref world.Transforms, oFront, new Vec3(0f, 0f, 0.001f));
+            TransformSystem.Add(ref world.Transforms, oBack, new Vec3(0f, 0f, -0.001f));
+            TransformSystem.Add(ref world.Transforms, oMidSliced, new Vec3(0f, 0f, 0.000f));
+
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = oFront,
+                    OwnerScene = orthoScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.9f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    OverlayOrder = -100,
+                    LayerMask = 1u << 3,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = oBack,
+                    OwnerScene = orthoScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.1f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    OverlayOrder = 100,
+                    LayerMask = 1u << 3,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = oMidSliced,
+                OwnerScene = orthoScene,
+                Texture = texA,
+                Size = new Vec2(2f, 2f),
+                Pivot = new Vec2(0.5f, 0.5f),
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                Color = new ColorF(0.5f, 0f, 0f, 1f),
+                SliceBorders = new Vec4(8f, 8f, 8f, 8f),
+                SourcePixelSize = new Vec2(64f, 64f),
+                SliceScale = 0.05f,
+                DrawMode = SpriteDrawMode.Sliced,
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 1,
+                OverlayOrder = 0,
+                LayerMask = 1u << 3,
+                Visible = 1,
+            });
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            Assert.True(
+                BatchRenderer.ComputeViewDepth(in *orthoCam, new Vec3(0f, 0f, -0.001f)) > BatchRenderer.ComputeViewDepth(in *orthoCam, new Vec3(0f, 0f, 0.001f)),
+                "ComputeViewDepth separates 0.001f Z offsets cleanly on orthographic cameras");
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktOrtho);
+
+            // 1 back + 9 middle sliced + 1 front = 11 quads coalesced into 1 batch
+            Assert.Equal(11, pktOrtho.Sprites.Count, "Ortho world sprites emit 1 + 9 + 1 = 11 quads");
+            Assert.Equal(1, pktOrtho.SpriteBatches.Count, "All 11 ortho world quads (back + 9-slice + front) coalesce into 1 batch");
+            Assert.Near(0.1f, pktOrtho.Sprites[0].Color.R, 1e-4f, "Ortho Z=-0.001f sprite draws first");
+            for (int q = 1; q <= 9; q++)
+            {
+                Assert.Near(0.5f, pktOrtho.Sprites[q].Color.R, 1e-4f, $"Ortho Z=0.000f 9-slice sub-quad[{q - 1}] stays contiguous in middle");
+            }
+
+            Assert.Near(0.9f, pktOrtho.Sprites[10].Color.R, 1e-4f, "Ortho Z=+0.001f sprite draws last");
+
+            // --- Part 5: Non-finite transform sort-safety sub-check (sprites & world texts mixed with NaN/+Inf positions) ---
+            EngineWorldSystem.DestroySceneObjects(ref world, orthoScene, ref alloc.Scratch);
+            _ = orthoCamH;
+
+            SceneId nanScene = SceneId.Create(81, 4);
+            CameraHandle nanCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 12f), Vec3.Zero, ownerScene: nanScene, layerMask: 1u << 4);
+
+            FontHandle nanFontH = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_nan_font"));
+            FontAssetData* nanFontPtr = AssetSystem.TryGetFont(in world.Assets, nanFontH);
+            TextureAssetData* nanAtlasPtr = AssetSystem.TryGetTexture(in world.Assets, nanFontPtr->AtlasTexture);
+            nanAtlasPtr->GpuSlot = 3;
+            nanAtlasPtr->GpuSlotGen = 1u;
+
+            EntityId nsNear = EntitySystem.Spawn(ref world.Entities, nanScene);
+            EntityId nsBad = EntitySystem.Spawn(ref world.Entities, nanScene);
+            EntityId nsFar = EntitySystem.Spawn(ref world.Entities, nanScene);
+            TransformSystem.Add(ref world.Transforms, nsNear, new Vec3(0f, 0f, 4f));
+            TransformSystem.Add(ref world.Transforms, nsBad, new Vec3(float.NaN, float.PositiveInfinity, 0f));
+            TransformSystem.Add(ref world.Transforms, nsFar, new Vec3(0f, 0f, -4f));
+
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = nsNear,
+                    OwnerScene = nanScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.9f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 4,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = nsBad,
+                    OwnerScene = nanScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.5f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 4,
+                    Visible = 1,
+                });
+            RenderComponentSystem.AddSprite(
+                ref world.RenderComponents,
+                new SpriteData
+                {
+                    Entity = nsFar,
+                    OwnerScene = nanScene,
+                    Texture = texA,
+                    Size = Vec2.One,
+                    Color = new ColorF(0.1f, 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 1,
+                    LayerMask = 1u << 4,
+                    Visible = 1,
+                });
+
+            TextData ntNear = RenderComponentSystem.DefaultWorldText(nsNear, nanFontH, "B", nanScene);
+            ntNear.LayerMask = 1u << 4;
+            ntNear.ShadowColor = ColorF.Transparent;
+            ntNear.ShadowOffset = Vec2.Zero;
+            RenderComponentSystem.AddText(ref world.RenderComponents, in ntNear);
+
+            TextData ntBad = RenderComponentSystem.DefaultWorldText(nsBad, nanFontH, "X", nanScene);
+            ntBad.LayerMask = 1u << 4;
+            ntBad.ShadowColor = ColorF.Transparent;
+            ntBad.ShadowOffset = Vec2.Zero;
+            RenderComponentSystem.AddText(ref world.RenderComponents, in ntBad);
+
+            TextData ntFar = RenderComponentSystem.DefaultWorldText(nsFar, nanFontH, "A", nanScene);
+            ntFar.LayerMask = 1u << 4;
+            ntFar.ShadowColor = ColorF.Transparent;
+            ntFar.ShadowOffset = Vec2.Zero;
+            RenderComponentSystem.AddText(ref world.RenderComponents, in ntFar);
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktNan);
+
+            // Far (depth=16) -> Near (depth=8) -> Non-finite (sanitized depth=0)
+            Assert.Equal(3, pktNan.Sprites.Count, "Non-finite sprite sort extracts all 3 sprites cleanly");
+            Assert.Near(0.1f, pktNan.Sprites[0].Color.R, 1e-4f, "Non-finite sort preserves far finite sprite first");
+            Assert.Near(0.9f, pktNan.Sprites[1].Color.R, 1e-4f, "Non-finite sort preserves near finite sprite second");
+            Assert.Near(0.5f, pktNan.Sprites[2].Color.R, 1e-4f, "Non-finite sprite sanitizes to ViewDepth=0 and sorts after positive finite depths");
+
+            Assert.Equal(3, pktNan.Glyphs.Count, "Non-finite text sort extracts all 3 world texts cleanly");
+            Assert.True(pktNan.Glyphs[0].UvRect.Equals(nanFontPtr->AsciiGlyphs['A' - 32].UvRect), "Non-finite text sort preserves far 'A' first");
+            Assert.True(pktNan.Glyphs[1].UvRect.Equals(nanFontPtr->AsciiGlyphs['B' - 32].UvRect), "Non-finite text sort preserves near 'B' second");
+            Assert.True(pktNan.Glyphs[2].UvRect.Equals(nanFontPtr->AsciiGlyphs['X' - 32].UvRect), "Non-finite text 'X' sanitizes to ViewDepth=0 cleanly");
+            _ = nanCamH;
+
+            // Strict 0-GC check (with non-finite transforms active in sort loops)
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                alloc.BeginFrame();
+                BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out _);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Option B sprite/text sorting ExtractRenderPacket allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Option B sprite sorting test zero native leaks");
+    }
+
+    private static void TestOptionBTransparent3DMeshDepthSorting()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleArena = LinearArena.Create(1 * 1024 * 1024);
+        var bundleId = BundleId.Create(82, 1);
+
+        try
+        {
+            var boxSpecA = GlbBuilder.CreateBoxSpec(Vec3.One, ColorF.White);
+            byte[] boxGlbA = GlbBuilder.BuildGlb(in boxSpecA, includeDemoAnimation: false);
+            GltfHandle gltfA = GltfLoader.LoadFromMemory(boxGlbA, null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("optb_meshA"));
+            MeshHandle meshA = AssetSystem.TryGetGltf(in world.Assets, gltfA)->Primitives[0].Mesh;
+            AssetSystem.TryGetMesh(in world.Assets, meshA)->GpuSlot = 1;
+            AssetSystem.TryGetMesh(in world.Assets, meshA)->GpuSlotGen = 1u;
+
+            var boxSpecB = GlbBuilder.CreateBoxSpec(new Vec3(0.8f, 0.8f, 0.8f), ColorF.White);
+            byte[] boxGlbB = GlbBuilder.BuildGlb(in boxSpecB, includeDemoAnimation: false);
+            GltfHandle gltfB = GltfLoader.LoadFromMemory(boxGlbB, null, ref bundleArena, ref alloc.Scratch, ref world.Assets, ref world.Animations, bundleId, StringId.Hash("optb_meshB"));
+            MeshHandle meshB = AssetSystem.TryGetGltf(in world.Assets, gltfB)->Primitives[0].Mesh;
+            AssetSystem.TryGetMesh(in world.Assets, meshB)->GpuSlot = 2;
+            AssetSystem.TryGetMesh(in world.Assets, meshB)->GpuSlotGen = 1u;
+
+            MaterialHandle matOpaque = AssetSystem.RegisterMaterial(
+                ref world.Assets,
+                new MaterialAssetData
+                {
+                    OwnerBundle = bundleId,
+                    BaseColorFactor = ColorF.White,
+                    AlphaMode = MaterialAlphaMode.Opaque,
+                });
+            MaterialHandle matMask = AssetSystem.RegisterMaterial(
+                ref world.Assets,
+                new MaterialAssetData
+                {
+                    OwnerBundle = bundleId,
+                    BaseColorFactor = ColorF.White,
+                    AlphaMode = MaterialAlphaMode.Mask,
+                    AlphaCutoff = 0.5f,
+                });
+            MaterialHandle matBlendA = AssetSystem.RegisterMaterial(
+                ref world.Assets,
+                new MaterialAssetData
+                {
+                    OwnerBundle = bundleId,
+                    BaseColorFactor = new ColorF(1f, 1f, 1f, 0.5f),
+                    AlphaMode = MaterialAlphaMode.Blend,
+                });
+            MaterialHandle matBlendB = AssetSystem.RegisterMaterial(
+                ref world.Assets,
+                new MaterialAssetData
+                {
+                    OwnerBundle = bundleId,
+                    BaseColorFactor = new ColorF(1f, 1f, 1f, 0.5f),
+                    AlphaMode = MaterialAlphaMode.Blend,
+                    DoubleSided = 1,
+                });
+
+            // Opaque meshes at interleaved Z depths (meshA x2 + meshB x1) must stay state-batched
+            EntityId eOpA1 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOpB1 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOpA2 = EntitySystem.Spawn(ref world.Entities);
+            EntityId eMask = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, eOpA1, new Vec3(-2f, 0f, 3f));
+            TransformSystem.Add(ref world.Transforms, eOpB1, new Vec3(0f, 0f, -4f));
+            TransformSystem.Add(ref world.Transforms, eOpA2, new Vec3(2f, 0f, -2f));
+            TransformSystem.Add(ref world.Transforms, eMask, new Vec3(0f, 2f, 0f));
+
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eOpA1, meshA, matOpaque, tint: new ColorF(0.11f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eOpB1, meshB, matOpaque, tint: new ColorF(0.12f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eOpA2, meshA, matOpaque, tint: new ColorF(0.13f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eMask, meshA, matMask, tint: new ColorF(0.14f, 1f, 1f, 1f));
+
+            // Transparent Blend meshes inserted out of depth order, alternating states (meshA/matBlendA vs meshB/matBlendB)
+            // Back-to-front from Z=+15: far (-5, 0.1) -> midBack (-1, 0.2) -> midFront (+1, 0.3) -> near (+4, 0.4)
+            EntityId eTrNear = EntitySystem.Spawn(ref world.Entities);
+            EntityId eTrFar = EntitySystem.Spawn(ref world.Entities);
+            EntityId eTrMidBack = EntitySystem.Spawn(ref world.Entities);
+            EntityId eTrMidFront = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, eTrNear, new Vec3(0f, 0f, 4f));
+            TransformSystem.Add(ref world.Transforms, eTrFar, new Vec3(0f, 0f, -5f));
+            TransformSystem.Add(ref world.Transforms, eTrMidBack, new Vec3(0f, 0f, -1f));
+            TransformSystem.Add(ref world.Transforms, eTrMidFront, new Vec3(0f, 0f, 1f));
+
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eTrNear, meshA, matBlendA, tint: new ColorF(0.4f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eTrFar, meshA, matBlendA, tint: new ColorF(0.1f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eTrMidBack, meshB, matBlendB, tint: new ColorF(0.2f, 1f, 1f, 1f));
+            RenderComponentSystem.AddMeshRenderer(ref world.RenderComponents, eTrMidFront, meshA, matBlendA, tint: new ColorF(0.3f, 1f, 1f, 1f));
+
+            CameraHandle camH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 15f), Vec3.Zero, layerMask: 1u);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            var shaders = new RenderShaderDefaults
+            {
+                Pbr = ShaderHandle.Create(1, 1),
+            };
+            SceneLighting lit = SceneLighting.Default;
+            lit.ShadowsEnabled = 0;
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, in lit, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pkt);
+
+            // Expect: Opaque meshA (2 inst), Opaque meshB (1 inst), Mask meshA (1 inst),
+            //         Blend far meshA (1 inst), Blend midBack meshB (1 inst), Blend midFront+near meshA (2 inst coalesced!)
+            Assert.Equal(8, pkt.Instances3D.Count, "All 8 3D instances extracted");
+            Assert.Equal(6, pkt.Batches3D.Count, $"Expected 6 batches (2 opaque + 1 mask + 3 depth-sorted blend, got {pkt.Batches3D.Count})");
+
+            Assert.Equal((byte)MaterialAlphaMode.Opaque, (byte)pkt.Batches3D[0].AlphaMode, "Batch 0 is Opaque");
+            Assert.Equal(1, pkt.Batches3D[0].MeshGpuSlot, "Opaque meshA merged together across Z depths");
+            Assert.Equal(2u, pkt.Batches3D[0].InstanceCount, "Opaque meshA has 2 instanced draws");
+            Assert.Equal((byte)MaterialAlphaMode.Opaque, (byte)pkt.Batches3D[1].AlphaMode, "Batch 1 is Opaque meshB");
+            Assert.Equal((byte)MaterialAlphaMode.Mask, (byte)pkt.Batches3D[2].AlphaMode, "Batch 2 is Mask");
+
+            // Blend batches: indices 4, 5, 6, 7 in Instances3D must be strictly back-to-front (0.1 -> 0.2 -> 0.3 -> 0.4)
+            Assert.Equal((byte)MaterialAlphaMode.Blend, (byte)pkt.Batches3D[3].AlphaMode, "Batch 3 is Blend far");
+            Assert.Equal(1u, pkt.Batches3D[3].InstanceCount, "Blend far is not merged across midBack");
+            Assert.Equal((byte)MaterialAlphaMode.Blend, (byte)pkt.Batches3D[4].AlphaMode, "Batch 4 is Blend midBack");
+            Assert.Equal(1u, pkt.Batches3D[4].InstanceCount, "Blend midBack has 1 instance");
+            Assert.Equal((byte)MaterialAlphaMode.Blend, (byte)pkt.Batches3D[5].AlphaMode, "Batch 5 is Blend midFront + near");
+            Assert.Equal(2u, pkt.Batches3D[5].InstanceCount, "Consecutive same-state Blend meshes still coalesce into 1 batch");
+
+            Assert.Near(0.1f, pkt.Instances3D[4].BaseColor.R, 1e-4f, "Blend[0] is Z=-5 (farthest)");
+            Assert.Near(0.2f, pkt.Instances3D[5].BaseColor.R, 1e-4f, "Blend[1] is Z=-1");
+            Assert.Near(0.3f, pkt.Instances3D[6].BaseColor.R, 1e-4f, "Blend[2] is Z=+1");
+            Assert.Near(0.4f, pkt.Instances3D[7].BaseColor.R, 1e-4f, "Blend[3] is Z=+4 (closest)");
+
+            // Flip camera to (0, 0, -15) looking at origin -> Blend instances MUST reverse to 0.4 -> 0.3 -> 0.2 -> 0.1
+            CameraSystem.SetPositionAndTarget(ref world.Cameras, camH, new Vec3(0f, 0f, -15f), Vec3.Zero);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, in lit, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktFlip);
+
+            Assert.Equal(6, pktFlip.Batches3D.Count, "Flipped camera still produces 6 batches");
+            Assert.Equal(2u, pktFlip.Batches3D[3].InstanceCount, "Flipped camera coalesces near+midFront (now farthest pair) into 1 batch");
+            Assert.Near(0.4f, pktFlip.Instances3D[4].BaseColor.R, 1e-4f, "Flipped Blend[0] is Z=+4 (now farthest)");
+            Assert.Near(0.3f, pktFlip.Instances3D[5].BaseColor.R, 1e-4f, "Flipped Blend[1] is Z=+1");
+            Assert.Near(0.2f, pktFlip.Instances3D[6].BaseColor.R, 1e-4f, "Flipped Blend[2] is Z=-1");
+            Assert.Near(0.1f, pktFlip.Instances3D[7].BaseColor.R, 1e-4f, "Flipped Blend[3] is Z=-5 (now closest)");
+
+            // Strict 0-GC check
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                alloc.BeginFrame();
+                BatchRenderer.ExtractRenderPacket(in shaders, in world, in lit, ref alloc.Frame, ref alloc.Scratch, out _);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Option B 3D transparent depth sort allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Option B 3D transparent depth sort test zero native leaks");
+    }
+
+    private static void TestOptionBWorldAndOverlayTextSorting()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var bundleId = BundleId.Create(83, 1);
+
+        try
+        {
+            FontHandle fontH = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_text_font"));
+            FontAssetData* fontPtr = AssetSystem.TryGetFont(in world.Assets, fontH);
+            TextureAssetData* atlasPtr = AssetSystem.TryGetTexture(in world.Assets, fontPtr->AtlasTexture);
+            atlasPtr->GpuSlot = 1;
+            atlasPtr->GpuSlotGen = 1u;
+
+            EntityId eNear = EntitySystem.Spawn(ref world.Entities);
+            EntityId eFar = EntitySystem.Spawn(ref world.Entities);
+            EntityId eMid = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOvHigh = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOvLow = EntitySystem.Spawn(ref world.Entities);
+
+            TransformSystem.Add(ref world.Transforms, eNear, new Vec3(0f, 0f, 3f));
+            TransformSystem.Add(ref world.Transforms, eFar, new Vec3(0f, 0f, -4f));
+            TransformSystem.Add(ref world.Transforms, eMid, new Vec3(0f, 0f, 0f));
+            TransformSystem.Add(ref world.Transforms, eOvHigh, new Vec3(0f, 0f, -9f));
+            TransformSystem.Add(ref world.Transforms, eOvLow, new Vec3(0f, 0f, 9f));
+
+            // 3 world texts (DepthTest=1) with conflicting OverlayOrder values (must be ignored!)
+            TextData tNear = RenderComponentSystem.DefaultWorldText(eNear, fontH, "N");
+            tNear.OverlayOrder = -100;
+            tNear.ShadowColor = ColorF.Transparent;
+            tNear.ShadowOffset = Vec2.Zero;
+
+            TextData tFar = RenderComponentSystem.DefaultWorldText(eFar, fontH, "FF");
+            tFar.OverlayOrder = 100;
+            tFar.ShadowColor = ColorF.Transparent;
+            tFar.ShadowOffset = Vec2.Zero;
+
+            TextData tMid = RenderComponentSystem.DefaultWorldText(eMid, fontH, "MMM");
+            tMid.OverlayOrder = 0;
+            tMid.ShadowColor = ColorF.Transparent;
+            tMid.ShadowOffset = Vec2.Zero;
+
+            // 2 overlay texts (DepthTest=0) on the same camera with conflicting Z positions
+            TextData tOvHigh = RenderComponentSystem.DefaultWorldText(eOvHigh, fontH, "YY");
+            tOvHigh.DepthTest = 0;
+            tOvHigh.OverlayOrder = 20;
+            tOvHigh.ShadowColor = ColorF.Transparent;
+            tOvHigh.ShadowOffset = Vec2.Zero;
+
+            TextData tOvLow = RenderComponentSystem.DefaultWorldText(eOvLow, fontH, "X");
+            tOvLow.DepthTest = 0;
+            tOvLow.OverlayOrder = 5;
+            tOvLow.ShadowColor = ColorF.Transparent;
+            tOvLow.ShadowOffset = Vec2.Zero;
+
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tNear);
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tFar);
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tMid);
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tOvHigh);
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tOvLow);
+
+            CameraHandle camH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 12f), Vec3.Zero, layerMask: 1u);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            var shaders = new RenderShaderDefaults
+            {
+                SdfText = ShaderHandle.Create(3, 1),
+            };
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pkt);
+
+            // Total glyphs: 2 ('FF') + 3 ('MMM') + 1 ('N') + 1 ('X') + 2 ('YY') = 9
+            Assert.Equal(9, pkt.Glyphs.Count, "All 9 glyphs extracted");
+            Assert.Equal(2, pkt.TextBatches.Count, "Bucket 0 world texts and Bucket 1 overlay texts form 2 batches");
+            Assert.Equal((byte)1, pkt.TextBatches[0].DepthTest, "Batch 0 is Bucket 0 world text (DepthTest=1)");
+            Assert.Equal(6u, pkt.TextBatches[0].InstanceCount, "Batch 0 holds all 6 world glyphs");
+            Assert.Equal((byte)0, pkt.TextBatches[1].DepthTest, "Batch 1 is Bucket 1 overlay text (DepthTest=0)");
+            Assert.Equal(3u, pkt.TextBatches[1].InstanceCount, "Batch 1 holds all 3 overlay glyphs");
+
+            // Bucket 0 world glyphs: "FF" (0..1), "MMM" (2..4), "N" (5)
+            Assert.True(pkt.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['F' - 32].UvRect), "World glyph 0 is 'F' (Z=-4)");
+            Assert.True(pkt.Glyphs[1].UvRect.Equals(fontPtr->AsciiGlyphs['F' - 32].UvRect), "World glyph 1 is 'F' (grouped)");
+            Assert.True(pkt.Glyphs[2].UvRect.Equals(fontPtr->AsciiGlyphs['M' - 32].UvRect), "World glyph 2 is 'M' (Z=0)");
+            Assert.True(pkt.Glyphs[4].UvRect.Equals(fontPtr->AsciiGlyphs['M' - 32].UvRect), "World glyph 4 is 'M' (grouped)");
+            Assert.True(pkt.Glyphs[5].UvRect.Equals(fontPtr->AsciiGlyphs['N' - 32].UvRect), "World glyph 5 is 'N' (Z=+3)");
+
+            // Bucket 1 overlay glyphs: "X" (6, OverlayOrder=5), "YY" (7..8, OverlayOrder=20)
+            Assert.True(pkt.Glyphs[6].UvRect.Equals(fontPtr->AsciiGlyphs['X' - 32].UvRect), "Overlay glyph 0 is 'X' (OverlayOrder=5)");
+            Assert.True(pkt.Glyphs[7].UvRect.Equals(fontPtr->AsciiGlyphs['Y' - 32].UvRect), "Overlay glyph 1 is 'Y' (OverlayOrder=20)");
+            Assert.True(pkt.Glyphs[8].UvRect.Equals(fontPtr->AsciiGlyphs['Y' - 32].UvRect), "Overlay glyph 2 is 'Y' (OverlayOrder=20)");
+
+            // Flip camera to (0, 0, -12) looking at origin: world texts MUST reverse ("N", "MMM", "FF"), overlays MUST stay ("X", "YY")
+            CameraSystem.SetPositionAndTarget(ref world.Cameras, camH, new Vec3(0f, 0f, -12f), Vec3.Zero);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktFlip);
+
+            Assert.True(pktFlip.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['N' - 32].UvRect), "Flipped world glyph 0 is 'N' (Z=+3, now farthest)");
+            Assert.True(pktFlip.Glyphs[1].UvRect.Equals(fontPtr->AsciiGlyphs['M' - 32].UvRect), "Flipped world glyph 1 is 'M' (Z=0)");
+            Assert.True(pktFlip.Glyphs[4].UvRect.Equals(fontPtr->AsciiGlyphs['F' - 32].UvRect), "Flipped world glyph 4 is 'F' (Z=-4, now closest)");
+            Assert.True(pktFlip.Glyphs[5].UvRect.Equals(fontPtr->AsciiGlyphs['F' - 32].UvRect), "Flipped world glyph 5 is 'F'");
+            Assert.True(pktFlip.Glyphs[6].UvRect.Equals(fontPtr->AsciiGlyphs['X' - 32].UvRect), "Flipped overlay glyph 0 stays 'X'");
+            Assert.True(pktFlip.Glyphs[7].UvRect.Equals(fontPtr->AsciiGlyphs['Y' - 32].UvRect), "Flipped overlay glyph 1 stays 'Y'");
+
+            // Strict 0-GC check
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                alloc.BeginFrame();
+                BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out _);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Option B text depth & overlay sort allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Option B text sorting test zero native leaks");
+    }
+
+    private static void TestOptionBHudOverlayOrderSpritesAndText()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var bundleId = BundleId.Create(84, 1);
+
+        try
+        {
+            TextureHandle whiteH = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_hud_white"));
+            TextureAssetData* whitePtr = AssetSystem.TryGetTexture(in world.Assets, whiteH);
+            whitePtr->GpuSlot = 1;
+            whitePtr->GpuSlotGen = 1u;
+
+            FontHandle fontH = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("optb_hud_font"));
+            FontAssetData* fontPtr = AssetSystem.TryGetFont(in world.Assets, fontH);
+            TextureAssetData* atlasPtr = AssetSystem.TryGetTexture(in world.Assets, fontPtr->AtlasTexture);
+            atlasPtr->GpuSlot = 2;
+            atlasPtr->GpuSlotGen = 1u;
+
+            CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, layerMask: 1u << 31);
+            SceneId hudOrderScene = SceneId.Create(84, 1);
+
+            // Spawn 5 HUD sprites (DepthTest=0) with negative, zero, and extreme OverlayOrder at inverted Zs
+            short* spriteOrders = stackalloc short[5] { 15, (short)(short.MinValue + 1), 0, (short)(short.MaxValue - 1), -10 };
+            float* spriteTags = stackalloc float[5] { 0.4f, 0.1f, 0.3f, 0.5f, 0.2f };
+            float* spriteZs = stackalloc float[5] { -25f, 50f, 0f, -50f, 25f };
+            for (int i = 0; i < 5; i++)
+            {
+                EntityId se = EntitySystem.Spawn(ref world.Entities, hudOrderScene);
+                TransformSystem.Add(ref world.Transforms, se, new Vec3(100f + i * 20f, 100f, spriteZs[i]));
+                RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+                {
+                    Entity = se,
+                    OwnerScene = hudOrderScene,
+                    Texture = whiteH,
+                    Size = new Vec2(32f, 32f),
+                    Color = new ColorF(spriteTags[i], 0f, 0f, 1f),
+                    BlendMode = SpriteBlendMode.AlphaBlend,
+                    DepthTest = 0,
+                    OverlayOrder = spriteOrders[i],
+                    LayerMask = 1u << 31,
+                    Visible = 1,
+                });
+            }
+
+            // Spawn 5 HUD texts (DepthTest=0) with negative, zero, and positive OverlayOrder at inverted Zs
+            short* textOrders = stackalloc short[5] { 100, -50, 0, -500, 25 };
+            char* textChars = stackalloc char[5] { 'E', 'B', 'C', 'A', 'D' };
+            float* textZs = stackalloc float[5] { -40f, 30f, 0f, 60f, -10f };
+            Span<char> ch = stackalloc char[1];
+            for (int i = 0; i < 5; i++)
+            {
+                EntityId te = EntitySystem.Spawn(ref world.Entities, hudOrderScene);
+                TransformSystem.Add(ref world.Transforms, te, new Vec3(200f + i * 20f, 200f, textZs[i]));
+                ch[0] = textChars[i];
+                TextData td = RenderComponentSystem.DefaultHudText(te, fontH, ch, hudOrderScene);
+                td.OverlayOrder = textOrders[i];
+                td.ShadowColor = ColorF.Transparent;
+                td.ShadowOffset = Vec2.Zero;
+                RenderComponentSystem.AddText(ref world.RenderComponents, in td);
+            }
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            var shaders = new RenderShaderDefaults
+            {
+                Sprite = ShaderHandle.Create(2, 1),
+                SdfText = ShaderHandle.Create(3, 1),
+            };
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pkt);
+
+            // HUD sprites sorted strictly ascending: 0.1 (-32767) -> 0.2 (-10) -> 0.3 (0) -> 0.4 (15) -> 0.5 (32766)
+            Assert.Equal(5, pkt.Sprites.Count, "5 HUD sprites extracted");
+            Assert.Equal(1, pkt.SpriteBatches.Count, "All 5 HUD sprites share state and merge into 1 batch");
+            Assert.Equal((byte)0, pkt.SpriteBatches[0].DepthTest, "HUD sprite batch has DepthTest=0");
+            Assert.Near(0.1f, pkt.Sprites[0].Color.R, 1e-4f, "HUD sprite 0 is OverlayOrder=-32767");
+            Assert.Near(0.2f, pkt.Sprites[1].Color.R, 1e-4f, "HUD sprite 1 is OverlayOrder=-10");
+            Assert.Near(0.3f, pkt.Sprites[2].Color.R, 1e-4f, "HUD sprite 2 is OverlayOrder=0");
+            Assert.Near(0.4f, pkt.Sprites[3].Color.R, 1e-4f, "HUD sprite 3 is OverlayOrder=15");
+            Assert.Near(0.5f, pkt.Sprites[4].Color.R, 1e-4f, "HUD sprite 4 is OverlayOrder=32766");
+
+            // HUD texts sorted strictly ascending: 'A' (-500) -> 'B' (-50) -> 'C' (0) -> 'D' (25) -> 'E' (100)
+            Assert.Equal(5, pkt.Glyphs.Count, "5 HUD glyphs extracted");
+            Assert.Equal(1, pkt.TextBatches.Count, "All 5 HUD texts share font/state and merge into 1 batch");
+            Assert.Equal((byte)0, pkt.TextBatches[0].DepthTest, "HUD text batch has DepthTest=0");
+            Assert.True(pkt.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['A' - 32].UvRect), "HUD text 0 is 'A' (OverlayOrder=-500)");
+            Assert.True(pkt.Glyphs[1].UvRect.Equals(fontPtr->AsciiGlyphs['B' - 32].UvRect), "HUD text 1 is 'B' (OverlayOrder=-50)");
+            Assert.True(pkt.Glyphs[2].UvRect.Equals(fontPtr->AsciiGlyphs['C' - 32].UvRect), "HUD text 2 is 'C' (OverlayOrder=0)");
+            Assert.True(pkt.Glyphs[3].UvRect.Equals(fontPtr->AsciiGlyphs['D' - 32].UvRect), "HUD text 3 is 'D' (OverlayOrder=25)");
+            Assert.True(pkt.Glyphs[4].UvRect.Equals(fontPtr->AsciiGlyphs['E' - 32].UvRect), "HUD text 4 is 'E' (OverlayOrder=100)");
+
+            // --- ClipRect batch-split check: identical OverlayOrder/Texture/Shader/BlendMode/DepthTest=0 with distinct ClipRects MUST split ---
+            EngineWorldSystem.DestroySceneObjects(ref world, hudOrderScene, ref alloc.Scratch);
+            SceneId clipScene = SceneId.Create(84, 2);
+
+            Vec4 spClipA = new Vec4(10f, 20f, 120f, 60f);
+            Vec4 spClipB = new Vec4(200f, 80f, 150f, 90f);
+            EntityId csA = EntitySystem.Spawn(ref world.Entities, clipScene);
+            EntityId csB = EntitySystem.Spawn(ref world.Entities, clipScene);
+            TransformSystem.Add(ref world.Transforms, csA, new Vec3(40f, 40f, 0f));
+            TransformSystem.Add(ref world.Transforms, csB, new Vec3(240f, 100f, 0f));
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = csA,
+                OwnerScene = clipScene,
+                Texture = whiteH,
+                Size = new Vec2(32f, 32f),
+                Color = new ColorF(0.25f, 0f, 0f, 1f),
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 0,
+                OverlayOrder = 42,
+                HasClipRect = 1,
+                ClipRect = spClipA,
+                LayerMask = 1u << 31,
+                Visible = 1,
+            });
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = csB,
+                OwnerScene = clipScene,
+                Texture = whiteH,
+                Size = new Vec2(32f, 32f),
+                Color = new ColorF(0.75f, 0f, 0f, 1f),
+                BlendMode = SpriteBlendMode.AlphaBlend,
+                DepthTest = 0,
+                OverlayOrder = 42,
+                HasClipRect = 1,
+                ClipRect = spClipB,
+                LayerMask = 1u << 31,
+                Visible = 1,
+            });
+
+            Vec4 txClipA = new Vec4(15f, 25f, 110f, 50f);
+            Vec4 txClipB = new Vec4(210f, 90f, 140f, 70f);
+            EntityId ctA = EntitySystem.Spawn(ref world.Entities, clipScene);
+            EntityId ctB = EntitySystem.Spawn(ref world.Entities, clipScene);
+            TransformSystem.Add(ref world.Transforms, ctA, new Vec3(50f, 50f, 0f));
+            TransformSystem.Add(ref world.Transforms, ctB, new Vec3(250f, 110f, 0f));
+            TextData tdClipA = RenderComponentSystem.DefaultHudText(ctA, fontH, "P", clipScene);
+            tdClipA.OverlayOrder = 42;
+            tdClipA.HasClipRect = 1;
+            tdClipA.ClipRect = txClipA;
+            tdClipA.ShadowColor = ColorF.Transparent;
+            tdClipA.ShadowOffset = Vec2.Zero;
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tdClipA);
+
+            TextData tdClipB = RenderComponentSystem.DefaultHudText(ctB, fontH, "Q", clipScene);
+            tdClipB.OverlayOrder = 42;
+            tdClipB.HasClipRect = 1;
+            tdClipB.ClipRect = txClipB;
+            tdClipB.ShadowColor = ColorF.Transparent;
+            tdClipB.ShadowOffset = Vec2.Zero;
+            RenderComponentSystem.AddText(ref world.RenderComponents, in tdClipB);
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280, 720);
+
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktClip);
+
+            Assert.Equal(2, pktClip.Sprites.Count, "2 clipped HUD sprites extracted");
+            Assert.Equal(2, pktClip.SpriteBatches.Count, "Distinct ClipRects split identical-OverlayOrder HUD sprites into 2 batches");
+            Assert.Equal((byte)1, pktClip.SpriteBatches[0].HasClipRect, "HUD sprite batch 0 preserves HasClipRect=1");
+            Assert.True(pktClip.SpriteBatches[0].ClipRect.Equals(spClipA), "HUD sprite batch 0 preserves exact ClipRect A");
+            Assert.Equal(1u, pktClip.SpriteBatches[0].InstanceCount, "HUD sprite batch 0 has 1 instance");
+            Assert.Near(0.25f, pktClip.Sprites[0].Color.R, 1e-4f, "HUD sprite 0 belongs to batch 0");
+            Assert.Equal((byte)1, pktClip.SpriteBatches[1].HasClipRect, "HUD sprite batch 1 preserves HasClipRect=1");
+            Assert.True(pktClip.SpriteBatches[1].ClipRect.Equals(spClipB), "HUD sprite batch 1 preserves exact ClipRect B");
+            Assert.Equal(1u, pktClip.SpriteBatches[1].InstanceCount, "HUD sprite batch 1 has 1 instance");
+            Assert.Near(0.75f, pktClip.Sprites[1].Color.R, 1e-4f, "HUD sprite 1 belongs to batch 1");
+
+            Assert.Equal(2, pktClip.Glyphs.Count, "2 clipped HUD texts extracted");
+            Assert.Equal(2, pktClip.TextBatches.Count, "Distinct ClipRects split identical-OverlayOrder HUD texts into 2 batches");
+            Assert.Equal((byte)1, pktClip.TextBatches[0].HasClipRect, "HUD text batch 0 preserves HasClipRect=1");
+            Assert.True(pktClip.TextBatches[0].ClipRect.Equals(txClipA), "HUD text batch 0 preserves exact ClipRect A");
+            Assert.Equal(1u, pktClip.TextBatches[0].InstanceCount, "HUD text batch 0 has 1 glyph");
+            Assert.True(pktClip.Glyphs[0].UvRect.Equals(fontPtr->AsciiGlyphs['P' - 32].UvRect), "HUD text batch 0 glyph is 'P'");
+            Assert.Equal((byte)1, pktClip.TextBatches[1].HasClipRect, "HUD text batch 1 preserves HasClipRect=1");
+            Assert.True(pktClip.TextBatches[1].ClipRect.Equals(txClipB), "HUD text batch 1 preserves exact ClipRect B");
+            Assert.Equal(1u, pktClip.TextBatches[1].InstanceCount, "HUD text batch 1 has 1 glyph");
+            Assert.True(pktClip.Glyphs[1].UvRect.Equals(fontPtr->AsciiGlyphs['Q' - 32].UvRect), "HUD text batch 1 glyph is 'Q'");
+
+            // Strict 0-GC check
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                alloc.BeginFrame();
+                BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out _);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Option B HUD OverlayOrder + ClipRect sort allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Option B HUD OverlayOrder test zero native leaks");
     }
 }

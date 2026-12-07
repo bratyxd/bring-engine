@@ -474,26 +474,26 @@ public static unsafe class AssetPackingAndNineSliceTests
             // 1. Standard 9-sliced panel (300 x 120) -> 9 sub-quads
             EntityId e1 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e1, new Vec3(100f, 200f, 0f));
-            SpriteData s1 = RenderComponentSystem.DefaultUiSlicedPanel(e1, in *rPanel, new Vec2(300f, 120f), orderInLayer: 10);
+            SpriteData s1 = RenderComponentSystem.DefaultUiSlicedPanel(e1, in *rPanel, new Vec2(300f, 120f), overlayOrder: 10);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in s1);
 
             // 2. Hollow 9-slice frame (SlicedNoCenter) -> 8 sub-quads
             EntityId e2 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e2, new Vec3(450f, 200f, 0f));
-            SpriteData s2 = RenderComponentSystem.DefaultUiSlicedPanel(e2, in *rPanel, new Vec2(200f, 100f), orderInLayer: 11);
+            SpriteData s2 = RenderComponentSystem.DefaultUiSlicedPanel(e2, in *rPanel, new Vec2(200f, 100f), overlayOrder: 11);
             s2.DrawMode = SpriteDrawMode.SlicedNoCenter;
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in s2);
 
             // 3. Clamped small panel (10 x 8 < borders 32 x 24) -> 4 proportionally-shrunk corner quads
             EntityId e3 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e3, new Vec3(700f, 200f, 0f));
-            SpriteData s3 = RenderComponentSystem.DefaultUiSlicedPanel(e3, in *rPanel, new Vec2(10f, 8f), orderInLayer: 12);
+            SpriteData s3 = RenderComponentSystem.DefaultUiSlicedPanel(e3, in *rPanel, new Vec2(10f, 8f), overlayOrder: 12);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in s3);
 
             // 4. Simple icon on SAME atlas -> 1 quad
             EntityId e4 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e4, new Vec3(140f, 260f, 0f));
-            SpriteData s4 = RenderComponentSystem.SpriteFromRegion(e4, in *rIcon, new Vec2(32f, 32f), orderInLayer: 13);
+            SpriteData s4 = RenderComponentSystem.SpriteFromRegion(e4, in *rIcon, new Vec2(32f, 32f), overlayOrder: 13);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in s4);
 
             EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
@@ -594,24 +594,24 @@ public static unsafe class AssetPackingAndNineSliceTests
             // Wide 9-slice header panel (340 x 110)
             EntityId p1 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, p1, new Vec3(30f, 210f, 0f));
-            SpriteData sp1 = RenderComponentSystem.DefaultUiSlicedPanel(p1, in *rPanel, new Vec2(340f, 110f), orderInLayer: 10);
+            SpriteData sp1 = RenderComponentSystem.DefaultUiSlicedPanel(p1, in *rPanel, new Vec2(340f, 110f), overlayOrder: 10);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in sp1);
 
             // Tall 9-slice side panel (160 x 260)
             EntityId p2 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, p2, new Vec3(430f, 50f, 0f));
-            SpriteData sp2 = RenderComponentSystem.DefaultUiSlicedPanel(p2, in *rPanel, new Vec2(160f, 260f), orderInLayer: 11);
+            SpriteData sp2 = RenderComponentSystem.DefaultUiSlicedPanel(p2, in *rPanel, new Vec2(160f, 260f), overlayOrder: 11);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in sp2);
 
             // Two icons from the same BC3 atlas
             EntityId i1 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, i1, new Vec3(68f, 265f, 0f));
-            SpriteData si1 = RenderComponentSystem.SpriteFromRegion(i1, in *rIcon, new Vec2(36f, 36f), orderInLayer: 12);
+            SpriteData si1 = RenderComponentSystem.SpriteFromRegion(i1, in *rIcon, new Vec2(36f, 36f), overlayOrder: 12);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in si1);
 
             EntityId i2 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, i2, new Vec3(510f, 180f, 0f));
-            SpriteData si2 = RenderComponentSystem.SpriteFromRegion(i2, in *rIcon, new Vec2(48f, 48f), orderInLayer: 13);
+            SpriteData si2 = RenderComponentSystem.SpriteFromRegion(i2, in *rIcon, new Vec2(48f, 48f), overlayOrder: 13);
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in si2);
 
             alloc.BeginFrame();

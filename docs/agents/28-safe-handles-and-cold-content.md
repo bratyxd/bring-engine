@@ -40,7 +40,7 @@ public static void OnHudLoad(ref SceneContext ctx)
     v.HudUi = UiContext.Create(
         ref ctx.SceneArenaRef, white, defaultFont: v.HudFont,
         maxNodes: 64, maxWidgets: 64, frameTextBytes: 4096,
-        uiLayerMask: 1u << 31, baseOrderInLayer: 10);
+        uiLayerMask: 1u << 31, baseOverlayOrder: 10);
     v.HudUiInitialized = 1;
 }
 

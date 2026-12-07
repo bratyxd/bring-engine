@@ -65,8 +65,6 @@ public struct LevelObjectData
 
     public ColorF Color;
     public uint LayerMask;
-    public short SortingLayer;
-    public short OrderInLayer;
     public byte Visible;
     public byte CastShadow;
 
@@ -106,8 +104,6 @@ public struct LevelObjectData
         TextContent = default,
         Color = ColorF.White,
         LayerMask = 1u,
-        SortingLayer = 0,
-        OrderInLayer = 0,
         Visible = 1,
         CastShadow = 1,
         SpriteSize = Vec2.One,
@@ -588,11 +584,9 @@ public static unsafe class LevelDataSystem
 
                         if (obj.AssetName.Length > 0 && AssetSystem.TryFindSpriteRegion(in world.Assets, obj.AssetName.ToStringId(), out SpriteRegionData region))
                         {
-                            sp = RenderComponentSystem.SpriteFromRegion(entity, in region, size, ownerScene, layerMask, obj.OrderInLayer, depthTest);
+                            sp = RenderComponentSystem.SpriteFromRegion(entity, in region, size, ownerScene, layerMask, overlayOrder: 0, depthTest: depthTest);
                             sp.Color = obj.Color;
                             sp.Pivot = obj.SpritePivot;
-                            sp.SortingLayer = obj.SortingLayer;
-                            sp.OrderInLayer = obj.OrderInLayer;
                             sp.Billboard = obj.SpriteBillboard;
                             sp.BlendMode = obj.SpriteBlend;
                             if (obj.SpriteDrawMode != SpriteDrawMode.Simple)
@@ -618,8 +612,6 @@ public static unsafe class LevelDataSystem
                                 Color = obj.Color,
                                 SliceScale = 1f,
                                 LayerMask = layerMask,
-                                SortingLayer = obj.SortingLayer,
-                                OrderInLayer = obj.OrderInLayer,
                                 Billboard = obj.SpriteBillboard,
                                 BlendMode = obj.SpriteBlend,
                                 DrawMode = obj.SpriteDrawMode,
@@ -647,8 +639,6 @@ public static unsafe class LevelDataSystem
                                     rigAsset,
                                     ownerScene,
                                     layerMask,
-                                    obj.SortingLayer,
-                                    obj.OrderInLayer,
                                     obj.SpriteBillboard,
                                     depthTest);
                                 Rig2DInstanceData* inst = Rig2DSystem.TryGetInstance(in world.Rigs, instH);
@@ -842,7 +832,6 @@ public static unsafe class LevelDataSystem
                         td.Color = obj.Color;
                         td.SecondaryColor = obj.Color;
                         td.LayerMask = layerMask;
-                        td.SortingOrder = obj.OrderInLayer;
                         td.Billboard = obj.SpriteBillboard;
                         td.Visible = obj.Visible;
                         td.DepthTest = (byte)((layerMask & (1u << 31)) != 0u ? 0 : 1);
@@ -1524,25 +1513,16 @@ public static unsafe class LevelDataSystem
                     return false;
                 }
             }
-            else if (r.ValueTextEquals("sortingLayer"u8))
+            else if (r.ValueTextEquals("sortingLayer"u8) || r.ValueTextEquals("orderInLayer"u8))
             {
-                if (!r.Read() || !AuthoringJsonHelper.TryReadInt32(ref r, out int sl) || sl < short.MinValue || sl > short.MaxValue)
+                // Legacy fields removed (world objects sort purely by 3D view depth); ignore gracefully.
+                if (!r.Read())
                 {
-                    error = "Invalid 'sortingLayer' in level object.";
+                    error = "Unexpected end of level object.";
                     return false;
                 }
 
-                obj.SortingLayer = (short)sl;
-            }
-            else if (r.ValueTextEquals("orderInLayer"u8))
-            {
-                if (!r.Read() || !AuthoringJsonHelper.TryReadInt32(ref r, out int ol) || ol < short.MinValue || ol > short.MaxValue)
-                {
-                    error = "Invalid 'orderInLayer' in level object.";
-                    return false;
-                }
-
-                obj.OrderInLayer = (short)ol;
+                r.Skip();
             }
             else if (r.ValueTextEquals("visible"u8))
             {
@@ -2287,8 +2267,6 @@ public static unsafe class LevelDataSystem
 
         AuthoringJsonHelper.WriteColorF(w, "color"u8, obj.Color);
         w.WriteNumber("layerMask"u8, obj.LayerMask);
-        w.WriteNumber("sortingLayer"u8, obj.SortingLayer);
-        w.WriteNumber("orderInLayer"u8, obj.OrderInLayer);
         w.WriteBoolean("visible"u8, obj.Visible != 0);
         w.WriteBoolean("castShadow"u8, obj.CastShadow != 0);
 

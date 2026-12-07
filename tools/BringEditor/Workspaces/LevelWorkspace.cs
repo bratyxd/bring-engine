@@ -3048,9 +3048,9 @@ public sealed unsafe class LevelWorkspace
 
         rayDir = rayDir.Normalized();
 
-        const float CoplanarTieEps = 1e-3f;
+        const float ExactTieEps = 1e-4f;
         float bestT = float.MaxValue;
-        long bestSortRank = long.MinValue;
+        uint bestVisitOrder = 0u;
         int bestScene = _activeSceneIndex;
         LevelSelectionKind bestKind = LevelSelectionKind.None;
         int bestIdx = -1;
@@ -3068,10 +3068,10 @@ public sealed unsafe class LevelWorkspace
             for (int i = 0; i < doc.Markers.Count; i++)
             {
                 if (ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, doc.Markers[i].Position, 0.55f, out float t) &&
-                    t < bestT - CoplanarTieEps)
+                    t < bestT - ExactTieEps)
                 {
                     bestT = t;
-                    bestSortRank = long.MinValue;
+                    bestVisitOrder = 0u;
                     bestScene = s;
                     bestKind = LevelSelectionKind.Marker;
                     bestIdx = i;
@@ -3107,15 +3107,14 @@ public sealed unsafe class LevelWorkspace
 
                 if (hit)
                 {
-                    long sortRank = ((long)obj.SortingLayer << 32) | ((long)(obj.OrderInLayer + 32768) << 16) | (objVisitOrder & 0xFFFFu);
-                    bool strictlyCloser = t < bestT - CoplanarTieEps;
-                    bool coplanarWin = MathF.Abs(t - bestT) <= CoplanarTieEps &&
+                    bool strictlyCloser = t < bestT - ExactTieEps;
+                    bool exactTieWin = MathF.Abs(t - bestT) <= ExactTieEps &&
                         bestKind == LevelSelectionKind.Object &&
-                        sortRank > bestSortRank;
-                    if (strictlyCloser || coplanarWin)
+                        objVisitOrder > bestVisitOrder;
+                    if (strictlyCloser || exactTieWin)
                     {
                         bestT = t;
-                        bestSortRank = sortRank;
+                        bestVisitOrder = objVisitOrder;
                         bestScene = s;
                         bestKind = LevelSelectionKind.Object;
                         bestIdx = i;
@@ -3140,10 +3139,10 @@ public sealed unsafe class LevelWorkspace
                     hit = ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, col.Center - half, col.Center + half, out ts);
                 }
 
-                if (hit && ts < bestT - CoplanarTieEps)
+                if (hit && ts < bestT - ExactTieEps)
                 {
                     bestT = ts;
-                    bestSortRank = long.MinValue;
+                    bestVisitOrder = 0u;
                     bestScene = s;
                     bestKind = LevelSelectionKind.Collider;
                     bestIdx = i;
@@ -4653,24 +4652,6 @@ public sealed unsafe class LevelWorkspace
 
                     commit |= maskCommitted;
 
-                    int sortLayer = obj.SortingLayer;
-                    if (EditorUi.PropertyDragInt("Sorting Layer", ref sortLayer, out bool cSl, 1f, short.MinValue, short.MaxValue))
-                    {
-                        obj.SortingLayer = (short)sortLayer;
-                        structChanged = true;
-                    }
-
-                    commit |= cSl;
-
-                    int sortOrder = obj.OrderInLayer;
-                    if (EditorUi.PropertyDragInt("Order In Layer", ref sortOrder, out bool cSo, 1f, short.MinValue, short.MaxValue))
-                    {
-                        obj.OrderInLayer = (short)sortOrder;
-                        structChanged = true;
-                    }
-
-                    commit |= cSo;
-
                     EditorUi.EndPropertyGrid();
                 }
 
@@ -4876,7 +4857,7 @@ public sealed unsafe class LevelWorkspace
                     EditorUi.EndPropertyGrid();
                 }
 
-                ImGuiFieldHelpers.TextDisabledUnformatted("Add multiple Tilemap objects per level (each has its own transform, sorting layer, and .ldtk/.tmj file).");
+                ImGuiFieldHelpers.TextDisabledUnformatted("Add multiple Tilemap objects per level (each has its own transform, Z depth, and .ldtk/.tmj file).");
                 EditorUi.EndSection();
             }
 

@@ -230,8 +230,8 @@ TextureHandle     tileTex  = AssetSystem.FindTexture(in world.Assets, StringId.H
 Rig2DAssetHandle  heroRig  = Rig2DSystem.FindAsset(in world.Rigs, "hero");
 
 // 3. 9-sliced UI panel + atlas icon merge into ONE single instanced GPU draw call!
-SpriteData panel = RenderComponentSystem.DefaultUiSlicedPanel(panelEnt, in *panelReg, new Vec2(360f, 160f), ctx.Scene, orderInLayer: 10);
-SpriteData icon  = RenderComponentSystem.SpriteFromRegion(iconEnt, in *iconReg, new Vec2(48f, 48f), ctx.Scene, orderInLayer: 11);
+SpriteData panel = RenderComponentSystem.DefaultUiSlicedPanel(panelEnt, in *panelReg, new Vec2(360f, 160f), ctx.Scene, overlayOrder: 10);
+SpriteData icon  = RenderComponentSystem.SpriteFromRegion(iconEnt, in *iconReg, new Vec2(48f, 48f), ctx.Scene, overlayOrder: 11);
 RenderComponentSystem.AddSprite(ref world.RenderComponents, in panel);
 RenderComponentSystem.AddSprite(ref world.RenderComponents, in icon);
 ```

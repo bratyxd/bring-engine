@@ -75,8 +75,7 @@ public struct SpriteData
     public float SliceScale;     // Border thickness scale multiplier (0 = treated as 1.0)
 
     public uint LayerMask;
-    public short SortingLayer;
-    public short OrderInLayer;
+    public short OverlayOrder;   // ONLY used when DepthTest == 0 (UI/HUD); ignored for world sprites (DepthTest != 0)
     public SpriteBillboardMode Billboard;
     public SpriteBlendMode BlendMode;
     public SpriteDrawMode DrawMode;
@@ -157,7 +156,7 @@ public struct TextData
     public Vec4 CustomParams;
 
     public uint LayerMask;
-    public short SortingOrder;
+    public short OverlayOrder;   // ONLY used when DepthTest == 0 (UI/HUD); ignored for world text (DepthTest != 0)
 
     // Optional long-text UTF-8 buffer range (> 252 bytes) inside RenderComponentTables.LongTextBuffer
     public int LongTextOffset;   // -1 when using inline FixedString256 Content
@@ -589,7 +588,7 @@ public static unsafe class RenderComponentSystem
         Vec2 size,
         SceneId scene = default,
         uint layerMask = 1u << 31,
-        short orderInLayer = 0,
+        short overlayOrder = 0,
         byte depthTest = 0)
     {
         bool hasSlice = region.SliceBorders.X > 0f || region.SliceBorders.Y > 0f
@@ -607,8 +606,7 @@ public static unsafe class RenderComponentSystem
             SourcePixelSize = region.PixelSize,
             SliceScale = 1f,
             LayerMask = layerMask,
-            SortingLayer = 0,
-            OrderInLayer = orderInLayer,
+            OverlayOrder = overlayOrder,
             Billboard = SpriteBillboardMode.None,
             BlendMode = SpriteBlendMode.AlphaBlend,
             DrawMode = hasSlice ? SpriteDrawMode.Sliced : SpriteDrawMode.Simple,
@@ -625,11 +623,11 @@ public static unsafe class RenderComponentSystem
         in SpriteRegionData region,
         Vec2 size,
         SceneId scene = default,
-        short orderInLayer = 0,
+        short overlayOrder = 0,
         Vec4? overrideBorders = null,
         float sliceScale = 1f)
     {
-        SpriteData sp = SpriteFromRegion(entity, in region, size, scene, layerMask: 1u << 31, orderInLayer: orderInLayer, depthTest: 0);
+        SpriteData sp = SpriteFromRegion(entity, in region, size, scene, layerMask: 1u << 31, overlayOrder: overlayOrder, depthTest: 0);
         sp.Pivot = Vec2.Zero;
         if (overrideBorders.HasValue)
         {

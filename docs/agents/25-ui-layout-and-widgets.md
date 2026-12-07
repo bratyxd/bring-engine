@@ -14,7 +14,7 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
 - **Coordinate System & `ClipRect`**:
   - Virtual UI coordinates are **Y-up** (`(0, 0)` = bottom-left, `(ViewportWidth, ViewportHeight)` = top-right). `BeginFrame` automatically maps SDL top-left window mouse coordinates (`windowWidth`/`windowHeight`) into virtual UI Y-up coordinates (`viewportWidth`/`viewportHeight`).
   - All rects — `UiNodeData.ResolvedRect`, `UiNodeData.ResolvedClip`, `UiWidgetState.PrevRect`, `UiWidgetState.PrevClipRect`, `SpriteData.ClipRect`, and `TextData.ClipRect` — use **`Vec4(x, y, width, height)`** in virtual UI Y-up pixels.
-- **Zero-Churn Pooled World Sync (`UiSystem.SyncToWorld`)**: Reuses persistent pooled `EntityId` / `SpriteHandle` / `TextHandle` slots in `EngineWorld` — zero entity spawn/despawn churn and 0 GC allocations in the steady-state frame loop. If the owning UI scene is unloaded via `EngineWorldSystem.DestroySceneObjects` without calling `ClearWorldPool`, dead pool slots are detected and cleanly respawned on the next `SyncToWorld`.
+- **Zero-Churn Pooled World Sync (`UiSystem.SyncToWorld`)**: Reuses persistent pooled `EntityId` / `SpriteHandle` / `TextHandle` slots in `EngineWorld` — zero entity spawn/despawn churn and 0 GC allocations in the steady-state frame loop. Every emitted UI sprite and text uses `DepthTest = 0` with ascending `OverlayOrder` anchored at `UiContext.BaseOverlayOrder`. If the owning UI scene is unloaded via `EngineWorldSystem.DestroySceneObjects` without calling `ClearWorldPool`, dead pool slots are detected and cleanly respawned on the next `SyncToWorld`.
 - **Hardware GPU Scissor Clipping**: `BatchRenderer` splits sprite and SDF text batches on `HasClipRect`/`ClipRect` boundaries, projects `ClipRect (x, y, width, height)` through the camera `ViewProjMatrix`, intersects with the camera viewport, and issues `SDL_SetGPUScissor`.
 
 ---
@@ -72,7 +72,7 @@ UiContext* ui = alloc.Persistent.Alloc<UiContext>(1, 64);
     maxWidgets: UiContext.DefaultMaxWidgets,         // 1024
     frameTextBytes: UiContext.DefaultFrameTextBytes, // 65536
     uiLayerMask: 1u << 31,
-    baseOrderInLayer: 100);
+    baseOverlayOrder: 100);
 ```
 
 ### Complete Per-Frame Example (Logic Thread / `OnViewSync`)

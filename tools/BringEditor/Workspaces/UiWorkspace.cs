@@ -133,7 +133,7 @@ public sealed unsafe class UiWorkspace
             maxWidgets: 512,
             frameTextBytes: 32768,
             uiLayerMask: 1u << 31,
-            baseOrderInLayer: 100);
+            baseOverlayOrder: 100);
 
         _layoutArena = LinearArena.Create(256 * 1024, StringId.Hash("UiWorkspaceLayout").Value);
 

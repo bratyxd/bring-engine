@@ -6,6 +6,7 @@ using BringEngine.Assets;
 using BringEngine.Assets.Bundles;
 using BringEngine.Assets.Compression;
 using BringEngine.Assets.Packing;
+using BringEngine.Assets.Textures;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -37,6 +38,7 @@ public static unsafe class Rig2DTests
         Assert.Run("Rig2D_DrawOrderCollision_Top4Weights_AndRangePoolDoubleFree", &TestDrawOrderCollisionTop4WeightsAndRangePool);
         Assert.Run("Rig2D_BpackRoundTrip_BundleUnloadRollback_PoolReuse_ZeroGc_ZeroLeak", &TestBpackBundleZeroGcAndLeaks);
         Assert.Run("Rig2D_CorruptBrigAndCycles_RejectedSafely", &TestCorruptBrigAndCycles);
+        Assert.Run("Rig2D_OptionB_WorldDepthSortPreservesSlotOrder_AndOverlayOrder", &TestOptionBRig2DDepthAndOverlaySorting);
         if (!headlessOnly)
         {
             Assert.Run("Gpu_Rig2D_MultipleRigsCompressedBc3Atlas_SingleDrawCallAndPngCapture", &TestGpuBatchedRig2DRender);
@@ -691,7 +693,10 @@ public static unsafe class Rig2DTests
                 Rig2DSystem.SetAnimation(ref world.Rigs, instHandles[i], "idle", track: 0, loop: true);
             }
 
-            var shaders = new RenderShaderDefaults { Rig2D = ShaderHandle.Create(1, 1) };
+            var shaders = new RenderShaderDefaults
+            {
+                Rig2D = ShaderHandle.Create(1, 1),
+            };
 
             // Warmup JIT
             alloc.BeginFrame();
@@ -1677,7 +1682,7 @@ public static unsafe class Rig2DTests
             Rig2DAssetHandle mulAssetH = Rig2DLoader.LoadFromMemory(mulBrig, ref mulArena, ref world.Rigs, BundleId.Create(99, 1));
             EntityId mulEnt = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, mulEnt, new Vec3(140f, 140f, 0f));
-            Rig2DInstanceHandle mulInstH = Rig2DSystem.AddInstance(ref world.Rigs, mulEnt, mulAssetH, layerMask: 1u << 31, orderInLayer: 10, depthTest: false);
+            Rig2DInstanceHandle mulInstH = Rig2DSystem.AddInstance(ref world.Rigs, mulEnt, mulAssetH, layerMask: 1u << 31, overlayOrder: 10, depthTest: false);
             Rig2DInstanceData* mulInst = Rig2DSystem.TryGetInstance(in world.Rigs, mulInstH);
             mulInst->Scale = new Vec2(100f, 100f);
             Rig2DSystem.SetTint(ref world.Rigs, mulInstH, new ColorF(0.45f, 0.45f, 0.45f, 1.0f));
@@ -1801,5 +1806,163 @@ public static unsafe class Rig2DTests
         var writer = new ImageWriter();
         writer.WritePng(rgba, w, h, ColorComponents.RedGreenBlueAlpha, ms);
         return ms.ToArray();
+    }
+
+    private static void TestOptionBRig2DDepthAndOverlaySorting()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(512 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleId = BundleId.Create(71, 1);
+
+        try
+        {
+            const string TwoSlotJson = """
+            {
+              "name": "two_slot_sort_rig",
+              "pixelsPerUnit": 100,
+              "bones": [{ "name": "root", "x": 0, "y": 0 }],
+              "slots": [
+                { "name": "slot_back", "bone": "root", "attachment": "quad_back", "color": [1, 0, 0, 1] },
+                { "name": "slot_front", "bone": "root", "attachment": "quad_front", "color": [0, 1, 0, 1] }
+              ],
+              "skins": {
+                "default": {
+                  "slot_back": {
+                    "quad_back": { "type": "region", "x": 0, "y": 0, "width": 100, "height": 100 }
+                  },
+                  "slot_front": {
+                    "quad_front": { "type": "region", "x": 0, "y": 0, "width": 80, "height": 80 }
+                  }
+                }
+              }
+            }
+            """;
+
+            TextureHandle texH = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("rig_sort_tex"));
+            TextureAssetData* texPtr = AssetSystem.TryGetTexture(in world.Assets, texH);
+            texPtr->GpuSlot = 1;
+            texPtr->GpuSlotGen = 1u;
+
+            byte[] brig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(TwoSlotJson));
+            Rig2DAssetHandle assetH = Rig2DLoader.LoadFromMemory(brig, ref bundleArena, ref world.Rigs, bundleId);
+            Rig2DAssetData* assetPtr = Rig2DSystem.TryGetAsset(in world.Rigs, assetH);
+            assetPtr->DefaultAtlasTexture = texH;
+
+            CameraHandle worldCamH = CameraSystem.CreatePerspective(ref world.Cameras, new Vec3(0f, 0f, 12f), Vec3.Zero, layerMask: 1u);
+
+            // Spawn 3 world rigs (DepthTest=true) in scrambled Z order with conflicting OverlayOrder (must be ignored!)
+            EntityId eNear = EntitySystem.Spawn(ref world.Entities);
+            EntityId eFar = EntitySystem.Spawn(ref world.Entities);
+            EntityId eMid = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, eNear, new Vec3(0f, 0f, 3f));
+            TransformSystem.Add(ref world.Transforms, eFar, new Vec3(0f, 0f, -4f));
+            TransformSystem.Add(ref world.Transforms, eMid, new Vec3(0f, 0f, 0f));
+
+            Rig2DSystem.AddInstance(ref world.Rigs, eNear, assetH, layerMask: 1u, depthTest: true, overlayOrder: -100);
+            Rig2DSystem.AddInstance(ref world.Rigs, eFar, assetH, layerMask: 1u, depthTest: true, overlayOrder: 100);
+            Rig2DSystem.AddInstance(ref world.Rigs, eMid, assetH, layerMask: 1u, depthTest: true, overlayOrder: 0);
+
+            // Spawn 2 overlay rigs (DepthTest=false) on the same camera with conflicting Z positions
+            EntityId eOvHigh = EntitySystem.Spawn(ref world.Entities);
+            EntityId eOvLow = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, eOvHigh, new Vec3(0f, 0f, -9f));
+            TransformSystem.Add(ref world.Transforms, eOvLow, new Vec3(0f, 0f, 9f));
+
+            Rig2DSystem.AddInstance(ref world.Rigs, eOvHigh, assetH, layerMask: 1u, depthTest: false, overlayOrder: 20);
+            Rig2DSystem.AddInstance(ref world.Rigs, eOvLow, assetH, layerMask: 1u, depthTest: false, overlayOrder: -5);
+
+            var shaders = new RenderShaderDefaults
+            {
+                Rig2D = ShaderHandle.Create(1, 1),
+            };
+
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pkt);
+
+            // 5 rigs * 2 slots * 4 verts = 40 verts; 2 batches (Bucket 0 world DepthTest=1, Bucket 1 overlay DepthTest=0)
+            Assert.Equal(40, pkt.Rig2DVertices.Count, "5 two-slot rigs emit 40 vertices");
+            Assert.Equal(2, pkt.Rig2DBatches.Count, "World rigs coalesce into batch 0 and overlay rigs into batch 1");
+            Assert.Equal((byte)1, pkt.Rig2DBatches[0].DepthTest, "Bucket 0 Rig2D batch has DepthTest=1");
+            Assert.Equal(36u, pkt.Rig2DBatches[0].IndexCount, "Bucket 0 Rig2D batch holds all 3 world rigs (36 indices)");
+            Assert.Equal((byte)0, pkt.Rig2DBatches[1].DepthTest, "Bucket 1 Rig2D batch has DepthTest=0");
+            Assert.Equal(24u, pkt.Rig2DBatches[1].IndexCount, "Bucket 1 Rig2D batch holds both overlay rigs (24 indices)");
+
+            // Verify world rigs sorted back-to-front (-4 -> 0 -> +3) AND internal slot order (Red back -> Green front) preserved
+            float* expectedWorldZ = stackalloc float[3] { -4f, 0f, 3f };
+            for (int r = 0; r < 3; r++)
+            {
+                int vBase = r * 8;
+                Assert.Near(expectedWorldZ[r], pkt.Rig2DVertices[vBase + 0].Position.Z, 1e-3f, $"World rig[{r}] slot_back Z matches back-to-front depth");
+                Assert.True(pkt.Rig2DVertices[vBase + 0].LightColor.R == 255 && pkt.Rig2DVertices[vBase + 0].LightColor.G == 0, $"World rig[{r}] draws slot_back (Red) first");
+                Assert.Near(expectedWorldZ[r], pkt.Rig2DVertices[vBase + 4].Position.Z, 1e-3f, $"World rig[{r}] slot_front Z matches rig depth");
+                Assert.True(pkt.Rig2DVertices[vBase + 4].LightColor.G == 255 && pkt.Rig2DVertices[vBase + 4].LightColor.R == 0, $"World rig[{r}] draws slot_front (Green) second");
+            }
+
+            // Verify overlay rigs sorted strictly by OverlayOrder ascending (-5 at Z=+9 before 20 at Z=-9)
+            Assert.Near(9f, pkt.Rig2DVertices[24].Position.Z, 1e-3f, "Overlay rig 0 is OverlayOrder=-5 (Z=+9)");
+            Assert.True(pkt.Rig2DVertices[24].LightColor.R == 255 && pkt.Rig2DVertices[28].LightColor.G == 255, "Overlay rig 0 preserves internal slot order");
+            Assert.Near(-9f, pkt.Rig2DVertices[32].Position.Z, 1e-3f, "Overlay rig 1 is OverlayOrder=20 (Z=-9)");
+            Assert.True(pkt.Rig2DVertices[32].LightColor.R == 255 && pkt.Rig2DVertices[36].LightColor.G == 255, "Overlay rig 1 preserves internal slot order");
+
+            // Flip camera to opposite side (0, 0, -12) looking at origin: world rigs MUST reverse (+3 -> 0 -> -4), overlays MUST stay (-5 -> 20)
+            CameraSystem.SetPositionAndTarget(ref world.Cameras, worldCamH, new Vec3(0f, 0f, -12f), Vec3.Zero);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktFlip);
+
+            Assert.Near(3f, pktFlip.Rig2DVertices[0].Position.Z, 1e-3f, "Flipped camera draws Z=+3 world rig first");
+            Assert.True(pktFlip.Rig2DVertices[0].LightColor.R == 255 && pktFlip.Rig2DVertices[4].LightColor.G == 255, "Flipped camera preserves rig 0 internal slot order");
+            Assert.Near(0f, pktFlip.Rig2DVertices[8].Position.Z, 1e-3f, "Flipped camera draws Z=0 world rig second");
+            Assert.Near(-4f, pktFlip.Rig2DVertices[16].Position.Z, 1e-3f, "Flipped camera draws Z=-4 world rig last");
+            Assert.Near(9f, pktFlip.Rig2DVertices[24].Position.Z, 1e-3f, "Flipped camera keeps OverlayOrder=-5 first");
+            Assert.Near(-9f, pktFlip.Rig2DVertices[32].Position.Z, 1e-3f, "Flipped camera keeps OverlayOrder=20 second");
+
+            // Dedicated HUD orthographic UI camera with 3 overlay rigs in negative/positive OverlayOrder
+            CameraSystem.Destroy(ref world.Cameras, worldCamH);
+            CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, layerMask: 1u << 31);
+
+            EntityId h1 = EntitySystem.Spawn(ref world.Entities);
+            EntityId h2 = EntitySystem.Spawn(ref world.Entities);
+            EntityId h3 = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, h1, new Vec3(100f, 100f, -10f));
+            TransformSystem.Add(ref world.Transforms, h2, new Vec3(200f, 100f, 10f));
+            TransformSystem.Add(ref world.Transforms, h3, new Vec3(300f, 100f, 0f));
+            Rig2DSystem.AddInstance(ref world.Rigs, h1, assetH, layerMask: 1u << 31, depthTest: false, overlayOrder: 50);
+            Rig2DSystem.AddInstance(ref world.Rigs, h2, assetH, layerMask: 1u << 31, depthTest: false, overlayOrder: -20);
+            Rig2DSystem.AddInstance(ref world.Rigs, h3, assetH, layerMask: 1u << 31, depthTest: false, overlayOrder: 5);
+
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket pktHud);
+
+            Assert.Equal(24, pktHud.Rig2DVertices.Count, "3 HUD two-slot rigs emit 24 vertices");
+            Assert.Near(10f, pktHud.Rig2DVertices[0].Position.Z, 1e-3f, "HUD rig 0 is OverlayOrder=-20");
+            Assert.Near(0f, pktHud.Rig2DVertices[8].Position.Z, 1e-3f, "HUD rig 1 is OverlayOrder=5");
+            Assert.Near(-10f, pktHud.Rig2DVertices[16].Position.Z, 1e-3f, "HUD rig 2 is OverlayOrder=50");
+
+            // Strict 0-GC verification
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
+                BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out _);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Option B Rig2D depth & overlay sorting allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            Rig2DSystem.UnregisterByBundle(ref world.Rigs, bundleId);
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Option B Rig2D sorting test zero native leaks");
     }
 }

@@ -548,8 +548,7 @@ public struct Rig2DInstanceData
     public Vec2 Scale;
 
     public uint LayerMask;
-    public short SortingLayer;
-    public short OrderInLayer;
+    public short OverlayOrder;   // ONLY used when DepthTest == 0 (UI/HUD); ignored for world rigs (DepthTest != 0)
     public SpriteBillboardMode Billboard;
     public byte FlipX;
     public byte FlipY;

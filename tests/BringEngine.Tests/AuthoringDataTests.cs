@@ -39,6 +39,7 @@ public static unsafe class AuthoringDataTests
         Assert.Run("VfxAndLookJsonRoundTripAndBpack", &TestVfxAndLookJsonRoundTripAndBpack);
         Assert.Run("VfxAndLookRegressions", &TestVfxAndLookRegressions);
         Assert.Run("LevelDataRoundTripInstantiationAndQueries", &TestLevelDataRoundTripInstantiationAndQueries);
+        Assert.Run("LevelData_OmitsSortingFields_AndLoadsLegacySortingJsonGracefully", &TestLevelDataLegacySortingCompatibility);
         Assert.Run("LevelDataRegressions", &TestLevelDataRegressions);
         Assert.Run("UiLayoutRoundTripInteractionAndZeroGc", &TestUiLayoutRoundTripInteractionAndZeroGc);
         Assert.Run("UiLayoutRegressions", &TestUiLayoutRegressions);
@@ -547,8 +548,6 @@ public static unsafe class AuthoringDataTests
             objs[2].SpriteBillboard = SpriteBillboardMode.CylindricalY;
             objs[2].SpriteBlend = SpriteBlendMode.Additive;
             objs[2].SpriteDrawMode = SpriteDrawMode.Simple;
-            objs[2].SortingLayer = 2;
-            objs[2].OrderInLayer = 7;
 
             objs[3] = LevelObjectData.Default;
             objs[3].Name = FixedString64.From("torch_vfx");
@@ -593,7 +592,6 @@ public static unsafe class AuthoringDataTests
             objs[6].TextScale = 0.04f;
             objs[6].TextAlignH = TextAlignmentH.Center;
             objs[6].TextAlignV = TextAlignmentV.Top;
-            objs[6].OrderInLayer = 5;
 
             cols[0] = new LevelColliderData
             {
@@ -741,6 +739,9 @@ public static unsafe class AuthoringDataTests
 
             // Round-trip via SerializeToUtf8 -> TryLoadFromBytes
             byte[] levelBytes = LevelDataSystem.SerializeToUtf8(in sourceLevel, indented: true);
+            string serializedLevelJson = Encoding.UTF8.GetString(levelBytes);
+            Assert.True(!serializedLevelJson.Contains("\"sortingLayer\"", StringComparison.Ordinal), "Serialized level JSON omits sortingLayer");
+            Assert.True(!serializedLevelJson.Contains("\"orderInLayer\"", StringComparison.Ordinal), "Serialized level JSON omits orderInLayer");
             Assert.True(LevelDataSystem.TryLoadFromBytes(levelBytes, ref levelArena, out LevelAssetData loadedBytes, out string bytesErr), $"Level TryLoadFromBytes ok ({bytesErr})");
             AssertLevelsEqual(in sourceLevel, in loadedBytes, "Level bytes round-trip");
 
@@ -913,8 +914,6 @@ public static unsafe class AuthoringDataTests
             Assert.Equal(eo.TextContent.ToString(), ao.TextContent.ToString(), $"{context}: Obj[{i}].TextContent");
             AssertColorNear(eo.Color, ao.Color, 1e-4f, $"{context}: Obj[{i}].Color");
             Assert.Equal(eo.LayerMask, ao.LayerMask, $"{context}: Obj[{i}].LayerMask");
-            Assert.Equal(eo.SortingLayer, ao.SortingLayer, $"{context}: Obj[{i}].SortingLayer");
-            Assert.Equal(eo.OrderInLayer, ao.OrderInLayer, $"{context}: Obj[{i}].OrderInLayer");
             Assert.Equal(eo.Visible, ao.Visible, $"{context}: Obj[{i}].Visible");
             Assert.Equal(eo.CastShadow, ao.CastShadow, $"{context}: Obj[{i}].CastShadow");
             AssertVec2Near(eo.SpriteSize, ao.SpriteSize, 1e-4f, $"{context}: Obj[{i}].SpriteSize");
@@ -2301,7 +2300,6 @@ public static unsafe class AuthoringDataTests
             tmObjs[0].AssetName = FixedString256.From("assets/tilemaps/bg.ldtk");
             tmObjs[0].SecondaryAssetName = FixedString256.From("tiles/bg_atlas");
             tmObjs[0].Position = new Vec3(-4f, 0f, -2f);
-            tmObjs[0].SortingLayer = -10;
             tmObjs[0].TilemapPixelsPerUnit = 32f;
             tmObjs[0].TilemapLevelIndex = 2;
 
@@ -2311,7 +2309,6 @@ public static unsafe class AuthoringDataTests
             tmObjs[1].Kind = LevelObjectKind.Tilemap;
             tmObjs[1].AssetName = FixedString256.From("assets/tilemaps/stage.tmj");
             tmObjs[1].Position = new Vec3(12f, 2f, 0f);
-            tmObjs[1].SortingLayer = 0;
             tmObjs[1].TilemapPixelsPerUnit = 16f;
             tmObjs[1].TilemapLevelIndex = 0;
 
@@ -3761,5 +3758,230 @@ public static unsafe class AuthoringDataTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "BringProjectFile test zero native leaks");
+    }
+
+    private static void TestLevelDataLegacySortingCompatibility()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 1 * 1024 * 1024, 128 * 1024);
+        var levelArena = LinearArena.Create(512 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        var bundleId = BundleId.Create(77, 1);
+
+        try
+        {
+            TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("legacy_sprite_tex"));
+            SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("legacy_font"));
+
+            // Compile and register a minimal "hero_rig" asset so Rig2D instantiation is fully exercised
+            const string MinimalRigJson = """
+            {
+              "name": "hero_rig",
+              "pixelsPerUnit": 100,
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 }
+              ],
+              "slots": [],
+              "skins": { "default": {} }
+            }
+            """;
+            byte[] heroBrig = Rig2DCompiler.CompileFromJsonBytes(Encoding.UTF8.GetBytes(MinimalRigJson));
+            Rig2DAssetHandle heroRigH = Rig2DLoader.LoadFromMemory(heroBrig, ref bundleArena, ref world.Rigs, bundleId, StringId.Hash("hero_rig"));
+            Assert.True(heroRigH.IsValid, "Minimal hero_rig compiled and registered for legacy level test");
+
+            // Legacy .blevel.json containing removed "sortingLayer" and "orderInLayer" keys (numbers, null, strings,
+            // nested objects, arrays, booleans) across world (layer 0) and HUD/overlay (layer 31) objects
+            const string LegacyLevelJson = """
+            {
+              "schemaVersion": 1,
+              "name": "legacy_arena",
+              "lookPresetPath": "assets/looks/default.look.json",
+              "objects": [
+                {
+                  "name": "legacy_sprite",
+                  "parentIndex": -1,
+                  "kind": "Sprite",
+                  "position": [1.5, 2.0, -0.25],
+                  "rotationEulerDeg": [0, 0, 0],
+                  "scale": [1, 1, 1],
+                  "assetName": "legacy_sprite_tex",
+                  "color": [1, 0.5, 0.25, 1],
+                  "layerMask": 1,
+                  "sortingLayer": 4,
+                  "orderInLayer": 12,
+                  "visible": true,
+                  "spriteSize": [2.5, 3.0],
+                  "spritePivot": [0.5, 0.0],
+                  "spriteBlend": "AlphaBlend"
+                },
+                {
+                  "name": "legacy_rig",
+                  "parentIndex": -1,
+                  "kind": "Rig2D",
+                  "position": [-2.0, 0.0, 0.5],
+                  "assetName": "hero_rig",
+                  "secondaryAssetName": "idle",
+                  "layerMask": 1,
+                  "sortingLayer": -3,
+                  "orderInLayer": 9,
+                  "visible": true
+                },
+                {
+                  "name": "legacy_text",
+                  "parentIndex": -1,
+                  "kind": "Text",
+                  "position": [0.0, 3.5, 1.0],
+                  "assetName": "legacy_font",
+                  "textContent": "Legacy World Label",
+                  "layerMask": 1,
+                  "sortingLayer": 1,
+                  "orderInLayer": 7,
+                  "visible": true,
+                  "textScale": 0.035
+                },
+                {
+                  "name": "legacy_tilemap",
+                  "parentIndex": -1,
+                  "kind": "Tilemap",
+                  "position": [0.0, 0.0, -2.0],
+                  "assetName": "assets/tilemaps/stage.ldtk",
+                  "layerMask": 1,
+                  "sortingLayer": -10,
+                  "orderInLayer": -1,
+                  "visible": true,
+                  "tilemapPixelsPerUnit": 32.0,
+                  "tilemapLevelIndex": 1
+                },
+                {
+                  "name": "legacy_hud_sprite",
+                  "parentIndex": -1,
+                  "kind": "Sprite",
+                  "position": [32.0, 48.0, 0.0],
+                  "assetName": "legacy_sprite_tex",
+                  "layerMask": 2147483648,
+                  "sortingLayer": null,
+                  "orderInLayer": { "legacy": [1, 2] },
+                  "visible": true,
+                  "spriteSize": [64.0, 32.0]
+                },
+                {
+                  "name": "legacy_hud_rig",
+                  "parentIndex": -1,
+                  "kind": "Rig2D",
+                  "position": [128.0, 64.0, 0.0],
+                  "assetName": "hero_rig",
+                  "layerMask": 2147483648,
+                  "sortingLayer": "bg",
+                  "orderInLayer": [3, 4],
+                  "visible": true
+                },
+                {
+                  "name": "legacy_hud_text",
+                  "parentIndex": -1,
+                  "kind": "Text",
+                  "position": [16.0, 16.0, 0.0],
+                  "assetName": "legacy_font",
+                  "textContent": "Legacy HUD Label",
+                  "layerMask": 2147483648,
+                  "sortingLayer": true,
+                  "orderInLayer": null,
+                  "visible": true,
+                  "textScale": 0.5
+                }
+              ],
+              "colliders": [],
+              "markers": []
+            }
+            """;
+
+            byte[] legacyBytes = Encoding.UTF8.GetBytes(LegacyLevelJson);
+            Assert.True(
+                LevelDataSystem.TryLoadFromBytes(legacyBytes, ref levelArena, out LevelAssetData loaded, out string loadErr),
+                $"Legacy .blevel.json with sortingLayer/orderInLayer loaded cleanly ({loadErr})");
+            Assert.Equal(7, loaded.ObjectCount, "All 7 legacy level objects loaded");
+
+            // Verify trailing fields after sortingLayer/orderInLayer (including non-numeric tokens) parsed intact
+            Assert.Equal("legacy_sprite", loaded.Objects[0].Name.ToString(), "Sprite name preserved");
+            AssertVec3Near(new Vec3(1.5f, 2.0f, -0.25f), loaded.Objects[0].Position, 1e-4f, "Sprite position preserved");
+            Assert.Equal((byte)1, loaded.Objects[0].Visible, "Sprite visible flag after legacy keys preserved");
+            AssertVec2Near(new Vec2(2.5f, 3.0f), loaded.Objects[0].SpriteSize, 1e-4f, "SpriteSize after legacy keys preserved");
+            AssertVec2Near(new Vec2(0.5f, 0.0f), loaded.Objects[0].SpritePivot, 1e-4f, "SpritePivot after legacy keys preserved");
+
+            Assert.Equal("legacy_rig", loaded.Objects[1].Name.ToString(), "Rig2D name preserved");
+            Assert.Equal("idle", loaded.Objects[1].SecondaryAssetName.ToString(), "Rig2D secondary asset preserved");
+            Assert.Equal((byte)1, loaded.Objects[1].Visible, "Rig2D visible flag preserved");
+
+            Assert.Equal("Legacy World Label", loaded.Objects[2].TextContent.ToString(), "Text content preserved");
+            Assert.Near(0.035f, loaded.Objects[2].TextScale, 1e-4f, "TextScale after legacy keys preserved");
+
+            Assert.Near(32.0f, loaded.Objects[3].TilemapPixelsPerUnit, 1e-4f, "TilemapPixelsPerUnit after legacy keys preserved");
+            Assert.Equal(1, loaded.Objects[3].TilemapLevelIndex, "TilemapLevelIndex after legacy keys preserved");
+
+            Assert.Equal(1u << 31, loaded.Objects[4].LayerMask, "HUD sprite layer-31 mask preserved");
+            Assert.Equal((byte)1, loaded.Objects[4].Visible, "HUD sprite visible flag after null/object legacy keys preserved");
+            AssertVec2Near(new Vec2(64.0f, 32.0f), loaded.Objects[4].SpriteSize, 1e-4f, "HUD sprite size after null/object legacy keys preserved");
+
+            Assert.Equal(1u << 31, loaded.Objects[5].LayerMask, "HUD rig layer-31 mask preserved");
+            Assert.Equal((byte)1, loaded.Objects[5].Visible, "HUD rig visible flag after string/array legacy keys preserved");
+
+            Assert.Equal(1u << 31, loaded.Objects[6].LayerMask, "HUD text layer-31 mask preserved");
+            Assert.Equal("Legacy HUD Label", loaded.Objects[6].TextContent.ToString(), "HUD text content preserved");
+            Assert.Near(0.5f, loaded.Objects[6].TextScale, 1e-4f, "HUD text scale after bool/null legacy keys preserved");
+
+            // Re-serialize and verify "sortingLayer" and "orderInLayer" are omitted completely
+            byte[] cleanIndented = LevelDataSystem.SerializeToUtf8(in loaded, indented: true);
+            string cleanIndentedJson = Encoding.UTF8.GetString(cleanIndented);
+            Assert.True(!cleanIndentedJson.Contains("\"sortingLayer\"", StringComparison.Ordinal), "Re-serialized indented JSON omits sortingLayer");
+            Assert.True(!cleanIndentedJson.Contains("\"orderInLayer\"", StringComparison.Ordinal), "Re-serialized indented JSON omits orderInLayer");
+
+            byte[] cleanCompact = LevelDataSystem.SerializeToUtf8(in loaded, indented: false);
+            string cleanCompactJson = Encoding.UTF8.GetString(cleanCompact);
+            Assert.True(!cleanCompactJson.Contains("\"sortingLayer\"", StringComparison.Ordinal), "Re-serialized compact JSON omits sortingLayer");
+            Assert.True(!cleanCompactJson.Contains("\"orderInLayer\"", StringComparison.Ordinal), "Re-serialized compact JSON omits orderInLayer");
+
+            Assert.True(
+                LevelDataSystem.TryLoadFromBytes(cleanIndented, ref levelArena, out LevelAssetData reloaded, out string reloadErr),
+                $"Clean re-serialized level loaded ({reloadErr})");
+            AssertLevelsEqual(in loaded, in reloaded, "Legacy-to-clean round-trip");
+
+            // Instantiate visuals and confirm world (DepthTest=1) vs layer-31 HUD (DepthTest=0) across Sprite, Rig2D, and Text
+            SceneId sc = SceneId.Create(77, 1);
+            SceneLighting lighting = SceneLighting.Default;
+            LevelInstanceSummary summary = LevelDataSystem.InstantiateVisuals(ref world, in reloaded, sc, ref lighting, ref alloc.Scratch);
+            Assert.Equal(2, summary.SpawnedSprites, "Both world and layer-31 sprites instantiated");
+            Assert.Equal(2, summary.SpawnedRigs, "Both world and layer-31 Rig2D instances instantiated");
+            Assert.Equal(2, summary.SpawnedTexts, "Both world and layer-31 texts instantiated");
+
+            Assert.Equal(2, world.RenderComponents.SpriteCount, "2 live sprites spawned");
+            Assert.Equal((byte)1, world.RenderComponents.Sprites[0].DepthTest, "World level sprite has DepthTest=1");
+            Assert.Equal((short)0, world.RenderComponents.Sprites[0].OverlayOrder, "World level sprite has default OverlayOrder=0");
+            Assert.Equal((byte)0, world.RenderComponents.Sprites[1].DepthTest, "Layer-31 HUD level sprite has DepthTest=0");
+            Assert.Equal((short)0, world.RenderComponents.Sprites[1].OverlayOrder, "Layer-31 HUD level sprite has default OverlayOrder=0");
+
+            Assert.Equal(2, world.Rigs.InstanceCount, "2 live Rig2D instances spawned");
+            Assert.Equal((byte)1, world.Rigs.Instances[0].DepthTest, "World level Rig2D has DepthTest=1");
+            Assert.Equal((short)0, world.Rigs.Instances[0].OverlayOrder, "World level Rig2D has default OverlayOrder=0");
+            Assert.Equal((byte)0, world.Rigs.Instances[1].DepthTest, "Layer-31 HUD level Rig2D has DepthTest=0");
+            Assert.Equal((short)0, world.Rigs.Instances[1].OverlayOrder, "Layer-31 HUD level Rig2D has default OverlayOrder=0");
+
+            Assert.Equal(2, world.RenderComponents.TextCount, "2 live texts spawned");
+            Assert.Equal((byte)1, world.RenderComponents.Texts[0].DepthTest, "World level text has DepthTest=1");
+            Assert.Equal((short)0, world.RenderComponents.Texts[0].OverlayOrder, "World level text has default OverlayOrder=0");
+            Assert.Equal((byte)0, world.RenderComponents.Texts[1].DepthTest, "Layer-31 HUD level text has DepthTest=0");
+            Assert.Equal((short)0, world.RenderComponents.Texts[1].OverlayOrder, "Layer-31 HUD level text has default OverlayOrder=0");
+
+            EngineWorldSystem.DestroySceneObjects(ref world, sc, ref alloc.Scratch);
+        }
+        finally
+        {
+            Rig2DSystem.UnregisterByBundle(ref world.Rigs, bundleId);
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            levelArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Legacy level sorting compatibility test zero native leaks");
     }
 }

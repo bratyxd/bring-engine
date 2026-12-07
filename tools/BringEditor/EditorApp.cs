@@ -13004,7 +13004,7 @@ public sealed unsafe class EditorApp
             levelWs.SetActive(ref world, true);
             levelWs.ResetToSingleNewScene(withStarterContent: false);
 
-            // Author test objects: off-center Sprites with (0,0) and (1,1) pivots, coplanar overlapping Sprites,
+            // Author test objects: off-center Sprites with (0,0) and (1,1) pivots, depth-separated overlapping Sprites,
             // loaded Rig2D, unloaded Rig2D, Perspective Camera, Orthographic Camera, Box2D Collider, and Marker
             LevelDocument doc = levelWs.ActiveScene.Doc;
 
@@ -13073,7 +13073,18 @@ public sealed unsafe class EditorApp
             doc.Objects.Add(camOrtho);
             int camOrthoIdx = 5;
 
-            // Overlapping coplanar sprites at Z=0 with distinct OrderInLayer to verify frontmost pick tie-break
+            // Overlapping sprites with distinct Z offsets (Z=0.05 closer to camera vs Z=0 farther)
+            // spriteFg is added BEFORE spriteBg to verify closer Z wins over visit order
+            LevelObjectData spriteFg = LevelObjectData.Default;
+            spriteFg.Id = StringId.Hash("sprite_fg");
+            spriteFg.Name = FixedString64.From("SpriteFg");
+            spriteFg.Kind = LevelObjectKind.Sprite;
+            spriteFg.Position = new Vec3(0f, -2f, 0.05f);
+            spriteFg.SpriteSize = new Vec2(2f, 2f);
+            spriteFg.SpritePivot = new Vec2(0.5f, 0.5f);
+            doc.Objects.Add(spriteFg);
+            int spriteFgIdx = 6;
+
             LevelObjectData spriteBg = LevelObjectData.Default;
             spriteBg.Id = StringId.Hash("sprite_bg");
             spriteBg.Name = FixedString64.From("SpriteBg");
@@ -13081,19 +13092,7 @@ public sealed unsafe class EditorApp
             spriteBg.Position = new Vec3(0f, -2f, 0f);
             spriteBg.SpriteSize = new Vec2(2f, 2f);
             spriteBg.SpritePivot = new Vec2(0.5f, 0.5f);
-            spriteBg.OrderInLayer = 0;
             doc.Objects.Add(spriteBg);
-
-            LevelObjectData spriteFg = LevelObjectData.Default;
-            spriteFg.Id = StringId.Hash("sprite_fg");
-            spriteFg.Name = FixedString64.From("SpriteFg");
-            spriteFg.Kind = LevelObjectKind.Sprite;
-            spriteFg.Position = new Vec3(0f, -2f, 0f);
-            spriteFg.SpriteSize = new Vec2(2f, 2f);
-            spriteFg.SpritePivot = new Vec2(0.5f, 0.5f);
-            spriteFg.OrderInLayer = 10;
-            doc.Objects.Add(spriteFg);
-            int spriteFgIdx = 7;
 
             doc.Colliders.Add(new LevelColliderData
             {
@@ -13336,7 +13335,7 @@ public sealed unsafe class EditorApp
             AssertPickWorldPoint(in *camPtr, new Vec3(13.2f, -2.0f, 0f), expectHit: false, rigLoadedIdx, "2D Rig2D right outside miss");
             AssertPickWorldPoint(in *camPtr, new Vec3(11.5f, 0.2f, 0f), expectHit: false, rigLoadedIdx, "2D Rig2D top outside miss");
             AssertPickWorldPoint(in *camPtr, new Vec3(-12.0f, -3.0f, 0f), expectHit: true, rigMissingIdx, "2D Unloaded Rig2D fallback hit");
-            AssertPickWorldPoint(in *camPtr, new Vec3(0f, -2f, 0f), expectHit: true, spriteFgIdx, "2D Coplanar higher OrderInLayer sprite win");
+            AssertPickWorldPoint(in *camPtr, new Vec3(0f, -2f, 0.05f), expectHit: true, spriteFgIdx, "2D Closer-Z sprite win");
 
             // 5b. P2-1: Non-finite rayOrigin / rayDir / bounds must never false-positive in RayIntersectsAabb/Sphere or PickByRay
             if (ViewportGizmos.RayIntersectsAabb(new Vec3(float.NaN, 0f, 20f), new Vec3(0f, 0f, -1f), new Vec3(-1f, -1f, -1f), new Vec3(1f, 1f, 1f), out float nanHitT) || nanHitT != 0f ||
@@ -13409,17 +13408,16 @@ public sealed unsafe class EditorApp
             doc.Objects.Add(xformCam);
             int xformCamIdx = doc.Objects.Count - 1;
 
-            // Additive sub-scene (Scene 1) with coplanar equal-layer Sprite at index 0 overlapping Scene 0's spriteFg (index 7)
+            // Additive sub-scene (Scene 1) with coplanar Sprite at index 0 overlapping Scene 0's spriteFg (same Z=0.05)
             int additiveSceneIdx = levelWs.AddNewAdditiveScene("AdditiveCoplanar");
             LevelDocument additiveDoc = levelWs.Scenes[additiveSceneIdx].Doc;
             LevelObjectData additiveSprite = LevelObjectData.Default;
             additiveSprite.Id = StringId.Hash("additive_sprite_top");
             additiveSprite.Name = FixedString64.From("AdditiveTop");
             additiveSprite.Kind = LevelObjectKind.Sprite;
-            additiveSprite.Position = new Vec3(0f, -2f, 0f);
+            additiveSprite.Position = new Vec3(0f, -2f, 0.05f);
             additiveSprite.SpriteSize = new Vec2(2f, 2f);
             additiveSprite.SpritePivot = new Vec2(0.5f, 0.5f);
-            additiveSprite.OrderInLayer = 10;
             additiveDoc.Objects.Add(additiveSprite);
             levelWs.SetActiveScene(0);
 
@@ -13437,14 +13435,14 @@ public sealed unsafe class EditorApp
             AssertPickWorldPoint(in *camPtr, new Vec3(34.35f, 9.65f, 0f), expectHit: true, xformCamIdx, "2D Parented/Rotated/NegScale/ZeroZ Camera hit");
             AssertPickWorldPoint(in *camPtr, new Vec3(35.1f, 10.0f, 0f), expectHit: false, xformCamIdx, "2D Parented/Rotated/NegScale/ZeroZ Camera outside miss");
 
-            // Additive coplanar pick: Scene 1 index 0 MUST beat Scene 0 index 7 when both are visible
+            // Additive coplanar pick: Scene 1 index 0 MUST beat Scene 0's coplanar spriteFg when both are visible
             levelWs.Set2DCamera(new Vec2(0f, -2f), 12f);
             levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
             alloc.BeginFrame();
             EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
             camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
 
-            if (!ViewportGizmos.WorldToScreen(new Vec3(0f, -2f, 0f), in camPtr->ViewProjMatrix, vpMin, vpSize, out Vector2 coplanarSp, out _) ||
+            if (!ViewportGizmos.WorldToScreen(new Vec3(0f, -2f, 0.05f), in camPtr->ViewProjMatrix, vpMin, vpSize, out Vector2 coplanarSp, out _) ||
                 !levelWs.PickAtScreenPos(in world, in *camPtr, coplanarSp, vpMin, vpSize) ||
                 levelWs.SelectedSceneIndex != additiveSceneIdx ||
                 levelWs.SelectionKind != LevelSelectionKind.Object ||

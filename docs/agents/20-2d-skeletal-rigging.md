@@ -19,7 +19,7 @@ Every runtime piece of `Rig2D` strictly follows Bring Engine's data-oriented des
 - **Deterministic & Sim/View Split**: Uses `DetMath` throughout; spring/cloth physics run fixed-substepped (`1/60s` with `8/60s` hitch clamp) so replays and headless runs are bit-identical across OSes. Zero SDL3 or GPU calls occur inside `Simulation/Rig2D/`.
 - **2-Thread Pipeline & Single-Draw-Call GPU Batching**:
   - `Rig2DSystem.StepAll` runs purely on the Logic Thread inside `EngineWorldSystem.StepCoreSystems` (right after `AnimationSystem.StepAll`).
-  - `BatchRenderer.ExtractRenderPacket` writes posed 32-byte `Rig2DVertexGpu` vertices, `uint` indices, and `Rig2DBatchCmd`s into `RenderPacket`.
+  - `BatchRenderer.ExtractRenderPacket` writes posed 32-byte `Rig2DVertexGpu` vertices, `uint` indices, and `Rig2DBatchCmd`s into `RenderPacket`. World rigs (`DepthTest != 0`) sort back-to-front by camera view-space depth while preserving each rig's internal slot `DrawOrder`; HUD/UI overlay rigs (`DepthTest == 0`) sort strictly by `OverlayOrder` ascending.
   - `SubmitRenderPacket` uploads them inside Bring Engine's **existing single `SDL_GPUCopyPass`** (`cycle: true`) and merges all consecutive slots & rig instances sharing an atlas texture, shader, blend mode (`AlphaBlend` / `Additive` / `Multiply`), and depth test into **1 GPU draw call**.
 - **Automatic Lifecycle Cleanup**:
   - `EngineWorldSystem.DestroyEntity` -> `Rig2DSystem.RemoveByEntity`
@@ -55,7 +55,10 @@ Rig2DAssetHandle asset = Rig2DSystem.FindAsset(in world.Rigs, "crimson_warden");
 EntityId ent = EntitySystem.Spawn(ref world.Entities, scene);
 TransformSystem.Add(ref world.Transforms, ent, new Vec3(0f, 0f, 0f));
 
+// World rig (depthTest: true by default — sorts back-to-front by camera view-space depth, ignoring OverlayOrder)
 Rig2DInstanceHandle rig = Rig2DSystem.AddInstance(ref world.Rigs, ent, asset, scene);
+// For HUD/UI overlay rigs (depthTest: false), pass overlayOrder to control ascending draw order:
+// Rig2DInstanceHandle hudRig = Rig2DSystem.AddInstance(ref world.Rigs, hudEnt, asset, scene, layerMask: 1u << 31, depthTest: false, overlayOrder: 10);
 // In pixel-unit 2D Orthographic cameras (CreateOrthographicUI), set Scale = (ppu * zoom, ppu * zoom):
 // Rig2DSystem.TryGetInstance(in world.Rigs, rig)->Scale = new Vec2(100f, 100f);
 Rig2DSystem.SetAnimation(ref world.Rigs, rig, "idle", track: 0, loop: true, mixDuration: 0.15f);

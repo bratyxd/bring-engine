@@ -330,7 +330,7 @@ public unsafe struct UiContext
     public TextureHandle WhiteTexture;
     public FontHandle DefaultFont;
     public uint UiLayerMask;
-    public short BaseOrderInLayer;
+    public short BaseOverlayOrder;
 
     public EntityId* PoolSpriteEntities;
     public SpriteHandle* PoolSpriteHandles;
@@ -352,7 +352,7 @@ public unsafe struct UiContext
         int maxWidgets = DefaultMaxWidgets,
         int frameTextBytes = DefaultFrameTextBytes,
         uint uiLayerMask = 1u << 31,
-        short baseOrderInLayer = 100)
+        short baseOverlayOrder = 100)
     {
         if (maxNodes < 16)
         {
@@ -395,7 +395,7 @@ public unsafe struct UiContext
                 WhiteTexture = whiteTexture,
                 DefaultFont = defaultFont,
                 UiLayerMask = uiLayerMask,
-                BaseOrderInLayer = baseOrderInLayer,
+                BaseOverlayOrder = baseOverlayOrder,
 
                 PoolSpriteEntities = persistentArena.Alloc<EntityId>(spritePoolCap, 64),
                 PoolSpriteHandles = persistentArena.Alloc<SpriteHandle>(spritePoolCap, 64),

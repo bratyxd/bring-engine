@@ -26,7 +26,7 @@ Bring Engine ships a full **Unity-style asset bundling & compression pipeline** 
 4. **9-Slice 2D UI Sprites (`SpriteDrawMode.Sliced`, `SlicedNoCenter`, `SliceBorders`)**:
    - Define 9-slice border insets `(Left, Bottom, Right, Top)` in source pixels once in `pack.json` (or `AtlasSourceImage.SliceBorders`).
    - When scaled to any UI panel/button width & height, the 4 corners remain crisp and unstretched, edges stretch along one axis, and the center stretches on both axes (or is omitted with `SpriteDrawMode.SlicedNoCenter` for hollow frames).
-   - All 9 sub-quads share the exact same `SortKey`, atlas `TextureHandle`, and pipeline — so **every 9-sliced panel, button, and icon from the same compressed atlas merges into ONE single instanced GPU draw call (`DRAWS = 1`, `SETPASS = 1`)** with **0 GC allocations**.
+   - All 9 sub-quads share the exact same world view-space depth (or `OverlayOrder` when `DepthTest == 0`), atlas `TextureHandle`, and pipeline — so **every 9-sliced panel, button, and icon from the same compressed atlas merges into ONE single instanced GPU draw call (`DRAWS = 1`, `SETPASS = 1`)** with **0 GC allocations**.
 
 ---
 
@@ -110,7 +110,7 @@ SpriteData panelSprite = RenderComponentSystem.DefaultUiSlicedPanel(
     in *panelReg,
     size: new Vec2(320f, 140f),
     scene: ctx.Scene,
-    orderInLayer: 10);
+    overlayOrder: 10);
 RenderComponentSystem.AddSprite(ref world.RenderComponents, in panelSprite);
 
 // 4. Spawn an icon from the SAME atlas — merges into the SAME single GPU draw call!
@@ -122,7 +122,7 @@ SpriteData iconSprite = RenderComponentSystem.SpriteFromRegion(
     size: new Vec2(32f, 32f),
     scene: ctx.Scene,
     layerMask: 1u << 31,
-    orderInLayer: 11,
+    overlayOrder: 11,
     depthTest: 0);
 RenderComponentSystem.AddSprite(ref world.RenderComponents, in iconSprite);
 

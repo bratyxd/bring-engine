@@ -71,4 +71,4 @@ Drop-in **100% opaque, high-contrast SDF UI** on its own persistent layer (`Laye
 > **Important GPU Stability Rules (Enforced Automatically by `BatchRenderer`)**:
 > - `depthInfo.Cycle = (ci == 0)` when clearing depth on the primary pass; 2D UI overlay cameras use `ClearFlags = CameraClearFlags.None` so they never clear 3D depth mid-frame.
 > - Graphics pipelines are always bound **before** vertex storage buffers & fragment samplers.
-> - Sorting uses deterministic `(SortKey, OriginalIndex)` tie-breaking and unique `OrderInLayer` values to guarantee zero UI/scene flicker.
+> - Sorting uses deterministic `OriginalIndex` tie-breaking, camera view-space depth for world transparents (`DepthTest != 0`), and unique `OverlayOrder` values for `DepthTest == 0` HUD/UI overlays to guarantee zero UI/scene flicker.

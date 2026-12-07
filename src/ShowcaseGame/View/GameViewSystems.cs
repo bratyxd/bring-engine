@@ -692,7 +692,7 @@ public static unsafe class GameViewSystems
             maxWidgets: 64,
             frameTextBytes: 4096,
             uiLayerMask: 1u << 31,
-            baseOrderInLayer: 10);
+            baseOverlayOrder: 10);
         v.HudUiInitialized = 1;
 
         // Load declarative 9-slice HUD shell (assets/ui/hud_shell.ui.json) with graceful fallback

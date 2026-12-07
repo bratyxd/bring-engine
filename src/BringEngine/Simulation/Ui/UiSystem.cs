@@ -722,7 +722,7 @@ public static unsafe class UiSystem
                 continue;
             }
 
-            short order = (short)Math.Clamp(ui.BaseOrderInLayer + n.ZOrder * 3, short.MinValue, short.MaxValue - 4);
+            short order = (short)Math.Clamp(ui.BaseOverlayOrder + n.ZOrder * 3, short.MinValue, short.MaxValue - 4);
             ColorF bg = ResolveBackgroundColor(in n);
 
             if (n.Kind == UiNodeKind.Image && n.ImageRegion.Valid != 0)
@@ -1665,7 +1665,7 @@ public static unsafe class UiSystem
         in Vec4 clipRect,
         in SpriteRegionData region,
         ColorF color,
-        short orderInLayer)
+        short overlayOrder)
     {
         if (poolCursor >= ui.PoolSpriteCapacity)
         {
@@ -1708,7 +1708,7 @@ public static unsafe class UiSystem
                 Pivot = Vec2.Zero,
                 Color = color,
                 LayerMask = ui.UiLayerMask,
-                OrderInLayer = orderInLayer,
+                OverlayOrder = overlayOrder,
                 DepthTest = 0,
                 Visible = 1,
             });
@@ -1734,7 +1734,7 @@ public static unsafe class UiSystem
         sp->Pivot = Vec2.Zero;
         sp->Color = color;
         sp->LayerMask = ui.UiLayerMask;
-        sp->OrderInLayer = orderInLayer;
+        sp->OverlayOrder = overlayOrder;
         sp->DepthTest = 0;
         sp->HasClipRect = hasClip;
         sp->ClipRect = clipRect;
@@ -1772,7 +1772,7 @@ public static unsafe class UiSystem
         float maxWidth,
         byte hasClip,
         in Vec4 clipRect,
-        short sortingOrder)
+        short overlayOrder)
     {
         if (poolCursor >= ui.PoolTextCapacity)
         {
@@ -1841,7 +1841,7 @@ public static unsafe class UiSystem
         td->SecondaryColor = color;
         td->RichTextEnabled = style.RichTextEnabled;
         td->LayerMask = ui.UiLayerMask;
-        td->SortingOrder = sortingOrder;
+        td->OverlayOrder = overlayOrder;
         td->HasClipRect = hasClip;
         td->ClipRect = clipRect;
         td->Visible = 1;

@@ -282,7 +282,8 @@ public static unsafe class UiSystemTests
         BundleId b = BundleId.Create(1, 1);
         TextureHandle white = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, b, StringId.Hash("white"));
         FontHandle font = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, b, StringId.Hash("ui_font"), 36f, 512, 6);
-        UiContext ui = UiContext.Create(ref alloc.Persistent, white, font);
+        UiContext ui = UiContext.Create(ref alloc.Persistent, white, font, baseOverlayOrder: 250);
+        Assert.Equal((short)250, ui.BaseOverlayOrder, "UiContext.Create stores BaseOverlayOrder");
 
         SceneId uiScene = SceneId.Create(1, 1);
         InputState input = default;
@@ -306,6 +307,20 @@ public static unsafe class UiSystemTests
         RunOnce();
         int entitiesAfterFrame1 = world.Entities.AliveCount;
         Assert.True(entitiesAfterFrame1 > 0, "Pool spawned UI entities");
+        Assert.True(world.RenderComponents.SpriteCount > 0 && world.RenderComponents.TextCount > 0, "UiSystem.SyncToWorld populated sprites and texts");
+        for (int si = 0; si < world.RenderComponents.SpriteCount; si++)
+        {
+            ref readonly SpriteData sp = ref world.RenderComponents.Sprites[si];
+            Assert.Equal((byte)0, sp.DepthTest, $"UI sprite[{si}] uses DepthTest=0 overlay mode");
+            Assert.True(sp.OverlayOrder >= 250, $"UI sprite[{si}] OverlayOrder >= BaseOverlayOrder ({sp.OverlayOrder})");
+        }
+
+        for (int ti = 0; ti < world.RenderComponents.TextCount; ti++)
+        {
+            ref readonly TextData td = ref world.RenderComponents.Texts[ti];
+            Assert.Equal((byte)0, td.DepthTest, $"UI text[{ti}] uses DepthTest=0 overlay mode");
+            Assert.True(td.OverlayOrder >= 250, $"UI text[{ti}] OverlayOrder >= BaseOverlayOrder ({td.OverlayOrder})");
+        }
 
         long gcBefore = GC.GetAllocatedBytesForCurrentThread();
         for (int f = 0; f < 60; f++)
