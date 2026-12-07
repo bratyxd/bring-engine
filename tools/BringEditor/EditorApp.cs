@@ -752,6 +752,49 @@ public sealed unsafe class EditorApp
                 ImGui.EndMenu();
             }
 
+            if (ImGui.BeginMenu("View"))
+            {
+                bool isLevelWs = _activeWorkspace == EditorWorkspaceKind.Level;
+                if (ImGui.MenuItem(EditorIcons.Frame + "  2D Orthographic Viewport", string.Empty, isLevelWs && _levelWorkspace.Is2DMode))
+                {
+                    if (!isLevelWs)
+                    {
+                        SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                    }
+
+                    _levelWorkspace.SetViewportMode(LevelViewportMode.View2D);
+                }
+
+                if (ImGui.MenuItem(EditorIcons.Cuboid + "  3D Perspective Viewport", string.Empty, isLevelWs && !_levelWorkspace.Is2DMode))
+                {
+                    if (!isLevelWs)
+                    {
+                        SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                    }
+
+                    _levelWorkspace.SetViewportMode(LevelViewportMode.View3D);
+                }
+
+                ImGui.Separator();
+                if (ImGui.MenuItem(EditorIcons.Grid + "  Show Reference Grid", string.Empty, isLevelWs && _levelWorkspace.Gizmos.ShowGrid, isLevelWs))
+                {
+                    _levelWorkspace.Gizmos.ShowGrid = !_levelWorkspace.Gizmos.ShowGrid;
+                }
+
+                if (ImGui.MenuItem(EditorIcons.Box + "  Show Wireframes", string.Empty, isLevelWs && _levelWorkspace.Gizmos.ShowWireframes, isLevelWs))
+                {
+                    _levelWorkspace.Gizmos.ShowWireframes = !_levelWorkspace.Gizmos.ShowWireframes;
+                }
+
+                ImGui.Separator();
+                if (ImGui.MenuItem(EditorIcons.Focus + "  Focus Selected", "F", false, isLevelWs))
+                {
+                    _levelWorkspace.FocusSelected(in world);
+                }
+
+                ImGui.EndMenu();
+            }
+
             if (ImGui.BeginMenu("Workspace"))
             {
                 if (ImGui.MenuItem(EditorIcons.Sparkles + "  1. VFX & Look-Dev", string.Empty, _activeWorkspace == EditorWorkspaceKind.VfxLook))
@@ -8282,7 +8325,10 @@ public sealed unsafe class EditorApp
                 // 13. Wave 3: Generalized Event-Driven Asset Pickers Across Level, VFX, and UI Inspectors
                 RunGeneralizedAssetPickersSelfTest(tempDir);
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation, GeneralizedPickers verified.");
+                // 14. Wave 4: Lean 2D Viewport Ergonomics (2D/3D Ortho Toggle, XY Grid, Accurate Sprite/Rig2D Picking & Camera Frames)
+                RunLevel2DViewportErgonomicsSelfTest(tempDir);
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation, GeneralizedPickers, Level2DErgonomics verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -12881,6 +12927,1066 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunGeneralizedAssetPickersSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunLevel2DViewportErgonomicsSelfTest(string tempDir)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string proj = Path.Combine(tempDir, "wave4_2d_ergonomics_proj");
+        string rawCommon = Path.Combine(proj, "raw_assets", "common");
+        string rawSprites = Path.Combine(rawCommon, "sprites");
+        string rawRigs = Path.Combine(rawCommon, "rigs");
+        string rawParts = Path.Combine(rawCommon, "parts");
+        Directory.CreateDirectory(rawSprites);
+        Directory.CreateDirectory(rawRigs);
+        Directory.CreateDirectory(rawParts);
+
+        WriteSolidTestPng(Path.Combine(rawSprites, "hero_card.png"), 16, 16, 80, 180, 240, 255);
+        WriteSolidTestPng(Path.Combine(rawParts, "torso.png"), 16, 16, 220, 120, 70, 255);
+
+        // Rig2D with explicit non-default pixelsPerUnit=100, origin=[50, 100], size=[300, 400]
+        // Local bounds: X in [(-150 - 50)/100, (150 - 50)/100] = [-2.0, +1.0], Y in [(0 - 100)/100, (400 - 100)/100] = [-1.0, +3.0]
+        const string TestRigJson = """
+            {
+              "name": "scout",
+              "pixelsPerUnit": 100,
+              "origin": [50, 100],
+              "size": [300, 400],
+              "bones": [
+                { "name": "root", "x": 0, "y": 0 }
+              ],
+              "slots": [
+                { "name": "body", "bone": "root", "attachment": "body_att" }
+              ],
+              "skins": {
+                "default": {
+                  "body": {
+                    "body_att": { "type": "region", "image": "parts/torso", "width": 64, "height": 64 }
+                  }
+                }
+              }
+            }
+            """;
+        File.WriteAllText(Path.Combine(rawRigs, "scout.rig2d.json"), TestRigJson, new UTF8Encoding(false));
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 16 * 1024 * 1024,
+            frameBytes: 4 * 1024 * 1024,
+            scratchBytes: 8 * 1024 * 1024,
+            dynamicBytes: 2 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var levelWs = new LevelWorkspace();
+        var console = new EditorConsoleLog();
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 512);
+            stageAssets.Initialize(ref world, ref alloc);
+            stageAssets.RefreshProjectIndex(proj, ref world, reloadLoadedAssets: false);
+
+            levelWs.Initialize(ref world, ref alloc, stageAssets, proj);
+            levelWs.SetActive(ref world, true);
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+
+            // Author test objects: off-center Sprites with (0,0) and (1,1) pivots, coplanar overlapping Sprites,
+            // loaded Rig2D, unloaded Rig2D, Perspective Camera, Orthographic Camera, Box2D Collider, and Marker
+            LevelDocument doc = levelWs.ActiveScene.Doc;
+
+            LevelObjectData spriteA = LevelObjectData.Default;
+            spriteA.Id = StringId.Hash("sprite_a");
+            spriteA.Name = FixedString64.From("SpriteA_BL");
+            spriteA.Kind = LevelObjectKind.Sprite;
+            spriteA.AssetName = FixedString256.From("sprites/hero_card");
+            spriteA.Position = new Vec3(5f, 3f, 0f);
+            spriteA.SpriteSize = new Vec2(4f, 2f);
+            spriteA.SpritePivot = new Vec2(0f, 0f); // World X in [5, 9], Y in [3, 5]
+            doc.Objects.Add(spriteA);
+            int spriteAIdx = 0;
+
+            LevelObjectData spriteB = LevelObjectData.Default;
+            spriteB.Id = StringId.Hash("sprite_b");
+            spriteB.Name = FixedString64.From("SpriteB_TR");
+            spriteB.Kind = LevelObjectKind.Sprite;
+            spriteB.AssetName = FixedString256.From("sprites/hero_card");
+            spriteB.Position = new Vec3(-4f, 2f, 0f);
+            spriteB.SpriteSize = new Vec2(3f, 2f);
+            spriteB.SpritePivot = new Vec2(1f, 1f); // World X in [-7, -4], Y in [0, 2]
+            doc.Objects.Add(spriteB);
+            int spriteBIdx = 1;
+
+            LevelObjectData rigLoaded = LevelObjectData.Default;
+            rigLoaded.Id = StringId.Hash("rig_loaded");
+            rigLoaded.Name = FixedString64.From("RigScout");
+            rigLoaded.Kind = LevelObjectKind.Rig2D;
+            rigLoaded.AssetName = FixedString256.From("rigs/scout");
+            rigLoaded.Position = new Vec3(12f, -3f, 0f); // World X in [10, 13], Y in [-4, 0]
+            doc.Objects.Add(rigLoaded);
+            int rigLoadedIdx = 2;
+
+            LevelObjectData rigMissing = LevelObjectData.Default;
+            rigMissing.Id = StringId.Hash("rig_missing");
+            rigMissing.Name = FixedString64.From("RigMissing");
+            rigMissing.Kind = LevelObjectKind.Rig2D;
+            rigMissing.AssetName = FixedString256.From("rigs/missing_rig");
+            rigMissing.Position = new Vec3(-12f, -3f, 0f); // Fallback X in [-12.4, -11.6], Y in [-3.7, -2.3]
+            doc.Objects.Add(rigMissing);
+            int rigMissingIdx = 3;
+
+            LevelObjectData camPersp = LevelObjectData.Default;
+            camPersp.Id = StringId.Hash("cam_persp");
+            camPersp.Name = FixedString64.From("MainCam3D");
+            camPersp.Kind = LevelObjectKind.Camera;
+            camPersp.Position = new Vec3(0f, 4f, 12f);
+            camPersp.RotationEulerDeg = new Vec3(0f, 90f, 0f);
+            camPersp.CameraProjection = CameraProjection.Perspective;
+            camPersp.CameraFovOrOrtho = 60f;
+            camPersp.CameraNear = 0.2f;
+            camPersp.CameraFar = 500f;
+            doc.Objects.Add(camPersp);
+            int camPerspIdx = 4;
+
+            LevelObjectData camOrtho = LevelObjectData.Default;
+            camOrtho.Id = StringId.Hash("cam_ortho");
+            camOrtho.Name = FixedString64.From("Cam2D");
+            camOrtho.Kind = LevelObjectKind.Camera;
+            camOrtho.Position = new Vec3(-1f, -6f, 10f);
+            camOrtho.CameraProjection = CameraProjection.Orthographic;
+            camOrtho.CameraFovOrOrtho = 14f;
+            camOrtho.CameraNear = -100f;
+            camOrtho.CameraFar = 500f;
+            doc.Objects.Add(camOrtho);
+            int camOrthoIdx = 5;
+
+            // Overlapping coplanar sprites at Z=0 with distinct OrderInLayer to verify frontmost pick tie-break
+            LevelObjectData spriteBg = LevelObjectData.Default;
+            spriteBg.Id = StringId.Hash("sprite_bg");
+            spriteBg.Name = FixedString64.From("SpriteBg");
+            spriteBg.Kind = LevelObjectKind.Sprite;
+            spriteBg.Position = new Vec3(0f, -2f, 0f);
+            spriteBg.SpriteSize = new Vec2(2f, 2f);
+            spriteBg.SpritePivot = new Vec2(0.5f, 0.5f);
+            spriteBg.OrderInLayer = 0;
+            doc.Objects.Add(spriteBg);
+
+            LevelObjectData spriteFg = LevelObjectData.Default;
+            spriteFg.Id = StringId.Hash("sprite_fg");
+            spriteFg.Name = FixedString64.From("SpriteFg");
+            spriteFg.Kind = LevelObjectKind.Sprite;
+            spriteFg.Position = new Vec3(0f, -2f, 0f);
+            spriteFg.SpriteSize = new Vec2(2f, 2f);
+            spriteFg.SpritePivot = new Vec2(0.5f, 0.5f);
+            spriteFg.OrderInLayer = 10;
+            doc.Objects.Add(spriteFg);
+            int spriteFgIdx = 7;
+
+            doc.Colliders.Add(new LevelColliderData
+            {
+                Id = StringId.Hash("box2d_col"),
+                Name = FixedString64.From("Floor2D"),
+                Kind = LevelColliderKind.Box2D,
+                Center = new Vec3(2f, -8f, 0f),
+                HalfExtents = new Vec3(3f, 0.5f, 0f),
+                LayerMask = 1u,
+            });
+            doc.Markers.Add(new LevelMarkerData
+            {
+                Id = StringId.Hash("spawn_2d"),
+                Name = FixedString64.From("Spawn2D"),
+                Kind = StringId.Hash("PlayerSpawn"),
+                KindText = FixedString64.From("PlayerSpawn"),
+                Position = new Vec3(-8f, 6f, 0f),
+                Scale = Vec3.One,
+            });
+            doc.CommitUndo();
+
+            levelWs.MarkSceneDirty();
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+            // 1. Default 3D mode verification + 3D <-> 2D toggle + zero yaw/pitch drift
+            if (levelWs.Is2DMode || levelWs.ViewportMode != LevelViewportMode.View3D)
+            {
+                throw new InvalidOperationException("LevelWorkspace must default to 3D viewport mode.");
+            }
+
+            float savedYaw = levelWs.Camera3DYaw;
+            float savedPitch = levelWs.Camera3DPitch;
+
+            CameraData* camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+            if (camPtr == null || camPtr->Projection != CameraProjection.Perspective || MathF.Abs(camPtr->FovYDeg - 55f) > 1e-3f)
+            {
+                throw new InvalidOperationException("3D mode did not configure Perspective camera with 55 deg FOV.");
+            }
+
+            levelWs.SetViewportMode(LevelViewportMode.View2D, ref world);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 960f, 540f);
+
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+            if (camPtr == null ||
+                camPtr->Projection != CameraProjection.Orthographic ||
+                Vec3.Distance(camPtr->Forward, new Vec3(0f, 0f, -1f)) > 1e-4f ||
+                Vec3.Distance(camPtr->CameraUp, Vec3.Up) > 1e-4f ||
+                camPtr->NearPlane >= 0f ||
+                camPtr->FarPlane <= 0f)
+            {
+                throw new InvalidOperationException("2D mode did not configure Orthographic camera facing -Z with safe Z=0 clip range.");
+            }
+
+            // Verify Z=0 and Z=+-100 project cleanly inside [0, 1] clip depth
+            if (!CameraSystem.WorldToScreen(in *camPtr, new Vec3(0f, 0f, 0f), 960f, 540f, out Vec3 z0Scr) ||
+                z0Scr.Z <= 0.01f || z0Scr.Z >= 0.99f ||
+                !CameraSystem.WorldToScreen(in *camPtr, new Vec3(0f, 0f, 100f), 960f, 540f, out _) ||
+                !CameraSystem.WorldToScreen(in *camPtr, new Vec3(0f, 0f, -100f), 960f, 540f, out _))
+            {
+                throw new InvalidOperationException("2D Orthographic near/far planes clipped Z=0 or Z=+-100 objects.");
+            }
+
+            // 2. Ortho zoom clamping & monotonic wheel zoom
+            levelWs.Set2DCamera(Vec2.Zero, 10f);
+            levelWs.Zoom2DByWheel(float.NaN);
+            levelWs.Zoom2DByWheel(float.PositiveInfinity);
+            if (MathF.Abs(levelWs.Camera2DOrthoHeight - 10f) > 1e-4f)
+            {
+                throw new InvalidOperationException("Zoom2DByWheel mutated ortho height on non-finite wheel input.");
+            }
+
+            levelWs.Zoom2DByWheel(1f);
+            float zoomedIn = levelWs.Camera2DOrthoHeight;
+            levelWs.Zoom2DByWheel(-2f);
+            float zoomedOut = levelWs.Camera2DOrthoHeight;
+            if (!(zoomedIn < 10f && zoomedOut > 10f))
+            {
+                throw new InvalidOperationException($"Zoom2DByWheel was not monotonic (in={zoomedIn}, out={zoomedOut}).");
+            }
+
+            levelWs.Zoom2DByWheel(1000f);
+            if (MathF.Abs(levelWs.Camera2DOrthoHeight - LevelWorkspace.Min2DOrthoHeight) > 1e-4f)
+            {
+                throw new InvalidOperationException($"Zoom2DByWheel failed min clamp: {levelWs.Camera2DOrthoHeight}.");
+            }
+
+            levelWs.Zoom2DByWheel(-1000f);
+            if (MathF.Abs(levelWs.Camera2DOrthoHeight - LevelWorkspace.Max2DOrthoHeight) > 1e-4f)
+            {
+                throw new InvalidOperationException($"Zoom2DByWheel failed max clamp: {levelWs.Camera2DOrthoHeight}.");
+            }
+
+            // 3. Exact 1:1 XY pan math verification
+            Vector2 vpMin = new Vector2(80f, 40f);
+            Vector2 vpSize = new Vector2(960f, 540f);
+            levelWs.Set2DCamera(Vec2.Zero, 10.8f); // 10.8 / 540 = 0.02 world units per pixel
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            Vec3 panAnchorWorld = new Vec3(2.5f, -1.25f, 0f);
+            if (!ViewportGizmos.WorldToScreen(panAnchorWorld, in camPtr->ViewProjMatrix, vpMin, vpSize, out Vector2 anchorScreenBefore, out _))
+            {
+                throw new InvalidOperationException("WorldToScreen failed in 2D mode before pan.");
+            }
+
+            Vector2 dragDeltaPx = new Vector2(75f, -40f);
+            levelWs.Pan2DByScreenDelta(dragDeltaPx, vpSize.Y);
+            if (MathF.Abs(levelWs.Camera2DCenter.X - (-1.5f)) > 1e-3f ||
+                MathF.Abs(levelWs.Camera2DCenter.Y - (-0.8f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Pan2DByScreenDelta math mismatch: center={levelWs.Camera2DCenter}.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            if (!ViewportGizmos.WorldToScreen(panAnchorWorld, in camPtr->ViewProjMatrix, vpMin, vpSize, out Vector2 anchorScreenAfter, out _) ||
+                Vector2.Distance(anchorScreenAfter - anchorScreenBefore, dragDeltaPx) > 0.25f)
+            {
+                throw new InvalidOperationException($"2D XY pan did not match 1:1 screen delta (expected={dragDeltaPx}, got={anchorScreenAfter - anchorScreenBefore}).");
+            }
+
+            // 3b. P1-3: Zero, negative, tiny, and non-finite viewportHeight must be ignored (never teleport)
+            Vec2 centerBeforeInvalidPan = levelWs.Camera2DCenter;
+            levelWs.Pan2DByScreenDelta(new Vector2(60f, -45f), 0f);
+            levelWs.Pan2DByScreenDelta(new Vector2(60f, -45f), -25f);
+            levelWs.Pan2DByScreenDelta(new Vector2(60f, -45f), 1e-4f);
+            levelWs.Pan2DByScreenDelta(new Vector2(60f, -45f), float.NaN);
+            levelWs.Pan2DByScreenDelta(new Vector2(60f, -45f), float.PositiveInfinity);
+            if (MathF.Abs(levelWs.Camera2DCenter.X - centerBeforeInvalidPan.X) > 1e-6f ||
+                MathF.Abs(levelWs.Camera2DCenter.Y - centerBeforeInvalidPan.Y) > 1e-6f)
+            {
+                throw new InvalidOperationException($"Pan2DByScreenDelta mutated center on invalid viewportHeight: before={centerBeforeInvalidPan}, after={levelWs.Camera2DCenter}.");
+            }
+
+            // 4. FocusSelected ('F') in 2D mode on Sprite (non-center pivot), Collider, Marker, and Ortho Camera
+            levelWs.Select(LevelSelectionKind.Object, spriteAIdx);
+            levelWs.FocusSelected(in world);
+            // SpriteA occupies X:[5,9], Y:[3,5] -> true visual center is (7, 4), NOT raw origin (5, 3)!
+            if (MathF.Abs(levelWs.Camera2DCenter.X - 7f) > 1e-2f ||
+                MathF.Abs(levelWs.Camera2DCenter.Y - 4f) > 1e-2f ||
+                levelWs.Camera2DOrthoHeight < 4f)
+            {
+                throw new InvalidOperationException($"FocusSelected in 2D mode did not frame SpriteA visual center (7,4): center={levelWs.Camera2DCenter}, H={levelWs.Camera2DOrthoHeight}.");
+            }
+
+            levelWs.Select(LevelSelectionKind.Collider, 0);
+            levelWs.FocusSelected(in world);
+            if (MathF.Abs(levelWs.Camera2DCenter.X - 2f) > 1e-2f || MathF.Abs(levelWs.Camera2DCenter.Y - (-8f)) > 1e-2f)
+            {
+                throw new InvalidOperationException($"FocusSelected in 2D mode failed on Box2D collider: center={levelWs.Camera2DCenter}.");
+            }
+
+            levelWs.Select(LevelSelectionKind.Marker, 0);
+            levelWs.FocusSelected(in world);
+            if (MathF.Abs(levelWs.Camera2DCenter.X - (-8f)) > 1e-2f || MathF.Abs(levelWs.Camera2DCenter.Y - 6f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"FocusSelected in 2D mode failed on Marker: center={levelWs.Camera2DCenter}.");
+            }
+
+            levelWs.Select(LevelSelectionKind.Object, camOrthoIdx);
+            levelWs.FocusSelected(in world);
+            if (MathF.Abs(levelWs.Camera2DCenter.X - (-1f)) > 1e-2f ||
+                MathF.Abs(levelWs.Camera2DCenter.Y - (-6f)) > 1e-2f ||
+                MathF.Abs(levelWs.Camera2DOrthoHeight - 14f * 1.35f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"FocusSelected in 2D mode failed on Orthographic Camera: center={levelWs.Camera2DCenter}, H={levelWs.Camera2DOrthoHeight}.");
+            }
+
+            // 5. Orthographic ScreenToWorldRay parallel rays + exact Sprite & Rig2D bounds picking in 2D mode
+            levelWs.Set2DCamera(new Vec2(2f, 0f), 24f);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            ViewportGizmos.ScreenToWorldRay(in *camPtr, vpMin + new Vector2(120f, 90f), vpMin, vpSize, out Vec3 orthoO1, out Vec3 orthoD1);
+            ViewportGizmos.ScreenToWorldRay(in *camPtr, vpMin + new Vector2(820f, 410f), vpMin, vpSize, out Vec3 orthoO2, out Vec3 orthoD2);
+            ViewportGizmos.ScreenToRay(vpMin + new Vector2(120f, 90f), vpMin, vpSize, in camPtr->InvViewProjMatrix, out Vec3 invO1, out Vec3 invD1);
+            if (Vec3.Distance(orthoD1, new Vec3(0f, 0f, -1f)) > 1e-4f ||
+                Vec3.Distance(orthoD2, new Vec3(0f, 0f, -1f)) > 1e-4f ||
+                Vec3.Distance(orthoO1, orthoO2) < 5f ||
+                Vec3.Distance(orthoO1, invO1) > 1e-2f ||
+                Vec3.Distance(orthoD1, invD1) > 1e-4f)
+            {
+                throw new InvalidOperationException($"Orthographic ScreenToWorldRay did not produce parallel near-plane rays matching InvViewProj (o1={orthoO1}, d1={orthoD1}, o2={orthoO2}, d2={orthoD2}).");
+            }
+
+            // Exact local bounds sanity on Sprite & Rig2D
+            if (!LevelWorkspace.TryComputeRig2DLocalBounds(in world, in rigLoaded, out Vec3 rigLMin, out Vec3 rigLMax, out bool rigFlat) ||
+                !rigFlat ||
+                Vec3.Distance(rigLMin, new Vec3(-2f, -1f, 0f)) > 1e-3f ||
+                Vec3.Distance(rigLMax, new Vec3(1f, 3f, 0f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Rig2D local bounds mismatch: min={rigLMin}, max={rigLMax}, flat={rigFlat}.");
+            }
+
+            if (!LevelWorkspace.TryComputeRig2DLocalBounds(in world, in rigMissing, out Vec3 missLMin, out Vec3 missLMax, out bool missFlat) ||
+                missFlat ||
+                Vec3.Distance(missLMin, new Vec3(-0.4f, -0.7f, -0.075f)) > 1e-3f ||
+                Vec3.Distance(missLMax, new Vec3(0.4f, 0.7f, 0.075f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Unloaded Rig2D fallback bounds mismatch: min={missLMin}, max={missLMax}.");
+            }
+
+            void AssertPickWorldPoint(in CameraData activeCam, Vec3 worldPt, bool expectHit, int expectedObjIdx, string label)
+            {
+                if (!ViewportGizmos.WorldToScreen(worldPt, in activeCam.ViewProjMatrix, vpMin, vpSize, out Vector2 sp, out _))
+                {
+                    throw new InvalidOperationException($"WorldToScreen failed for pick test '{label}' at {worldPt}.");
+                }
+
+                bool hit = levelWs.PickAtScreenPos(in world, in activeCam, sp, vpMin, vpSize);
+                if (expectHit)
+                {
+                    if (!hit || levelWs.SelectionKind != LevelSelectionKind.Object || levelWs.SelectionIndex != expectedObjIdx)
+                    {
+                        throw new InvalidOperationException($"Pick test '{label}' expected Object #{expectedObjIdx} at {worldPt}, got hit={hit}, kind={levelWs.SelectionKind}, idx={levelWs.SelectionIndex}.");
+                    }
+                }
+                else if (hit && levelWs.SelectionKind == LevelSelectionKind.Object && levelWs.SelectionIndex == expectedObjIdx)
+                {
+                    throw new InvalidOperationException($"Pick test '{label}' unexpectedly hit Object #{expectedObjIdx} outside bounds at {worldPt}.");
+                }
+            }
+
+            // 2D Orthographic hits & misses
+            AssertPickWorldPoint(in *camPtr, new Vec3(8.5f, 4.6f, 0f), expectHit: true, spriteAIdx, "2D SpriteA(0,0) far corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(4.8f, 4.0f, 0f), expectHit: false, spriteAIdx, "2D SpriteA(0,0) left outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(-6.6f, 0.4f, 0f), expectHit: true, spriteBIdx, "2D SpriteB(1,1) far corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(-3.8f, 1.0f, 0f), expectHit: false, spriteBIdx, "2D SpriteB(1,1) right outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(10.4f, -0.4f, 0f), expectHit: true, rigLoadedIdx, "2D Rig2D bounds corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(13.2f, -2.0f, 0f), expectHit: false, rigLoadedIdx, "2D Rig2D right outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(11.5f, 0.2f, 0f), expectHit: false, rigLoadedIdx, "2D Rig2D top outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(-12.0f, -3.0f, 0f), expectHit: true, rigMissingIdx, "2D Unloaded Rig2D fallback hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(0f, -2f, 0f), expectHit: true, spriteFgIdx, "2D Coplanar higher OrderInLayer sprite win");
+
+            // 5b. P2-1: Non-finite rayOrigin / rayDir / bounds must never false-positive in RayIntersectsAabb/Sphere or PickByRay
+            if (ViewportGizmos.RayIntersectsAabb(new Vec3(float.NaN, 0f, 20f), new Vec3(0f, 0f, -1f), new Vec3(-1f, -1f, -1f), new Vec3(1f, 1f, 1f), out float nanHitT) || nanHitT != 0f ||
+                ViewportGizmos.RayIntersectsAabb(new Vec3(float.PositiveInfinity, 0f, 20f), new Vec3(0f, 0f, -1f), new Vec3(-1f, -1f, -1f), new Vec3(1f, 1f, 1f), out nanHitT) || nanHitT != 0f ||
+                ViewportGizmos.RayIntersectsAabb(new Vec3(0f, 0f, 20f), new Vec3(0f, float.NaN, -1f), new Vec3(-1f, -1f, -1f), new Vec3(1f, 1f, 1f), out nanHitT) || nanHitT != 0f ||
+                ViewportGizmos.RayIntersectsAabb(new Vec3(0f, 0f, 20f), new Vec3(0f, 0f, -1f), new Vec3(float.NaN, -1f, -1f), new Vec3(1f, 1f, 1f), out nanHitT) || nanHitT != 0f ||
+                ViewportGizmos.RayIntersectsSphere(new Vec3(float.NaN, 0f, 20f), new Vec3(0f, 0f, -1f), Vec3.Zero, 1f, out nanHitT) || nanHitT != 0f)
+            {
+                throw new InvalidOperationException("RayIntersectsAabb/Sphere returned a false-positive hit on non-finite input.");
+            }
+
+            if (levelWs.PickByRay(in world, new Vec3(float.NaN, 0f, 20f), new Vec3(0f, 0f, -1f)) ||
+                levelWs.SelectionKind != LevelSelectionKind.None ||
+                levelWs.PickByRay(in world, new Vec3(float.NegativeInfinity, 0f, 20f), new Vec3(0f, 0f, -1f)) ||
+                levelWs.SelectionKind != LevelSelectionKind.None)
+            {
+                throw new InvalidOperationException("PickByRay failed to reject non-finite rayOrigin.");
+            }
+
+            // 5c. P2-3: Parented, rotated, negatively-scaled, zero-Z-scaled Sprite/Rig2D/Camera picking
+            //           + Additive multi-scene coplanar tie-break + Hidden additive sub-scene skip
+            LevelObjectData xformParent = LevelObjectData.Default;
+            xformParent.Id = StringId.Hash("xform_parent");
+            xformParent.Name = FixedString64.From("XformParent");
+            xformParent.Kind = LevelObjectKind.Empty;
+            xformParent.Position = new Vec3(20f, 10f, 0f);
+            xformParent.RotationEulerDeg = new Vec3(0f, 0f, 90f);
+            doc.Objects.Add(xformParent);
+            int xformParentIdx = doc.Objects.Count - 1;
+
+            // Local [0,4]x[0,2], Scale (-1,1,0) -> [-4,0]x[0,2], local Pos (2,0,0) -> [-2,2]x[0,2]
+            // Parent RotZ=+90 deg -> [-2,0]x[-2,2], Parent Pos (20,10,0) -> World X:[18,20], Y:[8,12]
+            LevelObjectData xformSprite = LevelObjectData.Default;
+            xformSprite.Id = StringId.Hash("xform_sprite");
+            xformSprite.Name = FixedString64.From("XformSprite");
+            xformSprite.Kind = LevelObjectKind.Sprite;
+            xformSprite.AssetName = FixedString256.From("sprites/hero_card");
+            xformSprite.ParentIndex = xformParentIdx;
+            xformSprite.Position = new Vec3(2f, 0f, 0f);
+            xformSprite.Scale = new Vec3(-1f, 1f, 0f);
+            xformSprite.SpriteSize = new Vec2(4f, 2f);
+            xformSprite.SpritePivot = new Vec2(0f, 0f);
+            doc.Objects.Add(xformSprite);
+            int xformSpriteIdx = doc.Objects.Count - 1;
+
+            // Rig local [-2,1]x[-1,3], Scale (-1,1,0) -> [-1,2]x[-1,3], RotZ=+90 -> [-3,1]x[-1,2]
+            // Pos (28,10,0) -> World X:[25,29], Y:[9,12]
+            LevelObjectData xformRig = LevelObjectData.Default;
+            xformRig.Id = StringId.Hash("xform_rig");
+            xformRig.Name = FixedString64.From("XformRig");
+            xformRig.Kind = LevelObjectKind.Rig2D;
+            xformRig.AssetName = FixedString256.From("rigs/scout");
+            xformRig.Position = new Vec3(28f, 10f, 0f);
+            xformRig.RotationEulerDeg = new Vec3(0f, 0f, 90f);
+            xformRig.Scale = new Vec3(-1f, 1f, 0f);
+            doc.Objects.Add(xformRig);
+            int xformRigIdx = doc.Objects.Count - 1;
+
+            // Parented Camera at parent-local (0,-14,0) -> world (34,10,0), RotZ=45 (world 135), Scale (-2,2,0)
+            LevelObjectData xformCam = LevelObjectData.Default;
+            xformCam.Id = StringId.Hash("xform_cam");
+            xformCam.Name = FixedString64.From("XformCam");
+            xformCam.Kind = LevelObjectKind.Camera;
+            xformCam.ParentIndex = xformParentIdx;
+            xformCam.Position = new Vec3(0f, -14f, 0f);
+            xformCam.RotationEulerDeg = new Vec3(0f, 0f, 45f);
+            xformCam.Scale = new Vec3(-2f, 2f, 0f);
+            xformCam.CameraProjection = CameraProjection.Orthographic;
+            xformCam.CameraFovOrOrtho = 10f;
+            doc.Objects.Add(xformCam);
+            int xformCamIdx = doc.Objects.Count - 1;
+
+            // Additive sub-scene (Scene 1) with coplanar equal-layer Sprite at index 0 overlapping Scene 0's spriteFg (index 7)
+            int additiveSceneIdx = levelWs.AddNewAdditiveScene("AdditiveCoplanar");
+            LevelDocument additiveDoc = levelWs.Scenes[additiveSceneIdx].Doc;
+            LevelObjectData additiveSprite = LevelObjectData.Default;
+            additiveSprite.Id = StringId.Hash("additive_sprite_top");
+            additiveSprite.Name = FixedString64.From("AdditiveTop");
+            additiveSprite.Kind = LevelObjectKind.Sprite;
+            additiveSprite.Position = new Vec3(0f, -2f, 0f);
+            additiveSprite.SpriteSize = new Vec2(2f, 2f);
+            additiveSprite.SpritePivot = new Vec2(0.5f, 0.5f);
+            additiveSprite.OrderInLayer = 10;
+            additiveDoc.Objects.Add(additiveSprite);
+            levelWs.SetActiveScene(0);
+
+            levelWs.Set2DCamera(new Vec2(26f, 10f), 16f);
+            levelWs.MarkSceneDirty();
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            AssertPickWorldPoint(in *camPtr, new Vec3(19.0f, 11.5f, 0f), expectHit: true, xformSpriteIdx, "2D Parented/Rotated/NegScale/ZeroZ Sprite hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(20.4f, 10.0f, 0f), expectHit: false, xformSpriteIdx, "2D Parented/Rotated/NegScale/ZeroZ Sprite outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(25.4f, 11.6f, 0f), expectHit: true, xformRigIdx, "2D Rotated/NegScale/ZeroZ Rig2D hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(29.3f, 10.5f, 0f), expectHit: false, xformRigIdx, "2D Rotated/NegScale/ZeroZ Rig2D outside miss");
+            AssertPickWorldPoint(in *camPtr, new Vec3(34.35f, 9.65f, 0f), expectHit: true, xformCamIdx, "2D Parented/Rotated/NegScale/ZeroZ Camera hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(35.1f, 10.0f, 0f), expectHit: false, xformCamIdx, "2D Parented/Rotated/NegScale/ZeroZ Camera outside miss");
+
+            // Additive coplanar pick: Scene 1 index 0 MUST beat Scene 0 index 7 when both are visible
+            levelWs.Set2DCamera(new Vec2(0f, -2f), 12f);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            if (!ViewportGizmos.WorldToScreen(new Vec3(0f, -2f, 0f), in camPtr->ViewProjMatrix, vpMin, vpSize, out Vector2 coplanarSp, out _) ||
+                !levelWs.PickAtScreenPos(in world, in *camPtr, coplanarSp, vpMin, vpSize) ||
+                levelWs.SelectedSceneIndex != additiveSceneIdx ||
+                levelWs.SelectionKind != LevelSelectionKind.Object ||
+                levelWs.SelectionIndex != 0)
+            {
+                throw new InvalidOperationException($"Additive coplanar tie-break failed: expected Scene {additiveSceneIdx} Obj #0, got Scene {levelWs.SelectedSceneIndex} {levelWs.SelectionKind} #{levelWs.SelectionIndex}.");
+            }
+
+            // Hidden additive sub-scene MUST be skipped in 2D mode, falling through to Scene 0's spriteFg
+            levelWs.SetSceneVisible(additiveSceneIdx, false);
+            if (!levelWs.PickAtScreenPos(in world, in *camPtr, coplanarSp, vpMin, vpSize) ||
+                levelWs.SelectedSceneIndex != 0 ||
+                levelWs.SelectionKind != LevelSelectionKind.Object ||
+                levelWs.SelectionIndex != spriteFgIdx)
+            {
+                throw new InvalidOperationException($"Hidden additive sub-scene skip failed: expected Scene 0 Obj #{spriteFgIdx}, got Scene {levelWs.SelectedSceneIndex} {levelWs.SelectionKind} #{levelWs.SelectionIndex}.");
+            }
+
+            levelWs.UnloadScene(additiveSceneIdx, ref world, ref alloc, out _);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+
+            // 6. Switch back to 3D Perspective and verify size-accurate Sprite & Rig2D picking + zero yaw/pitch drift
+            levelWs.SetViewportMode(LevelViewportMode.View3D, ref world);
+            if (MathF.Abs(levelWs.Camera3DYaw - savedYaw) > 1e-6f ||
+                MathF.Abs(levelWs.Camera3DPitch - savedPitch) > 1e-6f)
+            {
+                throw new InvalidOperationException("3D camera yaw/pitch drifted during 2D mode operations.");
+            }
+
+            // Aim 3D perspective camera cleanly at the XY plane so all test sprites/rigs are in view
+            levelWs.Select(LevelSelectionKind.Object, spriteAIdx);
+            levelWs.FocusSelected(in world);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+            if (camPtr == null || camPtr->Projection != CameraProjection.Perspective)
+            {
+                throw new InvalidOperationException("Toggling back to 3D mode did not restore Perspective camera.");
+            }
+
+            AssertPickWorldPoint(in *camPtr, new Vec3(8.5f, 4.6f, 0f), expectHit: true, spriteAIdx, "3D SpriteA(0,0) far corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(4.7f, 4.0f, 0f), expectHit: false, spriteAIdx, "3D SpriteA(0,0) outside miss");
+
+            levelWs.Select(LevelSelectionKind.Object, spriteBIdx);
+            levelWs.FocusSelected(in world);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            AssertPickWorldPoint(in *camPtr, new Vec3(-6.6f, 0.4f, 0f), expectHit: true, spriteBIdx, "3D SpriteB(1,1) far corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(-3.7f, 1.0f, 0f), expectHit: false, spriteBIdx, "3D SpriteB(1,1) outside miss");
+
+            levelWs.Select(LevelSelectionKind.Object, rigLoadedIdx);
+            levelWs.FocusSelected(in world);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+            camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+
+            AssertPickWorldPoint(in *camPtr, new Vec3(10.4f, -0.4f, 0f), expectHit: true, rigLoadedIdx, "3D Rig2D bounds corner hit");
+            AssertPickWorldPoint(in *camPtr, new Vec3(13.3f, -2.0f, 0f), expectHit: false, rigLoadedIdx, "3D Rig2D outside miss");
+
+            // 7. Camera Frustum & Orthographic Framing Wireframe Geometry Verification
+            static bool IsFiniteVec3(Vec3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+            Mat4 perspCamMat = Mat4.CreateTRS(camPersp.Position, LevelDataSystem.EulerDegToQuat(camPersp.RotationEulerDeg), Vec3.One);
+            CameraWireframeGeometry perspGeom = ViewportGizmos.ComputeCameraWireframe(
+                in perspCamMat,
+                camPersp.CameraProjection,
+                camPersp.CameraFovOrOrtho,
+                camPersp.CameraNear,
+                camPersp.CameraFar);
+
+            float expectedFarHalfH = ViewportGizmos.MaxPerspectiveCameraPreviewFar * DetMath.Tan(30f * DetMath.Deg2Rad);
+            float expectedFarHalfW = expectedFarHalfH * (16f / 9f);
+            if (!IsFiniteVec3(perspGeom.NearBL) || !IsFiniteVec3(perspGeom.FarTR) || !IsFiniteVec3(perspGeom.UpTipPeak) ||
+                MathF.Abs(perspGeom.PreviewNear - 0.2f) > 1e-4f ||
+                MathF.Abs(perspGeom.PreviewFar - ViewportGizmos.MaxPerspectiveCameraPreviewFar) > 1e-4f ||
+                MathF.Abs(perspGeom.FarHalfH - expectedFarHalfH) > 1e-3f ||
+                MathF.Abs(perspGeom.FarHalfW - expectedFarHalfW) > 1e-3f ||
+                MathF.Abs((perspGeom.FarHalfW / perspGeom.FarHalfH) - (16f / 9f)) > 1e-4f ||
+                Vec3.Distance(perspGeom.Forward, new Vec3(-1f, 0f, 0f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Perspective camera wireframe geometry mismatch (near={perspGeom.PreviewNear}, far={perspGeom.PreviewFar}, farH={perspGeom.FarHalfH}, fwd={perspGeom.Forward}).");
+            }
+
+            Mat4 orthoCamMat = Mat4.CreateTRS(camOrtho.Position, Quat.Identity, Vec3.One);
+            CameraWireframeGeometry orthoGeom = ViewportGizmos.ComputeCameraWireframe(
+                in orthoCamMat,
+                camOrtho.CameraProjection,
+                camOrtho.CameraFovOrOrtho,
+                camOrtho.CameraNear,
+                camOrtho.CameraFar);
+
+            float expectedOrthoHalfH = 7f; // Full OrthoHeight = 14f -> halfH = 7f matching CameraTable.cs
+            float expectedOrthoHalfW = expectedOrthoHalfH * (16f / 9f);
+            if (!IsFiniteVec3(orthoGeom.NearBL) || !IsFiniteVec3(orthoGeom.FarTR) || !IsFiniteVec3(orthoGeom.UpTipPeak) ||
+                MathF.Abs(orthoGeom.NearHalfH - expectedOrthoHalfH) > 1e-4f ||
+                MathF.Abs(orthoGeom.FarHalfH - expectedOrthoHalfH) > 1e-4f ||
+                MathF.Abs(orthoGeom.NearHalfW - expectedOrthoHalfW) > 1e-3f ||
+                MathF.Abs(orthoGeom.FarHalfW - expectedOrthoHalfW) > 1e-3f ||
+                MathF.Abs(Vec3.Distance(orthoGeom.FarBL, orthoGeom.FarBR) - expectedOrthoHalfW * 2f) > 1e-3f ||
+                MathF.Abs(Vec3.Distance(orthoGeom.FarBL, orthoGeom.FarTL) - 14f) > 1e-3f ||
+                orthoGeom.PreviewFar <= orthoGeom.PreviewNear)
+            {
+                throw new InvalidOperationException($"Orthographic camera wireframe geometry mismatch (nearH={orthoGeom.NearHalfH}, farW={orthoGeom.FarHalfW}, near={orthoGeom.PreviewNear}, far={orthoGeom.PreviewFar}).");
+            }
+
+            // 8. Headless ImGui Render Pass in BOTH 2D and 3D modes with Sprite, Rig2D, and Camera selected
+            //    + Simulated RMB drag & Alt+LMB drag in 2D mode confirming zero pitch/yaw tilt drift
+            ImGuiContextPtr ctx = ImGui.CreateContext();
+            try
+            {
+                ImGui.SetCurrentContext(ctx);
+                ImGuiSdl3Input.ConfigureContext();
+                ImGuiIOPtr io = ImGui.GetIO();
+                io.DisplaySize = new Vector2(1280f, 720f);
+                io.DeltaTime = 1f / 60f;
+
+                int[] testSelectionIndices = { spriteAIdx, rigLoadedIdx, camPerspIdx, camOrthoIdx };
+                GizmoMode[] testGizmoModes = { GizmoMode.Translate, GizmoMode.Rotate, GizmoMode.Scale };
+                LevelViewportMode[] testViewModes = { LevelViewportMode.View2D, LevelViewportMode.View3D };
+
+                for (int vm = 0; vm < testViewModes.Length; vm++)
+                {
+                    levelWs.SetViewportMode(testViewModes[vm], ref world);
+                    float yawBeforeImGui = levelWs.Camera3DYaw;
+                    float pitchBeforeImGui = levelWs.Camera3DPitch;
+
+                    levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+                    alloc.BeginFrame();
+                    EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+
+                    for (int sIdx = 0; sIdx < testSelectionIndices.Length; sIdx++)
+                    {
+                        levelWs.Select(LevelSelectionKind.Object, testSelectionIndices[sIdx]);
+                        levelWs.Gizmos.Mode = testGizmoModes[sIdx % testGizmoModes.Length];
+
+                        if (testViewModes[vm] == LevelViewportMode.View2D)
+                        {
+                            // Simulate Alt+LMB drag and RMB drag in 2D mode -> must never tilt 3D yaw/pitch
+                            io.AddKeyEvent(ImGuiKey.ModAlt, sIdx == 0);
+                            io.AddMousePosEvent(vpMin.X + 200f + sIdx * 20f, vpMin.Y + 180f + sIdx * 10f);
+                            io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, sIdx == 1);
+                            io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, sIdx == 0);
+                        }
+                        else
+                        {
+                            io.AddKeyEvent(ImGuiKey.ModAlt, false);
+                            io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, false);
+                            io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                        }
+
+                        ImGui.NewFrame();
+                        ImGui.SetNextWindowPos(vpMin, ImGuiCond.Always);
+                        ImGui.SetNextWindowSize(vpSize, ImGuiCond.Always);
+                        if (ImGui.Begin("Wave4ViewportTest"))
+                        {
+                            levelWs.DrawViewportToolbar(console, in world);
+                            levelWs.HandleViewportInputAndOverlay(ref world, vpMin, vpSize, viewportHovered: true, dt: 1f / 60f);
+                        }
+
+                        ImGui.End();
+
+                        ImGui.SetNextWindowPos(new Vector2(880f, 40f), ImGuiCond.Always);
+                        ImGui.SetNextWindowSize(new Vector2(360f, 620f), ImGuiCond.Always);
+                        _ = levelWs.DrawInspectorPanel(ref world, console, assetBrowser: null);
+                        ImGui.Render();
+                    }
+
+                    if (testViewModes[vm] == LevelViewportMode.View2D &&
+                        (MathF.Abs(levelWs.Camera3DYaw - yawBeforeImGui) > 1e-6f ||
+                         MathF.Abs(levelWs.Camera3DPitch - pitchBeforeImGui) > 1e-6f))
+                    {
+                        throw new InvalidOperationException("Simulated 2D RMB / Alt+LMB viewport drags drifted 3D yaw or pitch.");
+                    }
+                }
+
+                // Reset simulated input state before targeted regression assertions
+                io.AddKeyEvent(ImGuiKey.ModAlt, false);
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, false);
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Middle, false);
+
+                void RunViewportFrame(Vector2 frameVpMin, Vector2 frameVpSize, bool hovered)
+                {
+                    ImGui.NewFrame();
+                    ImGui.SetNextWindowPos(frameVpMin, ImGuiCond.Always);
+                    ImGui.SetNextWindowSize(frameVpSize, ImGuiCond.Always);
+                    if (ImGui.Begin("Wave4ViewportTest"))
+                    {
+                        levelWs.HandleViewportInputAndOverlay(ref world, frameVpMin, frameVpSize, viewportHovered: hovered, dt: 1f / 60f);
+                    }
+
+                    ImGui.End();
+                    ImGui.Render();
+                }
+
+                // 9. P1-1: 1-frame toggle snapshot parity (1-arg SetViewportMode preserves renderedCam for current frame, updates world camera for next frame)
+                levelWs.SetViewportMode(LevelViewportMode.View3D, ref world);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+                camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+                if (camPtr == null || camPtr->Projection != CameraProjection.Perspective)
+                {
+                    throw new InvalidOperationException("P1-1 setup failed: expected Perspective camera.");
+                }
+
+                levelWs.SetViewportMode(LevelViewportMode.View2D);
+                if (camPtr->Projection != CameraProjection.Perspective)
+                {
+                    throw new InvalidOperationException("P1-1 regression: 1-arg SetViewportMode(View2D) mutated rendered world camera before HandleViewportInputAndOverlay.");
+                }
+
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+                if (camPtr->Projection != CameraProjection.Orthographic)
+                {
+                    throw new InvalidOperationException("P1-1 regression: HandleViewportInputAndOverlay did not apply pending View2D camera update for the next frame.");
+                }
+
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+                levelWs.SetViewportMode(LevelViewportMode.View3D);
+                if (camPtr->Projection != CameraProjection.Orthographic)
+                {
+                    throw new InvalidOperationException("P1-1 regression: 1-arg SetViewportMode(View3D) mutated rendered world camera before HandleViewportInputAndOverlay.");
+                }
+
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+                if (camPtr->Projection != CameraProjection.Perspective)
+                {
+                    throw new InvalidOperationException("P1-1 regression: HandleViewportInputAndOverlay did not apply pending View3D camera update for the next frame.");
+                }
+
+                // 10. P1-3: External RMB/MMB drags must never pan 2D camera on hover; viewport-initiated RMB drag pans 1:1
+                levelWs.SetViewportMode(LevelViewportMode.View2D, ref world);
+                levelWs.Set2DCamera(Vec2.Zero, 10.8f); // 10.8 / 540 = 0.02 world units/px
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, vpSize.X, vpSize.Y);
+
+                // Neutral frame
+                io.AddMousePosEvent(vpMin.X - 40f, vpMin.Y + 120f);
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+
+                // Press RMB outside viewport, then drag inside viewport -> must NOT pan
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, true);
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+                io.AddMousePosEvent(vpMin.X + 220f, vpMin.Y + 180f);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+                if (MathF.Abs(levelWs.Camera2DCenter.X) > 1e-6f || MathF.Abs(levelWs.Camera2DCenter.Y) > 1e-6f)
+                {
+                    throw new InvalidOperationException($"P1-3 regression: external RMB drag panned 2D camera to {levelWs.Camera2DCenter}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, false);
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+
+                // Press MMB outside viewport, then drag inside viewport -> must NOT pan
+                io.AddMousePosEvent(vpMin.X - 20f, vpMin.Y + 120f);
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Middle, true);
+                RunViewportFrame(vpMin, vpSize, hovered: false);
+                io.AddMousePosEvent(vpMin.X + 260f, vpMin.Y + 210f);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+                if (MathF.Abs(levelWs.Camera2DCenter.X) > 1e-6f || MathF.Abs(levelWs.Camera2DCenter.Y) > 1e-6f)
+                {
+                    throw new InvalidOperationException($"P1-3 regression: external MMB drag panned 2D camera to {levelWs.Camera2DCenter}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Middle, false);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+
+                // Press RMB inside viewport and drag (+50, -25) px -> center must shift (-1.0, -0.5)
+                io.AddMousePosEvent(vpMin.X + 260f, vpMin.Y + 210f);
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, true);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+                io.AddMousePosEvent(vpMin.X + 310f, vpMin.Y + 185f);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+                if (MathF.Abs(levelWs.Camera2DCenter.X - (-1.0f)) > 1e-3f || MathF.Abs(levelWs.Camera2DCenter.Y - (-0.5f)) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"P1-3 regression: viewport-initiated RMB pan mismatch: {levelWs.Camera2DCenter}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Right, false);
+                RunViewportFrame(vpMin, vpSize, hovered: true);
+
+                // 11. P1-2: Interactive 2D gizmo drags (Translate X/Y/XY-compact/center-origin, Rotate Z + center guard,
+                //           Scale X/Y + snap + undo, and mid-drag mode switch guards)
+                Vector2 compactVpSize = new Vector2(640f, 360f); // targetPx = 52px, orthoHeight = 10 -> 36 px/unit
+                levelWs.Select(0, LevelSelectionKind.Object, spriteAIdx);
+                levelWs.Set2DCamera(new Vec2(5f, 3f), 10f);
+                levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+                alloc.BeginFrame();
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, compactVpSize.X, compactVpSize.Y);
+                camPtr = CameraSystem.TryGetPtr(in world.Cameras, levelWs.Camera);
+                doc.CommitUndo();
+
+                if (!ViewportGizmos.WorldToScreen(doc.Objects[spriteAIdx].Position, in camPtr->ViewProjMatrix, vpMin, compactVpSize, out Vector2 gizOrigin, out _))
+                {
+                    throw new InvalidOperationException("WorldToScreen failed for 2D gizmo drag test.");
+                }
+
+                void SyncAndStepCompact()
+                {
+                    levelWs.EnsureSynced(ref world, ref alloc, stageAssets, proj);
+                    alloc.BeginFrame();
+                    EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, compactVpSize.X, compactVpSize.Y);
+                }
+
+                void BeginHoverReset(Vector2 pos)
+                {
+                    io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                    io.AddMousePosEvent(pos.X, pos.Y);
+                    RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                }
+
+                // 11a. Translate X axis + undo
+                levelWs.SetGizmoMode(GizmoMode.Translate);
+                levelWs.Gizmos.SnapEnabled = false;
+                BeginHoverReset(gizOrigin + new Vector2(40f, 0f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 0)
+                {
+                    throw new InvalidOperationException($"2D Translate X failed to engage axis 0 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X + 76f, gizOrigin.Y - 18f); // +36px X (+1.0 unit), off-axis Y ignored
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 posAfterX = doc.Objects[spriteAIdx].Position;
+                if (MathF.Abs(posAfterX.X - 6.0f) > 0.05f || MathF.Abs(posAfterX.Y - 3.0f) > 1e-4f || MathF.Abs(posAfterX.Z) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate X drag mismatch: {posAfterX}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Position, new Vec3(5f, 3f, 0f)) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate X undo failed: {doc.Objects[spriteAIdx].Position}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11b. Translate Y axis + undo
+                BeginHoverReset(gizOrigin + new Vector2(0f, -40f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 1)
+                {
+                    throw new InvalidOperationException($"2D Translate Y failed to engage axis 1 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X + 20f, gizOrigin.Y - 76f); // -36px Y (+1.0 world Y), off-axis X ignored
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 posAfterY = doc.Objects[spriteAIdx].Position;
+                if (MathF.Abs(posAfterY.X - 5.0f) > 1e-4f || MathF.Abs(posAfterY.Y - 4.0f) > 0.05f || MathF.Abs(posAfterY.Z) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate Y drag mismatch: {posAfterY}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Position, new Vec3(5f, 3f, 0f)) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate Y undo failed: {doc.Objects[spriteAIdx].Position}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11c. Translate XY plane handle near compact bottom-left corner (+12px, -12px) + undo
+                BeginHoverReset(gizOrigin + new Vector2(12f, -12f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 3)
+                {
+                    throw new InvalidOperationException($"P1-2 regression: compact XY plane handle stolen by X/Y axis (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X + 48f, gizOrigin.Y - 30f); // (+36px, -18px) -> (+1.0, +0.5)
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 posAfterXy = doc.Objects[spriteAIdx].Position;
+                if (MathF.Abs(posAfterXy.X - 6.0f) > 0.05f || MathF.Abs(posAfterXy.Y - 3.5f) > 0.05f || MathF.Abs(posAfterXy.Z) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate XY quad drag mismatch: {posAfterXy}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Position, new Vec3(5f, 3f, 0f)) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate XY quad undo failed: {doc.Objects[spriteAIdx].Position}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11d. Translate center-origin (nearOrigin) grab -> must engage XY plane (axis 3), NOT axis 0
+                BeginHoverReset(gizOrigin + new Vector2(2f, 0f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 3)
+                {
+                    throw new InvalidOperationException($"P1-2 regression: center-origin nearOrigin grab failed to engage XY plane axis 3 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X - 16f, gizOrigin.Y + 36f); // (-18px, +36px) -> (-0.5, -1.0)
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 posAfterCenter = doc.Objects[spriteAIdx].Position;
+                if (MathF.Abs(posAfterCenter.X - 4.5f) > 0.05f || MathF.Abs(posAfterCenter.Y - 2.0f) > 0.05f || MathF.Abs(posAfterCenter.Z) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate center-origin drag mismatch: {posAfterCenter}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Position, new Vec3(5f, 3f, 0f)) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Translate center-origin undo failed: {doc.Objects[spriteAIdx].Position}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11e. Rotate Z drag + center-origin dead-zone guard + undo
+                levelWs.SetGizmoMode(GizmoMode.Rotate);
+                levelWs.Gizmos.SnapEnabled = false;
+                float ringPx = 52f * 0.85f;
+                BeginHoverReset(gizOrigin + new Vector2(ringPx, 0f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 2)
+                {
+                    throw new InvalidOperationException($"2D Rotate Z ring failed to engage axis 2 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X, gizOrigin.Y - ringPx); // +90 deg CCW
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                float rotAfterQuarter = doc.Objects[spriteAIdx].RotationEulerDeg.Z;
+                if (MathF.Abs(rotAfterQuarter - 90f) > 2f)
+                {
+                    throw new InvalidOperationException($"2D Rotate Z drag mismatch: rotZ={rotAfterQuarter}.");
+                }
+
+                // Drag directly onto gizOrigin (distSq < 16) -> must NOT spike to 0 deg
+                io.AddMousePosEvent(gizOrigin.X + 1f, gizOrigin.Y);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                float rotAtCenter = doc.Objects[spriteAIdx].RotationEulerDeg.Z;
+                if (MathF.Abs(rotAtCenter - rotAfterQuarter) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"P1-2 regression: Rotate Z spiked across origin2D (before={rotAfterQuarter}, atCenter={rotAtCenter}).");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || MathF.Abs(doc.Objects[spriteAIdx].RotationEulerDeg.Z) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Rotate Z undo failed: rotZ={doc.Objects[spriteAIdx].RotationEulerDeg.Z}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11f. Scale X & Scale Y drags with snapping + undo
+                levelWs.SetGizmoMode(GizmoMode.Scale);
+                levelWs.Gizmos.SnapEnabled = true;
+                levelWs.Gizmos.SnapScale = 0.25f;
+                BeginHoverReset(gizOrigin + new Vector2(40f, 0f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 0)
+                {
+                    throw new InvalidOperationException($"2D Scale X failed to engage axis 0 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X + 95f, gizOrigin.Y); // +55px -> +55/36*0.65 = 0.993 -> snaps to +1.0 -> Scale.X = 2.0
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 sclAfterX = doc.Objects[spriteAIdx].Scale;
+                if (MathF.Abs(sclAfterX.X - 2.0f) > 1e-3f || MathF.Abs(sclAfterX.Y - 1.0f) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Scale X snapped drag mismatch: {sclAfterX}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Scale, Vec3.One) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Scale X undo failed: {doc.Objects[spriteAIdx].Scale}.");
+                }
+
+                SyncAndStepCompact();
+
+                BeginHoverReset(gizOrigin + new Vector2(0f, -40f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.IsGizmoDragging || levelWs.GizmoActiveAxis != 1)
+                {
+                    throw new InvalidOperationException($"2D Scale Y failed to engage axis 1 (dragging={levelWs.IsGizmoDragging}, axis={levelWs.GizmoActiveAxis}).");
+                }
+
+                io.AddMousePosEvent(gizOrigin.X, gizOrigin.Y - 95f); // -55px Y -> snaps to +1.0 -> Scale.Y = 2.0
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                Vec3 sclAfterY = doc.Objects[spriteAIdx].Scale;
+                if (MathF.Abs(sclAfterY.X - 1.0f) > 1e-4f || MathF.Abs(sclAfterY.Y - 2.0f) > 1e-3f)
+                {
+                    throw new InvalidOperationException($"2D Scale Y snapped drag mismatch: {sclAfterY}.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (!levelWs.TryUndo() || Vec3.Distance(doc.Objects[spriteAIdx].Scale, Vec3.One) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"2D Scale Y undo failed: {doc.Objects[spriteAIdx].Scale}.");
+                }
+
+                SyncAndStepCompact();
+
+                // 11g. Mid-drag mode switch guard: W/E/R hotkey ignored during active drag; SetGizmoMode clears _gizmoDrag
+                levelWs.SetGizmoMode(GizmoMode.Translate);
+                levelWs.Gizmos.SnapEnabled = false;
+                BeginHoverReset(gizOrigin + new Vector2(40f, 0f));
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                io.AddKeyEvent(ImGuiKey.R, true);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+                if (levelWs.Gizmos.Mode != GizmoMode.Translate || !levelWs.IsGizmoDragging)
+                {
+                    throw new InvalidOperationException("P1-2 regression: R hotkey mutated Gizmos.Mode mid-drag.");
+                }
+
+                io.AddKeyEvent(ImGuiKey.R, false);
+                levelWs.SetGizmoMode(GizmoMode.Scale);
+                if (levelWs.Gizmos.Mode != GizmoMode.Scale || levelWs.IsGizmoDragging)
+                {
+                    throw new InvalidOperationException("P1-2 regression: SetGizmoMode did not clear active gizmo drag state.");
+                }
+
+                io.AddMouseButtonEvent((int)ImGuiMouseButton.Left, false);
+                RunViewportFrame(vpMin, compactVpSize, hovered: true);
+            }
+            finally
+            {
+                ImGui.DestroyContext(ctx);
+                EditorTheme.ResetFontRefs();
+            }
+        }
+        finally
+        {
+            levelWs.Dispose(ref world, ref alloc);
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunLevel2DViewportErgonomicsSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

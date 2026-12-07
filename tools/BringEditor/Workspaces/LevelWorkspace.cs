@@ -29,6 +29,12 @@ public enum LevelSelectionKind : byte
     Marker = 3,
 }
 
+public enum LevelViewportMode : byte
+{
+    View3D = 0,
+    View2D = 1,
+}
+
 public enum LevelHierarchyActionKind : byte
 {
     None = 0,
@@ -205,6 +211,15 @@ public sealed unsafe class LevelWorkspace
     private static readonly string[] s_alignHNames = { "Left", "Center", "Right" };
     private static readonly string[] s_alignVNames = { "Top", "Middle", "Bottom" };
 
+    public const float Min2DOrthoHeight = 0.5f;
+    public const float Max2DOrthoHeight = 250f;
+    public const float Default2DOrthoHeight = 12f;
+    public const float Camera2DZ = 20f;
+    public const float Camera2DNear = -480f;
+    public const float Camera2DFar = 520f;
+
+    private const float SpritePickMinHalfZ = 0.05f;
+
     public GizmoSettings Gizmos = GizmoSettings.Default;
 
     private readonly List<LevelSceneSlot> _scenes = new();
@@ -272,12 +287,18 @@ public sealed unsafe class LevelWorkspace
     private string _importTilemapPath = string.Empty;
     private bool _openImportModal;
 
-    // Unity-style camera state
+    // Unity-style 3D camera state
     private Vec3 _camPos = new Vec3(7.5f, 6.2f, 9.2f);
     private float _camYaw = 0.68f;
     private float _camPitch = -0.42f;
     private Vec3 _orbitPivot = Vec3.Zero;
     private float _orbitDist = 12.5f;
+
+    // 2D orthographic XY viewport state (kept independent so 3D <-> 2D toggles never drift pitch/yaw)
+    private LevelViewportMode _viewportMode = LevelViewportMode.View3D;
+    private Vec2 _cam2DCenter = Vec2.Zero;
+    private float _cam2DOrthoHeight = Default2DOrthoHeight;
+    private bool _isPanning2D;
 
     public LevelWorkspace()
     {
@@ -347,6 +368,96 @@ public sealed unsafe class LevelWorkspace
 
     internal Vec3 OrbitPivot => _orbitPivot;
 
+    public LevelViewportMode ViewportMode => _viewportMode;
+
+    public bool Is2DMode => _viewportMode == LevelViewportMode.View2D;
+
+    public Vec2 Camera2DCenter => _cam2DCenter;
+
+    public float Camera2DOrthoHeight => _cam2DOrthoHeight;
+
+    internal float Camera3DYaw => _camYaw;
+
+    internal float Camera3DPitch => _camPitch;
+
+    internal bool IsGizmoDragging => _gizmoDrag.IsDragging;
+
+    internal int GizmoActiveAxis => _gizmoDrag.ActiveAxis;
+
+    public void SetGizmoMode(GizmoMode mode)
+    {
+        if (Gizmos.Mode != mode)
+        {
+            Gizmos.Mode = mode;
+            _gizmoDrag = GizmoDragState.None;
+        }
+    }
+
+    public void SetViewportMode(LevelViewportMode mode)
+    {
+        if (_viewportMode != mode)
+        {
+            _viewportMode = mode;
+            _gizmoDrag = GizmoDragState.None;
+            _isPanning2D = false;
+        }
+    }
+
+    public void SetViewportMode(LevelViewportMode mode, ref EngineWorld world)
+    {
+        SetViewportMode(mode);
+        UpdateEditorCameraData(ref world);
+    }
+
+    public void Set2DCamera(Vec2 center, float orthoHeight)
+    {
+        if (float.IsFinite(center.X) && float.IsFinite(center.Y))
+        {
+            _cam2DCenter = center;
+        }
+
+        if (float.IsFinite(orthoHeight))
+        {
+            _cam2DOrthoHeight = Math.Clamp(orthoHeight, Min2DOrthoHeight, Max2DOrthoHeight);
+        }
+    }
+
+    public void Pan2DByScreenDelta(Vector2 screenDelta, float viewportHeight)
+    {
+        if (!float.IsFinite(screenDelta.X) || !float.IsFinite(screenDelta.Y) ||
+            !float.IsFinite(viewportHeight) || viewportHeight <= 1e-3f)
+        {
+            return;
+        }
+
+        float worldUnitsPerPixel = _cam2DOrthoHeight / viewportHeight;
+        _cam2DCenter = new Vec2(
+            _cam2DCenter.X - screenDelta.X * worldUnitsPerPixel,
+            _cam2DCenter.Y + screenDelta.Y * worldUnitsPerPixel);
+    }
+
+    public void Pan2DByWorldDelta(Vec2 worldDelta)
+    {
+        if (!float.IsFinite(worldDelta.X) || !float.IsFinite(worldDelta.Y))
+        {
+            return;
+        }
+
+        _cam2DCenter += worldDelta;
+    }
+
+    public void Zoom2DByWheel(float wheelDelta)
+    {
+        if (!float.IsFinite(wheelDelta) || MathF.Abs(wheelDelta) <= 1e-4f)
+        {
+            return;
+        }
+
+        float clampedWheel = Math.Clamp(wheelDelta, -120f, 120f);
+        float factor = MathF.Pow(0.88f, clampedWheel);
+        _cam2DOrthoHeight = Math.Clamp(_cam2DOrthoHeight * factor, Min2DOrthoHeight, Max2DOrthoHeight);
+    }
+
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
         _projectRoot = projectRoot ?? string.Empty;
@@ -371,6 +482,7 @@ public sealed unsafe class LevelWorkspace
     public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
     {
         _gizmoDrag = default;
+        _isPanning2D = false;
         InvalidateLookResolutionCache();
         if (world.Entities.Capacity <= 0)
         {
@@ -850,6 +962,7 @@ public sealed unsafe class LevelWorkspace
         if (!active)
         {
             _gizmoDrag = default;
+            _isPanning2D = false;
             HideAllOwnedSceneVisuals(ref world);
         }
         else if (changed)
@@ -2130,6 +2243,8 @@ public sealed unsafe class LevelWorkspace
             camPtr->Enabled = (byte)(_isActive ? 1 : 0);
         }
 
+        UpdateEditorCameraData(ref world);
+
         // Load lighting & Post-FX from Active Scene's LookPresetPath
         LoadActiveSceneLook(projectRoot, out _, keepExistingOnParseError: false);
 
@@ -2433,24 +2548,36 @@ public sealed unsafe class LevelWorkspace
             return;
         }
 
+        // Snapshot the camera state that actually rendered ViewportTextureId this frame so
+        // overlays, gizmos, and screen-to-world picking stay 100% locked to the displayed image
+        // even on the exact frame a 2D <-> 3D toggle or pan/zoom input occurs.
+        CameraData renderedCam = *cam;
+        bool renderedIs2D = renderedCam.Projection == CameraProjection.Orthographic;
+        Vec2 rendered2DCenter = new Vec2(renderedCam.Position.X, renderedCam.Position.Y);
+        float renderedOrthoHeight = (float.IsFinite(renderedCam.OrthoHeight) && renderedCam.OrthoHeight > 1e-4f)
+            ? renderedCam.OrthoHeight
+            : _cam2DOrthoHeight;
+
         ImGuiIOPtr io = ImGui.GetIO();
         bool rmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Right);
+        bool mmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Middle);
         bool altDown = io.KeyAlt;
+        bool is2D = Is2DMode;
 
-        // Hotkeys (when not flying and not typing)
-        if (!io.WantTextInput && !rmbDown)
+        // Hotkeys (when not flying/panning with RMB, not holding modifiers, and not typing)
+        if (!io.WantTextInput && !rmbDown && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper)
         {
-            if (ImGui.IsKeyPressed(ImGuiKey.W))
+            if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.W))
             {
-                Gizmos.Mode = GizmoMode.Translate;
+                SetGizmoMode(GizmoMode.Translate);
             }
-            else if (ImGui.IsKeyPressed(ImGuiKey.E))
+            else if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.E))
             {
-                Gizmos.Mode = GizmoMode.Rotate;
+                SetGizmoMode(GizmoMode.Rotate);
             }
-            else if (ImGui.IsKeyPressed(ImGuiKey.R))
+            else if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.R))
             {
-                Gizmos.Mode = GizmoMode.Scale;
+                SetGizmoMode(GizmoMode.Scale);
             }
             else if (ImGui.IsKeyPressed(ImGuiKey.F) && viewportHovered)
             {
@@ -2458,9 +2585,85 @@ public sealed unsafe class LevelWorkspace
             }
         }
 
-        // Unity-style viewport camera controls
-        if (viewportHovered)
+        // Viewport camera controls (2D Orthographic XY pan/zoom vs. 3D Unity-style fly/orbit/pan/zoom)
+        if (is2D)
         {
+            if (viewportHovered && (ImGui.IsMouseClicked(ImGuiMouseButton.Right) || ImGui.IsMouseClicked(ImGuiMouseButton.Middle)))
+            {
+                _isPanning2D = true;
+            }
+
+            if (!rmbDown && !mmbDown)
+            {
+                _isPanning2D = false;
+            }
+
+            if (_isPanning2D)
+            {
+                Vector2 delta = io.MouseDelta;
+                if (delta.X != 0f || delta.Y != 0f)
+                {
+                    Pan2DByScreenDelta(delta, vpSize.Y);
+                }
+            }
+
+            if (viewportHovered && !io.WantTextInput)
+            {
+                float panRate = _cam2DOrthoHeight * (io.KeyShift ? 1.6f : 0.7f) * Math.Max(0.001f, dt);
+                if (rmbDown)
+                {
+                    if (ImGui.IsKeyDown(ImGuiKey.W))
+                    {
+                        Pan2DByWorldDelta(new Vec2(0f, panRate));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.S))
+                    {
+                        Pan2DByWorldDelta(new Vec2(0f, -panRate));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.D))
+                    {
+                        Pan2DByWorldDelta(new Vec2(panRate, 0f));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.A))
+                    {
+                        Pan2DByWorldDelta(new Vec2(-panRate, 0f));
+                    }
+                }
+                else if (!io.KeyCtrl && !io.KeyAlt && !io.KeySuper)
+                {
+                    if (ImGui.IsKeyDown(ImGuiKey.UpArrow))
+                    {
+                        Pan2DByWorldDelta(new Vec2(0f, panRate));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.DownArrow))
+                    {
+                        Pan2DByWorldDelta(new Vec2(0f, -panRate));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.RightArrow))
+                    {
+                        Pan2DByWorldDelta(new Vec2(panRate, 0f));
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.LeftArrow))
+                    {
+                        Pan2DByWorldDelta(new Vec2(-panRate, 0f));
+                    }
+                }
+
+                if (MathF.Abs(io.MouseWheel) > 1e-4f)
+                {
+                    Zoom2DByWheel(io.MouseWheel);
+                }
+            }
+        }
+        else if (viewportHovered)
+        {
+            _isPanning2D = false;
             if (rmbDown)
             {
                 Vector2 delta = io.MouseDelta;
@@ -2530,6 +2733,13 @@ public sealed unsafe class LevelWorkspace
                 _orbitDist = Math.Clamp(Vec3.Distance(_camPos, _orbitPivot), 1.0f, 150f);
             }
         }
+        else
+        {
+            _isPanning2D = false;
+        }
+
+        // Write updated camera parameters for next frame while overlays below use renderedCam
+        UpdateEditorCameraData(ref world);
 
         // Draw overlays & gizmos via ImDrawListPtr across all visible scenes
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
@@ -2537,7 +2747,14 @@ public sealed unsafe class LevelWorkspace
 
         if (Gizmos.ShowGrid)
         {
-            ViewportGizmos.DrawGroundGrid(draw, in cam->ViewProjMatrix, vpMin, vpSize, halfExtent: 14, spacing: 1f);
+            if (renderedIs2D)
+            {
+                ViewportGizmos.DrawXYGrid(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, rendered2DCenter, renderedOrthoHeight);
+            }
+            else
+            {
+                ViewportGizmos.DrawGroundGrid(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, halfExtent: 14, spacing: 1f);
+            }
         }
 
         if (Gizmos.ShowWireframes)
@@ -2557,7 +2774,7 @@ public sealed unsafe class LevelWorkspace
                 for (int i = 0; i < doc.Colliders.Count; i++)
                 {
                     bool sel = isSelScene && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
-                    ViewportGizmos.DrawCollider(draw, in cam->ViewProjMatrix, vpMin, vpSize, doc.Colliders[i], sel);
+                    ViewportGizmos.DrawCollider(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, doc.Colliders[i], sel);
                 }
 
                 for (int i = 0; i < doc.Objects.Count; i++)
@@ -2571,21 +2788,27 @@ public sealed unsafe class LevelWorkspace
                         uint lCol = sel
                             ? ImGuiFieldHelpers.PackRgba(255, 232, 95, 240)
                             : ImGuiFieldHelpers.PackRgba(255, 210, 120, isActiveScene ? (byte)115 : (byte)80);
-                        ViewportGizmos.DrawWireSphere(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, Math.Max(0.4f, obj.LightRadius), lCol, sel ? 1.8f : 1.0f);
+                        ViewportGizmos.DrawWireSphere(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, worldPos, Math.Max(0.4f, obj.LightRadius), lCol, sel ? 1.8f : 1.0f);
                     }
                     else if (obj.Kind == LevelObjectKind.ParticleEmitter)
                     {
                         uint eCol = sel
                             ? ImGuiFieldHelpers.PackRgba(255, 215, 85, 245)
                             : ImGuiFieldHelpers.PackRgba(255, 165, 70, isActiveScene ? (byte)150 : (byte)100);
-                        ViewportGizmos.DrawWireSphere(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, 0.35f, eCol, sel ? 1.8f : 1.0f);
+                        ViewportGizmos.DrawWireSphere(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, worldPos, 0.35f, eCol, sel ? 1.8f : 1.0f);
                     }
                     else if (obj.Kind == LevelObjectKind.Camera)
                     {
-                        uint cCol = sel
-                            ? ImGuiFieldHelpers.PackRgba(100, 230, 255, 255)
-                            : ImGuiFieldHelpers.PackRgba(120, 185, 230, isActiveScene ? (byte)175 : (byte)120);
-                        ViewportGizmos.DrawWireBox(draw, in cam->ViewProjMatrix, vpMin, vpSize, worldPos, new Vec3(0.45f, 0.3f, 0.55f), LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg), cCol, 1.5f);
+                        Mat4 camMat = GetObjectWorldMatrix(in world, slot, i, in obj);
+                        ViewportGizmos.DrawCameraWireframe(
+                            draw,
+                            in renderedCam.ViewProjMatrix,
+                            vpMin,
+                            vpSize,
+                            in camMat,
+                            in obj,
+                            sel,
+                            isActiveScene);
                     }
                     else if (obj.Kind == LevelObjectKind.Empty || sel)
                     {
@@ -2593,7 +2816,24 @@ public sealed unsafe class LevelWorkspace
                         uint boxCol = sel
                             ? ImGuiFieldHelpers.PackRgba(64, 224, 255, 245)
                             : ImGuiFieldHelpers.PackRgba(165, 175, 195, isActiveScene ? (byte)120 : (byte)82);
-                        ViewportGizmos.DrawWireBoxMatrix(draw, in cam->ViewProjMatrix, vpMin, vpSize, in worldMat, minWorldHalfExtent: 0.35f, halfExtentScale: 0.52f, boxCol, sel ? 2.0f : 1.1f);
+                        if (TryResolveObjectLocalBounds(in world, slot, i, in obj, out Vec3 localMin, out Vec3 localMax, out bool isFlat2D))
+                        {
+                            ViewportGizmos.DrawWireLocalBounds(
+                                draw,
+                                in renderedCam.ViewProjMatrix,
+                                vpMin,
+                                vpSize,
+                                in worldMat,
+                                localMin,
+                                localMax,
+                                boxCol,
+                                sel ? 2.0f : 1.1f,
+                                drawPivotCrosshair: sel && isFlat2D);
+                        }
+                        else
+                        {
+                            ViewportGizmos.DrawWireBoxMatrix(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, in worldMat, minWorldHalfExtent: 0.35f, halfExtentScale: 0.52f, boxCol, sel ? 2.0f : 1.1f);
+                        }
                     }
                 }
 
@@ -2602,12 +2842,12 @@ public sealed unsafe class LevelWorkspace
                     LevelMarkerData mk = doc.Markers[i];
                     bool sel = isSelScene && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
                     string label = mk.Name.Length > 0 ? mk.Name.ToString() : (mk.KindText.Length > 0 ? mk.KindText.ToString() : $"Marker_{i}");
-                    ViewportGizmos.DrawMarkerDiamond(draw, in cam->ViewProjMatrix, vpMin, vpSize, mk.Position, label, sel);
+                    ViewportGizmos.DrawMarkerDiamond(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, mk.Position, label, sel);
                 }
             }
         }
 
-        // Interactive 3D Transform Gizmo on selected item (only when owning scene is visible)
+        // Interactive 3D / 2D Transform Gizmo on selected item (only when owning scene is visible)
         bool gizmoConsumedMouse = false;
         LevelSceneSlot selSlot = SelectedScene;
         LevelDocument selDoc = selSlot.Doc;
@@ -2622,8 +2862,8 @@ public sealed unsafe class LevelWorkspace
 
             bool moved = ViewportGizmos.ManipulateTransform(
                 draw,
-                in cam->ViewProjMatrix,
-                cam->ShakenPosition,
+                in renderedCam.ViewProjMatrix,
+                renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
                 viewportHovered,
@@ -2633,7 +2873,9 @@ public sealed unsafe class LevelWorkspace
                 ref rot,
                 ref scl,
                 out bool commitUndo,
-                out gizmoConsumedMouse);
+                out gizmoConsumedMouse,
+                is2DMode: renderedIs2D,
+                orthoHeight: renderedOrthoHeight);
 
             if (moved)
             {
@@ -2669,8 +2911,8 @@ public sealed unsafe class LevelWorkspace
 
             bool moved = ViewportGizmos.ManipulateTransform(
                 draw,
-                in cam->ViewProjMatrix,
-                cam->ShakenPosition,
+                in renderedCam.ViewProjMatrix,
+                renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
                 viewportHovered,
@@ -2680,7 +2922,9 @@ public sealed unsafe class LevelWorkspace
                 ref rot,
                 ref scl,
                 out bool commitUndo,
-                out gizmoConsumedMouse);
+                out gizmoConsumedMouse,
+                is2DMode: renderedIs2D,
+                orthoHeight: renderedOrthoHeight);
 
             if (moved)
             {
@@ -2721,8 +2965,8 @@ public sealed unsafe class LevelWorkspace
 
             bool moved = ViewportGizmos.ManipulateTransform(
                 draw,
-                in cam->ViewProjMatrix,
-                cam->ShakenPosition,
+                in renderedCam.ViewProjMatrix,
+                renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
                 viewportHovered,
@@ -2732,7 +2976,9 @@ public sealed unsafe class LevelWorkspace
                 ref rot,
                 ref scl,
                 out bool commitUndo,
-                out gizmoConsumedMouse);
+                out gizmoConsumedMouse,
+                is2DMode: renderedIs2D,
+                orthoHeight: renderedOrthoHeight);
 
             if (moved)
             {
@@ -2750,12 +2996,12 @@ public sealed unsafe class LevelWorkspace
         }
 
         // Ray-pick on viewport LMB click when not using gizmo or Alt-orbit
-        if (viewportHovered && !altDown && !gizmoConsumedMouse && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        if (viewportHovered && (!altDown || renderedIs2D) && !gizmoConsumedMouse && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
-            PickAtScreenPos(in world, in cam->InvViewProjMatrix, ImGui.GetMousePos(), vpMin, vpSize);
+            PickAtScreenPos(in world, in renderedCam, ImGui.GetMousePos(), vpMin, vpSize);
         }
 
-        ViewportGizmos.DrawAxisTriad(draw, in cam->ViewMatrix, vpMin, vpSize);
+        ViewportGizmos.DrawAxisTriad(draw, in renderedCam.ViewMatrix, vpMin, vpSize, renderedIs2D);
 
         // Clean translucent floating HUD pills (zero toolbar clipping)
         string gizmoHint = Gizmos.Mode switch
@@ -2764,15 +3010,24 @@ public sealed unsafe class LevelWorkspace
             GizmoMode.Scale => "Scale (R)",
             _ => "Move (W)",
         };
+        string navHint = renderedIs2D
+            ? $"{gizmoHint}   ·   2D Ortho (H={renderedOrthoHeight:F1})  ·  RMB/MMB Drag (+WASD) Pan  ·  Wheel Zoom  ·  F Focus"
+            : $"{gizmoHint}   ·   RMB+WASD Fly  ·  Alt+LMB Orbit  ·  MMB Pan  ·  F Focus";
         EditorUi.DrawViewportHudPill(
             draw,
             new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
-            $"{gizmoHint}   ·   RMB+WASD Fly  ·  Alt+LMB Orbit  ·  MMB Pan  ·  F Focus",
+            navHint,
             alignRight: false,
             alignBottom: true,
             accentDot: Gizmos.SnapEnabled ? EditorTheme.Warning : EditorTheme.AccentBright);
 
         draw.PopClipRect();
+    }
+
+    public bool PickAtScreenPos(in EngineWorld world, in CameraData cam, Vector2 screenPos, Vector2 vpMin, Vector2 vpSize)
+    {
+        ViewportGizmos.ScreenToWorldRay(in cam, screenPos, vpMin, vpSize, out Vec3 rayOrigin, out Vec3 rayDir);
+        return PickByRay(in world, rayOrigin, rayDir);
     }
 
     public bool PickAtScreenPos(in EngineWorld world, in Mat4 invViewProj, Vector2 screenPos, Vector2 vpMin, Vector2 vpSize)
@@ -2783,10 +3038,23 @@ public sealed unsafe class LevelWorkspace
 
     public bool PickByRay(in EngineWorld world, Vec3 rayOrigin, Vec3 rayDir)
     {
+        if (!float.IsFinite(rayOrigin.X) || !float.IsFinite(rayOrigin.Y) || !float.IsFinite(rayOrigin.Z) ||
+            !float.IsFinite(rayDir.X) || !float.IsFinite(rayDir.Y) || !float.IsFinite(rayDir.Z) ||
+            rayDir.LengthSq() <= 1e-12f)
+        {
+            SetSelection(_activeSceneIndex, LevelSelectionKind.None, -1);
+            return false;
+        }
+
+        rayDir = rayDir.Normalized();
+
+        const float CoplanarTieEps = 1e-3f;
         float bestT = float.MaxValue;
+        long bestSortRank = long.MinValue;
         int bestScene = _activeSceneIndex;
         LevelSelectionKind bestKind = LevelSelectionKind.None;
         int bestIdx = -1;
+        uint visitOrder = 0u;
 
         for (int s = 0; s < _scenes.Count; s++)
         {
@@ -2799,9 +3067,11 @@ public sealed unsafe class LevelWorkspace
             LevelDocument doc = slot.Doc;
             for (int i = 0; i < doc.Markers.Count; i++)
             {
-                if (ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, doc.Markers[i].Position, 0.55f, out float t) && t < bestT)
+                if (ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, doc.Markers[i].Position, 0.55f, out float t) &&
+                    t < bestT - CoplanarTieEps)
                 {
                     bestT = t;
+                    bestSortRank = long.MinValue;
                     bestScene = s;
                     bestKind = LevelSelectionKind.Marker;
                     bestIdx = i;
@@ -2816,15 +3086,14 @@ public sealed unsafe class LevelWorkspace
                     continue;
                 }
 
-                Vec3 aabbMin;
-                Vec3 aabbMax;
-                if (obj.Kind == LevelObjectKind.Tilemap &&
-                    (uint)i < (uint)slot.ObjectLocalBounds.Count &&
-                    slot.ObjectLocalBounds[i].HasBounds)
+                uint objVisitOrder = visitOrder++;
+                bool hit;
+                float t;
+                if (TryResolveObjectLocalBounds(in world, slot, i, in obj, out Vec3 localMin, out Vec3 localMax, out bool isFlat2D))
                 {
-                    (_, Vec3 localMin, Vec3 localMax) = slot.ObjectLocalBounds[i];
                     Mat4 worldMat = GetObjectWorldMatrix(in world, slot, i, in obj);
-                    ComputeTransformedAabb(in worldMat, localMin, localMax, minHalfExtent: 0.4f, out aabbMin, out aabbMax);
+                    float minHalfZ = isFlat2D ? SpritePickMinHalfZ : 0.05f;
+                    hit = ViewportGizmos.RayIntersectsLocalAabb(rayOrigin, rayDir, in worldMat, localMin, localMax, minHalfZ, out t);
                 }
                 else
                 {
@@ -2833,28 +3102,48 @@ public sealed unsafe class LevelWorkspace
                         Math.Max(0.4f, MathF.Abs(obj.Scale.X) * 0.5f),
                         Math.Max(0.4f, MathF.Abs(obj.Scale.Y) * 0.5f),
                         Math.Max(0.4f, MathF.Abs(obj.Scale.Z) * 0.5f));
-                    aabbMin = pos - half;
-                    aabbMax = pos + half;
+                    hit = ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, pos - half, pos + half, out t);
                 }
 
-                if (ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, aabbMin, aabbMax, out float t) && t < bestT)
+                if (hit)
                 {
-                    bestT = t;
-                    bestScene = s;
-                    bestKind = LevelSelectionKind.Object;
-                    bestIdx = i;
+                    long sortRank = ((long)obj.SortingLayer << 32) | ((long)(obj.OrderInLayer + 32768) << 16) | (objVisitOrder & 0xFFFFu);
+                    bool strictlyCloser = t < bestT - CoplanarTieEps;
+                    bool coplanarWin = MathF.Abs(t - bestT) <= CoplanarTieEps &&
+                        bestKind == LevelSelectionKind.Object &&
+                        sortRank > bestSortRank;
+                    if (strictlyCloser || coplanarWin)
+                    {
+                        bestT = t;
+                        bestSortRank = sortRank;
+                        bestScene = s;
+                        bestKind = LevelSelectionKind.Object;
+                        bestIdx = i;
+                    }
                 }
             }
 
             for (int i = 0; i < doc.Colliders.Count; i++)
             {
                 LevelColliderData col = doc.Colliders[i];
-                bool hit = col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D
-                    ? ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, col.Center, Math.Max(0.25f, col.Radius), out float ts)
-                    : ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, col.Center - col.HalfExtents, col.Center + col.HalfExtents, out ts);
-                if (hit && ts < bestT)
+                bool hit;
+                float ts;
+                if (col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D)
+                {
+                    hit = ViewportGizmos.RayIntersectsSphere(rayOrigin, rayDir, col.Center, Math.Max(0.25f, col.Radius), out ts);
+                }
+                else
+                {
+                    Vec3 half = col.Kind == LevelColliderKind.Box2D
+                        ? new Vec3(MathF.Abs(col.HalfExtents.X), MathF.Abs(col.HalfExtents.Y), MathF.Max(0.05f, MathF.Abs(col.HalfExtents.Z)))
+                        : new Vec3(MathF.Abs(col.HalfExtents.X), MathF.Abs(col.HalfExtents.Y), MathF.Abs(col.HalfExtents.Z));
+                    hit = ViewportGizmos.RayIntersectsAabb(rayOrigin, rayDir, col.Center - half, col.Center + half, out ts);
+                }
+
+                if (hit && ts < bestT - CoplanarTieEps)
                 {
                     bestT = ts;
+                    bestSortRank = long.MinValue;
                     bestScene = s;
                     bestKind = LevelSelectionKind.Collider;
                     bestIdx = i;
@@ -2868,19 +3157,33 @@ public sealed unsafe class LevelWorkspace
 
     public void DrawViewportToolbar(EditorConsoleLog log, in EngineWorld world)
     {
-        if (EditorUi.SegmentedButton("GizMove", EditorIcons.Move + "  Move", Gizmos.Mode == GizmoMode.Translate, first: true, last: false, minWidth: 72f, height: 24f, tooltip: "Translate gizmo (W)"))
+        if (EditorUi.SegmentedButton("GizMove", EditorIcons.Move + "  Move", Gizmos.Mode == GizmoMode.Translate, first: true, last: false, minWidth: 64f, height: 24f, tooltip: "Translate gizmo (W)"))
         {
-            Gizmos.Mode = GizmoMode.Translate;
+            SetGizmoMode(GizmoMode.Translate);
         }
 
-        if (EditorUi.SegmentedButton("GizRot", EditorIcons.Rotate + "  Rotate", Gizmos.Mode == GizmoMode.Rotate, first: false, last: false, minWidth: 78f, height: 24f, tooltip: "Rotate gizmo (E)"))
+        if (EditorUi.SegmentedButton("GizRot", EditorIcons.Rotate + "  Rotate", Gizmos.Mode == GizmoMode.Rotate, first: false, last: false, minWidth: 72f, height: 24f, tooltip: "Rotate gizmo (E)"))
         {
-            Gizmos.Mode = GizmoMode.Rotate;
+            SetGizmoMode(GizmoMode.Rotate);
         }
 
-        if (EditorUi.SegmentedButton("GizScl", EditorIcons.Scale + "  Scale", Gizmos.Mode == GizmoMode.Scale, first: false, last: true, minWidth: 72f, height: 24f, tooltip: "Scale gizmo (R)"))
+        if (EditorUi.SegmentedButton("GizScl", EditorIcons.Scale + "  Scale", Gizmos.Mode == GizmoMode.Scale, first: false, last: true, minWidth: 64f, height: 24f, tooltip: "Scale gizmo (R)"))
         {
-            Gizmos.Mode = GizmoMode.Scale;
+            SetGizmoMode(GizmoMode.Scale);
+        }
+
+        ImGui.SameLine(0f, 6f);
+        EditorUi.VerticalSeparator(16f, 2f);
+        ImGui.SameLine(0f, 6f);
+
+        if (EditorUi.SegmentedButton("LvMode2D", "2D", Is2DMode, first: true, last: false, minWidth: 34f, height: 24f, tooltip: "2D Orthographic XY viewport facing -Z (RMB/MMB drag pan, wheel ortho zoom)"))
+        {
+            SetViewportMode(LevelViewportMode.View2D);
+        }
+
+        if (EditorUi.SegmentedButton("LvMode3D", "3D", !Is2DMode, first: false, last: true, minWidth: 34f, height: 24f, tooltip: "3D Perspective viewport (RMB+WASD fly, Alt+LMB orbit, MMB pan)"))
+        {
+            SetViewportMode(LevelViewportMode.View3D);
         }
 
         ImGui.SameLine(0f, 6f);
@@ -2896,9 +3199,9 @@ public sealed unsafe class LevelWorkspace
         }
 
         ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("LvGrid", EditorIcons.Grid, "Grid", ref Gizmos.ShowGrid, "Toggle ground reference grid", height: 24f);
+        EditorUi.IconTogglePill("LvGrid", EditorIcons.Grid, "Grid", ref Gizmos.ShowGrid, Is2DMode ? "Toggle 2D XY reference grid (Z = 0)" : "Toggle 3D XZ ground reference grid (Y = 0)", height: 24f);
         ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("LvWire", EditorIcons.Box, "Wire", ref Gizmos.ShowWireframes, "Toggle collider & helper wireframes", height: 24f);
+        EditorUi.IconTogglePill("LvWire", EditorIcons.Box, "Wire", ref Gizmos.ShowWireframes, "Toggle collider, camera, & selection wireframes", height: 24f);
 
         ImGui.SameLine(0f, 6f);
         EditorUi.VerticalSeparator(16f, 2f);
@@ -4456,14 +4759,20 @@ public sealed unsafe class LevelWorkspace
                         commit = true;
                     }
 
-                    if (EditorUi.PropertyFloat("FOV / Ortho", ref obj.CameraFovOrOrtho, out bool cFov, 0.5f, 1f, 170f, "%.1f"))
+                    bool isOrthoCam = obj.CameraProjection == CameraProjection.Orthographic;
+                    string fovOrthoLabel = isOrthoCam ? "Ortho Height" : "FOV (Deg)";
+                    float fovOrthoMin = isOrthoCam ? 0.5f : 1f;
+                    float fovOrthoMax = isOrthoCam ? 500f : 170f;
+                    if (EditorUi.PropertyFloat(fovOrthoLabel, ref obj.CameraFovOrOrtho, out bool cFov, 0.5f, fovOrthoMin, fovOrthoMax, "%.1f"))
                     {
                         doc.IsDirty = true;
                     }
 
                     commit |= cFov;
 
-                    if (EditorUi.PropertyFloat("Near", ref obj.CameraNear, out bool cNear, 0.05f, 0.01f, 100f, "%.2f"))
+                    float nearMin = isOrthoCam ? -500f : 0.01f;
+                    float nearMax = isOrthoCam ? 500f : 100f;
+                    if (EditorUi.PropertyFloat("Near", ref obj.CameraNear, out bool cNear, 0.05f, nearMin, nearMax, "%.2f"))
                     {
                         doc.IsDirty = true;
                     }
@@ -5650,22 +5959,164 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
+    public static bool TryComputeSpriteLocalBounds(in LevelObjectData obj, out Vec3 localMin, out Vec3 localMax)
+    {
+        float sx = (float.IsFinite(obj.SpriteSize.X) && obj.SpriteSize.X > 0f) ? obj.SpriteSize.X : 1f;
+        float sy = (float.IsFinite(obj.SpriteSize.Y) && obj.SpriteSize.Y > 0f) ? obj.SpriteSize.Y : 1f;
+        float px = float.IsFinite(obj.SpritePivot.X) ? obj.SpritePivot.X : 0.5f;
+        float py = float.IsFinite(obj.SpritePivot.Y) ? obj.SpritePivot.Y : 0.5f;
+        localMin = new Vec3(-px * sx, -py * sy, 0f);
+        localMax = new Vec3((1f - px) * sx, (1f - py) * sy, 0f);
+        return true;
+    }
+
+    public static bool TryComputeRig2DLocalBounds(
+        in EngineWorld world,
+        in LevelObjectData obj,
+        out Vec3 localMin,
+        out Vec3 localMax,
+        out bool isFlat2D)
+    {
+        if (obj.AssetName.Length > 0 && world.Rigs.Assets != null && world.Rigs.MaxAssets > 0)
+        {
+            Rig2DAssetHandle handle = Rig2DSystem.FindAsset(in world.Rigs, obj.AssetName.ToStringId());
+            Rig2DAssetData* asset = Rig2DSystem.TryGetAsset(in world.Rigs, handle);
+            if (asset != null)
+            {
+                float invPpu = (float.IsFinite(asset->PixelsPerUnit) && asset->PixelsPerUnit > 1e-5f) ? (1f / asset->PixelsPerUnit) : 0.01f;
+                float bw = (float.IsFinite(asset->BoundsSize.X) && asset->BoundsSize.X > 1e-3f) ? asset->BoundsSize.X : 256f;
+                float bh = (float.IsFinite(asset->BoundsSize.Y) && asset->BoundsSize.Y > 1e-3f) ? asset->BoundsSize.Y : 256f;
+                float ox = float.IsFinite(asset->OriginOffset.X) ? asset->OriginOffset.X : 0f;
+                float oy = float.IsFinite(asset->OriginOffset.Y) ? asset->OriginOffset.Y : 0f;
+                localMin = new Vec3((-bw * 0.5f - ox) * invPpu, -oy * invPpu, 0f);
+                localMax = new Vec3((bw * 0.5f - ox) * invPpu, (bh - oy) * invPpu, 0f);
+                isFlat2D = true;
+                return true;
+            }
+        }
+
+        // Unloaded Rig2D fallback matching the 0.8 x 1.4 x 0.15 placeholder box
+        localMin = new Vec3(-0.4f, -0.7f, -0.075f);
+        localMax = new Vec3(0.4f, 0.7f, 0.075f);
+        isFlat2D = false;
+        return true;
+    }
+
+    private static bool TryResolveObjectLocalBounds(
+        in EngineWorld world,
+        LevelSceneSlot slot,
+        int idx,
+        in LevelObjectData obj,
+        out Vec3 localMin,
+        out Vec3 localMax,
+        out bool isFlat2D)
+    {
+        switch (obj.Kind)
+        {
+            case LevelObjectKind.Sprite:
+                isFlat2D = true;
+                return TryComputeSpriteLocalBounds(in obj, out localMin, out localMax);
+
+            case LevelObjectKind.Rig2D:
+                return TryComputeRig2DLocalBounds(in world, in obj, out localMin, out localMax, out isFlat2D);
+
+            case LevelObjectKind.Tilemap:
+                if ((uint)idx < (uint)slot.ObjectLocalBounds.Count && slot.ObjectLocalBounds[idx].HasBounds)
+                {
+                    (_, localMin, localMax) = slot.ObjectLocalBounds[idx];
+                    isFlat2D = false;
+                    return true;
+                }
+
+                break;
+
+            case LevelObjectKind.Camera:
+                localMin = new Vec3(-0.38f, -0.25f, -0.45f);
+                localMax = new Vec3(0.38f, 0.25f, 0.45f);
+                isFlat2D = false;
+                return true;
+        }
+
+        localMin = Vec3.Zero;
+        localMax = Vec3.Zero;
+        isFlat2D = false;
+        return false;
+    }
+
     internal void FocusSelected(in EngineWorld world)
     {
         Vec3 target = Vec3.Zero;
+        float focusSpanX = 2.0f;
+        float focusSpanY = 2.0f;
+        bool hasExplicitOrthoHeight = false;
+        float explicitOrthoHeight = Default2DOrthoHeight;
+
         LevelSceneSlot slot = SelectedScene;
         LevelDocument doc = slot.Doc;
         if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)doc.Objects.Count)
         {
-            target = GetObjectWorldPos(in world, slot, _selectionIndex, doc.Objects[_selectionIndex].Position);
+            LevelObjectData obj = doc.Objects[_selectionIndex];
+            target = GetObjectWorldPos(in world, slot, _selectionIndex, obj.Position);
+
+            if (Is2DMode)
+            {
+                if (obj.Kind == LevelObjectKind.Camera && obj.CameraProjection == CameraProjection.Orthographic)
+                {
+                    float camH = (float.IsFinite(obj.CameraFovOrOrtho) && obj.CameraFovOrOrtho > 1e-4f) ? obj.CameraFovOrOrtho : 10f;
+                    hasExplicitOrthoHeight = true;
+                    explicitOrthoHeight = camH * 1.35f;
+                }
+                else if (TryResolveObjectLocalBounds(in world, slot, _selectionIndex, in obj, out Vec3 lMin, out Vec3 lMax, out _))
+                {
+                    Mat4 worldMat = GetObjectWorldMatrix(in world, slot, _selectionIndex, in obj);
+                    ComputeTransformedAabb(in worldMat, lMin, lMax, minHalfExtent: 0.05f, out Vec3 wMin, out Vec3 wMax);
+                    target = (wMin + wMax) * 0.5f;
+                    focusSpanX = MathF.Max(0.25f, wMax.X - wMin.X);
+                    focusSpanY = MathF.Max(0.25f, wMax.Y - wMin.Y);
+                }
+                else
+                {
+                    focusSpanX = MathF.Max(0.5f, MathF.Abs(obj.Scale.X));
+                    focusSpanY = MathF.Max(0.5f, MathF.Abs(obj.Scale.Y));
+                }
+            }
         }
         else if (_selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)doc.Colliders.Count)
         {
-            target = doc.Colliders[_selectionIndex].Center;
+            LevelColliderData col = doc.Colliders[_selectionIndex];
+            target = col.Center;
+            if (col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D)
+            {
+                float d = MathF.Max(0.5f, MathF.Abs(col.Radius) * 2f);
+                focusSpanX = d;
+                focusSpanY = d;
+            }
+            else
+            {
+                focusSpanX = MathF.Max(0.5f, MathF.Abs(col.HalfExtents.X) * 2f);
+                focusSpanY = MathF.Max(0.5f, MathF.Abs(col.HalfExtents.Y) * 2f);
+            }
         }
         else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)doc.Markers.Count)
         {
             target = doc.Markers[_selectionIndex].Position;
+            focusSpanX = 2.0f;
+            focusSpanY = 2.0f;
+        }
+        else if (Is2DMode)
+        {
+            hasExplicitOrthoHeight = true;
+            explicitOrthoHeight = Default2DOrthoHeight;
+        }
+
+        if (Is2DMode)
+        {
+            _cam2DCenter = new Vec2(target.X, target.Y);
+            float desiredH = hasExplicitOrthoHeight
+                ? explicitOrthoHeight
+                : MathF.Max(focusSpanY * 2.0f, MathF.Max(focusSpanX * 1.25f, 4.0f));
+            _cam2DOrthoHeight = Math.Clamp(desiredH, Min2DOrthoHeight, Max2DOrthoHeight);
+            return;
         }
 
         _orbitPivot = target;
@@ -5689,7 +6140,32 @@ public sealed unsafe class LevelWorkspace
             return;
         }
 
-        CameraSystem.SetPositionAndTarget(ref world.Cameras, _editorCamera, _camPos, _camPos + ComputeCameraForward());
+        CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, _editorCamera);
+        if (cam == null)
+        {
+            return;
+        }
+
+        if (_viewportMode == LevelViewportMode.View2D)
+        {
+            cam->Projection = CameraProjection.Orthographic;
+            cam->OrthoHeight = Math.Clamp(_cam2DOrthoHeight, Min2DOrthoHeight, Max2DOrthoHeight);
+            cam->NearPlane = Camera2DNear;
+            cam->FarPlane = Camera2DFar;
+            cam->Position = new Vec3(_cam2DCenter.X, _cam2DCenter.Y, Camera2DZ);
+            cam->LookTarget = new Vec3(_cam2DCenter.X, _cam2DCenter.Y, Camera2DZ - 1f);
+            cam->Up = Vec3.Up;
+        }
+        else
+        {
+            cam->Projection = CameraProjection.Perspective;
+            cam->FovYDeg = 55f;
+            cam->NearPlane = 0.1f;
+            cam->FarPlane = 400f;
+            cam->Position = _camPos;
+            cam->LookTarget = _camPos + ComputeCameraForward();
+            cam->Up = Vec3.Up;
+        }
     }
 
     private void RefreshPointLightsLive(in EngineWorld world)
