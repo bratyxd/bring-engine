@@ -260,7 +260,17 @@ public sealed class AssetBrowserPanel
 
     public bool ContainsLookPath(string? fullOrRelativePath)
     {
-        if (string.IsNullOrWhiteSpace(fullOrRelativePath) || _lookAssets.Count == 0)
+        return ContainsPathInList(_lookAssets, fullOrRelativePath);
+    }
+
+    public bool ContainsAssetPath(string? fullOrRelativePath)
+    {
+        return ContainsPathInList(_items, fullOrRelativePath);
+    }
+
+    private bool ContainsPathInList(List<ProjectAssetItem> list, string? fullOrRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(fullOrRelativePath) || list.Count == 0)
         {
             return false;
         }
@@ -301,9 +311,9 @@ public sealed class AssetBrowserPanel
             normalizedFull = null;
         }
 
-        for (int i = 0; i < _lookAssets.Count; i++)
+        for (int i = 0; i < list.Count; i++)
         {
-            ProjectAssetItem item = _lookAssets[i];
+            ProjectAssetItem item = list[i];
             if (string.Equals(item.RelativePath, normalizedRel, s_pathComparison))
             {
                 return true;

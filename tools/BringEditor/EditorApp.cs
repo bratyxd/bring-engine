@@ -99,14 +99,44 @@ public sealed unsafe class EditorApp
     private bool _pendingPlayAfterPack;
     private bool _wasWindowFocused = true;
 
+    private readonly struct InternalSaveStamp
+    {
+        public readonly long TimestampTicks;
+        public readonly long FileLength;
+        public readonly long LastWriteUtcTicks;
+
+        public InternalSaveStamp(long timestampTicks, long fileLength, long lastWriteUtcTicks)
+        {
+            TimestampTicks = timestampTicks;
+            FileLength = fileLength;
+            LastWriteUtcTicks = lastWriteUtcTicks;
+        }
+    }
+
     // Hot-reload state
     private bool _hotReloadEnabled = true;
+    private AssetWatchState* _activeWatchPtr;
     private AssetWatchHandle _assetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _rawAssetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _projectWatch = AssetWatchHandle.Invalid;
+    private string _watchedProjectRoot = string.Empty;
     private int _hotReloadEventCount;
-    private readonly Dictionary<string, long> _recentInternalSaves = new(
+    private readonly Dictionary<string, InternalSaveStamp> _recentInternalSaves = new(
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
+    internal bool HasAssetsWatch => _assetsWatch.IsValid;
+
+    internal bool HasRawAssetsWatch => _rawAssetsWatch.IsValid;
+
+    internal bool HasProjectFallbackWatch => _projectWatch.IsValid;
+
+    internal AssetWatchHandle AssetsWatch => _assetsWatch;
+
+    internal AssetWatchHandle RawAssetsWatch => _rawAssetsWatch;
+
+    internal AssetWatchHandle ProjectFallbackWatch => _projectWatch;
+
+    internal int HotReloadEventCount => _hotReloadEventCount;
 
     internal enum PendingDestructiveActionKind : byte
     {
@@ -260,7 +290,8 @@ public sealed unsafe class EditorApp
             if (!captureMode && Directory.Exists(projectRoot))
             {
                 watchPtr = alloc.Persistent.Alloc<AssetWatchState>(1, 64);
-                AssetWatchSystem.Start(watchPtr, ref alloc.Persistent, maxWatches: 16, eventCapacity: 128, pollIntervalMs: 120, debounceMs: 80);
+                AssetWatchSystem.Start(watchPtr, ref alloc.Persistent, maxWatches: 16, eventCapacity: AssetWatchState.DefaultEventCapacity, pollIntervalMs: 120, debounceMs: 80);
+                _activeWatchPtr = watchPtr;
                 StartProjectWatches(watchPtr, projectRoot);
             }
 
@@ -305,7 +336,12 @@ public sealed unsafe class EditorApp
                 bool isWindowFocused = world.Input.IsWindowFocused;
                 if (!_wasWindowFocused && isWindowFocused)
                 {
-                    HandleWindowFocusRegained(projectRoot, ref world);
+                    if (watchPtr != null && _hotReloadEnabled)
+                    {
+                        PollHotReloadEvents(watchPtr, projectRoot, ref world);
+                    }
+
+                    HandleWindowFocusRegained(projectRoot, ref world, watchPtr);
                 }
 
                 _wasWindowFocused = isWindowFocused;
@@ -333,7 +369,7 @@ public sealed unsafe class EditorApp
                 if (win.Minimized != 0 || (win.Window != nint.Zero && (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
                 {
                     _playController.Poll(_console);
-                    PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayWhileMinimized);
+                    PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayWhileMinimized, watchPtr);
                     if (launchPlayWhileMinimized)
                     {
                         LaunchPlayNow(projectRoot);
@@ -361,6 +397,7 @@ public sealed unsafe class EditorApp
 
             if (watchPtr != null)
             {
+                _activeWatchPtr = null;
                 StopProjectWatches(watchPtr);
                 AssetWatchSystem.Stop(watchPtr);
             }
@@ -533,7 +570,7 @@ public sealed unsafe class EditorApp
         ImGui.NewFrame();
 
         _playController.Poll(_console);
-        PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayNow);
+        PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayNow, _activeWatchPtr);
         if (launchPlayNow)
         {
             LaunchPlayNow(projectRoot);
@@ -551,12 +588,7 @@ public sealed unsafe class EditorApp
         AssetBrowserAction browserAction = _assetBrowser.DrawPanel(_thumbnailCache, _imguiRenderer);
         if (_assetBrowser.ConsumeManualRefreshSignal())
         {
-            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: true);
-            _stageAssets.LogPendingIndexWarnings(_console);
-            _levelWorkspace.MarkSceneDirty();
-            _uiWorkspace.MarkAssetsDirty();
-            _vfxWorkspace.MarkAssetsDirty();
-            _packController.RefreshStaleStatus(projectRoot);
+            HandleManualAssetRefresh(projectRoot, ref world, _activeWatchPtr, invalidateThumbnails: false);
         }
 
         if (browserAction.Kind != AssetBrowserActionKind.None)
@@ -1581,6 +1613,7 @@ public sealed unsafe class EditorApp
                     {
                         RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
                         _console.Info($"Saved VFX preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+                        OnVfxPresetSaved(_vfxWorkspace.VfxDoc.FilePath, effectiveRoot);
                     }
                     else
                     {
@@ -1627,6 +1660,7 @@ public sealed unsafe class EditorApp
                 {
                     RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
                     _console.Info($"Saved VFX preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+                    OnVfxPresetSaved(_vfxWorkspace.VfxDoc.FilePath, effectiveRoot);
                 }
                 else
                 {
@@ -2079,6 +2113,7 @@ public sealed unsafe class EditorApp
                 RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
                 savedCount++;
                 _console.Info($"Saved VFX Preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+                OnVfxPresetSaved(_vfxWorkspace.VfxDoc.FilePath, projectRoot, allowBrowserRefresh: false);
             }
             else
             {
@@ -2493,7 +2528,7 @@ public sealed unsafe class EditorApp
         switch (action.Kind)
         {
             case PendingDestructiveActionKind.NewVfx:
-                SaveOrQueueVfx(ref savedCount, ref anyFailed);
+                SaveOrQueueVfx(projectRoot, ref savedCount, ref anyFailed);
                 break;
 
             case PendingDestructiveActionKind.NewLook:
@@ -2519,7 +2554,7 @@ public sealed unsafe class EditorApp
             case PendingDestructiveActionKind.OpenDocument:
                 if (action.TargetPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
                 {
-                    SaveOrQueueVfx(ref savedCount, ref anyFailed);
+                    SaveOrQueueVfx(projectRoot, ref savedCount, ref anyFailed);
                 }
                 else if (action.TargetPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2539,7 +2574,7 @@ public sealed unsafe class EditorApp
         }
     }
 
-    private void SaveOrQueueVfx(ref int savedCount, ref bool anyFailed)
+    private void SaveOrQueueVfx(string projectRoot, ref int savedCount, ref bool anyFailed)
     {
         if (!_vfxWorkspace.VfxDoc.IsDirty)
         {
@@ -2555,6 +2590,7 @@ public sealed unsafe class EditorApp
             RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
             savedCount++;
             _console.Info($"Saved VFX Preset: '{_vfxWorkspace.VfxDoc.FilePath}'");
+            OnVfxPresetSaved(_vfxWorkspace.VfxDoc.FilePath, projectRoot, allowBrowserRefresh: false);
         }
         else
         {
@@ -3111,8 +3147,16 @@ public sealed unsafe class EditorApp
             targetPath: fullPath);
     }
 
-    internal void HandleWindowFocusRegained(string projectRoot, ref EngineWorld world)
+    internal void HandleWindowFocusRegained(string projectRoot, ref EngineWorld world, AssetWatchState* watchPtr = null)
     {
+        AssetWatchState* effectiveWatch = watchPtr != null ? watchPtr : _activeWatchPtr;
+        if (effectiveWatch != null && _hotReloadEnabled)
+        {
+            PollHotReloadEvents(effectiveWatch, projectRoot, ref world);
+        }
+
+        EnsureProjectWatchesAttached(effectiveWatch, projectRoot);
+        _thumbnailCache.InvalidateStaleEntries();
         _packController.RefreshStaleStatus(projectRoot);
         _assetBrowser.Refresh();
         _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: false);
@@ -3121,6 +3165,46 @@ public sealed unsafe class EditorApp
         _uiWorkspace.MarkAssetsDirty();
         _vfxWorkspace.MarkAssetsDirty();
         _levelWorkspace.RefreshActiveSceneLookIfMissing(projectRoot, in world);
+    }
+
+    internal void HandleManualAssetRefresh(
+        string projectRoot,
+        ref EngineWorld world,
+        AssetWatchState* watchPtr = null,
+        bool invalidateThumbnails = true)
+    {
+        AssetWatchState* effectiveWatch = watchPtr != null ? watchPtr : _activeWatchPtr;
+        EnsureProjectWatchesAttached(effectiveWatch, projectRoot);
+        if (invalidateThumbnails)
+        {
+            _thumbnailCache.InvalidateAll();
+        }
+
+        _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: true);
+        _stageAssets.LogPendingIndexWarnings(_console);
+        _levelWorkspace.MarkSceneDirty();
+        _uiWorkspace.MarkAssetsDirty();
+        _vfxWorkspace.MarkAssetsDirty();
+        _packController.RefreshStaleStatus(projectRoot);
+    }
+
+    internal void OnVfxPresetSaved(string? savedPath, string projectRoot, bool allowBrowserRefresh = true)
+    {
+        if (string.IsNullOrWhiteSpace(savedPath))
+        {
+            return;
+        }
+
+        if (allowBrowserRefresh && !_assetBrowser.ContainsAssetPath(savedPath))
+        {
+            _assetBrowser.Refresh();
+        }
+
+        _stageAssets.ClearFailedCache();
+        if (_levelWorkspace.TryRefreshReferencedVfx(savedPath, projectRoot))
+        {
+            _console.Info($"Refreshed level viewport from saved VFX preset '{Path.GetFileName(savedPath)}'.");
+        }
     }
 
     internal void OnLookPresetSaved(string? savedPath, string projectRoot, in EngineWorld world, bool allowBrowserRefresh = true)
@@ -3486,6 +3570,10 @@ public sealed unsafe class EditorApp
                     OnLookPresetSaved(effectiveSavedPath, projectRoot, allowBrowserRefresh: false);
                 }
             }
+            else if (target == "vfx")
+            {
+                OnVfxPresetSaved(effectiveSavedPath, projectRoot, allowBrowserRefresh: false);
+            }
 
             _saveAsSceneSlot = null;
             if (!TryPromptNextPendingSaveAs(projectRoot))
@@ -3540,94 +3628,245 @@ public sealed unsafe class EditorApp
         return true;
     }
 
-    private void RecordInternalSave(string? path)
+    private static bool TryNormalizeSavePath(string? path, out string normalized)
     {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        try
-        {
-            string normalized = Path.GetFullPath(path);
-            _recentInternalSaves[normalized] = Stopwatch.GetTimestamp();
-        }
-        catch
-        {
-        }
-    }
-
-    private bool IsSuppressedInternalSave(string fullPath)
-    {
-        if (string.IsNullOrWhiteSpace(fullPath) || _recentInternalSaves.Count == 0)
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(path) || path.IndexOf('\0') >= 0)
         {
             return false;
         }
 
         try
         {
-            string normalized = Path.GetFullPath(fullPath);
-            if (_recentInternalSaves.TryGetValue(normalized, out long savedTick))
-            {
-                double elapsedMs = (Stopwatch.GetTimestamp() - savedTick) * 1000.0 / Stopwatch.Frequency;
-                if (elapsedMs <= 500.0)
-                {
-                    return true;
-                }
+            string osPath = !OperatingSystem.IsWindows() && path.IndexOf('\\') >= 0
+                ? path.Replace('\\', '/')
+                : path;
+            normalized = Path.GetFullPath(osPath);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
-                _recentInternalSaves.Remove(normalized);
+    private void RecordInternalSave(string? path)
+    {
+        if (!TryNormalizeSavePath(path, out string normalized))
+        {
+            return;
+        }
+
+        try
+        {
+            var fi = new FileInfo(normalized);
+            if (!fi.Exists)
+            {
+                return;
             }
+
+            _recentInternalSaves[normalized] = new InternalSaveStamp(
+                Stopwatch.GetTimestamp(),
+                fi.Length,
+                fi.LastWriteTimeUtc.Ticks);
         }
         catch
         {
         }
-
-        return false;
     }
 
-    private void StartProjectWatches(AssetWatchState* watchPtr, string projectRoot)
+    private bool IsSuppressedInternalSave(string fullPath, long eventFileLength = -1L, long eventLastWriteUtcTicks = -1L)
     {
-        string assetsDir = Path.Combine(projectRoot, EditorPackController.AssetsFolderName);
-        string rawAssetsDir = Path.Combine(projectRoot, EditorPackController.RawAssetsFolderName);
-        bool watchedCanonical = false;
-
-        if (Directory.Exists(assetsDir))
+        if (_recentInternalSaves.Count == 0 || !TryNormalizeSavePath(fullPath, out string normalized))
         {
-            _assetsWatch = AssetWatchSystem.WatchDirectory(watchPtr, assetsDir, ".json", recursive: true);
-            watchedCanonical = true;
+            return false;
         }
 
-        if (Directory.Exists(rawAssetsDir))
+        if (!_recentInternalSaves.TryGetValue(normalized, out InternalSaveStamp saved))
         {
-            _rawAssetsWatch = AssetWatchSystem.WatchDirectory(watchPtr, rawAssetsDir, ".json", recursive: true);
-            watchedCanonical = true;
+            return false;
         }
 
-        if (!watchedCanonical)
+        double elapsedMs = (Stopwatch.GetTimestamp() - saved.TimestampTicks) * 1000.0 / Stopwatch.Frequency;
+        if (elapsedMs > 500.0)
         {
-            _projectWatch = AssetWatchSystem.WatchDirectory(watchPtr, projectRoot, ".json", recursive: true);
+            _recentInternalSaves.Remove(normalized);
+            return false;
         }
+
+        long curLen;
+        long curTicks;
+        if (eventFileLength >= 0L && eventLastWriteUtcTicks >= 0L)
+        {
+            curLen = eventFileLength;
+            curTicks = eventLastWriteUtcTicks;
+        }
+        else
+        {
+            try
+            {
+                var fi = new FileInfo(normalized);
+                if (!fi.Exists)
+                {
+                    _recentInternalSaves.Remove(normalized);
+                    return false;
+                }
+
+                curLen = fi.Length;
+                curTicks = fi.LastWriteTimeUtc.Ticks;
+            }
+            catch
+            {
+                _recentInternalSaves.Remove(normalized);
+                return false;
+            }
+        }
+
+        _recentInternalSaves.Remove(normalized);
+        return curLen == saved.FileLength && curTicks == saved.LastWriteUtcTicks;
     }
 
-    private void StopProjectWatches(AssetWatchState* watchPtr)
+    internal void StartProjectWatches(AssetWatchState* watchPtr, string projectRoot)
     {
-        if (_assetsWatch.IsValid)
+        StopProjectWatches(watchPtr);
+        _ = EnsureProjectWatchesAttached(watchPtr, projectRoot);
+    }
+
+    /// <summary>
+    /// Event-driven watch attachment (called at startup, window focus regain, manual Asset Browser refresh,
+    /// and Pack completion — ZERO per-frame disk I/O). Watches <c>assets/</c> and <c>raw_assets/</c> with
+    /// <c>"*"</c> so media, tilemaps, shaders, rigs, fonts, and JSON edits fire live events, and automatically
+    /// attaches watches if <c>assets/</c> or <c>raw_assets/</c> is created after editor startup.
+    /// </summary>
+    internal bool EnsureProjectWatchesAttached(AssetWatchState* watchPtr, string projectRoot)
+    {
+        if (watchPtr == null || string.IsNullOrWhiteSpace(projectRoot) || projectRoot.IndexOf('\0') >= 0)
         {
-            AssetWatchSystem.Unwatch(watchPtr, _assetsWatch);
-            _assetsWatch = AssetWatchHandle.Invalid;
+            return false;
         }
 
-        if (_rawAssetsWatch.IsValid)
+        string fullRoot;
+        try
         {
-            AssetWatchSystem.Unwatch(watchPtr, _rawAssetsWatch);
-            _rawAssetsWatch = AssetWatchHandle.Invalid;
+            string osRoot = !OperatingSystem.IsWindows() && projectRoot.IndexOf('\\') >= 0
+                ? projectRoot.Replace('\\', '/')
+                : projectRoot;
+            fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(osRoot));
+        }
+        catch
+        {
+            return false;
         }
 
-        if (_projectWatch.IsValid)
+        if (!Directory.Exists(fullRoot))
         {
-            AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
-            _projectWatch = AssetWatchHandle.Invalid;
+            return false;
         }
+
+        StringComparison pathCmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        if (!string.IsNullOrEmpty(_watchedProjectRoot) &&
+            !string.Equals(_watchedProjectRoot, fullRoot, pathCmp))
+        {
+            StopProjectWatches(watchPtr);
+        }
+
+        if (_assetsWatch.IsValid && _rawAssetsWatch.IsValid)
+        {
+            if (_projectWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
+                _projectWatch = AssetWatchHandle.Invalid;
+            }
+
+            return false;
+        }
+
+        bool attachedAny = false;
+        string assetsDir = Path.Combine(fullRoot, EditorPackController.AssetsFolderName);
+        string rawAssetsDir = Path.Combine(fullRoot, EditorPackController.RawAssetsFolderName);
+
+        if (!_assetsWatch.IsValid && Directory.Exists(assetsDir))
+        {
+            _assetsWatch = AssetWatchSystem.WatchDirectory(
+                watchPtr,
+                assetsDir,
+                "*",
+                recursive: true,
+                flags: AssetWatchFlags.SkipBuildAndHiddenDirs);
+            if (_assetsWatch.IsValid)
+            {
+                attachedAny = true;
+            }
+        }
+
+        if (!_rawAssetsWatch.IsValid && Directory.Exists(rawAssetsDir))
+        {
+            _rawAssetsWatch = AssetWatchSystem.WatchDirectory(
+                watchPtr,
+                rawAssetsDir,
+                "*",
+                recursive: true,
+                flags: AssetWatchFlags.SkipBuildAndHiddenDirs);
+            if (_rawAssetsWatch.IsValid)
+            {
+                attachedAny = true;
+            }
+        }
+
+        if (_assetsWatch.IsValid || _rawAssetsWatch.IsValid)
+        {
+            if (_projectWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
+                _projectWatch = AssetWatchHandle.Invalid;
+            }
+        }
+        else if (!_projectWatch.IsValid)
+        {
+            _projectWatch = AssetWatchSystem.WatchDirectory(
+                watchPtr,
+                fullRoot,
+                "*",
+                recursive: true,
+                flags: AssetWatchFlags.SkipBuildAndHiddenDirs | AssetWatchFlags.SkipTopLevelBundlesAndBuild);
+            if (_projectWatch.IsValid)
+            {
+                attachedAny = true;
+            }
+        }
+
+        if (_assetsWatch.IsValid || _rawAssetsWatch.IsValid || _projectWatch.IsValid)
+        {
+            _watchedProjectRoot = fullRoot;
+        }
+
+        return attachedAny;
+    }
+
+    internal void StopProjectWatches(AssetWatchState* watchPtr)
+    {
+        if (watchPtr != null)
+        {
+            if (_assetsWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _assetsWatch);
+            }
+
+            if (_rawAssetsWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _rawAssetsWatch);
+            }
+
+            if (_projectWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
+            }
+        }
+
+        _assetsWatch = AssetWatchHandle.Invalid;
+        _rawAssetsWatch = AssetWatchHandle.Invalid;
+        _projectWatch = AssetWatchHandle.Invalid;
+        _watchedProjectRoot = string.Empty;
     }
 
     private static bool IsRelativePathInsideRoot(string relativePath)
@@ -3640,9 +3879,14 @@ public sealed unsafe class EditorApp
 
     internal static bool IsIgnoredHotReloadPath(string fullPath, string projectRoot)
     {
-        if (string.IsNullOrWhiteSpace(fullPath) || fullPath.IndexOf('\0') >= 0)
+        if (string.IsNullOrWhiteSpace(fullPath))
         {
             return false;
+        }
+
+        if (fullPath.IndexOf('\0') >= 0)
+        {
+            return true;
         }
 
         string candidate = fullPath;
@@ -3705,8 +3949,19 @@ public sealed unsafe class EditorApp
         }
 
         string[] segments = candidate.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        string fileName = segments[segments.Length - 1];
+        if (IsIgnoredHotReloadFileName(fileName))
+        {
+            return true;
+        }
+
         // Check directory segments (exclude the final file name segment)
-        int dirCount = segments.Length > 0 ? segments.Length - 1 : 0;
+        int dirCount = segments.Length - 1;
         if (hasProjectRelativeRoot && dirCount > 0)
         {
             int topIdx = 0;
@@ -3729,11 +3984,9 @@ public sealed unsafe class EditorApp
         for (int i = 0; i < dirCount; i++)
         {
             string seg = segments[i];
-            if (seg.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+            if ((seg[0] == '.' && !seg.Equals(".", StringComparison.Ordinal) && !seg.Equals("..", StringComparison.Ordinal)) ||
+                seg.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
                 seg.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals(".vs", StringComparison.OrdinalIgnoreCase) ||
-                seg.Equals(".idea", StringComparison.OrdinalIgnoreCase) ||
                 seg.Equals("dist", StringComparison.OrdinalIgnoreCase) ||
                 seg.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
             {
@@ -3744,15 +3997,68 @@ public sealed unsafe class EditorApp
         return false;
     }
 
-    private static bool IsReloadableVisualAssetPath(string fullPath)
+    private static bool IsIgnoredHotReloadFileName(string fileName)
+    {
+        if (string.IsNullOrEmpty(fileName))
+        {
+            return false;
+        }
+
+        // Dotfiles (.DS_Store, .gitignore, .foo.png.swp, .#lock, etc.)
+        if (fileName[0] == '.')
+        {
+            return true;
+        }
+
+        // Trailing tilde backups (hero.png~, main.blevel.json~)
+        if (fileName[fileName.Length - 1] == '~')
+        {
+            return true;
+        }
+
+        // Office temp locks (~$...) and Emacs auto-saves (#...#)
+        if (fileName.StartsWith("~$", StringComparison.Ordinal) ||
+            (fileName.Length >= 2 && fileName[0] == '#' && fileName[fileName.Length - 1] == '#'))
+        {
+            return true;
+        }
+
+        // OS metadata files
+        if (fileName.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("Desktop.ini", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("ehthumbs.db", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("ehthumbs_vista.db", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("Icon\r", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Atomic-save temp, backup, editor swap, IDE safe-write, partial download, and lock files
+        return fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".temp", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".swp", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".swo", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".swn", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".swx", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".part", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".partial", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".orig", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith(".lck", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith("___jb_tmp___", StringComparison.OrdinalIgnoreCase) ||
+               fileName.EndsWith("___jb_old___", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPreviewMediaAssetPath(string fullPath)
     {
         if (string.IsNullOrEmpty(fullPath))
         {
             return false;
         }
 
-        if (fullPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase) ||
-            fullPath.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
+        if (fullPath.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -3766,43 +4072,100 @@ public sealed unsafe class EditorApp
                ext.Equals(".glb", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".gltf", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".bglb", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".ttc", StringComparison.OrdinalIgnoreCase) ||
                ext.Equals(".brig", StringComparison.OrdinalIgnoreCase) ||
-               ext.Equals(".bpack", StringComparison.OrdinalIgnoreCase) ||
-               ext.Equals(".ldtk", StringComparison.OrdinalIgnoreCase) ||
-               ext.Equals(".tmj", StringComparison.OrdinalIgnoreCase);
+               ext.Equals(".bpack", StringComparison.OrdinalIgnoreCase);
     }
 
     private void PollHotReloadEvents(AssetWatchState* watchPtr, string projectRoot, ref EngineWorld world)
     {
-        bool changedAny = false;
-        bool packJsonChanged = false;
-        bool visualAssetChanged = false;
+        List<(string Full, string Rel, long FileLength, long LastWriteUtcTicks)>? batch = null;
         while (AssetWatchSystem.PollChanged(watchPtr, out AssetWatchEvent ev))
         {
             string full = ev.FullPath.Length > 0 ? ev.FullPath.ToString() : string.Empty;
+            string rel = ev.RelativePath.Length > 0 ? ev.RelativePath.ToString() : full;
+            batch ??= new List<(string Full, string Rel, long FileLength, long LastWriteUtcTicks)>(8);
+            batch.Add((full, rel, ev.FileLength, ev.LastWriteUtcTicks));
+        }
+
+        if (batch != null)
+        {
+            _ = ProcessHotReloadEntries(batch, projectRoot, ref world);
+        }
+    }
+
+    internal int ProcessHotReloadPaths(IReadOnlyList<string> fullPaths, string projectRoot, ref EngineWorld world)
+    {
+        if (fullPaths == null || fullPaths.Count == 0)
+        {
+            return 0;
+        }
+
+        var batch = new List<(string Full, string Rel, long FileLength, long LastWriteUtcTicks)>(fullPaths.Count);
+        for (int i = 0; i < fullPaths.Count; i++)
+        {
+            string full = fullPaths[i] ?? string.Empty;
+            string rel = full;
+            if (!string.IsNullOrWhiteSpace(full) && !string.IsNullOrWhiteSpace(projectRoot))
+            {
+                try
+                {
+                    rel = Path.GetRelativePath(projectRoot, full).Replace('\\', '/');
+                }
+                catch
+                {
+                    rel = full;
+                }
+            }
+
+            batch.Add((full, rel, -1L, -1L));
+        }
+
+        return ProcessHotReloadEntries(batch, projectRoot, ref world);
+    }
+
+    private int ProcessHotReloadEntries(
+        List<(string Full, string Rel, long FileLength, long LastWriteUtcTicks)> entries,
+        string projectRoot,
+        ref EngineWorld world)
+    {
+        bool hadFailedBefore = _stageAssets.HasFailedAssets;
+        int processedCount = 0;
+        bool packJsonChanged = false;
+        List<string>? changedMediaPaths = null;
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            string full = entries[i].Full;
+            string rel = entries[i].Rel;
+
             if (!string.IsNullOrEmpty(full) &&
-                (IsIgnoredHotReloadPath(full, projectRoot) || IsSuppressedInternalSave(full)))
+                (IsIgnoredHotReloadPath(full, projectRoot) ||
+                 IsSuppressedInternalSave(full, entries[i].FileLength, entries[i].LastWriteUtcTicks)))
             {
                 continue;
             }
 
             _hotReloadEventCount++;
-            changedAny = true;
+            processedCount++;
+
             if (!string.IsNullOrEmpty(full))
             {
                 if (string.Equals(Path.GetFileName(full), "pack.json", StringComparison.OrdinalIgnoreCase))
                 {
                     packJsonChanged = true;
                 }
-                else if (IsReloadableVisualAssetPath(full))
+                else if (IsPreviewMediaAssetPath(full) ||
+                         _stageAssets.ContainsLoadedFile(full) ||
+                         _stageAssets.ContainsFailedFile(full))
                 {
-                    visualAssetChanged = true;
+                    changedMediaPaths ??= new List<string>(4);
+                    changedMediaPaths.Add(full);
                 }
             }
 
-            string rel = ev.RelativePath.Length > 0 ? ev.RelativePath.ToString() : full;
             _console.Info($"[Hot-Reload] Detected file change: '{rel}'");
 
             if (!string.IsNullOrEmpty(full))
@@ -3811,20 +4174,33 @@ public sealed unsafe class EditorApp
             }
         }
 
-        if (changedAny)
+        if (processedCount > 0)
         {
-            _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: visualAssetChanged);
-            _stageAssets.LogPendingIndexWarnings(_console);
-            _uiWorkspace.MarkAssetsDirty();
-            if (packJsonChanged || visualAssetChanged)
+            bool mediaAssetChanged = changedMediaPaths != null && changedMediaPaths.Count > 0;
+            if (packJsonChanged || mediaAssetChanged)
             {
-                _levelWorkspace.MarkSceneDirty();
-                _vfxWorkspace.MarkAssetsDirty();
+                _stageAssets.RefreshProjectIndexForHotReload(
+                    projectRoot,
+                    changedMediaPaths,
+                    ref world,
+                    out bool reloadedProjectAssets,
+                    out bool syncedRegionsInPlace,
+                    out bool workspacesNeedRefresh);
+                _stageAssets.LogPendingIndexWarnings(_console);
+
+                if (reloadedProjectAssets || syncedRegionsInPlace || workspacesNeedRefresh || hadFailedBefore)
+                {
+                    _levelWorkspace.MarkSceneDirty();
+                    _uiWorkspace.MarkAssetsDirty();
+                    _vfxWorkspace.MarkAssetsDirty();
+                }
             }
 
             _assetBrowser.Refresh();
             _packController.RefreshStaleStatus(projectRoot);
         }
+
+        return processedCount;
     }
 
     internal void HandleHotReloadFileChanged(string fullPath, string projectRoot, in EngineWorld world)
@@ -3832,6 +4208,11 @@ public sealed unsafe class EditorApp
         if (string.IsNullOrWhiteSpace(fullPath))
         {
             return;
+        }
+
+        if (EditorThumbnailCache.IsSupportedImageFile(fullPath))
+        {
+            _thumbnailCache.InvalidatePath(fullPath);
         }
 
         int sceneIdx = _levelWorkspace.FindSceneIndexByFilePath(fullPath);
@@ -3844,6 +4225,7 @@ public sealed unsafe class EditorApp
             }
             else if (_levelWorkspace.ReloadSceneAt(sceneIdx, out string reloadErr))
             {
+                _stageAssets.ClearFailedCache();
                 _console.Info($"[Hot-Reload] Reloaded level scene '{slot.Doc.DisplayName}'.");
             }
             else
@@ -3884,6 +4266,64 @@ public sealed unsafe class EditorApp
             {
                 _console.Error($"[Hot-Reload] Failed to refresh active level Look preset: {levelLookErr}");
             }
+        }
+
+        if (fullPath.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            if (AreSameFilePath(_vfxWorkspace.VfxDoc.FilePath, fullPath))
+            {
+                if (_vfxWorkspace.VfxDoc.IsDirty)
+                {
+                    _console.Warn($"[Hot-Reload] Skipping auto-reload of VFX preset '{_vfxWorkspace.VfxDoc.DisplayName}' due to unsaved local edits.");
+                }
+                else if (File.Exists(fullPath))
+                {
+                    if (_vfxWorkspace.VfxDoc.TryLoadFromFile(fullPath, out string vfxErr))
+                    {
+                        _stageAssets.ClearFailedCache();
+                        _vfxWorkspace.MarkAssetsDirty();
+                        _console.Info($"[Hot-Reload] Reloaded VFX preset '{_vfxWorkspace.VfxDoc.DisplayName}'.");
+                    }
+                    else
+                    {
+                        _console.Error($"[Hot-Reload] Failed to reload VFX preset '{_vfxWorkspace.VfxDoc.DisplayName}': {vfxErr}");
+                    }
+                }
+            }
+
+            if (_levelWorkspace.TryRefreshReferencedVfx(fullPath, projectRoot))
+            {
+                _stageAssets.ClearFailedCache();
+                _console.Info($"[Hot-Reload] Refreshed level viewport from VFX preset '{Path.GetFileName(fullPath)}'.");
+            }
+        }
+
+        if (fullPath.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase) &&
+            AreSameFilePath(_uiWorkspace.Doc.FilePath, fullPath))
+        {
+            if (_uiWorkspace.Doc.IsDirty)
+            {
+                _console.Warn($"[Hot-Reload] Skipping auto-reload of UI layout '{_uiWorkspace.Doc.DisplayName}' due to unsaved local edits.");
+            }
+            else if (File.Exists(fullPath))
+            {
+                if (_uiWorkspace.Doc.TryLoadFromFile(fullPath, out string uiErr))
+                {
+                    _stageAssets.ClearFailedCache();
+                    _uiWorkspace.MarkLayoutDirty();
+                    _console.Info($"[Hot-Reload] Reloaded UI layout '{_uiWorkspace.Doc.DisplayName}'.");
+                }
+                else
+                {
+                    _console.Error($"[Hot-Reload] Failed to reload UI layout '{_uiWorkspace.Doc.DisplayName}': {uiErr}");
+                }
+            }
+        }
+
+        if (LevelWorkspace.IsTilemapFileExtension(fullPath) &&
+            _levelWorkspace.TryRefreshReferencedTilemap(fullPath, projectRoot))
+        {
+            _console.Info($"[Hot-Reload] Refreshed level viewport from tilemap '{Path.GetFileName(fullPath)}'.");
         }
     }
 
@@ -3951,21 +4391,24 @@ public sealed unsafe class EditorApp
     internal void PollPackAndPendingPlay(string projectRoot, out bool shouldLaunchPlayNow)
     {
         EngineWorld emptyWorld = default;
-        PollPackAndPendingPlay(projectRoot, ref emptyWorld, out shouldLaunchPlayNow);
+        PollPackAndPendingPlay(projectRoot, ref emptyWorld, out shouldLaunchPlayNow, watchPtr: null);
     }
 
-    internal void PollPackAndPendingPlay(string projectRoot, ref EngineWorld world, out bool shouldLaunchPlayNow)
+    internal void PollPackAndPendingPlay(string projectRoot, ref EngineWorld world, out bool shouldLaunchPlayNow, AssetWatchState* watchPtr = null)
     {
         shouldLaunchPlayNow = false;
         _packController.Poll(_console, out bool refreshAssetsAfterPack, out EditorPackOutcome packOutcome);
         if (packOutcome != EditorPackOutcome.None)
         {
+            AssetWatchState* effectiveWatch = watchPtr != null ? watchPtr : _activeWatchPtr;
+            EnsureProjectWatchesAttached(effectiveWatch, projectRoot);
             _packController.RefreshStaleStatus(projectRoot);
         }
 
         if (refreshAssetsAfterPack)
         {
             _assetBrowser.Refresh();
+            _thumbnailCache.InvalidateStaleEntries();
             _stageAssets.RefreshProjectIndex(projectRoot, ref world, reloadLoadedAssets: true);
             _stageAssets.LogPendingIndexWarnings(_console);
             _levelWorkspace.MarkSceneDirty();
@@ -4043,6 +4486,7 @@ public sealed unsafe class EditorApp
                 {
                     RecordInternalSave(_vfxWorkspace.VfxDoc.FilePath);
                     savedCount++;
+                    OnVfxPresetSaved(_vfxWorkspace.VfxDoc.FilePath, effectiveRoot, allowBrowserRefresh: false);
                 }
                 else
                 {
@@ -7791,7 +8235,10 @@ public sealed unsafe class EditorApp
                 // 11. Wave 1: Canonical Asset Keys, pack.json/.bpack Parity Across All 3 Workspaces & Path-Safety Self-Test
                 RunAssetKeyParitySelfTest(tempDir, ref world, ref alloc, stageAssets);
 
-                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity verified.");
+                // 12. Wave 2: Full "*" Hot-Reload, Late Watch Attachment, VFX/UI/Tilemap Live Sync & Thumbnail/Preview Invalidation
+                RunHotReloadAndCacheInvalidationSelfTest(tempDir);
+
+                Console.WriteLine($"[BringEditor --headless] PASS: VFX+Look (particles={world.Particles.ParticleCount}), Level ({levelReload.Objects.Count} objs, {levelReload.Colliders.Count} cols, {levelReload.Markers.Count} markers + multi-scene additive + LookPreset picker/sync verified), UI ({uiReload.Nodes.Count} nodes, hit={centerPick}), .bproj CLI/save, PlayController, PackController, Studio UI, FolderTree/Thumbnails/9-Slice/Anchors/QuitGuard, AssetKey/3-Workspace Parity, HotReload/CacheInvalidation verified.");
                 Console.WriteLine($"[BringEditor --headless] {ldtkSummary}");
                 Console.WriteLine($"[BringEditor --headless] {tiledSummary}");
             }
@@ -9918,6 +10365,1233 @@ public sealed unsafe class EditorApp
         }
     }
 
+    private static void RunHotReloadAndCacheInvalidationSelfTest(string tempDir)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+
+        string proj = Path.Combine(tempDir, "wave2_hotreload_proj");
+        string scenesDir = Path.Combine(proj, "assets", "scenes");
+        string vfxDir = Path.Combine(proj, "assets", "vfx");
+        string uiDir = Path.Combine(proj, "assets", "ui");
+        string mapsDir = Path.Combine(proj, "assets", "maps");
+        string shadersDir = Path.Combine(proj, "assets", "shaders");
+        string rawCommonDir = Path.Combine(proj, "raw_assets", "common");
+        string rawUiDir = Path.Combine(rawCommonDir, "ui");
+        string rawModelsDir = Path.Combine(rawCommonDir, "models");
+        string bundlesDir = Path.Combine(proj, "bundles");
+
+        Directory.CreateDirectory(scenesDir);
+        Directory.CreateDirectory(vfxDir);
+        Directory.CreateDirectory(uiDir);
+        Directory.CreateDirectory(mapsDir);
+        Directory.CreateDirectory(shadersDir);
+        Directory.CreateDirectory(rawUiDir);
+        Directory.CreateDirectory(rawModelsDir);
+        Directory.CreateDirectory(bundlesDir);
+
+        // 1. IsIgnoredHotReloadPath: temp/swap/backup/partial/OS noise/dotfiles/dotdirs vs real assets
+        string[] ignoredCases =
+        {
+            Path.Combine(scenesDir, "main.blevel.json.tmp"),
+            Path.Combine(vfxDir, "fire.vfx.json.1234abcd.tmp"),
+            Path.Combine(vfxDir, "fire.vfx.json.bak"),
+            Path.Combine(rawUiDir, "panel.png~"),
+            Path.Combine(rawUiDir, ".panel.png.swp"),
+            Path.Combine(rawUiDir, "panel.png.swp"),
+            Path.Combine(rawUiDir, "panel.png.swo"),
+            Path.Combine(rawUiDir, "panel.png.part"),
+            Path.Combine(rawUiDir, "panel.png.crdownload"),
+            Path.Combine(rawUiDir, "panel.png.partial"),
+            Path.Combine(rawUiDir, "panel.png.orig"),
+            Path.Combine(rawUiDir, "panel.png.lock"),
+            Path.Combine(rawUiDir, "panel.png.lck"),
+            Path.Combine(rawUiDir, "panel.png.temp"),
+            Path.Combine(scenesDir, "#main.blevel.json#"),
+            Path.Combine(rawUiDir, "~$sheet.xlsx"),
+            Path.Combine(rawUiDir, ".DS_Store"),
+            Path.Combine(rawUiDir, "Thumbs.db"),
+            Path.Combine(rawUiDir, "Desktop.ini"),
+            Path.Combine(rawCommonDir, ".hidden", "secret.png"),
+            Path.Combine(proj, "assets", ".vscode", "settings.json"),
+            Path.Combine(bundlesDir, "common.bpack"),
+            Path.Combine(bundlesDir, "common.bpack.tmp"),
+            Path.Combine(scenesDir, "main.blevel.json___jb_tmp___"),
+            Path.Combine(scenesDir, "main.blevel.json___jb_old___"),
+            Path.Combine(rawUiDir, "null\0char.png"),
+            Path.Combine(proj, "build", "preview.png"),
+            Path.Combine(proj, "dist", "hero.png"),
+            Path.Combine(proj, "bin", "debug.png"),
+            Path.Combine(proj, "obj", "cache.png"),
+        };
+
+        for (int i = 0; i < ignoredCases.Length; i++)
+        {
+            if (!IsIgnoredHotReloadPath(ignoredCases[i], proj))
+            {
+                throw new InvalidOperationException($"IsIgnoredHotReloadPath failed to ignore noise path '{ignoredCases[i]}'.");
+            }
+        }
+
+        string[] watchedCases =
+        {
+            Path.Combine(rawUiDir, "panel.png"),
+            Path.Combine(rawUiDir, "bg.jpg"),
+            Path.Combine(rawUiDir, "bg.jpeg"),
+            Path.Combine(rawUiDir, "hero~1.png"),
+            Path.Combine(rawUiDir, "#1_icon.png"),
+            Path.Combine(rawUiDir, "my.sprite.png"),
+            Path.Combine(proj, "assets", "bundles", "foo.png"),
+            Path.Combine(rawCommonDir, "build", "brick.png"),
+            Path.Combine(rawModelsDir, "prop.glb"),
+            Path.Combine(rawModelsDir, "prop.gltf"),
+            Path.Combine(rawModelsDir, "prop.bin"),
+            Path.Combine(rawCommonDir, "fonts", "main.ttf"),
+            Path.Combine(rawCommonDir, "rigs", "hero.rig2d.json"),
+            Path.Combine(rawCommonDir, "pack.json"),
+            Path.Combine(mapsDir, "dungeon.ldtk"),
+            Path.Combine(mapsDir, "dungeon.ldtkl"),
+            Path.Combine(mapsDir, "town.tmj"),
+            Path.Combine(shadersDir, "water.hlsl"),
+            Path.Combine(vfxDir, "fire.vfx.json"),
+            Path.Combine(uiDir, "hud.ui.json"),
+            Path.Combine(scenesDir, "primary.blevel.json"),
+        };
+
+        for (int i = 0; i < watchedCases.Length; i++)
+        {
+            if (IsIgnoredHotReloadPath(watchedCases[i], proj))
+            {
+                throw new InvalidOperationException($"IsIgnoredHotReloadPath falsely ignored valid asset path '{watchedCases[i]}'.");
+            }
+        }
+
+        // Relative projectRoot handling: top-level bundles/build ignored while nested assets/bundles and raw_assets/.../build are watched
+        if (!IsIgnoredHotReloadPath("rel_proj/bundles/common.bpack", "rel_proj") ||
+            !IsIgnoredHotReloadPath("bundles/common.bpack", "rel_proj") ||
+            IsIgnoredHotReloadPath("rel_proj/assets/bundles/foo.png", "rel_proj") ||
+            IsIgnoredHotReloadPath("assets/bundles/foo.png", "rel_proj") ||
+            IsIgnoredHotReloadPath("rel_proj/raw_assets/common/build/brick.png", "rel_proj") ||
+            IsIgnoredHotReloadPath("raw_assets/common/build/brick.png", "rel_proj"))
+        {
+            throw new InvalidOperationException("IsIgnoredHotReloadPath failed relative projectRoot top-level vs nested folder classification.");
+        }
+
+        // Write media, pack.json, VFX, UI, tilemap, and level files for end-to-end deterministic tests
+        DateTime baseUtc = new DateTime(2026, 4, 1, 12, 0, 0, DateTimeKind.Utc);
+
+        string panelPng = Path.Combine(rawUiDir, "panel.png");
+        string otherPng = Path.Combine(rawUiDir, "other.png");
+        string propGlb = Path.Combine(rawModelsDir, "prop.glb");
+        string packJson = Path.Combine(rawCommonDir, "pack.json");
+        string commonBpack = Path.Combine(bundlesDir, "common.bpack");
+
+        WriteSolidTestPng(panelPng, 8, 8, 255, 0, 0, 255);
+        WriteSolidTestPng(otherPng, 8, 8, 0, 255, 0, 255);
+        File.WriteAllBytes(propGlb, GlbBuilder.BuildGlb(GlbBuilder.CreateBoxSpec(new Vec3(1f, 1f, 1f), ColorF.White, metallic: 0.1f, roughness: 0.5f)));
+        File.WriteAllText(
+            packJson,
+            "{\n  \"sprites\": [\n    { \"path\": \"ui/panel.png\", \"slice\": [2, 2, 2, 2], \"pivot\": [0.5, 0.5] }\n  ]\n}\n",
+            new UTF8Encoding(false));
+
+        File.SetLastWriteTimeUtc(panelPng, baseUtc);
+        File.SetLastWriteTimeUtc(otherPng, baseUtc);
+        File.SetLastWriteTimeUtc(propGlb, baseUtc);
+        File.SetLastWriteTimeUtc(packJson, baseUtc);
+        Directory.SetLastWriteTimeUtc(rawUiDir, baseUtc);
+        Directory.SetLastWriteTimeUtc(rawModelsDir, baseUtc);
+        Directory.SetLastWriteTimeUtc(rawCommonDir, baseUtc);
+
+        File.WriteAllBytes(commonBpack, new byte[] { 1, 2, 3, 4 });
+        File.SetLastWriteTimeUtc(commonBpack, baseUtc.AddSeconds(60));
+
+        string fireVfxPath = Path.Combine(vfxDir, "fire.vfx.json");
+        string sparkVfxPath = Path.Combine(vfxDir, "spark.vfx.json");
+        string hiddenVfxPath = Path.Combine(vfxDir, "hidden_only.vfx.json");
+        string uiPath = Path.Combine(uiDir, "hud.ui.json");
+        string ldtkPath = Path.Combine(mapsDir, "dungeon.ldtk");
+        string tmjPath = Path.Combine(mapsDir, "town.tmj");
+        string primaryScenePath = Path.Combine(scenesDir, "primary.blevel.json");
+        string additiveScenePath = Path.Combine(scenesDir, "additive.blevel.json");
+        string hiddenScenePath = Path.Combine(scenesDir, "hidden.blevel.json");
+
+        VfxPresetData firePreset = VfxPresetData.Default;
+        firePreset.Name = FixedString64.From("fire");
+        firePreset.EmitRate = 24f;
+        firePreset.SpriteRegionName = FixedString256.From("ui/panel");
+        VfxDataSystem.SaveToFile(fireVfxPath, in firePreset, indented: true);
+
+        VfxPresetData sparkPreset = VfxPresetData.Default;
+        sparkPreset.Name = FixedString64.From("spark");
+        sparkPreset.EmitRate = 18f;
+        VfxDataSystem.SaveToFile(sparkVfxPath, in sparkPreset, indented: true);
+
+        VfxPresetData hiddenPreset = VfxPresetData.Default;
+        hiddenPreset.Name = FixedString64.From("hidden_only");
+        hiddenPreset.EmitRate = 9f;
+        VfxDataSystem.SaveToFile(hiddenVfxPath, in hiddenPreset, indented: true);
+
+        const string Ldtk1Tile = "{\"defaultGridSize\":16,\"levels\":[{\"identifier\":\"L0\",\"pxWid\":32,\"pxHei\":32,\"layerInstances\":[{\"__type\":\"IntGrid\",\"__cWid\":2,\"__cHei\":2,\"__gridSize\":16,\"intGridCsv\":[1,0,0,0]}]}]}";
+        const string Ldtk4Tiles = "{\"defaultGridSize\":16,\"levels\":[{\"identifier\":\"L0\",\"pxWid\":32,\"pxHei\":32,\"layerInstances\":[{\"__type\":\"IntGrid\",\"__cWid\":2,\"__cHei\":2,\"__gridSize\":16,\"intGridCsv\":[1,1,1,1]}]}]}";
+        const string Tmj1Tile = "{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"name\":\"Ground\",\"width\":2,\"height\":2,\"data\":[1,0,0,0]}]}";
+        const string Tmj3Tiles = "{\"width\":2,\"height\":2,\"tilewidth\":16,\"tileheight\":16,\"layers\":[{\"type\":\"tilelayer\",\"name\":\"Ground\",\"width\":2,\"height\":2,\"data\":[1,1,1,0]}]}";
+
+        File.WriteAllText(ldtkPath, Ldtk1Tile, new UTF8Encoding(false));
+        File.WriteAllText(tmjPath, Tmj1Tile, new UTF8Encoding(false));
+
+        // Initial 2-node UI layout with panel SpriteRegion
+        var uiSeedDoc = new UiDocument();
+        uiSeedDoc.Name = "hud";
+        uiSeedDoc.Nodes.Clear();
+        UiStyle uiRootStyle = UiStyle.DefaultContainer();
+        uiRootStyle.Width = UiSize.Fixed(120f);
+        uiRootStyle.Height = UiSize.Fixed(60f);
+        var uiRoot = new UiLayoutNodeData
+        {
+            Id = StringId.Hash("root_panel"),
+            IdText = FixedString64.From("root_panel"),
+            Name = FixedString64.From("RootPanel"),
+            ParentIndex = -1,
+            Kind = UiNodeKind.Image,
+            AtlasRegionName = FixedString256.From("ui/panel"),
+            Style = uiRootStyle,
+            Visible = 1,
+        };
+        uiSeedDoc.Nodes.Add(uiRoot);
+        var uiChild = new UiLayoutNodeData
+        {
+            Id = StringId.Hash("child_lbl"),
+            IdText = FixedString64.From("child_lbl"),
+            Name = FixedString64.From("ChildLabel"),
+            ParentIndex = 0,
+            Kind = UiNodeKind.Label,
+            Style = UiStyle.DefaultLabel(default, 0.45f),
+            Text = FixedString256.From("Initial"),
+            Visible = 1,
+        };
+        uiSeedDoc.Nodes.Add(uiChild);
+        if (!uiSeedDoc.SaveAs(uiPath, out string saveErr))
+        {
+            throw new InvalidOperationException($"Wave 2 UI setup save failed: {saveErr}");
+        }
+
+        // Primary scene: Sprite (ui/panel), GltfModel (models/prop), ParticleEmitter (fire.vfx.json), Tilemap (dungeon.ldtk)
+        var primaryDoc = new LevelDocument();
+        primaryDoc.NewEmpty("primary");
+        LevelObjectData spriteObj = LevelObjectData.Default;
+        spriteObj.Id = StringId.Hash("spr_panel");
+        spriteObj.Name = FixedString64.From("PanelSprite");
+        spriteObj.Kind = LevelObjectKind.Sprite;
+        spriteObj.AssetName = FixedString256.From("ui/panel");
+        spriteObj.SpriteDrawMode = SpriteDrawMode.Sliced;
+        primaryDoc.Objects.Add(spriteObj);
+
+        LevelObjectData modelObj = LevelObjectData.Default;
+        modelObj.Id = StringId.Hash("mdl_prop");
+        modelObj.Name = FixedString64.From("PropModel");
+        modelObj.Kind = LevelObjectKind.GltfModel;
+        modelObj.AssetName = FixedString256.From("models/prop");
+        primaryDoc.Objects.Add(modelObj);
+
+        LevelObjectData fireEmitterObj = LevelObjectData.Default;
+        fireEmitterObj.Id = StringId.Hash("em_fire");
+        fireEmitterObj.Name = FixedString64.From("FireEmitter");
+        fireEmitterObj.Kind = LevelObjectKind.ParticleEmitter;
+        fireEmitterObj.AssetName = FixedString256.From("assets/vfx/fire.vfx.json");
+        primaryDoc.Objects.Add(fireEmitterObj);
+
+        LevelObjectData ldtkObj = LevelObjectData.Default;
+        ldtkObj.Id = StringId.Hash("map_dungeon");
+        ldtkObj.Name = FixedString64.From("DungeonMap");
+        ldtkObj.Kind = LevelObjectKind.Tilemap;
+        ldtkObj.AssetName = FixedString256.From("assets/maps/dungeon.ldtk");
+        primaryDoc.Objects.Add(ldtkObj);
+
+        if (!primaryDoc.SaveAs(primaryScenePath, out saveErr))
+        {
+            throw new InvalidOperationException($"Wave 2 primary scene save failed: {saveErr}");
+        }
+
+        // Visible additive scene: ParticleEmitter (spark.vfx.json), Tilemap (town.tmj)
+        var additiveDoc = new LevelDocument();
+        additiveDoc.NewEmpty("additive");
+        LevelObjectData sparkEmitterObj = LevelObjectData.Default;
+        sparkEmitterObj.Id = StringId.Hash("em_spark");
+        sparkEmitterObj.Name = FixedString64.From("SparkEmitter");
+        sparkEmitterObj.Kind = LevelObjectKind.ParticleEmitter;
+        sparkEmitterObj.AssetName = FixedString256.From("assets/vfx/spark.vfx.json");
+        additiveDoc.Objects.Add(sparkEmitterObj);
+
+        LevelObjectData tmjObj = LevelObjectData.Default;
+        tmjObj.Id = StringId.Hash("map_town");
+        tmjObj.Name = FixedString64.From("TownMap");
+        tmjObj.Kind = LevelObjectKind.Tilemap;
+        tmjObj.AssetName = FixedString256.From("assets/maps/town.tmj");
+        additiveDoc.Objects.Add(tmjObj);
+
+        if (!additiveDoc.SaveAs(additiveScenePath, out saveErr))
+        {
+            throw new InvalidOperationException($"Wave 2 additive scene save failed: {saveErr}");
+        }
+
+        // Hidden additive scene: ParticleEmitter (hidden_only.vfx.json)
+        var hiddenDoc = new LevelDocument();
+        hiddenDoc.NewEmpty("hidden");
+        LevelObjectData hiddenEmitterObj = LevelObjectData.Default;
+        hiddenEmitterObj.Id = StringId.Hash("em_hidden");
+        hiddenEmitterObj.Name = FixedString64.From("HiddenEmitter");
+        hiddenEmitterObj.Kind = LevelObjectKind.ParticleEmitter;
+        hiddenEmitterObj.AssetName = FixedString256.From("assets/vfx/hidden_only.vfx.json");
+        hiddenDoc.Objects.Add(hiddenEmitterObj);
+
+        if (!hiddenDoc.SaveAs(hiddenScenePath, out saveErr))
+        {
+            throw new InvalidOperationException($"Wave 2 hidden scene save failed: {saveErr}");
+        }
+
+        EngineAllocators localAlloc = EngineAllocators.Create(
+            persistentBytes: 16 * 1024 * 1024,
+            frameBytes: 2 * 1024 * 1024,
+            scratchBytes: 8 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld localWorld = EngineWorld.Create(ref localAlloc.Persistent, maxEntities: 2048, maxParticles: 4096);
+        AssetWatchState* watchPtr = null;
+
+        var hotApp = new EditorApp(new EditorLaunchOptions { ProjectDir = proj, Headless = true });
+        try
+        {
+            hotApp._stageAssets.Initialize(ref localWorld, ref localAlloc);
+            hotApp._assetBrowser.SetProjectRoot(proj);
+            hotApp._stageAssets.RefreshProjectIndex(proj);
+            hotApp._packController.RefreshStaleStatus(proj);
+            hotApp._vfxWorkspace.Initialize(ref localWorld, ref localAlloc, hotApp._stageAssets);
+            hotApp._levelWorkspace.Initialize(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            hotApp._uiWorkspace.Initialize(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            if (hotApp._packController.HasStaleBundles)
+            {
+                throw new InvalidOperationException("Wave 2 setup expected up-to-date common.bpack (HasStaleBundles == false).");
+            }
+
+            // Open primary + additive + hidden scenes, VFX, and UI documents
+            if (!hotApp.OpenDocumentFile(primaryScenePath, ref localWorld, ref localAlloc, proj) ||
+                !hotApp.OpenSceneAdditiveFile(additiveScenePath, ref localWorld, proj) ||
+                !hotApp.OpenSceneAdditiveFile(hiddenScenePath, ref localWorld, proj) ||
+                !hotApp._levelWorkspace.SetSceneVisible(2, false) ||
+                !hotApp.OpenDocumentFile(fireVfxPath, ref localWorld, ref localAlloc, proj) ||
+                !hotApp.OpenDocumentFile(uiPath, ref localWorld, ref localAlloc, proj))
+            {
+                throw new InvalidOperationException("Wave 2 setup failed to open test authoring documents.");
+            }
+
+            // Sync all 3 workspaces so project assets are loaded into hotApp._stageAssets
+            InputState emptyInput = default;
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            hotApp._vfxWorkspace.EnsureAssetsSynced(ref localWorld, proj, ref localAlloc, hotApp._stageAssets);
+            hotApp._uiWorkspace.StepHeadlessLayout(ref localWorld, ref localAlloc, in emptyInput, 1f / 60f, proj);
+
+            // Ignored noise files in ProcessHotReloadPaths must be completely filtered out
+            int eventsBeforeNoise = hotApp.HotReloadEventCount;
+            int noiseProcessed = hotApp.ProcessHotReloadPaths(
+                new[] { Path.Combine(rawUiDir, "panel.png.tmp"), Path.Combine(rawUiDir, ".DS_Store"), Path.Combine(rawUiDir, "Thumbs.db") },
+                proj,
+                ref localWorld);
+            if (noiseProcessed != 0 || hotApp.HotReloadEventCount != eventsBeforeNoise)
+            {
+                throw new InvalidOperationException($"ProcessHotReloadPaths failed to ignore noise files (processed={noiseProcessed}).");
+            }
+
+            // 2a. Clean .vfx.json hot-reload -> reloads live VfxDoc + marks VfxWorkspace & LevelWorkspace dirty
+            firePreset.EmitRate = 77f;
+            VfxDataSystem.SaveToFile(fireVfxPath, in firePreset, indented: true);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // Preserve unsaved local scene edit across referenced .vfx.json hot-reload
+            LevelObjectData editedModel = hotApp._levelWorkspace.Scenes[0].Doc.Objects[1];
+            editedModel.Position = new Vec3(42f, 0f, 0f);
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects[1] = editedModel;
+            hotApp._levelWorkspace.Scenes[0].Doc.CommitUndo();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            uint bundleGenBeforeVfx = hotApp._stageAssets.ProjectBundle.Generation;
+            hotApp.ProcessHotReloadPaths(new[] { fireVfxPath }, proj, ref localWorld);
+
+            if (MathF.Abs(hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate - 77f) > 1e-3f ||
+                hotApp._vfxWorkspace.VfxDoc.IsDirty ||
+                !hotApp._vfxWorkspace.AssetsDirty ||
+                !hotApp._levelWorkspace.IsSceneDirty ||
+                hotApp._stageAssets.ProjectBundle.Generation != bundleGenBeforeVfx ||
+                !hotApp._levelWorkspace.Scenes[0].Doc.IsDirty ||
+                MathF.Abs(hotApp._levelWorkspace.Scenes[0].Doc.Objects[1].Position.X - 42f) > 1e-3f)
+            {
+                throw new InvalidOperationException("Clean .vfx.json hot-reload did not reload VfxDoc, preserve dirty level edits, or avoid unnecessary asset unload.");
+            }
+
+            hotApp._vfxWorkspace.EnsureAssetsSynced(ref localWorld, proj, ref localAlloc, hotApp._stageAssets);
+            ParticleEmitterData* liveVfxEm = ParticleSystem.TryGetEmitter(in localWorld.Particles, hotApp._vfxWorkspace.Emitter);
+            if (liveVfxEm == null || MathF.Abs(liveVfxEm->EmitRate - 77f) > 1e-3f)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace live emitter did not update after clean .vfx.json hot-reload.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!TryFindSceneEmitterRate(in localWorld, hotApp._levelWorkspace.Scenes[0].RuntimeSceneId, out float levelFireRate) ||
+                MathF.Abs(levelFireRate - 77f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"LevelWorkspace fire emitter did not pick up hot-reloaded EmitRate=77 (got {levelFireRate}).");
+            }
+
+            // 2b. Dirty .vfx.json hot-reload -> skips VfxDoc reload with warning, preserves local edits, still refreshes LevelWorkspace
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 123f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            firePreset.EmitRate = 33f;
+            VfxDataSystem.SaveToFile(fireVfxPath, in firePreset, indented: true);
+            int warnsBeforeDirtyVfx = hotApp._console.WarnCount;
+            hotApp.ProcessHotReloadPaths(new[] { fireVfxPath }, proj, ref localWorld);
+            if (hotApp._console.WarnCount != warnsBeforeDirtyVfx + 1 ||
+                MathF.Abs(hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate - 123f) > 1e-3f ||
+                !hotApp._vfxWorkspace.VfxDoc.IsDirty ||
+                !hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("Dirty .vfx.json hot-reload did not warn & preserve VfxDoc edits while refreshing LevelWorkspace.");
+            }
+
+            // 2c. Clean .ui.json hot-reload (shrinking node count from 2 -> 1 clamps selection immediately in MarkLayoutDirty and after layout sync)
+            hotApp._uiWorkspace.StepHeadlessLayout(ref localWorld, ref localAlloc, in emptyInput, 1f / 60f, proj);
+            hotApp._uiWorkspace.SelectNodeForTest(1);
+            if (hotApp._uiWorkspace.SelectedNodeIndex != 1)
+            {
+                throw new InvalidOperationException("Wave 2 UI setup failed to select node index 1 before shrinking 2 -> 1.");
+            }
+
+            var uiReloadDoc = new UiDocument();
+            uiReloadDoc.Name = "hud_reloaded";
+            uiReloadDoc.Nodes.Clear();
+            var reloadedRoot = new UiLayoutNodeData
+            {
+                Id = StringId.Hash("reloaded_root"),
+                IdText = FixedString64.From("reloaded_root"),
+                Name = FixedString64.From("ReloadedRoot"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Image,
+                AtlasRegionName = FixedString256.From("ui/panel"),
+                Style = uiRootStyle,
+                Visible = 1,
+            };
+            uiReloadDoc.Nodes.Add(reloadedRoot);
+            if (!uiReloadDoc.SaveAs(uiPath, out saveErr))
+            {
+                throw new InvalidOperationException($"Wave 2 UI reload fixture save failed: {saveErr}");
+            }
+
+            hotApp.ProcessHotReloadPaths(new[] { uiPath }, proj, ref localWorld);
+            if (hotApp._uiWorkspace.Doc.Nodes.Count != 1 ||
+                hotApp._uiWorkspace.Doc.Nodes[0].Name.ToString() != "ReloadedRoot" ||
+                hotApp._uiWorkspace.Doc.IsDirty ||
+                !hotApp._uiWorkspace.IsLayoutDirty ||
+                hotApp._uiWorkspace.SelectedNodeIndex != 0)
+            {
+                throw new InvalidOperationException($"Clean .ui.json hot-reload did not reload UiWorkspace.Doc, mark layout dirty, and clamp SelectedNodeIndex immediately (got {hotApp._uiWorkspace.SelectedNodeIndex}).");
+            }
+
+            hotApp._uiWorkspace.StepHeadlessLayout(ref localWorld, ref localAlloc, in emptyInput, 1f / 60f, proj);
+            if (hotApp._uiWorkspace.IsLayoutDirty || hotApp._uiWorkspace.SelectedNodeIndex != 0)
+            {
+                throw new InvalidOperationException($"UiWorkspace did not sync layout or preserve clamped SelectedNodeIndex==0 after clean hot-reload (got {hotApp._uiWorkspace.SelectedNodeIndex}).");
+            }
+
+            // 2d. Dirty .ui.json hot-reload -> skips with warning & preserves edits
+            hotApp._uiWorkspace.Doc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("local_unsaved_lbl"),
+                IdText = FixedString64.From("local_unsaved_lbl"),
+                Name = FixedString64.From("LocalUnsavedLabel"),
+                ParentIndex = 0,
+                Kind = UiNodeKind.Label,
+                Style = UiStyle.DefaultLabel(default, 0.45f),
+                Text = FixedString256.From("Unsaved"),
+                Visible = 1,
+            });
+            hotApp._uiWorkspace.Doc.CommitUndo();
+            if (!hotApp._uiWorkspace.Doc.IsDirty || hotApp._uiWorkspace.Doc.Nodes.Count != 2)
+            {
+                throw new InvalidOperationException("Wave 2 dirty UI setup failed.");
+            }
+
+            int warnsBeforeDirtyUi = hotApp._console.WarnCount;
+            hotApp.ProcessHotReloadPaths(new[] { uiPath }, proj, ref localWorld);
+            if (hotApp._console.WarnCount != warnsBeforeDirtyUi + 1 ||
+                !hotApp._uiWorkspace.Doc.IsDirty ||
+                hotApp._uiWorkspace.Doc.Nodes.Count != 2)
+            {
+                throw new InvalidOperationException("Dirty .ui.json hot-reload did not warn and preserve local UI edits.");
+            }
+
+            // 3. OnVfxPresetSaved across ALL VFX save paths (Save both tabs, Save As, Auto-Save, Save-before-action, Save & Quit)
+            // 3a. SaveActiveDocument (VFX tab active)
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            hotApp._activeWorkspace = EditorWorkspaceKind.VfxLook;
+            hotApp._vfxWorkspace.SelectVfxTab();
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 55f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.SaveActiveDocument(in localWorld, proj);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("SaveActiveDocument (VFX tab) did not trigger OnVfxPresetSaved to refresh LevelWorkspace.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!TryFindSceneEmitterRate(in localWorld, hotApp._levelWorkspace.Scenes[0].RuntimeSceneId, out float savedRateVfxTab) ||
+                MathF.Abs(savedRateVfxTab - 55f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"LevelWorkspace did not reflect SaveActiveDocument VFX EmitRate=55 (got {savedRateVfxTab}).");
+            }
+
+            // 3b. SaveActiveDocument (Look tab active while pathed VfxDoc is dirty)
+            string dummyLookPath = Path.Combine(proj, "assets", "looks", "temp.look.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(dummyLookPath)!);
+            hotApp._vfxWorkspace.LookDoc.SaveAs(dummyLookPath, out _);
+            hotApp._vfxWorkspace.SelectLookTab();
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 61f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.SaveActiveDocument(in localWorld, proj);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("SaveActiveDocument (Look tab with dirty VfxDoc) did not trigger OnVfxPresetSaved.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // 3c. TryCommitSaveAs targeting additive scene's spark.vfx.json
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 64f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.BeginSaveAs("vfx", proj);
+            hotApp._modalFilePath = sparkVfxPath;
+            if (!hotApp.TryCommitSaveAs(proj, ref localWorld, ref localAlloc, out string saveAsErr) ||
+                !hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException($"TryCommitSaveAs (VFX) did not trigger OnVfxPresetSaved for visible additive scene (err='{saveAsErr}').");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!TryFindSceneEmitterRate(in localWorld, hotApp._levelWorkspace.Scenes[1].RuntimeSceneId, out float additiveSparkRate) ||
+                MathF.Abs(additiveSparkRate - 64f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Visible additive scene did not refresh spark.vfx.json EmitRate=64 after Save As (got {additiveSparkRate}).");
+            }
+
+            // 3d. AutoSavePathedDirtyDocuments
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 68f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            int autoSavedVfx = hotApp.AutoSavePathedDirtyDocuments(proj, in localWorld);
+            if (autoSavedVfx < 1 || !hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException($"AutoSavePathedDirtyDocuments did not trigger OnVfxPresetSaved (saved={autoSavedVfx}).");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // 3e. Save-before-action (BeginSaveAndContinuePendingAction -> NewVfx)
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 71f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            bool immediateNew = hotApp.RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref localWorld, ref localAlloc, proj);
+            if (immediateNew || !hotApp.BeginSaveAndContinuePendingAction(ref localWorld, ref localAlloc, proj) || !hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("BeginSaveAndContinuePendingAction (VFX) did not trigger OnVfxPresetSaved.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // 3f. Save & Quit (BeginSaveAllAndQuit)
+            if (!hotApp.OpenDocumentFile(fireVfxPath, ref localWorld, ref localAlloc, proj))
+            {
+                throw new InvalidOperationException("Failed to re-open fire.vfx.json for BeginSaveAllAndQuit VFX test.");
+            }
+
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 73f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.BeginSaveAllAndQuit(proj, ref localWorld);
+            hotApp._quitRequested = false;
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("BeginSaveAllAndQuit (VFX) did not trigger OnVfxPresetSaved.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // 3g. Hidden-only VFX must NOT mark LevelWorkspace dirty
+            hotApp.OnVfxPresetSaved(hiddenVfxPath, proj);
+            if (hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("OnVfxPresetSaved spuriously marked LevelWorkspace dirty for a hidden-only scene's VFX.");
+            }
+
+            // 3h. External .ldtk and .tmj tilemap hot-reload refreshes LevelWorkspace without losing unsaved edits
+            LevelObjectData editedBeforeTilemap = hotApp._levelWorkspace.Scenes[0].Doc.Objects[1];
+            editedBeforeTilemap.Position = new Vec3(43f, 0f, 0f);
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects[1] = editedBeforeTilemap;
+            hotApp._levelWorkspace.Scenes[0].Doc.CommitUndo();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            int ldtkEntitiesBefore = CountSceneEntities(in localWorld, hotApp._levelWorkspace.Scenes[0].RuntimeSceneId, ref localAlloc.Scratch);
+            File.WriteAllText(ldtkPath, Ldtk4Tiles, new UTF8Encoding(false));
+            hotApp.ProcessHotReloadPaths(new[] { ldtkPath }, proj, ref localWorld);
+            if (!hotApp._levelWorkspace.IsSceneDirty ||
+                !hotApp._levelWorkspace.Scenes[0].Doc.IsDirty ||
+                MathF.Abs(hotApp._levelWorkspace.Scenes[0].Doc.Objects[1].Position.X - 43f) > 1e-3f)
+            {
+                throw new InvalidOperationException("External .ldtk hot-reload did not mark LevelWorkspace dirty or lost unsaved scene edits.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            int ldtkEntitiesAfter = CountSceneEntities(in localWorld, hotApp._levelWorkspace.Scenes[0].RuntimeSceneId, ref localAlloc.Scratch);
+            if (ldtkEntitiesAfter <= ldtkEntitiesBefore)
+            {
+                throw new InvalidOperationException($"LevelWorkspace did not rebuild updated .ldtk tiles (before={ldtkEntitiesBefore}, after={ldtkEntitiesAfter}).");
+            }
+
+            int tmjEntitiesBefore = CountSceneEntities(in localWorld, hotApp._levelWorkspace.Scenes[1].RuntimeSceneId, ref localAlloc.Scratch);
+            File.WriteAllText(tmjPath, Tmj3Tiles, new UTF8Encoding(false));
+            hotApp.ProcessHotReloadPaths(new[] { tmjPath }, proj, ref localWorld);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("External .tmj hot-reload did not mark LevelWorkspace dirty for visible additive scene.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            int tmjEntitiesAfter = CountSceneEntities(in localWorld, hotApp._levelWorkspace.Scenes[1].RuntimeSceneId, ref localAlloc.Scratch);
+            if (tmjEntitiesAfter <= tmjEntitiesBefore)
+            {
+                throw new InvalidOperationException($"LevelWorkspace did not rebuild updated .tmj tiles (before={tmjEntitiesBefore}, after={tmjEntitiesAfter}).");
+            }
+
+            // 4a. Fast in-place slice-only pack.json hot-reload (NO ProjectBundle unload, updates SpriteRegionData in-place)
+            uint bundleGenBeforeSlice = hotApp._stageAssets.ProjectBundle.Generation;
+            File.WriteAllText(
+                packJson,
+                "{\n  \"sprites\": [\n    { \"path\": \"ui/panel.png\", \"slice\": [3, 4, 5, 6], \"pivot\": [0.25, 0.75] }\n  ]\n}\n",
+                new UTF8Encoding(false));
+            File.SetLastWriteTimeUtc(packJson, baseUtc.AddSeconds(120));
+
+            hotApp.ProcessHotReloadPaths(new[] { packJson }, proj, ref localWorld);
+            if (hotApp._stageAssets.ProjectBundle.Generation != bundleGenBeforeSlice ||
+                !AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/panel"), out SpriteRegionData inPlaceRegion) ||
+                MathF.Abs(inPlaceRegion.SliceBorders.X - 3f) > 1e-4f ||
+                MathF.Abs(inPlaceRegion.SliceBorders.W - 6f) > 1e-4f ||
+                MathF.Abs(inPlaceRegion.Pivot.X - 0.25f) > 1e-4f ||
+                !hotApp._levelWorkspace.IsSceneDirty ||
+                !hotApp._uiWorkspace.IsAssetsDirty ||
+                !hotApp._vfxWorkspace.AssetsDirty ||
+                !hotApp._packController.HasStaleBundles)
+            {
+                throw new InvalidOperationException("Slice-only pack.json hot-reload did not sync SpriteRegionData in-place or update stale Pack status.");
+            }
+
+            // Reset common.bpack fresh again before testing .png hot-reload
+            File.SetLastWriteTimeUtc(commonBpack, baseUtc.AddSeconds(180));
+            hotApp._packController.RefreshStaleStatus(proj);
+            if (hotApp._packController.HasStaleBundles)
+            {
+                throw new InvalidOperationException("Wave 2 setup expected fresh common.bpack before .png edit.");
+            }
+
+            // 4b. External .png hot-reload updates Pack * stale badge, invokes EditorThumbnailCache.InvalidatePath, and reloads pixels
+            hotApp._thumbnailCache.SeedThumbnailForTest(panelPng, textureId: 101UL, width: 8, height: 8);
+            hotApp._thumbnailCache.SeedFullPreviewForTest(panelPng, textureId: 102UL, width: 8, height: 8);
+            hotApp._thumbnailCache.SeedThumbnailForTest(otherPng, textureId: 103UL, width: 8, height: 8);
+
+            WriteSolidTestPng(panelPng, 16, 16, 0, 0, 255, 255);
+            File.SetLastWriteTimeUtc(panelPng, baseUtc.AddSeconds(240));
+            uint bundleGenBeforePng = hotApp._stageAssets.ProjectBundle.Generation;
+
+            hotApp.ProcessHotReloadPaths(new[] { panelPng }, proj, ref localWorld);
+            if (!hotApp._packController.HasStaleBundles ||
+                hotApp._thumbnailCache.ContainsThumbnail(panelPng) ||
+                hotApp._thumbnailCache.HasFullPreviewFor(panelPng) ||
+                hotApp._thumbnailCache.PendingReleaseCount != 2 ||
+                !hotApp._thumbnailCache.ContainsThumbnail(otherPng) ||
+                hotApp._stageAssets.ProjectBundle.Generation == bundleGenBeforePng)
+            {
+                throw new InvalidOperationException("External .png hot-reload did not flip Pack *, invalidate panel thumbnail/preview, preserve unrelated thumbnail, or reload PreviewStageAssets.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            hotApp._uiWorkspace.StepHeadlessLayout(ref localWorld, ref localAlloc, in emptyInput, 1f / 60f, proj);
+            hotApp._vfxWorkspace.EnsureAssetsSynced(ref localWorld, proj, ref localAlloc, hotApp._stageAssets);
+
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/panel"), out SpriteRegionData reloadedPanelRegion) ||
+                (int)reloadedPanelRegion.PixelSize.X != 16 ||
+                (int)reloadedPanelRegion.PixelSize.Y != 16)
+            {
+                throw new InvalidOperationException("Reloaded ui/panel SpriteRegionData did not reflect new 16x16 PNG dimensions.");
+            }
+
+            TextureAssetData* panelTexPtr = AssetSystem.TryGetTexture(in localWorld.Assets, reloadedPanelRegion.AtlasTexture);
+            if (panelTexPtr == null || panelTexPtr->Pixels == null || panelTexPtr->Pixels[0] != 0 || panelTexPtr->Pixels[2] != 255)
+            {
+                throw new InvalidOperationException("Reloaded ui/panel texture pixels did not update to blue (0,0,255,255).");
+            }
+
+            // 4c. Same-size + same-mtime .png overwrite via hot-reload still reloads reliably
+            DateTime pinnedUtc = File.GetLastWriteTimeUtc(panelPng);
+            WriteSolidTestPng(panelPng, 16, 16, 255, 255, 0, 255);
+            File.SetLastWriteTimeUtc(panelPng, pinnedUtc);
+            hotApp.ProcessHotReloadPaths(new[] { panelPng }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/panel"), out SpriteRegionData sameTickRegion))
+            {
+                throw new InvalidOperationException("Same-tick .png hot-reload failed to re-register ui/panel.");
+            }
+
+            TextureAssetData* sameTickTexPtr = AssetSystem.TryGetTexture(in localWorld.Assets, sameTickRegion.AtlasTexture);
+            if (sameTickTexPtr == null || sameTickTexPtr->Pixels == null || sameTickTexPtr->Pixels[0] != 255 || sameTickTexPtr->Pixels[1] != 255 || sameTickTexPtr->Pixels[2] != 0)
+            {
+                throw new InvalidOperationException("Same-tick .png hot-reload did not reload yellow (255,255,0,255) pixels.");
+            }
+
+            // 3i. P1-3: Internal save echo is suppressed when stamp matches, while immediate external overwrite (<500ms) is NOT suppressed
+            hotApp._activeWorkspace = EditorWorkspaceKind.VfxLook;
+            hotApp._vfxWorkspace.SelectVfxTab();
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 81f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.SaveActiveDocument(in localWorld, proj);
+            int echoProcessed = hotApp.ProcessHotReloadPaths(new[] { fireVfxPath }, proj, ref localWorld);
+            if (echoProcessed != 0)
+            {
+                throw new InvalidOperationException($"Unchanged-stamp echo right after SaveActiveDocument was not suppressed (processed={echoProcessed}).");
+            }
+
+            hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate = 82f;
+            hotApp._vfxWorkspace.VfxDoc.CommitUndo();
+            hotApp.SaveActiveDocument(in localWorld, proj);
+            VfxPresetData externalOverride = firePreset;
+            externalOverride.Name = FixedString64.From("fire_external_override_within_500ms");
+            externalOverride.EmitRate = 99f;
+            VfxDataSystem.SaveToFile(fireVfxPath, in externalOverride, indented: true);
+            int externalWithin500Processed = hotApp.ProcessHotReloadPaths(new[] { fireVfxPath }, proj, ref localWorld);
+            if (externalWithin500Processed != 1 ||
+                MathF.Abs(hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate - 99f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Immediate external overwrite within 500ms of SaveActiveDocument was falsely suppressed (processed={externalWithin500Processed}, emitRate={hotApp._vfxWorkspace.VfxDoc.Preset.EmitRate}).");
+            }
+
+            // 4d. Focus regain stale thumbnail invalidation (invalidates changed other.png, preserves unchanged panel.png)
+            hotApp._thumbnailCache.SeedThumbnailForTest(panelPng, textureId: 201UL, width: 16, height: 16);
+            hotApp._thumbnailCache.SeedThumbnailForTest(otherPng, textureId: 202UL, width: 8, height: 8);
+            WriteSolidTestPng(otherPng, 12, 12, 128, 64, 255, 255);
+            File.SetLastWriteTimeUtc(otherPng, baseUtc.AddSeconds(300));
+            hotApp.HandleWindowFocusRegained(proj, ref localWorld);
+            if (hotApp._thumbnailCache.ContainsThumbnail(otherPng) ||
+                !hotApp._thumbnailCache.ContainsThumbnail(panelPng))
+            {
+                throw new InvalidOperationException("HandleWindowFocusRegained did not selectively invalidate stale other.png thumbnail while keeping unchanged panel.png.");
+            }
+
+            // 4d2. P2-4 & P2-2: Failed thumbnail/full-preview entries invalidate on InvalidateStaleEntries even with unchanged stamp;
+            //      HandleManualAssetRefresh(invalidateThumbnails: false) avoids double invalidation
+            hotApp._thumbnailCache.SeedThumbnailForTest(panelPng, textureId: 0UL, width: 0, height: 0, failed: true);
+            hotApp._thumbnailCache.SeedFullPreviewForTest(otherPng, textureId: 0UL, width: 0, height: 0, failed: true);
+            int failedInvalidated = hotApp._thumbnailCache.InvalidateStaleEntries();
+            if (failedInvalidated != 2 ||
+                hotApp._thumbnailCache.ContainsThumbnail(panelPng) ||
+                hotApp._thumbnailCache.HasFullPreviewFor(otherPng))
+            {
+                throw new InvalidOperationException($"InvalidateStaleEntries did not evict failed thumbnail & full preview with unchanged stamps (invalidated={failedInvalidated}).");
+            }
+
+            hotApp._thumbnailCache.SeedThumbnailForTest(panelPng, textureId: 205UL, width: 16, height: 16);
+            hotApp.HandleManualAssetRefresh(proj, ref localWorld, invalidateThumbnails: false);
+            if (!hotApp._thumbnailCache.ContainsThumbnail(panelPng))
+            {
+                throw new InvalidOperationException("HandleManualAssetRefresh(invalidateThumbnails: false) unexpectedly discarded freshly uploaded thumbnail.");
+            }
+
+            hotApp.HandleManualAssetRefresh(proj, ref localWorld, invalidateThumbnails: true);
+            if (hotApp._thumbnailCache.ContainsThumbnail(panelPng))
+            {
+                throw new InvalidOperationException("HandleManualAssetRefresh(invalidateThumbnails: true) did not invalidate thumbnails.");
+            }
+
+            // 4e. External .glb hot-reload reloads updated mesh bounds cleanly
+            File.WriteAllBytes(propGlb, GlbBuilder.BuildGlb(GlbBuilder.CreateBoxSpec(new Vec3(4f, 4f, 4f), ColorF.White, metallic: 0.2f, roughness: 0.4f)));
+            File.SetLastWriteTimeUtc(propGlb, baseUtc.AddSeconds(360));
+            hotApp.ProcessHotReloadPaths(new[] { propGlb }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            GltfHandle propHandle = AssetSystem.FindGltf(in localWorld.Assets, StringId.Hash("models/prop"));
+            GltfModelAssetData* propPtr = AssetSystem.TryGetGltf(in localWorld.Assets, propHandle);
+            if (propPtr == null || MathF.Abs((propPtr->OverallBounds.Max.X - propPtr->OverallBounds.Min.X) - 4f) > 0.05f)
+            {
+                throw new InvalidOperationException("External .glb hot-reload did not reload updated 4x4x4 box bounds.");
+            }
+
+            // 4f. P2-1: .gltf companion .bin/.png (existing edit + missing-then-created .png) & Rig2D part .png hot-reload
+            string extGltfPath = Path.Combine(rawModelsDir, "ext_tri.gltf");
+            string extBinPath = Path.Combine(rawModelsDir, "ext_tri.bin");
+            string extTexPath = Path.Combine(rawModelsDir, "ext_albedo.png");
+            string lateGltfPath = Path.Combine(rawModelsDir, "late_tri.gltf");
+            string lateBinPath = Path.Combine(rawModelsDir, "late_tri.bin");
+            string lateTexPath = Path.Combine(rawModelsDir, "late_albedo.png");
+            string sentinelGltfPath = Path.Combine(rawModelsDir, "sentinel_tri.gltf");
+            string sentinelBinPath = Path.Combine(rawModelsDir, "sentinel_tri.bin");
+            string sentinelMissingPng = Path.Combine(rawModelsDir, "sentinel_unused.png");
+
+            WriteSolidTestPng(extTexPath, 8, 8, 255, 0, 0, 255);
+            WriteExternalTestGltf(extGltfPath, extBinPath, "ext_tri.bin", "ext_albedo.png", scale: 1f);
+            WriteExternalTestGltf(lateGltfPath, lateBinPath, "late_tri.bin", "late_albedo.png", scale: 1f);
+            WriteExternalTestGltf(sentinelGltfPath, sentinelBinPath, "sentinel_tri.bin", textureUri: null, scale: 1f, extraUnusedImageUri: "sentinel_unused.png");
+
+            string rawRigsDir = Path.Combine(rawCommonDir, "rigs");
+            Directory.CreateDirectory(rawRigsDir);
+            string rigBodyPng = Path.Combine(rawRigsDir, "body.png");
+            string rigHeroPath = Path.Combine(rawRigsDir, "hero.rig2d.json");
+            WriteSolidTestPng(rigBodyPng, 8, 8, 255, 0, 0, 255);
+            const string HotRigJson = """
+                {
+                  "name": "hero",
+                  "pixelsPerUnit": 100,
+                  "bones": [{ "name": "root", "x": 0, "y": 0 }],
+                  "slots": [{ "name": "s_body", "bone": "root", "attachment": "a_body" }],
+                  "skins": {
+                    "default": {
+                      "s_body": { "a_body": { "type": "region", "image": "rigs/body", "width": 8, "height": 8 } }
+                    }
+                  },
+                  "animations": { "idle": { "duration": 0.5 } }
+                }
+                """;
+            File.WriteAllText(rigHeroPath, HotRigJson, new UTF8Encoding(false));
+
+            LevelObjectData extModelObj = LevelObjectData.Default;
+            extModelObj.Id = StringId.Hash("mdl_ext_tri");
+            extModelObj.Name = FixedString64.From("ExtTriModel");
+            extModelObj.Kind = LevelObjectKind.GltfModel;
+            extModelObj.AssetName = FixedString256.From("models/ext_tri");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(extModelObj);
+
+            LevelObjectData lateModelObj = LevelObjectData.Default;
+            lateModelObj.Id = StringId.Hash("mdl_late_tri");
+            lateModelObj.Name = FixedString64.From("LateTriModel");
+            lateModelObj.Kind = LevelObjectKind.GltfModel;
+            lateModelObj.AssetName = FixedString256.From("models/late_tri");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(lateModelObj);
+
+            LevelObjectData sentinelModelObj = LevelObjectData.Default;
+            sentinelModelObj.Id = StringId.Hash("mdl_sentinel_tri");
+            sentinelModelObj.Name = FixedString64.From("SentinelTriModel");
+            sentinelModelObj.Kind = LevelObjectKind.GltfModel;
+            sentinelModelObj.AssetName = FixedString256.From("models/sentinel_tri");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(sentinelModelObj);
+
+            LevelObjectData rigObj = LevelObjectData.Default;
+            rigObj.Id = StringId.Hash("rig_hero");
+            rigObj.Name = FixedString64.From("HeroRig");
+            rigObj.Kind = LevelObjectKind.Rig2D;
+            rigObj.AssetName = FixedString256.From("rigs/hero");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(rigObj);
+
+            hotApp._stageAssets.RefreshProjectIndex(proj, ref localWorld, reloadLoadedAssets: true);
+            hotApp._levelWorkspace.MarkSceneDirty();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // Verify sentinel missing companion tracked without false reload while absent
+            if (!hotApp._stageAssets.ContainsLoadedFile(sentinelMissingPng))
+            {
+                throw new InvalidOperationException("P2-1 regression: missing .gltf companion image was not recorded with sentinel stamp.");
+            }
+
+            uint genBeforeAbsentCheck = hotApp._stageAssets.ProjectBundle.Generation;
+            hotApp.HandleWindowFocusRegained(proj, ref localWorld);
+            if (hotApp._stageAssets.ProjectBundle.Generation != genBeforeAbsentCheck)
+            {
+                throw new InvalidOperationException("P2-1 regression: still-absent sentinel .gltf companion triggered spurious ProjectBundle reload.");
+            }
+
+            // Create sentinel missing companion -> focus regain detects creation via HaveLoadedFilesChangedOnDisk
+            WriteSolidTestPng(sentinelMissingPng, 8, 8, 0, 128, 255, 255);
+            hotApp.HandleWindowFocusRegained(proj, ref localWorld);
+            if (hotApp._stageAssets.ProjectBundle.Generation == genBeforeAbsentCheck)
+            {
+                throw new InvalidOperationException("P2-1 regression: newly created sentinel .gltf companion did not trigger ProjectBundle reload.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+
+            // Edit existing .gltf companion .bin (scale 1 -> 5) and companion .png (red -> cyan)
+            WriteExternalTestGltfBin(extBinPath, scale: 5f);
+            hotApp.ProcessHotReloadPaths(new[] { extBinPath }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            GltfModelAssetData* extPtrAfterBin = AssetSystem.TryGetGltf(in localWorld.Assets, AssetSystem.FindGltf(in localWorld.Assets, StringId.Hash("models/ext_tri")));
+            if (extPtrAfterBin == null || MathF.Abs((extPtrAfterBin->OverallBounds.Max.X - extPtrAfterBin->OverallBounds.Min.X) - 5f) > 0.05f)
+            {
+                throw new InvalidOperationException("P2-1 regression: .gltf companion .bin hot-reload did not reload updated 5.0 bounds.");
+            }
+
+            WriteSolidTestPng(extTexPath, 8, 8, 0, 255, 255, 255);
+            hotApp.ProcessHotReloadPaths(new[] { extTexPath }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            GltfModelAssetData* extPtrAfterPng = AssetSystem.TryGetGltf(in localWorld.Assets, AssetSystem.FindGltf(in localWorld.Assets, StringId.Hash("models/ext_tri")));
+            MaterialAssetData* extMat = (extPtrAfterPng != null && extPtrAfterPng->PrimitiveCount > 0)
+                ? AssetSystem.TryGetMaterial(in localWorld.Assets, extPtrAfterPng->Primitives[0].Material)
+                : null;
+            TextureAssetData* extTex = extMat != null ? AssetSystem.TryGetTexture(in localWorld.Assets, extMat->BaseColorTexture) : null;
+            if (extTex == null || extTex->Pixels == null || extTex->Pixels[0] != 0 || extTex->Pixels[1] != 255 || extTex->Pixels[2] != 255)
+            {
+                throw new InvalidOperationException("P2-1 regression: .gltf companion .png hot-reload did not reload updated cyan texture pixels.");
+            }
+
+            // Missing-at-load .gltf companion .png (late_albedo.png): clear failed key cache first via OpenDocumentFile, then create .png
+            if (AssetSystem.FindGltf(in localWorld.Assets, StringId.Hash("models/late_tri")).IsValid)
+            {
+                throw new InvalidOperationException("P2-1 setup expected models/late_tri to fail while late_albedo.png is missing.");
+            }
+
+            hotApp._stageAssets.ClearFailedCache();
+            WriteSolidTestPng(lateTexPath, 8, 8, 0, 255, 0, 255);
+            hotApp.ProcessHotReloadPaths(new[] { lateTexPath }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            GltfModelAssetData* latePtr = AssetSystem.TryGetGltf(in localWorld.Assets, AssetSystem.FindGltf(in localWorld.Assets, StringId.Hash("models/late_tri")));
+            MaterialAssetData* lateMat = (latePtr != null && latePtr->PrimitiveCount > 0)
+                ? AssetSystem.TryGetMaterial(in localWorld.Assets, latePtr->Primitives[0].Material)
+                : null;
+            TextureAssetData* lateTex = lateMat != null ? AssetSystem.TryGetTexture(in localWorld.Assets, lateMat->BaseColorTexture) : null;
+            if (lateTex == null || lateTex->Pixels == null || lateTex->Pixels[0] != 0 || lateTex->Pixels[1] != 255 || lateTex->Pixels[2] != 0)
+            {
+                throw new InvalidOperationException("P2-1 regression: creating missing-at-load .gltf companion .png did not hot-reload models/late_tri with green texture.");
+            }
+
+            // Rig2D part .png hot-reload (red -> green)
+            WriteSolidTestPng(rigBodyPng, 8, 8, 0, 255, 0, 255);
+            hotApp.ProcessHotReloadPaths(new[] { rigBodyPng }, proj, ref localWorld);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("rigs/body"), out SpriteRegionData rigBodyRegion))
+            {
+                throw new InvalidOperationException("P2-1 regression: Rig2D part region 'rigs/body' missing after hot-reload.");
+            }
+
+            TextureAssetData* rigBodyTex = AssetSystem.TryGetTexture(in localWorld.Assets, rigBodyRegion.AtlasTexture);
+            if (rigBodyTex == null || rigBodyTex->Pixels == null || rigBodyTex->Pixels[0] != 0 || rigBodyTex->Pixels[1] != 255 || rigBodyTex->Pixels[2] != 0)
+            {
+                throw new InvalidOperationException("P2-1 regression: Rig2D part .png hot-reload did not update 'rigs/body' pixels to green.");
+            }
+
+            // Canonical raw_assets/<bundle>/ Rig2D whose part PNG starts corrupt (rig loads, HasFailedAssets == false) -> recovers when part PNG is fixed
+            string rigCorruptArmPng = Path.Combine(rawRigsDir, "corrupt_arm.png");
+            string rigCorruptPartJsonPath = Path.Combine(rawRigsDir, "corrupt_part_rig.rig2d.json");
+            File.WriteAllBytes(rigCorruptArmPng, new byte[] { 9, 8, 7, 6, 5, 4 });
+            const string CorruptPartRigJson = """
+                {
+                  "name": "corrupt_part_rig",
+                  "pixelsPerUnit": 100,
+                  "bones": [{ "name": "root", "x": 0, "y": 0 }],
+                  "slots": [{ "name": "s_arm", "bone": "root", "attachment": "a_arm" }],
+                  "skins": {
+                    "default": {
+                      "s_arm": { "a_arm": { "type": "region", "image": "rigs/corrupt_arm", "width": 8, "height": 8 } }
+                    }
+                  },
+                  "animations": { "idle": { "duration": 0.5 } }
+                }
+                """;
+            File.WriteAllText(rigCorruptPartJsonPath, CorruptPartRigJson, new UTF8Encoding(false));
+
+            LevelObjectData corruptPartRigObj = LevelObjectData.Default;
+            corruptPartRigObj.Id = StringId.Hash("rig_corrupt_part");
+            corruptPartRigObj.Name = FixedString64.From("CorruptPartRig");
+            corruptPartRigObj.Kind = LevelObjectKind.Rig2D;
+            corruptPartRigObj.AssetName = FixedString256.From("rigs/corrupt_part_rig");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(corruptPartRigObj);
+
+            hotApp._stageAssets.RefreshProjectIndex(proj, ref localWorld, reloadLoadedAssets: true);
+            hotApp._levelWorkspace.MarkSceneDirty();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!Rig2DSystem.FindAsset(in localWorld.Rigs, StringId.Hash("rigs/corrupt_part_rig")).IsValid ||
+                AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("rigs/corrupt_arm"), out _) ||
+                hotApp._stageAssets.HasFailedAssets ||
+                !hotApp._stageAssets.ContainsFailedFile(rigCorruptArmPng))
+            {
+                throw new InvalidOperationException("P1-1 Rig2D corrupt-part setup expected rig loaded, part missing, HasFailedAssets==false, and corrupt_arm.png tracked in _failedFilePaths.");
+            }
+
+            WriteSolidTestPng(rigCorruptArmPng, 8, 8, 0, 0, 255, 255);
+            hotApp.ProcessHotReloadPaths(new[] { rigCorruptArmPng }, proj, ref localWorld);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("P1-1 regression: fixing corrupt canonical Rig2D part .png did not dirty LevelWorkspace.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, proj);
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("rigs/corrupt_arm"), out SpriteRegionData recoveredArmRegion))
+            {
+                throw new InvalidOperationException("P1-1 regression: canonical Rig2D part 'rigs/corrupt_arm' did not load after corrupt .png was fixed.");
+            }
+
+            TextureAssetData* recoveredArmTex = AssetSystem.TryGetTexture(in localWorld.Assets, recoveredArmRegion.AtlasTexture);
+            if (recoveredArmTex == null || recoveredArmTex->Pixels == null || recoveredArmTex->Pixels[0] != 0 || recoveredArmTex->Pixels[1] != 0 || recoveredArmTex->Pixels[2] != 255)
+            {
+                throw new InvalidOperationException("P1-1 regression: recovered canonical Rig2D part 'rigs/corrupt_arm' did not load blue (0,0,255,255) pixels.");
+            }
+
+            // 4g. P1-1: Failed/missing preview media recovery
+            // (a) Missing .png created while hasLoadedState == false after an unrelated non-media hot-reload
+            string p11Proj = Path.Combine(tempDir, "wave2_p11_recovery_proj");
+            string p11ScenesDir = Path.Combine(p11Proj, "assets", "scenes");
+            string p11UiDir = Path.Combine(p11Proj, "assets", "ui");
+            string p11ShadersDir = Path.Combine(p11Proj, "assets", "shaders");
+            string p11RawUiDir = Path.Combine(p11Proj, "raw_assets", "common", "ui");
+            Directory.CreateDirectory(p11ScenesDir);
+            Directory.CreateDirectory(p11UiDir);
+            Directory.CreateDirectory(p11ShadersDir);
+            Directory.CreateDirectory(p11RawUiDir);
+
+            string p11UnloadedHealthyPng = Path.Combine(p11RawUiDir, "unused_healthy.png");
+            string p11MissingPng = Path.Combine(p11RawUiDir, "late_created.png");
+            string p11CorruptPng = Path.Combine(p11RawUiDir, "corrupt_recover.png");
+            string p11ShaderPath = Path.Combine(p11ShadersDir, "unrelated.hlsl");
+            string p11ScenePath = Path.Combine(p11ScenesDir, "p11.blevel.json");
+            string p11UiPath = Path.Combine(p11UiDir, "p11.ui.json");
+
+            WriteSolidTestPng(p11UnloadedHealthyPng, 8, 8, 10, 20, 30, 255);
+            File.WriteAllText(p11ShaderPath, "// shader\n", new UTF8Encoding(false));
+
+            var p11SceneDoc = new LevelDocument();
+            p11SceneDoc.NewEmpty("p11_scene");
+            LevelObjectData p11MissingObj = LevelObjectData.Default;
+            p11MissingObj.Id = StringId.Hash("spr_late_created");
+            p11MissingObj.Name = FixedString64.From("LateCreated");
+            p11MissingObj.Kind = LevelObjectKind.Sprite;
+            p11MissingObj.AssetName = FixedString256.From("ui/late_created");
+            p11SceneDoc.Objects.Add(p11MissingObj);
+            if (!p11SceneDoc.SaveAs(p11ScenePath, out saveErr))
+            {
+                throw new InvalidOperationException($"P1-1 scene save failed: {saveErr}");
+            }
+
+            var p11UiDoc = new UiDocument();
+            p11UiDoc.Name = "p11_ui";
+            p11UiDoc.Nodes.Clear();
+            p11UiDoc.Nodes.Add(new UiLayoutNodeData
+            {
+                Id = StringId.Hash("p11_lbl"),
+                IdText = FixedString64.From("p11_lbl"),
+                Name = FixedString64.From("P11Label"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Label,
+                Style = UiStyle.DefaultLabel(default, 0.45f),
+                Text = FixedString256.From("Before"),
+                Visible = 1,
+            });
+            if (!p11UiDoc.SaveAs(p11UiPath, out saveErr))
+            {
+                throw new InvalidOperationException($"P1-1 UI save failed: {saveErr}");
+            }
+
+            hotApp._stageAssets.UnloadProjectAssets(ref localWorld);
+            hotApp._stageAssets.RefreshProjectIndex(p11Proj, ref localWorld, reloadLoadedAssets: true);
+            hotApp._levelWorkspace.OpenSceneSingle(p11ScenePath, out _);
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+            if (AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/late_created"), out _))
+            {
+                throw new InvalidOperationException("P1-1(a) setup expected ui/late_created to be missing initially.");
+            }
+
+            // Unrelated non-media hot-reload must NOT wipe failed-asset recovery state
+            File.WriteAllText(p11ShaderPath, "// shader v2\n", new UTF8Encoding(false));
+            hotApp.ProcessHotReloadPaths(new[] { p11ShaderPath }, p11Proj, ref localWorld);
+
+            // Creating the missing .png while hasLoadedState == false must dirty LevelWorkspace and load it
+            WriteSolidTestPng(p11MissingPng, 10, 10, 64, 128, 255, 255);
+            hotApp.ProcessHotReloadPaths(new[] { p11MissingPng }, p11Proj, ref localWorld);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("P1-1(a) regression: creating missing .png while hasLoadedState==false did not dirty LevelWorkspace.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/late_created"), out SpriteRegionData lateCreatedRegion) ||
+                (int)lateCreatedRegion.PixelSize.X != 10)
+            {
+                throw new InvalidOperationException("P1-1(a) regression: LevelWorkspace did not load newly created ui/late_created sprite.");
+            }
+
+            // (a2) Healthy unloaded .png edit while hasLoadedState == false must still no-op (not dirty workspaces)
+            hotApp._stageAssets.UnloadProjectAssets(ref localWorld);
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Clear();
+            hotApp._levelWorkspace.MarkSceneDirty();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+            WriteSolidTestPng(p11UnloadedHealthyPng, 8, 8, 11, 22, 33, 255);
+            hotApp.ProcessHotReloadPaths(new[] { p11UnloadedHealthyPng }, p11Proj, ref localWorld);
+            if (hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("P1-1 regression: editing a healthy unloaded .png while hasLoadedState==false spuriously dirtied LevelWorkspace.");
+            }
+
+            // (b) Corrupt .png fixed on disk in the same batch as a clean .ui.json reload AND after OpenDocumentFile
+            File.WriteAllBytes(p11CorruptPng, new byte[] { 1, 2, 3, 4, 5, 6 });
+            LevelObjectData p11CorruptObj = LevelObjectData.Default;
+            p11CorruptObj.Id = StringId.Hash("spr_corrupt_recover");
+            p11CorruptObj.Name = FixedString64.From("CorruptRecover");
+            p11CorruptObj.Kind = LevelObjectKind.Sprite;
+            p11CorruptObj.AssetName = FixedString256.From("ui/corrupt_recover");
+            hotApp._levelWorkspace.Scenes[0].Doc.Objects.Add(p11CorruptObj);
+            hotApp._stageAssets.RefreshProjectIndex(p11Proj, ref localWorld, reloadLoadedAssets: true);
+            hotApp._levelWorkspace.MarkSceneDirty();
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+            if (AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/corrupt_recover"), out _))
+            {
+                throw new InvalidOperationException("P1-1(b) setup expected corrupt_recover.png to fail decoding initially.");
+            }
+
+            // OpenDocumentFile calls ClearFailedCache() -> _failedFilePaths must survive
+            if (!hotApp.OpenDocumentFile(p11UiPath, ref localWorld, ref localAlloc, p11Proj))
+            {
+                throw new InvalidOperationException("P1-1(b) setup failed to open p11.ui.json.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+
+            // Fix corrupt_recover.png on disk and update clean p11.ui.json in the SAME hot-reload batch
+            WriteSolidTestPng(p11CorruptPng, 12, 12, 255, 0, 255, 255);
+            UiLayoutNodeData updatedP11UiNode = p11UiDoc.Nodes[0];
+            updatedP11UiNode.Text = FixedString256.From("After");
+            p11UiDoc.Nodes[0] = updatedP11UiNode;
+            if (!p11UiDoc.SaveAs(p11UiPath, out saveErr))
+            {
+                throw new InvalidOperationException($"P1-1(b) UI update save failed: {saveErr}");
+            }
+
+            hotApp.ProcessHotReloadPaths(new[] { p11UiPath, p11CorruptPng }, p11Proj, ref localWorld);
+            if (!hotApp._levelWorkspace.IsSceneDirty)
+            {
+                throw new InvalidOperationException("P1-1(b) regression: fixing corrupt .png in the same batch as clean .ui.json after OpenDocumentFile did not dirty LevelWorkspace.");
+            }
+
+            hotApp._levelWorkspace.EnsureSynced(ref localWorld, ref localAlloc, hotApp._stageAssets, p11Proj);
+            if (!AssetSystem.TryFindSpriteRegion(in localWorld.Assets, StringId.Hash("ui/corrupt_recover"), out SpriteRegionData recoveredCorruptRegion) ||
+                (int)recoveredCorruptRegion.PixelSize.X != 12 ||
+                (int)recoveredCorruptRegion.PixelSize.Y != 12)
+            {
+                throw new InvalidOperationException("P1-1(b) regression: LevelWorkspace did not load recovered ui/corrupt_recover 12x12 sprite.");
+            }
+
+            // 5. Late-created raw_assets/ & assets/ directory watch attachment, P1-2 skip flags & P1-4 trailing separator (zero-sleep)
+            string lateProj = Path.Combine(tempDir, "wave2_late_watch_proj");
+            Directory.CreateDirectory(lateProj);
+            watchPtr = localAlloc.Persistent.Alloc<AssetWatchState>(1, 64);
+            AssetWatchSystem.Start(watchPtr, ref localAlloc.Persistent, maxWatches: 16, eventCapacity: 64, pollIntervalMs: 120, debounceMs: 40);
+
+            hotApp.StartProjectWatches(watchPtr, lateProj);
+            if (hotApp.HasAssetsWatch || hotApp.HasRawAssetsWatch || !hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("StartProjectWatches on empty project did not attach fallback project watch.");
+            }
+
+            if (!AssetWatchSystem.TryGetWatchFlags(watchPtr, hotApp.ProjectFallbackWatch, out AssetWatchFlags fallbackFlags) ||
+                fallbackFlags != (AssetWatchFlags.SkipBuildAndHiddenDirs | AssetWatchFlags.SkipTopLevelBundlesAndBuild))
+            {
+                throw new InvalidOperationException($"P1-2 regression: fallback _projectWatch did not register SkipBuildAndHiddenDirs | SkipTopLevelBundlesAndBuild (got {fallbackFlags}).");
+            }
+
+            // Late-create assets/ -> focus regain attaches _assetsWatch and removes fallback _projectWatch
+            Directory.CreateDirectory(Path.Combine(lateProj, "assets"));
+            hotApp.HandleWindowFocusRegained(lateProj, ref localWorld, watchPtr);
+            if (!hotApp.HasAssetsWatch || hotApp.HasRawAssetsWatch || hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("Focus regain failed to attach late-created assets/ watch and drop fallback watch.");
+            }
+
+            if (!AssetWatchSystem.TryGetWatchFlags(watchPtr, hotApp.AssetsWatch, out AssetWatchFlags assetsWatchFlags) ||
+                assetsWatchFlags != AssetWatchFlags.SkipBuildAndHiddenDirs)
+            {
+                throw new InvalidOperationException($"P1-2 regression: _assetsWatch did not register SkipBuildAndHiddenDirs (got {assetsWatchFlags}).");
+            }
+
+            // Late-create raw_assets/ -> manual Asset Browser refresh attaches _rawAssetsWatch
+            Directory.CreateDirectory(Path.Combine(lateProj, "raw_assets", "common"));
+            hotApp.HandleManualAssetRefresh(lateProj, ref localWorld, watchPtr);
+            if (!hotApp.HasAssetsWatch || !hotApp.HasRawAssetsWatch || hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("Manual Asset Browser refresh failed to attach late-created raw_assets/ watch.");
+            }
+
+            if (!AssetWatchSystem.TryGetWatchFlags(watchPtr, hotApp.RawAssetsWatch, out AssetWatchFlags rawWatchFlags) ||
+                rawWatchFlags != AssetWatchFlags.SkipBuildAndHiddenDirs)
+            {
+                throw new InvalidOperationException($"P1-2 regression: _rawAssetsWatch did not register SkipBuildAndHiddenDirs (got {rawWatchFlags}).");
+            }
+
+            // Already attached -> idempotent false return with zero re-attachment (including trailing separator P1-4)
+            AssetWatchHandle prevAssetsHandle = hotApp.AssetsWatch;
+            AssetWatchHandle prevRawHandle = hotApp.RawAssetsWatch;
+            if (hotApp.EnsureProjectWatchesAttached(watchPtr, lateProj))
+            {
+                throw new InvalidOperationException("EnsureProjectWatchesAttached returned true when both canonical watches were already active.");
+            }
+
+            if (hotApp.EnsureProjectWatchesAttached(watchPtr, lateProj + Path.DirectorySeparatorChar) ||
+                hotApp.AssetsWatch != prevAssetsHandle ||
+                hotApp.RawAssetsWatch != prevRawHandle ||
+                hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("P1-4 regression: EnsureProjectWatchesAttached with trailing directory separator tore down or re-attached active watches.");
+            }
+
+            // Reverse order: start with only raw_assets/, then late-create assets/
+            string lateProjRev = Path.Combine(tempDir, "wave2_late_watch_rev_proj");
+            Directory.CreateDirectory(Path.Combine(lateProjRev, "raw_assets", "common"));
+            hotApp.StartProjectWatches(watchPtr, lateProjRev);
+            if (hotApp.HasAssetsWatch || !hotApp.HasRawAssetsWatch || hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("StartProjectWatches with only raw_assets/ did not attach _rawAssetsWatch cleanly.");
+            }
+
+            Directory.CreateDirectory(Path.Combine(lateProjRev, "assets"));
+            if (!hotApp.EnsureProjectWatchesAttached(watchPtr, lateProjRev) ||
+                !hotApp.HasAssetsWatch ||
+                !hotApp.HasRawAssetsWatch ||
+                hotApp.HasProjectFallbackWatch)
+            {
+                throw new InvalidOperationException("EnsureProjectWatchesAttached failed to attach late-created assets/ when raw_assets/ already existed.");
+            }
+        }
+        finally
+        {
+            if (watchPtr != null)
+            {
+                hotApp.StopProjectWatches(watchPtr);
+                AssetWatchSystem.Stop(watchPtr);
+            }
+
+            hotApp._playController.Dispose();
+            hotApp._packController.Dispose();
+            hotApp._vfxWorkspace.Dispose(ref localWorld, ref localAlloc);
+            hotApp._levelWorkspace.Dispose(ref localWorld, ref localAlloc);
+            hotApp._uiWorkspace.Dispose();
+            hotApp._thumbnailCache.Dispose(hotApp._imguiRenderer);
+            hotApp._stageAssets.Dispose(ref localWorld);
+            localAlloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunHotReloadAndCacheInvalidationSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static bool TryFindSceneEmitterRate(in EngineWorld world, SceneId sceneId, out float emitRate)
+    {
+        for (int i = 0; i < world.Particles.EmitterCapacity; i++)
+        {
+            if (world.Particles.EmitterAlive[i] != 0 && world.Particles.Emitters[i].OwnerScene == sceneId)
+            {
+                emitRate = world.Particles.Emitters[i].EmitRate;
+                return true;
+            }
+        }
+
+        emitRate = 0f;
+        return false;
+    }
+
     private static void WriteSolidTestPng(string path, int width, int height, byte r, byte g, byte b, byte a)
     {
         byte[] rgba = new byte[width * height * 4];
@@ -9933,6 +11607,91 @@ public sealed unsafe class EditorApp
         var writer = new ImageWriter();
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
         writer.WritePng(rgba, width, height, ColorComponents.RedGreenBlueAlpha, fs);
+    }
+
+    private static void WriteExternalTestGltfBin(string binPath, float scale)
+    {
+        byte[] bin = new byte[68];
+        using (var ms = new MemoryStream(bin))
+        using (var bw = new BinaryWriter(ms))
+        {
+            // 3 positions (36 bytes)
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(scale);
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(scale);
+            bw.Write(0f);
+
+            // 3 UVs (24 bytes)
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(1f);
+            bw.Write(0f);
+            bw.Write(0f);
+            bw.Write(1f);
+
+            // 3 indices (6 bytes) + 2 bytes padding
+            bw.Write((ushort)0);
+            bw.Write((ushort)1);
+            bw.Write((ushort)2);
+            bw.Write((ushort)0);
+        }
+
+        File.WriteAllBytes(binPath, bin);
+    }
+
+    private static void WriteExternalTestGltf(
+        string gltfPath,
+        string binPath,
+        string binUri,
+        string? textureUri,
+        float scale,
+        string? extraUnusedImageUri = null)
+    {
+        WriteExternalTestGltfBin(binPath, scale);
+
+        var sb = new StringBuilder(512);
+        sb.Append("{\n");
+        sb.Append("  \"asset\": { \"version\": \"2.0\" },\n");
+        sb.Append("  \"scene\": 0,\n");
+        sb.Append("  \"scenes\": [{ \"nodes\": [0] }],\n");
+        sb.Append("  \"nodes\": [{ \"mesh\": 0 }],\n");
+        sb.Append("  \"buffers\": [{ \"uri\": \"").Append(binUri).Append("\", \"byteLength\": 68 }],\n");
+        sb.Append("  \"bufferViews\": [\n");
+        sb.Append("    { \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36 },\n");
+        sb.Append("    { \"buffer\": 0, \"byteOffset\": 36, \"byteLength\": 24 },\n");
+        sb.Append("    { \"buffer\": 0, \"byteOffset\": 60, \"byteLength\": 6 }\n");
+        sb.Append("  ],\n");
+        sb.Append("  \"accessors\": [\n");
+        sb.Append("    { \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [0, 0, 0], \"max\": [").Append(scale.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(", ").Append(scale.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(", 0] },\n");
+        sb.Append("    { \"bufferView\": 1, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC2\" },\n");
+        sb.Append("    { \"bufferView\": 2, \"componentType\": 5123, \"count\": 3, \"type\": \"SCALAR\" }\n");
+        sb.Append("  ],\n");
+
+        if (!string.IsNullOrEmpty(textureUri))
+        {
+            sb.Append("  \"images\": [{ \"uri\": \"").Append(textureUri).Append("\" }],\n");
+            sb.Append("  \"textures\": [{ \"source\": 0 }],\n");
+            sb.Append("  \"materials\": [{ \"pbrMetallicRoughness\": { \"baseColorTexture\": { \"index\": 0 } } }],\n");
+            sb.Append("  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"TEXCOORD_0\": 1 }, \"indices\": 2, \"material\": 0 }] }]\n");
+        }
+        else if (!string.IsNullOrEmpty(extraUnusedImageUri))
+        {
+            sb.Append("  \"images\": [{ \"uri\": \"").Append(extraUnusedImageUri).Append("\" }],\n");
+            sb.Append("  \"materials\": [{ \"pbrMetallicRoughness\": { \"baseColorFactor\": [1, 1, 1, 1] } }],\n");
+            sb.Append("  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"TEXCOORD_0\": 1 }, \"indices\": 2, \"material\": 0 }] }]\n");
+        }
+        else
+        {
+            sb.Append("  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"TEXCOORD_0\": 1 }, \"indices\": 2 }] }]\n");
+        }
+
+        sb.Append("}\n");
+        File.WriteAllText(gltfPath, sb.ToString(), new UTF8Encoding(false));
     }
 
     private static ProcessStartInfo CreateShellCommandStartInfo(string shellExe, string workingDir, string flag, string command)

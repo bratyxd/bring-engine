@@ -46,6 +46,7 @@ public static unsafe class AuthoringDataTests
         Assert.Run("TilemapImporterRegressions", &TestTilemapImporterRegressions);
         Assert.Run("AssetWatchSystemHotReloadZeroGcAndShutdown", &TestAssetWatchSystemHotReloadZeroGcAndShutdown);
         Assert.Run("AssetWatchRegressions", &TestAssetWatchRegressions);
+        Assert.Run("AssetWatchSkipDirectoriesNoOverflow", &TestAssetWatchSkipDirectoriesNoOverflow);
         Assert.Run("BringProjectFileRoundTripDiscoveryAndRegressions", &TestBringProjectFile);
 
         if (!headlessOnly)
@@ -3242,6 +3243,148 @@ public static unsafe class AuthoringDataTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "AssetWatch regression test zero native leaks");
+    }
+
+    private static void TestAssetWatchSkipDirectoriesNoOverflow()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bring_watch_skip_{Guid.NewGuid():N}");
+        string assetsDir = Path.Combine(tempDir, "assets");
+        string nestedBundlesDir = Path.Combine(assetsDir, "bundles");
+        string nestedBuildDir = Path.Combine(assetsDir, "build");
+        string binDir = Path.Combine(tempDir, "bin", "Release");
+        string objDir = Path.Combine(tempDir, "obj", "Debug");
+        string distDir = Path.Combine(tempDir, "dist");
+        string nodeModulesDir = Path.Combine(tempDir, "node_modules", "pkg");
+        string dotGitDir = Path.Combine(tempDir, ".git", "objects");
+        string topBundlesDir = Path.Combine(tempDir, "bundles");
+        string topBuildDir = Path.Combine(tempDir, "build");
+        string logDir = Path.Combine(tempDir, ".logs");
+
+        Directory.CreateDirectory(nestedBundlesDir);
+        Directory.CreateDirectory(nestedBuildDir);
+        Directory.CreateDirectory(binDir);
+        Directory.CreateDirectory(objDir);
+        Directory.CreateDirectory(distDir);
+        Directory.CreateDirectory(nodeModulesDir);
+        Directory.CreateDirectory(dotGitDir);
+        Directory.CreateDirectory(topBundlesDir);
+        Directory.CreateDirectory(topBuildDir);
+
+        EngineAllocators alloc = EngineAllocators.Create(1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
+        AssetWatchState* watcher = alloc.Persistent.Alloc<AssetWatchState>(1, 64);
+
+        try
+        {
+            LogSystem.Start(log, ref alloc.Persistent, appName: "AssetWatchSkipTest", minLevel: LogLevel.Warn, directoryOverride: logDir, hookExceptions: false);
+            AssetWatchSystem.Start(watcher, ref alloc.Persistent, maxWatches: 8, eventCapacity: 8, pollIntervalMs: 20, debounceMs: 0, log: log);
+
+            const AssetWatchFlags ExpectedFlags = AssetWatchFlags.SkipBuildAndHiddenDirs | AssetWatchFlags.SkipTopLevelBundlesAndBuild;
+            AssetWatchHandle dirWatch = AssetWatchSystem.WatchDirectory(
+                watcher,
+                tempDir,
+                extensionFilter: "*",
+                recursive: true,
+                userTag: 99UL,
+                flags: ExpectedFlags);
+            Assert.True(dirWatch.IsValid, "WatchDirectory with skip flags returned valid handle");
+
+            // Verify 0-GC TryGetWatchFlags query
+            _ = AssetWatchSystem.TryGetWatchFlags(watcher, dirWatch, out _);
+            long gcBeforeFlags = GC.GetAllocatedBytesForCurrentThread();
+            bool hasFlags = AssetWatchSystem.TryGetWatchFlags(watcher, dirWatch, out AssetWatchFlags queriedFlags);
+            long gcFlagsDelta = GC.GetAllocatedBytesForCurrentThread() - gcBeforeFlags;
+            Assert.True(hasFlags && queriedFlags == ExpectedFlags, "TryGetWatchFlags returned registered skip flags");
+            Assert.Equal(0L, gcFlagsDelta, "TryGetWatchFlags allocates 0 GC bytes");
+
+            // Write 28 files (> 3x eventCapacity=8) into skipped directories; none may enqueue or overflow
+            string[] skippedDirs =
+            {
+                binDir,
+                objDir,
+                distDir,
+                nodeModulesDir,
+                dotGitDir,
+                topBundlesDir,
+                topBuildDir,
+            };
+
+            for (int d = 0; d < skippedDirs.Length; d++)
+            {
+                for (int f = 0; f < 4; f++)
+                {
+                    File.WriteAllBytes(Path.Combine(skippedDirs[d], $"noise_{d}_{f}.dat"), Encoding.UTF8.GetBytes($"noise-{d}-{f}"));
+                }
+            }
+
+            // Write 3 valid files including nested assets/bundles/ and assets/build/
+            File.WriteAllBytes(Path.Combine(assetsDir, "real.json"), "{\"ok\":true}"u8.ToArray());
+            File.WriteAllBytes(Path.Combine(nestedBundlesDir, "nested_bundle.png"), "png1"u8.ToArray());
+            File.WriteAllBytes(Path.Combine(nestedBuildDir, "nested_build.png"), "png2"u8.ToArray());
+
+            bool sawReal = false;
+            bool sawNestedBundle = false;
+            bool sawNestedBuild = false;
+            bool sawSkippedEvent = false;
+            string skippedEventRel = string.Empty;
+
+            long deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 5000L) / 1000L;
+            while ((!sawReal || !sawNestedBundle || !sawNestedBuild) && Stopwatch.GetTimestamp() < deadline)
+            {
+                while (AssetWatchSystem.PollChanged(watcher, out AssetWatchEvent ev))
+                {
+                    string rel = ev.RelativePath.ToString().Replace('\\', '/');
+                    if (rel.Equals("assets/real.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawReal = true;
+                    }
+                    else if (rel.Equals("assets/bundles/nested_bundle.png", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawNestedBundle = true;
+                    }
+                    else if (rel.Equals("assets/build/nested_build.png", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawNestedBuild = true;
+                    }
+                    else
+                    {
+                        sawSkippedEvent = true;
+                        skippedEventRel = rel;
+                    }
+                }
+
+                if (!sawReal || !sawNestedBundle || !sawNestedBuild)
+                {
+                    Thread.Sleep(10);
+                }
+            }
+
+            Assert.True(sawReal, "Watched assets/real.json emitted AssetWatchEvent");
+            Assert.True(sawNestedBundle, "Nested assets/bundles/nested_bundle.png emitted AssetWatchEvent");
+            Assert.True(sawNestedBuild, "Nested assets/build/nested_build.png emitted AssetWatchEvent");
+            Assert.True(!sawSkippedEvent, $"No skipped directory emitted an event (unexpected='{skippedEventRel}')");
+            Assert.Equal(0L, Volatile.Read(ref watcher->DroppedEventCount), "Skipped directories did not overflow ring buffer (DroppedEventCount == 0)");
+
+            // Verify 0-GC PollChanged
+            _ = AssetWatchSystem.PollChanged(watcher, out _);
+            long gcBeforePoll = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+            {
+                _ = AssetWatchSystem.PollChanged(watcher, out _);
+            }
+
+            long gcPollDelta = GC.GetAllocatedBytesForCurrentThread() - gcBeforePoll;
+            Assert.Equal(0L, gcPollDelta, "PollChanged after skip-dir scan allocates 0 GC bytes");
+        }
+        finally
+        {
+            AssetWatchSystem.Stop(watcher);
+            LogSystem.Stop(log);
+            alloc.Dispose();
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "AssetWatch skip-dir test zero native leaks");
     }
 
     // =========================================================================

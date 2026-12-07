@@ -48,11 +48,14 @@ public sealed class EditorThumbnailCache
     {
         public EditorThumbnailInfo Info;
         public long LastUsedFrame;
+        public long FileLength;
+        public long LastWriteUtcTicks;
     }
 
     private readonly Dictionary<string, CacheEntry> _thumbnails = new(
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
     private readonly List<ulong> _pendingReleaseIds = new(16);
+    private readonly List<string> _staleKeysScratch = new(16);
 
     private long _frameCounter;
     private int _uploadsThisFrame;
@@ -116,12 +119,15 @@ public sealed class EditorThumbnailCache
         }
 
         _uploadsThisFrame++;
+        TryGetFileStamp(key, out long fileLen, out long writeTicks);
         EditorThumbnailInfo loaded = DecodeAndUpload(key, renderer, DefaultThumbMaxDim);
         EvictIfNeeded();
         _thumbnails[key] = new CacheEntry
         {
             Info = loaded,
             LastUsedFrame = _frameCounter,
+            FileLength = fileLen,
+            LastWriteUtcTicks = writeTicks,
         };
 
         info = loaded;
@@ -137,13 +143,8 @@ public sealed class EditorThumbnailCache
         }
 
         string key = NormalizeCacheKey(fullPath);
-        TryGetFileStamp(key, out long fileLen, out long writeTicks);
-
         StringComparison cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        if (_fullPreviewPath != null &&
-            string.Equals(_fullPreviewPath, key, cmp) &&
-            _fullPreviewFileLength == fileLen &&
-            _fullPreviewLastWriteTicks == writeTicks)
+        if (_fullPreviewPath != null && string.Equals(_fullPreviewPath, key, cmp))
         {
             info = _fullPreviewInfo;
             return info.IsReady;
@@ -155,6 +156,7 @@ public sealed class EditorThumbnailCache
             _fullPreviewInfo = default;
         }
 
+        TryGetFileStamp(key, out long fileLen, out long writeTicks);
         _fullPreviewPath = key;
         _fullPreviewFileLength = fileLen;
         _fullPreviewLastWriteTicks = writeTicks;
@@ -189,6 +191,129 @@ public sealed class EditorThumbnailCache
             _fullPreviewLastWriteTicks = -1L;
             _fullPreviewInfo = default;
         }
+    }
+
+    /// <summary>
+    /// Event-driven stale check (called on window focus regain or pack completion — never per-frame).
+    /// Invalidates cached thumbnails and the full preview only when their backing file length or timestamp changed
+    /// (or the file disappeared / previously failed to decode), queuing freed GPU textures for deferred release.
+    /// </summary>
+    public int InvalidateStaleEntries()
+    {
+        int invalidated = 0;
+
+        if (_thumbnails.Count > 0)
+        {
+            _staleKeysScratch.Clear();
+            foreach (KeyValuePair<string, CacheEntry> kvp in _thumbnails)
+            {
+                bool exists = TryGetFileStamp(kvp.Key, out long curLen, out long curTicks);
+                bool stale = !exists ||
+                             curLen != kvp.Value.FileLength ||
+                             curTicks != kvp.Value.LastWriteUtcTicks ||
+                             (kvp.Value.Info.Failed && exists);
+                if (stale)
+                {
+                    _staleKeysScratch.Add(kvp.Key);
+                }
+            }
+
+            for (int i = 0; i < _staleKeysScratch.Count; i++)
+            {
+                string key = _staleKeysScratch[i];
+                if (_thumbnails.Remove(key, out CacheEntry removed))
+                {
+                    if (removed.Info.TextureId != 0UL)
+                    {
+                        _pendingReleaseIds.Add(removed.Info.TextureId);
+                    }
+
+                    invalidated++;
+                }
+            }
+
+            _staleKeysScratch.Clear();
+        }
+
+        if (_fullPreviewPath != null)
+        {
+            bool exists = TryGetFileStamp(_fullPreviewPath, out long curLen, out long curTicks);
+            bool stale = !exists ||
+                         curLen != _fullPreviewFileLength ||
+                         curTicks != _fullPreviewLastWriteTicks ||
+                         (_fullPreviewInfo.Failed && exists);
+            if (stale)
+            {
+                if (_fullPreviewInfo.TextureId != 0UL)
+                {
+                    _pendingReleaseIds.Add(_fullPreviewInfo.TextureId);
+                }
+
+                _fullPreviewPath = null;
+                _fullPreviewFileLength = -1L;
+                _fullPreviewLastWriteTicks = -1L;
+                _fullPreviewInfo = default;
+                invalidated++;
+            }
+        }
+
+        return invalidated;
+    }
+
+    internal int PendingReleaseCount => _pendingReleaseIds.Count;
+
+    internal bool ContainsThumbnail(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return false;
+        }
+
+        return _thumbnails.ContainsKey(NormalizeCacheKey(fullPath));
+    }
+
+    internal bool HasFullPreviewFor(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || _fullPreviewPath == null)
+        {
+            return false;
+        }
+
+        StringComparison cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        return string.Equals(_fullPreviewPath, NormalizeCacheKey(fullPath), cmp);
+    }
+
+    internal void SeedThumbnailForTest(string fullPath, ulong textureId, int width, int height, bool failed = false)
+    {
+        string key = NormalizeCacheKey(fullPath);
+        if (_thumbnails.TryGetValue(key, out CacheEntry prev) && prev.Info.TextureId != 0UL)
+        {
+            _pendingReleaseIds.Add(prev.Info.TextureId);
+        }
+
+        TryGetFileStamp(key, out long fileLen, out long writeTicks);
+        _thumbnails[key] = new CacheEntry
+        {
+            Info = new EditorThumbnailInfo(textureId, width, height, width, height, failed: failed),
+            LastUsedFrame = _frameCounter,
+            FileLength = fileLen,
+            LastWriteUtcTicks = writeTicks,
+        };
+    }
+
+    internal void SeedFullPreviewForTest(string fullPath, ulong textureId, int width, int height, bool failed = false)
+    {
+        string key = NormalizeCacheKey(fullPath);
+        if (_fullPreviewInfo.TextureId != 0UL)
+        {
+            _pendingReleaseIds.Add(_fullPreviewInfo.TextureId);
+        }
+
+        TryGetFileStamp(key, out long fileLen, out long writeTicks);
+        _fullPreviewPath = key;
+        _fullPreviewFileLength = fileLen;
+        _fullPreviewLastWriteTicks = writeTicks;
+        _fullPreviewInfo = new EditorThumbnailInfo(textureId, width, height, width, height, failed: failed);
     }
 
     public void InvalidateAll()
@@ -436,7 +561,10 @@ public sealed class EditorThumbnailCache
     {
         try
         {
-            return Path.GetFullPath(fullPath);
+            string osPath = !OperatingSystem.IsWindows() && fullPath.IndexOf('\\') >= 0
+                ? fullPath.Replace('\\', '/')
+                : fullPath;
+            return Path.GetFullPath(osPath);
         }
         catch
         {

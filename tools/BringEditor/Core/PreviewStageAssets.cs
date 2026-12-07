@@ -227,6 +227,7 @@ public sealed unsafe class PreviewStageAssets
     private readonly ProjectAssetIndex _projectIndex = new();
     private readonly HashSet<string> _loadedAssetKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedAssetKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _failedFilePaths = new(s_pathComparer);
     private readonly Dictionary<string, TextureHandle> _loadedRegionTexturesByFile = new(s_pathComparer);
     private readonly List<RegisteredRegionRecord> _registeredProjectRegions = new(32);
     private readonly HashSet<string> _loadedBpackPaths = new(s_pathComparer);
@@ -246,6 +247,60 @@ public sealed unsafe class PreviewStageAssets
     public ProjectAssetIndex ProjectIndex => _projectIndex;
 
     public IReadOnlyList<string> LastIndexWarnings => _projectIndex.DuplicateKeyWarnings;
+
+    internal bool HasFailedAssets => _failedAssetKeys.Count > 0;
+
+    internal bool ContainsLoadedFile(string fullPath)
+    {
+        return _loadedFileStamps.Count > 0 &&
+               TryCanonicalizePath(fullPath, out string canonical) &&
+               _loadedFileStamps.ContainsKey(canonical);
+    }
+
+    internal bool ContainsFailedFile(string fullPath)
+    {
+        return _failedFilePaths.Count > 0 &&
+               TryCanonicalizePath(fullPath, out string canonical) &&
+               _failedFilePaths.Contains(canonical);
+    }
+
+    private static bool TryCanonicalizePath(string? fullPath, out string canonical)
+    {
+        canonical = string.Empty;
+        if (string.IsNullOrWhiteSpace(fullPath) || fullPath.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            string osPath = !OperatingSystem.IsWindows() && fullPath.IndexOf('\\') >= 0
+                ? fullPath.Replace('\\', '/')
+                : fullPath;
+            canonical = Path.GetFullPath(osPath);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void RecordFailedFilePath(string? fullPath)
+    {
+        if (TryCanonicalizePath(fullPath, out string canonical))
+        {
+            _failedFilePaths.Add(canonical);
+        }
+    }
+
+    private void ClearFailedFilePath(string? fullPath)
+    {
+        if (TryCanonicalizePath(fullPath, out string canonical))
+        {
+            _failedFilePaths.Remove(canonical);
+        }
+    }
 
     public void LogPendingIndexWarnings(EditorConsoleLog console)
     {
@@ -375,7 +430,104 @@ public sealed unsafe class PreviewStageAssets
         }
         else
         {
-            SyncRegisteredSpriteRegionMetadata(ref world);
+            _ = SyncRegisteredSpriteRegionMetadata(ref world);
+        }
+    }
+
+    /// <summary>
+    /// Targeted hot-reload index refresh: keeps fast in-place <see cref="SpriteRegionData"/> updates for
+    /// slice/pivot-only <c>pack.json</c> edits, avoids thrashing when unrelated unloaded files change, and
+    /// cleanly unloads/reloads project assets whenever a loaded media file (even on same-size/same-tick
+    /// overwrites) or structural index metadata changes.
+    /// </summary>
+    public void RefreshProjectIndexForHotReload(
+        string projectRoot,
+        IReadOnlyList<string>? changedPaths,
+        ref EngineWorld world,
+        out bool reloadedProjectAssets,
+        out bool syncedRegionsInPlace,
+        out bool workspacesNeedRefresh)
+    {
+        reloadedProjectAssets = false;
+        syncedRegionsInPlace = false;
+        workspacesNeedRefresh = false;
+
+        string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        bool hasLoadedState = HasLoadedProjectState();
+        bool switchedLoadedProject = hasLoadedState &&
+            (string.IsNullOrEmpty(_loadedAssetsProjectRoot) ||
+             !string.Equals(_loadedAssetsProjectRoot, normalizedRoot, s_pathComparison));
+        bool switchedIndexedProject = !string.IsNullOrEmpty(_indexedProjectRoot) &&
+            !string.Equals(_indexedProjectRoot, normalizedRoot, s_pathComparison);
+
+        if (switchedLoadedProject || switchedIndexedProject)
+        {
+            UnloadProjectAssets(ref world);
+            RefreshProjectIndex(normalizedRoot);
+            reloadedProjectAssets = hasLoadedState;
+            workspacesNeedRefresh = true;
+            return;
+        }
+
+        bool changedFailedFile = false;
+        if (changedPaths != null && _failedFilePaths.Count > 0)
+        {
+            for (int i = 0; i < changedPaths.Count; i++)
+            {
+                if (ContainsFailedFile(changedPaths[i]))
+                {
+                    changedFailedFile = true;
+                    break;
+                }
+            }
+        }
+
+        var nextIndex = new ProjectAssetIndex();
+        BuildProjectAssetIndexInto(normalizedRoot, nextIndex);
+        bool structuralChange = HasStructuralIndexChange(_projectIndex, nextIndex);
+
+        if (!hasLoadedState)
+        {
+            CopyIndexInto(nextIndex, _projectIndex);
+            _indexedProjectRoot = normalizedRoot;
+            _indexRevision++;
+            _failedAssetKeys.Clear();
+            workspacesNeedRefresh = structuralChange || changedFailedFile;
+            return;
+        }
+
+        bool changedLoadedFile = false;
+        if (changedPaths != null)
+        {
+            for (int i = 0; i < changedPaths.Count; i++)
+            {
+                if (ContainsLoadedFile(changedPaths[i]))
+                {
+                    changedLoadedFile = true;
+                    break;
+                }
+            }
+        }
+
+        bool requiresReload = changedLoadedFile ||
+                              changedFailedFile ||
+                              structuralChange ||
+                              HaveLoadedFilesChangedOnDisk();
+        CopyIndexInto(nextIndex, _projectIndex);
+        _indexedProjectRoot = normalizedRoot;
+        _indexRevision++;
+        _failedAssetKeys.Clear();
+
+        if (requiresReload)
+        {
+            UnloadProjectAssets(ref world);
+            reloadedProjectAssets = true;
+            workspacesNeedRefresh = true;
+        }
+        else
+        {
+            syncedRegionsInPlace = SyncRegisteredSpriteRegionMetadata(ref world);
+            workspacesNeedRefresh = syncedRegionsInPlace;
         }
     }
 
@@ -408,6 +560,7 @@ public sealed unsafe class PreviewStageAssets
         DisposeProjectArenasOnly();
         _loadedAssetKeys.Clear();
         _failedAssetKeys.Clear();
+        _failedFilePaths.Clear();
         _loadedRegionTexturesByFile.Clear();
         _registeredProjectRegions.Clear();
         _loadedBpackPaths.Clear();
@@ -565,6 +718,8 @@ public sealed unsafe class PreviewStageAssets
                 return true;
             }
 
+            RecordFailedFilePath(fullPath);
+            RecordGltfCompanionFileStamps(fullPath, recordAsFailed: true);
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
@@ -864,6 +1019,7 @@ public sealed unsafe class PreviewStageAssets
                 return true;
             }
 
+            RecordFailedFilePath(fullPath);
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
@@ -920,6 +1076,7 @@ public sealed unsafe class PreviewStageAssets
                 return true;
             }
 
+            RecordFailedFilePath(fullPath);
             _failedAssetKeys.Add(cacheKey);
             return false;
         }
@@ -1003,11 +1160,13 @@ public sealed unsafe class PreviewStageAssets
                     return true;
                 }
 
+                RecordFailedFilePath(fullPath);
                 _failedAssetKeys.Add(cacheKey);
                 return false;
             }
             catch
             {
+                RecordFailedFilePath(fullPath);
                 _failedAssetKeys.Add(cacheKey);
                 return false;
             }
@@ -1589,21 +1748,97 @@ public sealed unsafe class PreviewStageAssets
 
     private void RecordLoadedFileStamp(string fullPath)
     {
-        if (string.IsNullOrEmpty(fullPath))
+        if (!TryCanonicalizePath(fullPath, out string canonical))
         {
             return;
         }
 
         try
         {
-            var fi = new FileInfo(fullPath);
+            var fi = new FileInfo(canonical);
             if (fi.Exists)
             {
-                _loadedFileStamps[fullPath] = new LoadedFileStamp(fi.Length, fi.LastWriteTimeUtc.Ticks);
+                _loadedFileStamps[canonical] = new LoadedFileStamp(fi.Length, fi.LastWriteTimeUtc.Ticks);
+                _failedFilePaths.Remove(canonical);
             }
         }
         catch
         {
+        }
+    }
+
+    private void RecordMissingCompanionFileStamp(string fullPath)
+    {
+        if (TryCanonicalizePath(fullPath, out string canonical) && !_loadedFileStamps.ContainsKey(canonical))
+        {
+            _loadedFileStamps[canonical] = new LoadedFileStamp(-1L, -1L);
+        }
+    }
+
+    private void RecordGltfCompanionFileStamps(string gltfFullPath, bool recordAsFailed = false)
+    {
+        if (string.IsNullOrEmpty(gltfFullPath) ||
+            !gltfFullPath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        try
+        {
+            string dir = Path.GetDirectoryName(gltfFullPath) ?? ".";
+            byte[] raw = File.ReadAllBytes(gltfFullPath);
+            using JsonDocument doc = JsonDocument.Parse(StripUtf8Bom(raw), s_jsonDocOptions);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            RecordGltfUriArrayStamps(root, "images", dir, recordAsFailed);
+            RecordGltfUriArrayStamps(root, "buffers", dir, recordAsFailed);
+        }
+        catch
+        {
+        }
+    }
+
+    private void RecordGltfUriArrayStamps(JsonElement root, string propertyName, string gltfDir, bool recordAsFailed)
+    {
+        if (!root.TryGetProperty(propertyName, out JsonElement arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (JsonElement item in arr.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object ||
+                !item.TryGetProperty("uri", out JsonElement uriEl) ||
+                uriEl.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            string uri = uriEl.GetString() ?? string.Empty;
+            if (string.IsNullOrEmpty(uri) || uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (PackCompressionSystem.TryResolveSafeRelativePath(gltfDir, uri, out string companionFull))
+            {
+                if (recordAsFailed)
+                {
+                    RecordFailedFilePath(companionFull);
+                }
+                else if (File.Exists(companionFull))
+                {
+                    RecordLoadedFileStamp(companionFull);
+                }
+                else
+                {
+                    RecordMissingCompanionFileStamp(companionFull);
+                }
+            }
         }
     }
 
@@ -1614,6 +1849,16 @@ public sealed unsafe class PreviewStageAssets
             try
             {
                 var fi = new FileInfo(kv.Key);
+                if (kv.Value.Length < 0L)
+                {
+                    if (fi.Exists)
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
                 if (!fi.Exists ||
                     fi.Length != kv.Value.Length ||
                     fi.LastWriteTimeUtc.Ticks != kv.Value.LastWriteTicksUtc)
@@ -1789,13 +2034,14 @@ public sealed unsafe class PreviewStageAssets
         RefreshProjectIndex(normalizedRoot);
     }
 
-    private void SyncRegisteredSpriteRegionMetadata(ref EngineWorld world)
+    private bool SyncRegisteredSpriteRegionMetadata(ref EngineWorld world)
     {
         if (_registeredProjectRegions.Count == 0 || world.Assets.SpriteRegions == null)
         {
-            return;
+            return false;
         }
 
+        bool anyChanged = false;
         for (int i = _registeredProjectRegions.Count - 1; i >= 0; i--)
         {
             RegisteredRegionRecord rec = _registeredProjectRegions[i];
@@ -1816,10 +2062,22 @@ public sealed unsafe class PreviewStageAssets
                 updated.Kind == ProjectIndexedAssetKind.Sprite &&
                 !updated.OptOutAtlas)
             {
-                reg.SliceBorders = updated.SliceBorders;
-                reg.Pivot = updated.Pivot;
+                bool sliceChanged = MathF.Abs(reg.SliceBorders.X - updated.SliceBorders.X) > 1e-6f ||
+                                    MathF.Abs(reg.SliceBorders.Y - updated.SliceBorders.Y) > 1e-6f ||
+                                    MathF.Abs(reg.SliceBorders.Z - updated.SliceBorders.Z) > 1e-6f ||
+                                    MathF.Abs(reg.SliceBorders.W - updated.SliceBorders.W) > 1e-6f;
+                bool pivotChanged = MathF.Abs(reg.Pivot.X - updated.Pivot.X) > 1e-6f ||
+                                    MathF.Abs(reg.Pivot.Y - updated.Pivot.Y) > 1e-6f;
+                if (sliceChanged || pivotChanged)
+                {
+                    reg.SliceBorders = updated.SliceBorders;
+                    reg.Pivot = updated.Pivot;
+                    anyChanged = true;
+                }
             }
         }
+
+        return anyChanged;
     }
 
     private bool TryResolveSpriteEntry(
@@ -1927,6 +2185,7 @@ public sealed unsafe class PreviewStageAssets
         // Strict atlas parity with AssetPack.cs (lines 408-410, 530-531): packed atlas pages always use ClampEdge=true, NearestFilter=false.
         if (!TryGetOrLoadRegionBackingTexture(filePath, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int width, out int height))
         {
+            RecordFailedFilePath(filePath);
             _failedAssetKeys.Add("region:" + assetKey);
             return false;
         }
@@ -1945,10 +2204,12 @@ public sealed unsafe class PreviewStageAssets
             });
             _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, assetKey, filePath));
             _loadedAssetKeys.Add("region:" + assetKey);
+            ClearFailedFilePath(filePath);
             return true;
         }
         catch
         {
+            RecordFailedFilePath(filePath);
             _failedAssetKeys.Add("region:" + assetKey);
             return false;
         }
@@ -1980,6 +2241,7 @@ public sealed unsafe class PreviewStageAssets
             ImageResult img = ImageResult.FromMemory(encoded, ColorComponents.RedGreenBlueAlpha);
             if (img.Width <= 0 || img.Height <= 0)
             {
+                RecordFailedFilePath(filePath);
                 _failedAssetKeys.Add("tex:" + assetKey);
                 return false;
             }
@@ -2022,6 +2284,7 @@ public sealed unsafe class PreviewStageAssets
         {
         }
 
+        RecordFailedFilePath(filePath);
         _failedAssetKeys.Add("tex:" + assetKey);
         return false;
     }
@@ -2133,6 +2396,7 @@ public sealed unsafe class PreviewStageAssets
                     if (handle.IsValid)
                     {
                         RecordLoadedFileStamp(fullPath);
+                        RecordGltfCompanionFileStamps(fullPath);
                         return true;
                     }
 
@@ -2427,6 +2691,7 @@ public sealed unsafe class PreviewStageAssets
 
         if (!TryGetOrLoadRegionBackingTexture(indexed.FullPath, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int w, out int h))
         {
+            RecordFailedFilePath(indexed.FullPath);
             return false;
         }
 
@@ -2443,10 +2708,12 @@ public sealed unsafe class PreviewStageAssets
                 Pivot = indexed.Pivot,
             });
             _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, indexed.CanonicalKey, indexed.FullPath));
+            ClearFailedFilePath(indexed.FullPath);
             return true;
         }
         catch
         {
+            RecordFailedFilePath(indexed.FullPath);
             return false;
         }
     }
@@ -2568,6 +2835,7 @@ public sealed unsafe class PreviewStageAssets
 
         if (!TryGetOrLoadRegionBackingTexture(partFile, clampEdge: true, nearest: false, ref world, out TextureHandle texH, out int w, out int h))
         {
+            RecordFailedFilePath(partFile);
             return;
         }
 
@@ -2584,9 +2852,11 @@ public sealed unsafe class PreviewStageAssets
                 Pivot = new Vec2(0.5f, 0.5f),
             });
             _registeredProjectRegions.Add(new RegisteredRegionRecord(slot, normalizedRegionKey, partFile));
+            ClearFailedFilePath(partFile);
         }
         catch
         {
+            RecordFailedFilePath(partFile);
         }
     }
 
@@ -2643,9 +2913,11 @@ public sealed unsafe class PreviewStageAssets
                 long packFileLen = new FileInfo(bpackPath).Length;
                 if (packFileLen <= 0)
                 {
+                    RecordFailedFilePath(bpackPath);
                     continue;
                 }
 
+                bool packLoaded = false;
                 nuint estBytes = (nuint)Math.Clamp(packFileLen * 8L + 4L * 1024L * 1024L, 4L * 1024L * 1024L, 128L * 1024L * 1024L);
                 nuint nextPageBytes = estBytes;
                 for (int attempt = 0; attempt < 2; attempt++)
@@ -2658,6 +2930,7 @@ public sealed unsafe class PreviewStageAssets
                     {
                         int count = AssetPackLoader.LoadIntoBundle(bpackPath, ref arena, ref scratch, ref world, ProjectBundle);
                         RecordLoadedFileStamp(bpackPath);
+                        packLoaded = true;
                         if (count > 0)
                         {
                             loadedAny = true;
@@ -2688,9 +2961,15 @@ public sealed unsafe class PreviewStageAssets
                         break;
                     }
                 }
+
+                if (!packLoaded)
+                {
+                    RecordFailedFilePath(bpackPath);
+                }
             }
             catch
             {
+                RecordFailedFilePath(bpackPath);
             }
         }
 

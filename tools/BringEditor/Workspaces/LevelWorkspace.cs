@@ -1100,6 +1100,207 @@ public sealed unsafe class LevelWorkspace
         return RefreshActiveSceneLook(effectiveRoot, in world, out error, keepExistingOnParseError: true);
     }
 
+    internal static bool IsTilemapFileExtension(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string trimmed = path.Trim();
+        return trimmed.EndsWith(".ldtk", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.EndsWith(".ldtkl", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.EndsWith(".tmj", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool TryResolveProjectContainedLexicalPath(string projectRoot, string? rawPath, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath) || string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0 || projectRoot.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        if (!OperatingSystem.IsWindows() &&
+            trimmed.Length >= 2 &&
+            trimmed[1] == ':' &&
+            char.IsLetter(trimmed[0]))
+        {
+            return false;
+        }
+
+        if (trimmed.StartsWith('\\') || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            string osRoot = !OperatingSystem.IsWindows() && projectRoot.IndexOf('\\') >= 0
+                ? projectRoot.Replace('\\', '/')
+                : projectRoot;
+            string fullRoot = Path.GetFullPath(osRoot);
+            string fullRootWithSep = (fullRoot.EndsWith(Path.DirectorySeparatorChar) || fullRoot.EndsWith(Path.AltDirectorySeparatorChar))
+                ? fullRoot
+                : fullRoot + Path.DirectorySeparatorChar;
+
+            string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+                ? trimmed.Replace('\\', '/')
+                : trimmed;
+
+            string resolved;
+            if (Path.IsPathRooted(osPath))
+            {
+                if (!Path.IsPathFullyQualified(osPath))
+                {
+                    return false;
+                }
+
+                resolved = Path.GetFullPath(osPath);
+            }
+            else
+            {
+                resolved = Path.GetFullPath(Path.Combine(fullRoot, osPath));
+            }
+
+            if (!resolved.StartsWith(fullRootWithSep, s_pathComparison))
+            {
+                return false;
+            }
+
+            fullPath = resolved;
+            return true;
+        }
+        catch
+        {
+            fullPath = string.Empty;
+            return false;
+        }
+    }
+
+    public bool DoesAnyVisibleSceneReferenceVfx(string? fullPath, string? projectRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) ||
+            !fullPath.Trim().EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if (!TryResolveProjectContainedLexicalPath(effectiveRoot, fullPath, out string targetFull))
+        {
+            return false;
+        }
+
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelSceneSlot slot = _scenes[s];
+            if (!slot.Visible)
+            {
+                continue;
+            }
+
+            List<LevelObjectData> objects = slot.Doc.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                LevelObjectData obj = objects[i];
+                if (obj.Kind != LevelObjectKind.ParticleEmitter || obj.AssetName.Length == 0)
+                {
+                    continue;
+                }
+
+                string rawAsset = obj.AssetName.ToString();
+                if (!rawAsset.Trim().EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (TryResolveProjectContainedLexicalPath(effectiveRoot, rawAsset, out string objFull) &&
+                    string.Equals(objFull, targetFull, s_pathComparison))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public bool TryRefreshReferencedVfx(string? changedFullPath, string? projectRoot = null)
+    {
+        if (!DoesAnyVisibleSceneReferenceVfx(changedFullPath, projectRoot))
+        {
+            return false;
+        }
+
+        _sceneDirty = true;
+        return true;
+    }
+
+    public bool DoesAnyVisibleSceneReferenceTilemap(string? fullPath, string? projectRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || !IsTilemapFileExtension(fullPath))
+        {
+            return false;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if (!TryResolveProjectContainedLexicalPath(effectiveRoot, fullPath, out string targetFull))
+        {
+            return false;
+        }
+
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelSceneSlot slot = _scenes[s];
+            if (!slot.Visible)
+            {
+                continue;
+            }
+
+            List<LevelObjectData> objects = slot.Doc.Objects;
+            for (int i = 0; i < objects.Count; i++)
+            {
+                LevelObjectData obj = objects[i];
+                if (obj.Kind != LevelObjectKind.Tilemap || obj.AssetName.Length == 0)
+                {
+                    continue;
+                }
+
+                string rawAsset = obj.AssetName.ToString();
+                if (!IsTilemapFileExtension(rawAsset))
+                {
+                    continue;
+                }
+
+                if (TryResolveProjectContainedLexicalPath(effectiveRoot, rawAsset, out string objFull) &&
+                    string.Equals(objFull, targetFull, s_pathComparison))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    public bool TryRefreshReferencedTilemap(string? changedFullPath, string? projectRoot = null)
+    {
+        if (!DoesAnyVisibleSceneReferenceTilemap(changedFullPath, projectRoot))
+        {
+            return false;
+        }
+
+        _sceneDirty = true;
+        return true;
+    }
+
     private static LookPresetResolution ComputeLookPresetResolution(
         string raw,
         IReadOnlyList<ProjectAssetItem>? lookAssets,

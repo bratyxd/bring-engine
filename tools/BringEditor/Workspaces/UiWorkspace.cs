@@ -179,9 +179,21 @@ public sealed unsafe class UiWorkspace
 
     public void MarkLayoutDirty()
     {
+        if (_selectedNodeIndex >= Doc.Nodes.Count)
+        {
+            _selectedNodeIndex = Doc.Nodes.Count > 0 ? Doc.Nodes.Count - 1 : -1;
+        }
+
         _layoutDirty = true;
         _assetsPreloadDirty = true;
     }
+
+    internal void SelectNodeForTest(int index)
+    {
+        _selectedNodeIndex = index;
+    }
+
+    internal bool IsLayoutDirty => _layoutDirty;
 
     internal bool IsAssetsDirty => _assetsPreloadDirty;
 
@@ -1220,6 +1232,11 @@ public sealed unsafe class UiWorkspace
 
         _liveAsset = Doc.MaterializeIntoArena(ref _layoutArena);
         _liveState = UiLayoutSystem.CreateState(ref _layoutArena, in _liveAsset);
+        if (_selectedNodeIndex >= Doc.Nodes.Count)
+        {
+            _selectedNodeIndex = Doc.Nodes.Count > 0 ? Doc.Nodes.Count - 1 : -1;
+        }
+
         _layoutDirty = false;
     }
 

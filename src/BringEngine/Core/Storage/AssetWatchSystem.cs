@@ -28,6 +28,27 @@ public struct AssetWatchEvent
     public long FileLength;
 }
 
+/// <summary>
+/// Optional directory-walk filtering flags for <see cref="AssetWatchSystem.WatchDirectory"/>.
+/// </summary>
+[Flags]
+public enum AssetWatchFlags : uint
+{
+    None = 0u,
+
+    /// <summary>
+    /// Skips dot-directories (<c>.*</c>, e.g. <c>.git</c>, <c>.vs</c>, <c>.vscode</c>) and common build/output
+    /// directories (<c>bin</c>, <c>obj</c>, <c>dist</c>, <c>node_modules</c>) at any depth during directory walks.
+    /// </summary>
+    SkipBuildAndHiddenDirs = 1u << 0,
+
+    /// <summary>
+    /// Skips top-level <c>bundles</c> and <c>build</c> directories directly under the watched root directory
+    /// while still traversing nested asset subfolders with those names.
+    /// </summary>
+    SkipTopLevelBundlesAndBuild = 1u << 1,
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct WatchSlotMeta
 {
@@ -36,6 +57,7 @@ internal struct WatchSlotMeta
     public ulong UserTag;
     public byte IsDirectory;
     public byte Recursive;
+    public uint Flags;
 }
 
 /// <summary>
@@ -107,6 +129,7 @@ public static unsafe class AssetWatchSystem
         public ulong UserTag;
         public bool IsDirectory;
         public bool Recursive;
+        public AssetWatchFlags Flags;
         public string? RootPath;
         public string? ExtensionFilter;
         public Dictionary<string, TrackedFileState>? TrackedFiles;
@@ -329,7 +352,7 @@ public static unsafe class AssetWatchSystem
             var tracked = new Dictionary<string, TrackedFileState>(1, comparer);
             CaptureSingleFileBaseline(fullPath, tracked);
 
-            AssetWatchHandle handle = ClaimSlot(state, userTag, isDirectory: false, recursive: false, out int slotIdx);
+            AssetWatchHandle handle = ClaimSlot(state, userTag, isDirectory: false, recursive: false, flags: AssetWatchFlags.None, out int slotIdx);
             if (!handle.IsValid)
             {
                 if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
@@ -349,6 +372,7 @@ public static unsafe class AssetWatchSystem
                     UserTag = userTag,
                     IsDirectory = false,
                     Recursive = false,
+                    Flags = AssetWatchFlags.None,
                     RootPath = fullPath,
                     ExtensionFilter = string.Empty,
                     TrackedFiles = tracked,
@@ -377,7 +401,8 @@ public static unsafe class AssetWatchSystem
         string directoryPath,
         string extensionFilter = ".json",
         bool recursive = true,
-        ulong userTag = 0)
+        ulong userTag = 0,
+        AssetWatchFlags flags = AssetWatchFlags.None)
     {
         if (state == null || string.IsNullOrWhiteSpace(directoryPath) || Volatile.Read(ref state->Running) == 0)
         {
@@ -419,9 +444,9 @@ public static unsafe class AssetWatchSystem
 
             StringComparer comparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
             var tracked = new Dictionary<string, TrackedFileState>(16, comparer);
-            CaptureDirectoryBaseline(fullDir, normalizedFilter, recursive, tracked);
+            CaptureDirectoryBaseline(fullDir, normalizedFilter, recursive, flags, tracked);
 
-            AssetWatchHandle handle = ClaimSlot(state, userTag, isDirectory: true, recursive: recursive, out int slotIdx);
+            AssetWatchHandle handle = ClaimSlot(state, userTag, isDirectory: true, recursive: recursive, flags: flags, out int slotIdx);
             if (!handle.IsValid)
             {
                 if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
@@ -441,6 +466,7 @@ public static unsafe class AssetWatchSystem
                     UserTag = userTag,
                     IsDirectory = true,
                     Recursive = recursive,
+                    Flags = flags,
                     RootPath = fullDir,
                     ExtensionFilter = normalizedFilter,
                     TrackedFiles = tracked,
@@ -449,7 +475,7 @@ public static unsafe class AssetWatchSystem
 
             if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
             {
-                LogSystem.Info(state->Log, $"AssetWatchSystem watching dir '{fullDir}' filter='{normalizedFilter}' recursive={recursive} ({handle})");
+                LogSystem.Info(state->Log, $"AssetWatchSystem watching dir '{fullDir}' filter='{normalizedFilter}' recursive={recursive} flags={flags} ({handle})");
             }
 
             return handle;
@@ -458,6 +484,35 @@ public static unsafe class AssetWatchSystem
         {
             Interlocked.Decrement(ref state->InFlightCalls.Value);
         }
+    }
+
+    /// <summary>
+    /// Queries the <see cref="AssetWatchFlags"/> registered for an active watch handle with 0 GC allocations.
+    /// </summary>
+    public static bool TryGetWatchFlags(AssetWatchState* state, AssetWatchHandle handle, out AssetWatchFlags flags)
+    {
+        flags = AssetWatchFlags.None;
+        if (state == null || !handle.IsValid || state->Slots == null)
+        {
+            return false;
+        }
+
+        uint idx = handle.Index;
+        if (idx >= (uint)state->MaxWatches)
+        {
+            return false;
+        }
+
+        AcquireSpinLock(ref state->SlotLock.Value);
+        bool alive = state->Slots[idx].Active != 0 &&
+                     state->Slots[idx].Generation == handle.Generation;
+        if (alive)
+        {
+            flags = (AssetWatchFlags)state->Slots[idx].Flags;
+        }
+
+        ReleaseSpinLock(ref state->SlotLock.Value);
+        return alive;
     }
 
     /// <summary>
@@ -702,6 +757,7 @@ public static unsafe class AssetWatchSystem
         ulong userTag,
         bool isDirectory,
         bool recursive,
+        AssetWatchFlags flags,
         out int slotIdx)
     {
         slotIdx = -1;
@@ -722,6 +778,7 @@ public static unsafe class AssetWatchSystem
                 state->Slots[i].UserTag = userTag;
                 state->Slots[i].IsDirectory = (byte)(isDirectory ? 1 : 0);
                 state->Slots[i].Recursive = (byte)(recursive ? 1 : 0);
+                state->Slots[i].Flags = (uint)flags;
                 Thread.MemoryBarrier();
                 Volatile.Write(ref state->Slots[i].Active, 1);
                 slotIdx = i;
@@ -815,6 +872,7 @@ public static unsafe class AssetWatchSystem
 
         var missingKeys = new List<string>(16);
         var pendingKeys = new List<string>(16);
+        var dirStack = new Stack<(string Dir, int Depth)>(16);
         double swTicksPerMs = Stopwatch.Frequency / 1000.0;
 
         while (Volatile.Read(ref state->StopRequested) == 0)
@@ -846,7 +904,7 @@ public static unsafe class AssetWatchSystem
 
                     if (entry.IsDirectory)
                     {
-                        ScanDirectoryEntry(state, ref entry, nowSw, debounceMs, swTicksPerMs, missingKeys, pendingKeys, ref hasPending);
+                        ScanDirectoryEntry(state, ref entry, nowSw, debounceMs, swTicksPerMs, missingKeys, pendingKeys, dirStack, ref hasPending);
                     }
                     else
                     {
@@ -925,6 +983,7 @@ public static unsafe class AssetWatchSystem
         double swTicksPerMs,
         List<string> missingKeys,
         List<string> pendingKeys,
+        Stack<(string Dir, int Depth)> dirStack,
         ref bool hasPending)
     {
         string rootDir = entry.RootPath!;
@@ -951,7 +1010,7 @@ public static unsafe class AssetWatchSystem
         {
             scanCompleted = true;
         }
-        else
+        else if (!entry.Recursive || entry.Flags == AssetWatchFlags.None)
         {
             var enumOptions = new EnumerationOptions
             {
@@ -1009,6 +1068,108 @@ public static unsafe class AssetWatchSystem
             }
             catch (UnauthorizedAccessException)
             {
+            }
+        }
+        else
+        {
+            var shallowOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = false,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false,
+            };
+
+            dirStack.Clear();
+            dirStack.Push((rootDir, 0));
+
+            bool rootFailed = false;
+            while (dirStack.Count > 0)
+            {
+                if (Volatile.Read(ref state->StopRequested) != 0)
+                {
+                    dirStack.Clear();
+                    return;
+                }
+
+                (string currentDir, int depth) = dirStack.Pop();
+
+                try
+                {
+                    foreach (string filePath in Directory.EnumerateFiles(currentDir, "*", shallowOptions))
+                    {
+                        if (Volatile.Read(ref state->StopRequested) != 0)
+                        {
+                            dirStack.Clear();
+                            return;
+                        }
+
+                        if (!MatchesFilter(filePath, filter))
+                        {
+                            continue;
+                        }
+
+                        if (!TryReadFileMetadata(filePath, out long writeTicks, out long creationTicks, out long length, out bool exists))
+                        {
+                            if (exists && tracked.TryGetValue(filePath, out TrackedFileState existing))
+                            {
+                                existing.SeenThisScan = true;
+                                tracked[filePath] = existing;
+                            }
+
+                            continue;
+                        }
+
+                        ProcessObservedFile(
+                            state,
+                            in entry,
+                            tracked,
+                            filePath,
+                            writeTicks,
+                            creationTicks,
+                            length,
+                            nowSw,
+                            debounceMs,
+                            swTicksPerMs,
+                            ref hasPending);
+                    }
+
+                    foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", shallowOptions))
+                    {
+                        if (Volatile.Read(ref state->StopRequested) != 0)
+                        {
+                            dirStack.Clear();
+                            return;
+                        }
+
+                        string subName = Path.GetFileName(Path.TrimEndingDirectorySeparator(subDir));
+                        if (!ShouldSkipSubdirectory(subName, depth, entry.Flags))
+                        {
+                            dirStack.Push((subDir, depth + 1));
+                        }
+                    }
+                }
+                catch (IOException)
+                {
+                    if (depth == 0)
+                    {
+                        rootFailed = true;
+                        break;
+                    }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (depth == 0)
+                    {
+                        rootFailed = true;
+                        break;
+                    }
+                }
+            }
+
+            dirStack.Clear();
+            if (!rootFailed && Volatile.Read(ref state->StopRequested) == 0)
+            {
+                scanCompleted = true;
             }
         }
 
@@ -1188,10 +1349,44 @@ public static unsafe class AssetWatchSystem
         }
     }
 
+    private static bool ShouldSkipSubdirectory(string dirName, int parentDepth, AssetWatchFlags flags)
+    {
+        if (string.IsNullOrEmpty(dirName))
+        {
+            return false;
+        }
+
+        if ((flags & AssetWatchFlags.SkipBuildAndHiddenDirs) != 0)
+        {
+            if ((dirName[0] == '.' &&
+                 !dirName.Equals(".", StringComparison.Ordinal) &&
+                 !dirName.Equals("..", StringComparison.Ordinal)) ||
+                dirName.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals("dist", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (parentDepth == 0 && (flags & AssetWatchFlags.SkipTopLevelBundlesAndBuild) != 0)
+        {
+            if (dirName.Equals("bundles", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals("build", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static void CaptureDirectoryBaseline(
         string rootDir,
         string filter,
         bool recursive,
+        AssetWatchFlags flags,
         Dictionary<string, TrackedFileState> tracked)
     {
         if (!Directory.Exists(rootDir))
@@ -1199,40 +1394,97 @@ public static unsafe class AssetWatchSystem
             return;
         }
 
-        var enumOptions = new EnumerationOptions
+        if (!recursive || flags == AssetWatchFlags.None)
         {
-            RecurseSubdirectories = recursive,
+            var enumOptions = new EnumerationOptions
+            {
+                RecurseSubdirectories = recursive,
+                IgnoreInaccessible = true,
+                ReturnSpecialDirectories = false,
+            };
+
+            try
+            {
+                foreach (string filePath in Directory.EnumerateFiles(rootDir, "*", enumOptions))
+                {
+                    if (!MatchesFilter(filePath, filter))
+                    {
+                        continue;
+                    }
+
+                    if (TryReadFileMetadata(filePath, out long writeTicks, out long creationTicks, out long length, out _))
+                    {
+                        tracked[filePath] = new TrackedFileState
+                        {
+                            LastWriteUtcTicks = writeTicks,
+                            CreationUtcTicks = creationTicks,
+                            FileLength = length,
+                            HasPendingChange = false,
+                            SeenThisScan = true,
+                        };
+                    }
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            return;
+        }
+
+        var shallowOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = false,
             IgnoreInaccessible = true,
             ReturnSpecialDirectories = false,
         };
 
-        try
+        var dirStack = new Stack<(string Dir, int Depth)>(16);
+        dirStack.Push((rootDir, 0));
+
+        while (dirStack.Count > 0)
         {
-            foreach (string filePath in Directory.EnumerateFiles(rootDir, "*", enumOptions))
+            (string currentDir, int depth) = dirStack.Pop();
+            try
             {
-                if (!MatchesFilter(filePath, filter))
+                foreach (string filePath in Directory.EnumerateFiles(currentDir, "*", shallowOptions))
                 {
-                    continue;
+                    if (!MatchesFilter(filePath, filter))
+                    {
+                        continue;
+                    }
+
+                    if (TryReadFileMetadata(filePath, out long writeTicks, out long creationTicks, out long length, out _))
+                    {
+                        tracked[filePath] = new TrackedFileState
+                        {
+                            LastWriteUtcTicks = writeTicks,
+                            CreationUtcTicks = creationTicks,
+                            FileLength = length,
+                            HasPendingChange = false,
+                            SeenThisScan = true,
+                        };
+                    }
                 }
 
-                if (TryReadFileMetadata(filePath, out long writeTicks, out long creationTicks, out long length, out _))
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", shallowOptions))
                 {
-                    tracked[filePath] = new TrackedFileState
+                    string subName = Path.GetFileName(Path.TrimEndingDirectorySeparator(subDir));
+                    if (!ShouldSkipSubdirectory(subName, depth, flags))
                     {
-                        LastWriteUtcTicks = writeTicks,
-                        CreationUtcTicks = creationTicks,
-                        FileLength = length,
-                        HasPendingChange = false,
-                        SeenThisScan = true,
-                    };
+                        dirStack.Push((subDir, depth + 1));
+                    }
                 }
             }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
