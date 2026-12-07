@@ -18,7 +18,7 @@ Bring Engine games run on **Desktop CoreCLR (.NET 10)** — **not** NativeAOT an
   </PropertyGroup>
   ```
 - **Dev iteration**: `dotnet build` / `dotnet run` compiles in 1–2 seconds with full NuGet compatibility and Dynamic PGO JIT optimization.
-- **Release builds**: `dotnet publish -c Release -r <rid>` bundles the .NET 10 CoreCLR runtime + AOT-precompiled ReadyToRun (`crossgen2`) code into a single native executable alongside the platform's SDL3 native libraries, shaders, and `.bpack` assets. Players need **no `.NET` install**.
+- **Release builds**: `dotnet publish -c Release -r <rid>` bundles the .NET 10 CoreCLR runtime + AOT-precompiled ReadyToRun (`crossgen2`) code into a single native executable alongside the platform's SDL3 native libraries, shaders, authored `assets/`, and compiled `bundles/*.bpack`. Players need **no `.NET` install**.
 - **Automatic cross-platform native libraries & shaders**:
   - `src/BringEngine/BringEngine.csproj` conditionally pulls the matching native NuGet packages based on `RuntimeIdentifier`:
     - `win-x64` / `win-arm64` → `SDL3-CS.Windows` + `SDL3-CS.Windows.Shadercross`
@@ -31,16 +31,25 @@ Bring Engine games run on **Desktop CoreCLR (.NET 10)** — **not** NativeAOT an
 ## 2. Pre-Publish Cross-Platform Checklist
 
 Before publishing release builds:
-1. **Pack all raw assets into compressed `.bpack` bundles** (`docs/agents/13-asset-compression-atlases-and-9slice.md`):
+1. **Pack all raw assets into compressed top-level `bundles/<bundle>.bpack`** (`docs/agents/13-asset-compression-atlases-and-9slice.md`):
    ```bash
    dotnet run --project "$sdk/tools/BringPacker/BringPacker.csproj" -c Release -- \
-     --input raw_assets/common --output assets/common.bpack --compression brotli
+     --input raw_assets/common --output bundles/common.bpack --compression brotli
    ```
-2. **Keep paths OS-agnostic and case-exact**:
+2. **Ship BOTH `assets/` and `bundles/` in `dist/` (NEVER `raw_assets/`)**:
+   - In the canonical `src/<Game>.csproj` layout (`assets/` and `bundles/` at `<GameRoot>/`), copy authored `assets/` and compiled `bundles/*.bpack` to build/publish output while keeping `raw_assets/` completely out of `<Content>`:
+     ```xml
+     <ItemGroup>
+       <Content Include="../assets/**/*" CopyToOutputDirectory="PreserveNewest" LinkBase="assets" />
+       <Content Include="../bundles/**/*.bpack" CopyToOutputDirectory="PreserveNewest" LinkBase="bundles" />
+     </ItemGroup>
+     ```
+   - *(If your `.csproj` sits directly at `<GameRoot>/` instead of `src/`, drop the `../` prefix: `Include="assets/**/*"` and `Include="bundles/**/*.bpack"`.)*
+3. **Keep paths OS-agnostic and case-exact**:
    - Always use `Path.Combine(AppContext.BaseDirectory, ...)` — never hardcoded backslashes `\` or drive paths.
-   - Linux filesystems are **case-sensitive**: engine built-in shaders live in `Shaders/` (`pbr_mesh.hlsl`, `sprite_3d.hlsl`, `sdf_text.hlsl`, `particle.hlsl`), while game shaders/assets typically live in lowercase `assets/shaders/` and `assets/`. Match exact casing everywhere.
+   - Linux filesystems are **case-sensitive**: engine built-in shaders live in `Shaders/` (`pbr_mesh.hlsl`, `sprite_3d.hlsl`, `sdf_text.hlsl`, `particle.hlsl`), authored runtime content lives in `assets/` (`assets/scenes/`, `assets/ui/`, `assets/looks/`, `assets/vfx/`, `assets/shaders/`, `assets/audio/`), and compiled packs live in `bundles/` (`bundles/<bundle>.bpack`). Match exact casing everywhere.
    - Avoid Windows-only P/Invokes (`kernel32.dll`, `user32.dll`, etc.) — use `SDL3` (`SDL3-CS`) and standard cross-platform .NET APIs.
-3. **Verify zero loose textures in the published folder**:
+4. **Verify zero loose textures in the published folder**:
    ```bash
    dotnet run --project "$sdk/tools/BringPacker/BringPacker.csproj" -c Release -- \
      --verify-no-loose-textures dist
@@ -76,7 +85,7 @@ dotnet publish src/<Game>.csproj -c Release -r osx-x64 -o dist/osx-x64
 ## 4. Platform-Specific Release & Packaging Notes
 
 ### Windows (`win-x64`)
-- Ships directly from `dist/win-x64/` (`<Game>.exe`, `SDL3.dll`, `SDL3_shadercross.dll`, `dxcompiler.dll`, `dxil.dll`, `spirv-cross-c-shared.dll`, `Shaders/`, `assets/`, `game.json`).
+- Ships directly from `dist/win-x64/` (`<Game>.exe`, `SDL3.dll`, `SDL3_shadercross.dll`, `dxcompiler.dll`, `dxil.dll`, `spirv-cross-c-shared.dll`, `Shaders/`, `assets/`, `bundles/`, `game.json`).
 - Double-clicking `<Game>.exe` launches directly into Borderless Full Window at 60 FPS with VSync ON.
 
 ### Linux & Steam Deck / SteamOS (`linux-x64`)
@@ -96,7 +105,7 @@ You can **compile, sign, and notarize** a macOS build without owning a physical 
    - `.NET 10`'s `Microsoft.NET.HostModel` embeds a valid ad-hoc `LC_CODE_SIGNATURE` directly on Windows and Linux during `dotnet publish -r osx-arm64`.
 2. **Wrap in a `.app` bundle & deduplicate `.dylib` copies**:
    - Package the published output into `<Game>.app/Contents/MacOS/` with a minimal `<Game>.app/Contents/Info.plist` (`CFBundleExecutable`, `CFBundleIdentifier`, `CFBundleName`, `NSHighResolutionCapable=true`).
-   - Because Bring Engine resolves `game.json`, `Shaders/`, and `assets/` relative to `AppContext.BaseDirectory`, placing them inside `Contents/MacOS/` alongside `<Game>` and the `.dylib`s works with zero code changes.
+   - Because Bring Engine resolves `game.json`, `Shaders/`, `assets/`, and `bundles/` relative to `AppContext.BaseDirectory`, placing them inside `Contents/MacOS/` alongside `<Game>` and the `.dylib`s works with zero code changes.
    - As on Linux, NuGet unpacks versioned `.dylib` symlinks as full copies on Windows; deduplicating them saves **~12 MB**.
 3. **Gatekeeper & Notarization for public distribution**:
    - An ad-hoc signature is **not** trusted by macOS Gatekeeper for internet downloads (itch.io, direct web links) — players will see an "unverified / damaged" warning unless they bypass quarantine (`xattr -cr`).

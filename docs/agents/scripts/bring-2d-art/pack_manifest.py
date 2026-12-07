@@ -53,7 +53,7 @@ def main() -> int:
         default=["props/", "characters/", "enemies/"],
         help="Subfolder prefix(es) whose sprites get bottom-center pivot [0.5, 0.0]",
     )
-    parser.add_argument("--pack-out", help="Optional output .bpack path to compile immediately with BringPacker")
+    parser.add_argument("--pack-out", help="Optional output .bpack path (e.g. bundles/common.bpack) to compile immediately with BringPacker")
     parser.add_argument("--bring-packer-proj", help="Path to BringPacker.csproj (required with --pack-out)")
     args = parser.parse_args()
 

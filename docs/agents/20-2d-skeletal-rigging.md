@@ -47,7 +47,7 @@ Every runtime piece of `Rig2D` strictly follows Bring Engine's data-oriented des
 ### Canonical Game Code Example
 ```csharp
 // 1. Load compressed .bpack (contains BC3 atlas + compiled BRIG binary, zero loose PNGs)
-BundleId b = BundleSystem.RegisterPack(ref bundles, "hero", 4 * 1024 * 1024, "assets/hero.bpack");
+BundleId b = BundleSystem.RegisterPack(ref bundles, "hero", 4 * 1024 * 1024, "bundles/hero.bpack");
 BundleSystem.Acquire(ref bundles, b, ref world, ref alloc.Scratch);
 
 // 2. Spawn rigged character entity (works in both 2D Orthographic UI and 3D Perspective cameras)
@@ -82,7 +82,7 @@ for (int i = 0; i < events.Length; i++)
 
 ## 3. Zero-Editor AI Asset-Creation Workflow (For Any Agent)
 
-> **Where to author assets**: Never store game-specific art or rigs inside the `bring-engine` repository. Author assets either directly inside your game's `raw_assets/<bundle>/` folder (so `BringPacker` compiles them straight into `assets/<bundle>.bpack`) or in a standalone asset workspace (e.g. `<assets-root>/<slug>/`).
+> **Where to author assets**: Never store game-specific art or rigs inside the `bring-engine` repository. Author assets either directly inside your game's `raw_assets/<bundle>/` folder (so `BringPacker` or `BringEditor`'s **Pack** button compiles them straight into top-level `bundles/<bundle>.bpack`) or in a standalone asset workspace (e.g. `<assets-root>/<slug>/`).
 
 Follow these 7 steps to generate high-definition, consistent, Spine-grade 2D animated characters, creatures, or props with **zero human GUI editor**:
 
@@ -182,7 +182,7 @@ Inspect `bind_pose.png`, `bind_pose_overlay.png`, `mesh_weights.png`, and every 
 ### Step 7 — Pack Zero-Loose-Texture `.bpack` & Verify on GPU
 ```bash
 # Standalone rig bundle (or run BringPacker on the game's raw_assets/<bundle>/ folder)
-BringRig2D pack --input raw/ --output assets/<slug>.bpack --compression brotli --atlas-compression auto --max-atlas 2048
+BringRig2D pack --input raw/ --output bundles/<slug>.bpack --compression brotli --atlas-compression auto --max-atlas 2048
 BringPacker --verify-no-loose-textures dist
 ```
 - `AssetPackBuilder.BuildPackFromDirectory` (shared by `BringPacker` and `BringRig2D pack`) automatically discovers every `*.rig2d.json`, compiles it via `Rig2DCompiler.CompileFromFile` into a `PackEntryKind.Rig2D` (`BRIG`) binary entry named by relative path without `.rig2d.json`, and atlases/compresses all part `.png`s into BC1/BC3 `SpriteRegionData`.

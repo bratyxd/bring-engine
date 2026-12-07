@@ -65,7 +65,7 @@ Requires Python 3.10+ and Pillow (`pip install pillow`); zero other third-party 
 
 ## 4. End-to-End Authoring Workflow (For Any Game & Any Agent)
 
-> **Folder discipline**: Never commit game-specific art inside the `bring-engine` repo. Inside a game repository, keep working art generation files under `_art_workspace/` (excluded from `assets/` and `dist/`), output cleaned game-ready PNGs + `pack.json` into `raw_assets/<bundle>/`, and ship ONLY compiled `assets/<bundle>.bpack` in `dist/`.
+> **Folder discipline**: Never commit game-specific art inside the `bring-engine` repo. Inside a game repository, keep working art generation files under `_art_workspace/` (excluded from `assets/`, `bundles/`, and `dist/`), output cleaned game-ready PNGs + `pack.json` into `raw_assets/<bundle>/`, and ship authored `assets/` + compiled `bundles/<bundle>.bpack` in `dist/` (never `raw_assets/`).
 
 ### Step 1 — Initialize `art_bible.json` & Palette Swatch
 
@@ -209,7 +209,7 @@ python "$artTools/pack_manifest.py" `
   --wrap-glob "parallax/" `
   --slice9 "ui/panel_main.png=auto" `
   --slice9 "ui/button_primary.png=auto" `
-  --pack-out "assets/common.bpack" `
+  --pack-out "bundles/common.bpack" `
   --bring-packer-proj "$sdk/tools/BringPacker/BringPacker.csproj"
 
 # Mandatory final-build guardrail (0 loose PNG/JPGs allowed in dist/)
@@ -220,7 +220,7 @@ Load and draw everything in **Zero-OOP / Zero-GC** Bring Engine game code (see [
 
 ```csharp
 // 1. Register compressed .bpack bundle once at startup
-BundleId common = BundleSystem.RegisterPack(ref bundles, "common", 16 * 1024 * 1024, "assets/common.bpack");
+BundleId common = BundleSystem.RegisterPack(ref bundles, "common", 16 * 1024 * 1024, "bundles/common.bpack");
 
 // 2. Resolve cached handles ONCE inside Scene OnLoad (never per frame!)
 SpriteRegionData* panelReg = AssetSystem.TryGetSpriteRegion(in world.Assets, StringId.Hash("ui/panel_main"));

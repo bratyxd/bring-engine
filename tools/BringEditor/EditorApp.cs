@@ -767,7 +767,7 @@ public sealed unsafe class EditorApp
                 ImGui.MenuItem(EditorIcons.Package + "  Auto-Pack Stale Bundles on Play", string.Empty, ref _autoPackStaleOnPlay);
 
                 ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Package + "  Pack Assets (raw_assets/ -> assets/bundles/)", string.Empty, false, !isPacking))
+                if (ImGui.MenuItem(EditorIcons.Package + "  Pack Assets (raw_assets/ -> bundles/)", string.Empty, false, !isPacking))
                 {
                     RunBringPacker(projectRoot);
                 }
@@ -969,10 +969,10 @@ public sealed unsafe class EditorApp
 
                 ImGui.SameLine(0f, 6f);
                 string packTooltip = isPacking
-                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into assets/bundles/...\nClick to cancel packing."
+                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into bundles/...\nClick to cancel packing."
                     : (hasStaleBundles
                         ? $"{_packController.StaleBundleCount} stale bundle(s): {_packController.StaleBundlesSummary}\nClick to pack all bundles now, or press F5 to auto-pack stale bundles on Play."
-                        : "All asset bundles are up to date.\nClick to manually rebuild all raw_assets/<bundle>/ folders into assets/bundles/<bundle>.bpack via BringPacker.");
+                        : "All asset bundles are up to date.\nClick to manually rebuild all raw_assets/<bundle>/ folders into bundles/<bundle>.bpack via BringPacker.");
                 bool useAmberPack = isPacking || hasStaleBundles;
                 if (EditorUi.ToolbarButton(
                         "TbPack",
@@ -3551,8 +3551,8 @@ public sealed unsafe class EditorApp
 
     private void StartProjectWatches(AssetWatchState* watchPtr, string projectRoot)
     {
-        string assetsDir = Path.Combine(projectRoot, "assets");
-        string rawAssetsDir = Path.Combine(projectRoot, "raw_assets");
+        string assetsDir = Path.Combine(projectRoot, EditorPackController.AssetsFolderName);
+        string rawAssetsDir = Path.Combine(projectRoot, EditorPackController.RawAssetsFolderName);
         bool watchedCanonical = false;
 
         if (Directory.Exists(assetsDir))
@@ -3594,22 +3594,73 @@ public sealed unsafe class EditorApp
         }
     }
 
+    private static bool IsRelativePathInsideRoot(string relativePath)
+    {
+        return !Path.IsPathRooted(relativePath) &&
+            !relativePath.Equals("..", StringComparison.Ordinal) &&
+            !relativePath.StartsWith("../", StringComparison.Ordinal) &&
+            !relativePath.StartsWith("..\\", StringComparison.Ordinal);
+    }
+
     internal static bool IsIgnoredHotReloadPath(string fullPath, string projectRoot)
     {
-        if (string.IsNullOrWhiteSpace(fullPath))
+        if (string.IsNullOrWhiteSpace(fullPath) || fullPath.IndexOf('\0') >= 0)
         {
             return false;
         }
 
         string candidate = fullPath;
+        bool hasProjectRelativeRoot = false;
         try
         {
-            if (!string.IsNullOrWhiteSpace(projectRoot))
+            string normalizedFull = !OperatingSystem.IsWindows() && fullPath.IndexOf('\\') >= 0
+                ? fullPath.Replace('\\', '/')
+                : fullPath;
+            bool fullIsRooted = Path.IsPathRooted(normalizedFull);
+
+            if (!string.IsNullOrWhiteSpace(projectRoot) && projectRoot.IndexOf('\0') < 0)
             {
-                string rel = Path.GetRelativePath(projectRoot, fullPath);
-                if (!Path.IsPathRooted(rel) && !rel.StartsWith("..", StringComparison.Ordinal))
+                string normalizedRoot = !OperatingSystem.IsWindows() && projectRoot.IndexOf('\\') >= 0
+                    ? projectRoot.Replace('\\', '/')
+                    : projectRoot;
+                bool rootIsRooted = Path.IsPathRooted(normalizedRoot);
+
+                string absRoot = Path.GetFullPath(normalizedRoot);
+                string rel;
+                if (fullIsRooted)
+                {
+                    rel = Path.GetRelativePath(absRoot, Path.GetFullPath(normalizedFull));
+                }
+                else if (rootIsRooted)
+                {
+                    rel = Path.GetRelativePath(absRoot, Path.GetFullPath(Path.Combine(absRoot, normalizedFull)));
+                }
+                else
+                {
+                    // Both projectRoot and fullPath are relative: try CWD-relative first
+                    // (e.g. ("rel_proj/bundles/common.bpack", "rel_proj")), then fall back
+                    // to project-relative (e.g. ("bundles/common.bpack", "rel_proj")).
+                    rel = Path.GetRelativePath(absRoot, Path.GetFullPath(normalizedFull));
+                    if (!IsRelativePathInsideRoot(rel))
+                    {
+                        rel = Path.GetRelativePath(absRoot, Path.GetFullPath(Path.Combine(absRoot, normalizedFull)));
+                    }
+                }
+
+                if (IsRelativePathInsideRoot(rel))
                 {
                     candidate = rel;
+                    hasProjectRelativeRoot = true;
+                }
+            }
+            else if (!fullIsRooted)
+            {
+                string cwd = Path.GetFullPath(Directory.GetCurrentDirectory());
+                string rel = Path.GetRelativePath(cwd, Path.GetFullPath(Path.Combine(cwd, normalizedFull)));
+                if (IsRelativePathInsideRoot(rel))
+                {
+                    candidate = rel;
+                    hasProjectRelativeRoot = true;
                 }
             }
         }
@@ -3620,6 +3671,25 @@ public sealed unsafe class EditorApp
         string[] segments = candidate.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
         // Check directory segments (exclude the final file name segment)
         int dirCount = segments.Length > 0 ? segments.Length - 1 : 0;
+        if (hasProjectRelativeRoot && dirCount > 0)
+        {
+            int topIdx = 0;
+            while (topIdx < dirCount && segments[topIdx].Equals(".", StringComparison.Ordinal))
+            {
+                topIdx++;
+            }
+
+            if (topIdx < dirCount)
+            {
+                string topDir = segments[topIdx];
+                if (topDir.Equals(EditorPackController.BundlesFolderName, StringComparison.OrdinalIgnoreCase) ||
+                    topDir.Equals("build", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
         for (int i = 0; i < dirCount; i++)
         {
             string seg = segments[i];
@@ -6126,11 +6196,12 @@ public sealed unsafe class EditorApp
                     }
                 }
 
-                // 7. Asset Browser canonical scope (assets/ + raw_assets/ only, .bpack hidden), EditorPackController, Thumbnails, 9-Slice & UI Anchors
+                // 7. Asset Browser canonical scope (assets/ + raw_assets/ only; top-level bundles/ not mounted & .bpack ignored), EditorPackController, Thumbnails, 9-Slice & UI Anchors
                 string treeProjDir = Path.Combine(tempDir, "tree_proj");
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "scenes"));
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "ui"));
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "assets", "bundles"));
+                Directory.CreateDirectory(Path.Combine(treeProjDir, "bundles"));
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "raw_assets", "common", "ui"));
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "build"));
                 Directory.CreateDirectory(Path.Combine(treeProjDir, "_art_workspace"));
@@ -6138,6 +6209,9 @@ public sealed unsafe class EditorApp
                 File.WriteAllText(Path.Combine(treeProjDir, "assets", "ui", "hud.ui.json"), "{}");
                 File.WriteAllBytes(Path.Combine(treeProjDir, "assets", "bundles", "common.bpack"), new byte[] { 1, 2, 3, 4 });
                 File.WriteAllBytes(Path.Combine(treeProjDir, "assets", "legacy.bpack"), new byte[] { 1, 2, 3, 4 });
+                File.WriteAllBytes(Path.Combine(treeProjDir, "bundles", "common.bpack"), new byte[] { 1, 2, 3, 4 });
+                File.WriteAllBytes(Path.Combine(treeProjDir, "bundles", "stray_ignored.png"), new byte[] { 137, 80, 78, 71 });
+                File.WriteAllText(Path.Combine(treeProjDir, "bundles", "stray_ignored.blevel.json"), "{}");
                 File.WriteAllBytes(Path.Combine(treeProjDir, "build", "screenshot.png"), new byte[] { 137, 80, 78, 71 });
                 File.WriteAllBytes(Path.Combine(treeProjDir, "_art_workspace", "draft.png"), new byte[] { 137, 80, 78, 71 });
                 string testImgPath = Path.Combine(treeProjDir, "raw_assets", "common", "ui", "panel.png");
@@ -6157,6 +6231,30 @@ public sealed unsafe class EditorApp
                     throw new InvalidOperationException($"AssetBrowserPanel canonical scope mismatch (items={treeBrowser.Items.Count}, rootRec={treeBrowser.RootFolder.RecursiveAssetCount}, rootChildren={treeBrowser.RootFolder.Children.Count}).");
                 }
 
+                for (int rc = 0; rc < treeBrowser.RootFolder.Children.Count; rc++)
+                {
+                    if (string.Equals(treeBrowser.RootFolder.Children[rc].Name, EditorPackController.BundlesFolderName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("AssetBrowserPanel must not mount top-level bundles/ folder.");
+                    }
+                }
+
+                // Legitimate user-authored content placed inside assets/bundles/ must NOT be hidden (only .bpack files are skipped)
+                string userAuthoredInAssetsBundles = Path.Combine(treeProjDir, "assets", "bundles", "custom_scene.blevel.json");
+                File.WriteAllText(userAuthoredInAssetsBundles, "{}");
+                treeBrowser.Refresh();
+                if (treeBrowser.Items.Count != 4)
+                {
+                    throw new InvalidOperationException($"AssetBrowserPanel should show legitimate authored files inside assets/bundles/ (expected 4, got {treeBrowser.Items.Count}).");
+                }
+
+                File.Delete(userAuthoredInAssetsBundles);
+                treeBrowser.Refresh();
+                if (treeBrowser.Items.Count != 3)
+                {
+                    throw new InvalidOperationException($"AssetBrowserPanel refresh after cleanup expected 3, got {treeBrowser.Items.Count}.");
+                }
+
                 treeBrowser.SelectFolder("raw_assets/common");
                 treeBrowser.IncludeSubfolders = true;
                 if (treeBrowser.CountMatchingItems() != 1)
@@ -6170,7 +6268,7 @@ public sealed unsafe class EditorApp
                     throw new InvalidOperationException($"AssetBrowserPanel direct folder filter expected 0, got {treeBrowser.CountMatchingItems()}.");
                 }
 
-                // EditorPackController canonical multi-bundle & required raw_assets/ resolution
+                // EditorPackController canonical multi-bundle & required raw_assets/ resolution (-> top-level bundles/<bundle>.bpack)
                 string missingRawProj = Path.Combine(tempDir, "pack_missing_raw");
                 Directory.CreateDirectory(missingRawProj);
                 List<EditorPackJob> missingJobs = EditorPackController.ResolvePackJobs(missingRawProj, out _, out string missingErr);
@@ -6187,27 +6285,47 @@ public sealed unsafe class EditorApp
                 File.WriteAllBytes(Path.Combine(multiBundleProj, "raw_assets", "level1", "prop.png"), new byte[] { 137, 80, 78, 71 });
                 File.WriteAllBytes(Path.Combine(multiBundleProj, "raw_assets", "stray.png"), new byte[] { 137, 80, 78, 71 });
                 List<EditorPackJob> multiJobs = EditorPackController.ResolvePackJobs(multiBundleProj, out List<string> multiWarnings, out string multiErr);
+                string multiOut0 = multiJobs.Count > 0 ? multiJobs[0].OutputPackPath.Replace('\\', '/') : string.Empty;
+                string multiOut1 = multiJobs.Count > 1 ? multiJobs[1].OutputPackPath.Replace('\\', '/') : string.Empty;
                 if (!string.IsNullOrEmpty(multiErr) ||
                     multiJobs.Count != 2 ||
                     multiJobs[0].BundleName != "common" ||
                     multiJobs[1].BundleName != "level1" ||
-                    !multiJobs[0].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/common.bpack", StringComparison.OrdinalIgnoreCase) ||
-                    !multiJobs[1].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/level1.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    !multiOut0.EndsWith("/bundles/common.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    multiOut0.Contains("/assets/bundles/", StringComparison.OrdinalIgnoreCase) ||
+                    !multiOut1.EndsWith("/bundles/level1.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    multiOut1.Contains("/assets/bundles/", StringComparison.OrdinalIgnoreCase) ||
                     multiWarnings.Count != 1)
                 {
-                    throw new InvalidOperationException($"EditorPackController multi-bundle resolution mismatch (count={multiJobs.Count}, warnings={multiWarnings.Count}, err='{multiErr}').");
+                    throw new InvalidOperationException($"EditorPackController multi-bundle resolution mismatch (count={multiJobs.Count}, out0='{multiOut0}', out1='{multiOut1}', warnings={multiWarnings.Count}, err='{multiErr}').");
                 }
 
                 string singleRootPackProj = Path.Combine(tempDir, "pack_root_json");
                 Directory.CreateDirectory(Path.Combine(singleRootPackProj, "raw_assets"));
                 File.WriteAllText(Path.Combine(singleRootPackProj, "raw_assets", "pack.json"), "{}\n");
                 List<EditorPackJob> rootJobs = EditorPackController.ResolvePackJobs(singleRootPackProj, out _, out string rootErr);
+                string rootOut0 = rootJobs.Count > 0 ? rootJobs[0].OutputPackPath.Replace('\\', '/') : string.Empty;
                 if (!string.IsNullOrEmpty(rootErr) ||
                     rootJobs.Count != 1 ||
                     rootJobs[0].BundleName != "common" ||
-                    !rootJobs[0].OutputPackPath.Replace('\\', '/').EndsWith("/assets/bundles/common.bpack", StringComparison.OrdinalIgnoreCase))
+                    !rootOut0.EndsWith("/bundles/common.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    rootOut0.Contains("/assets/bundles/", StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidOperationException($"EditorPackController root pack.json resolution mismatch (count={rootJobs.Count}, err='{rootErr}').");
+                    throw new InvalidOperationException($"EditorPackController root pack.json resolution mismatch (count={rootJobs.Count}, out0='{rootOut0}', err='{rootErr}').");
+                }
+
+                string looseRootProj = Path.Combine(tempDir, "pack_loose_root");
+                Directory.CreateDirectory(Path.Combine(looseRootProj, "raw_assets"));
+                File.WriteAllBytes(Path.Combine(looseRootProj, "raw_assets", "hero.png"), new byte[] { 137, 80, 78, 71 });
+                List<EditorPackJob> looseJobs = EditorPackController.ResolvePackJobs(looseRootProj, out _, out string looseErr);
+                string looseOut0 = looseJobs.Count > 0 ? looseJobs[0].OutputPackPath.Replace('\\', '/') : string.Empty;
+                if (!string.IsNullOrEmpty(looseErr) ||
+                    looseJobs.Count != 1 ||
+                    looseJobs[0].BundleName != "common" ||
+                    !looseOut0.EndsWith("/bundles/common.bpack", StringComparison.OrdinalIgnoreCase) ||
+                    looseOut0.Contains("/assets/bundles/", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"EditorPackController loose root resolution mismatch (count={looseJobs.Count}, out0='{looseOut0}', err='{looseErr}').");
                 }
 
                 string emptyRawProj = Path.Combine(tempDir, "pack_empty_raw");
@@ -6277,7 +6395,7 @@ public sealed unsafe class EditorApp
                 // EditorPackController async lifecycle (Start -> Poll -> Cancel -> Dispose) & atomic .bpack.tmp preservation
                 string stageTestDir = Path.Combine(tempDir, "pack_stage_test");
                 string stageRawDir = Path.Combine(stageTestDir, "raw_assets", "common");
-                string stageBundlesDir = Path.Combine(stageTestDir, "assets", "bundles");
+                string stageBundlesDir = Path.Combine(stageTestDir, "bundles");
                 Directory.CreateDirectory(stageRawDir);
                 Directory.CreateDirectory(stageBundlesDir);
                 string stageBpackPath = Path.Combine(stageBundlesDir, "common.bpack");
@@ -6417,6 +6535,26 @@ public sealed unsafe class EditorApp
                         File.ReadAllText(stageBpackPath).Trim() != "NEW_BPACK_V2")
                     {
                         throw new InvalidOperationException($"EditorPackController succeeding stage failed atomic promotion (packing={stagePackCtrl.IsPacking}, refresh={okRefresh}, outcome={okOutcome}, tmpExists={File.Exists(stageTmpPath)}, content='{File.ReadAllText(stageBpackPath)}').");
+                    }
+
+                    bool sawTopLevelBundlesLog = false;
+                    for (int e = 0; e < stagePackConsole.Entries.Count; e++)
+                    {
+                        string msg = stagePackConsole.Entries[e].Message;
+                        if (msg.Contains("into 'bundles/'", StringComparison.Ordinal))
+                        {
+                            sawTopLevelBundlesLog = true;
+                        }
+
+                        if (msg.Contains("assets/bundles", StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidOperationException($"EditorPackController console output still referenced legacy 'assets/bundles': '{msg}'.");
+                        }
+                    }
+
+                    if (!sawTopLevelBundlesLog)
+                    {
+                        throw new InvalidOperationException("EditorPackController console output did not log packing into top-level 'bundles/'.");
                     }
                 }
                 finally
@@ -6936,15 +7074,39 @@ public sealed unsafe class EditorApp
 
                     quitApp._saveAsSceneSlot = null;
 
-                    // 9d. [Fix 4] Hot-reload path filtering ignores bin/obj/.git/dist/node_modules/.vs and allows assets/ + raw_assets/
+                    // 9d. [Fix 4] Hot-reload path filtering ignores top-level bundles/ + build/ and bin/obj/.git/dist/node_modules/.vs, while allowing assets/ + raw_assets/
+                    string parentNamedBundlesProj = Path.Combine(tempDir, "bundles", "nested_proj");
+                    string parentNamedBuildProj = Path.Combine(tempDir, "build", "nested_proj");
                     if (!IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bin", "Release", "net10.0", "App.deps.json"), saveAsProj) ||
                         !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "obj", "project.assets.json"), saveAsProj) ||
                         !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, ".git", "hooks.json"), saveAsProj) ||
                         !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "dist", "manifest.json"), saveAsProj) ||
                         !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "node_modules", "pkg", "package.json"), saveAsProj) ||
                         !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, ".vs", "settings.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bundles", "common.bpack"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bundles", "meta.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bundles", "sub", "data.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "build", "verify", "out.json"), saveAsProj) ||
+                        !IsIgnoredHotReloadPath("bundles/common.bpack", saveAsProj) ||
+                        !IsIgnoredHotReloadPath("./bundles/meta.json", string.Empty) ||
+                        !IsIgnoredHotReloadPath("bundles/common.bpack", "rel_proj") ||
+                        !IsIgnoredHotReloadPath("rel_proj/bundles/common.bpack", "rel_proj") ||
+                        !IsIgnoredHotReloadPath("build/out.json", "rel_proj") ||
+                        !IsIgnoredHotReloadPath("bundles\\common.bpack", saveAsProj) ||
+                        !IsIgnoredHotReloadPath("BUNDLES/common.bpack", saveAsProj) ||
+                        !IsIgnoredHotReloadPath("Build/out.json", saveAsProj) ||
+                        !IsIgnoredHotReloadPath("assets/../bundles/meta.json", saveAsProj) ||
+                        !IsIgnoredHotReloadPath("assets/../bundles/meta.json", "rel_proj") ||
+                        IsIgnoredHotReloadPath("other_proj/bundles/common.bpack", "rel_proj") ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "bundles_foo", "data.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "build_cache", "data.json"), saveAsProj) ||
                         IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "assets", "scenes", "main.blevel.json"), saveAsProj) ||
-                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "raw_assets", "core", "pack.json"), saveAsProj))
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "raw_assets", "core", "pack.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "assets", "bundles", "custom.blevel.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "raw_assets", "bundles", "pack.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(saveAsProj, "assets", "scenes", "build", "room.blevel.json"), saveAsProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(parentNamedBundlesProj, "assets", "scenes", "main.blevel.json"), parentNamedBundlesProj) ||
+                        IsIgnoredHotReloadPath(Path.Combine(parentNamedBuildProj, "assets", "scenes", "main.blevel.json"), parentNamedBuildProj))
                     {
                         throw new InvalidOperationException("IsIgnoredHotReloadPath failed directory exclusion checks.");
                     }
@@ -7149,10 +7311,12 @@ public sealed unsafe class EditorApp
                     string smartProj = Path.Combine(tempDir, "smart_pack_proj");
                     string smartCommonDir = Path.Combine(smartProj, "raw_assets", "common");
                     string smartLevelDir = Path.Combine(smartProj, "raw_assets", "level1");
-                    string smartBundlesDir = Path.Combine(smartProj, "assets", "bundles");
+                    string smartBundlesDir = Path.Combine(smartProj, "bundles");
+                    string smartLegacyBundlesDir = Path.Combine(smartProj, "assets", "bundles");
                     Directory.CreateDirectory(smartCommonDir);
                     Directory.CreateDirectory(smartLevelDir);
                     Directory.CreateDirectory(smartBundlesDir);
+                    Directory.CreateDirectory(smartLegacyBundlesDir);
 
                     string smartCommonPackJson = Path.Combine(smartCommonDir, "pack.json");
                     string smartCommonPng = Path.Combine(smartCommonDir, "panel.png");
@@ -7170,7 +7334,12 @@ public sealed unsafe class EditorApp
                     Directory.SetLastWriteTimeUtc(smartCommonDir, baseUtc);
                     Directory.SetLastWriteTimeUtc(smartLevelDir, baseUtc);
 
-                    // Missing .bpack -> both bundles stale
+                    // Legacy assets/bundles/common.bpack does NOT satisfy top-level bundles/common.bpack stale check
+                    string legacyCommonBpack = Path.Combine(smartLegacyBundlesDir, "common.bpack");
+                    File.WriteAllBytes(legacyCommonBpack, new byte[] { 1, 2, 3, 4 });
+                    File.SetLastWriteTimeUtc(legacyCommonBpack, baseUtc.AddSeconds(30));
+
+                    // Missing top-level bundles/*.bpack -> both bundles stale (even with fresh legacy assets/bundles/common.bpack)
                     List<EditorPackJob> missingBpackStale = EditorPackController.ResolveStalePackJobs(smartProj, out bool smartHasRaw, out _, out string smartErr);
                     if (!smartHasRaw || !string.IsNullOrEmpty(smartErr) || missingBpackStale.Count != 2)
                     {
@@ -7267,7 +7436,7 @@ public sealed unsafe class EditorApp
                     // (d3) Single-bundle root mode (raw_assets/pack.json) & ignored loose files / ignored subdirs do not trigger false stale positives
                     string rootSmartProj = Path.Combine(tempDir, "smart_pack_root_mode");
                     string rootSmartRawDir = Path.Combine(rootSmartProj, "raw_assets");
-                    string rootSmartBundlesDir = Path.Combine(rootSmartProj, "assets", "bundles");
+                    string rootSmartBundlesDir = Path.Combine(rootSmartProj, "bundles");
                     Directory.CreateDirectory(rootSmartRawDir);
                     Directory.CreateDirectory(rootSmartBundlesDir);
                     string rootSmartPackJson = Path.Combine(rootSmartRawDir, "pack.json");
@@ -7387,7 +7556,7 @@ public sealed unsafe class EditorApp
                     // Active pack succeeds -> PreparePlayLaunch queues _pendingPlayAfterPack and Poll triggers launch
                     string pendingTestDir = Path.Combine(tempDir, "pending_play_stage");
                     string pendingRawDir = Path.Combine(pendingTestDir, "raw_assets", "common");
-                    string pendingBundlesDir = Path.Combine(pendingTestDir, "assets", "bundles");
+                    string pendingBundlesDir = Path.Combine(pendingTestDir, "bundles");
                     Directory.CreateDirectory(pendingRawDir);
                     Directory.CreateDirectory(pendingBundlesDir);
                     string pendingBpackPath = Path.Combine(pendingBundlesDir, "common.bpack");

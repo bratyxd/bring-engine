@@ -20,7 +20,7 @@ Bring Engine ships a full **Unity-style asset bundling & compression pipeline** 
 
 3. **Default Texture Atlasing — Zero Loose Textures in Final Builds (`AtlasPacker`, `AssetPackBuilder`, `BringPacker`)**:
    - **All 2D/UI textures are atlased by default** via deterministic shelf bin-packing with **2 px edge-extruded bleed padding** (eliminating bilinear seam halos) and **BC1/BC3 compression**.
-   - **Raw source textures MUST NEVER ship in the final game build (`dist/`).** Keep raw `.png`/`.jpg`/`.glb`/`.ttf` source assets in `raw_assets/<bundle>/` (excluded from `dist/`), compile them with `BringPacker` into compressed `assets/<bundle>.bpack`, and verify with `BringPacker --verify-no-loose-textures dist` (or `AssetPackBuilder.VerifyNoLooseTextures`).
+   - **Raw source textures MUST NEVER ship in the final game build (`dist/`).** Keep raw `.png`/`.jpg`/`.glb`/`.ttf` source assets in `raw_assets/<bundle>/` (excluded from `dist/`), compile them with `BringPacker` (or `BringEditor`'s **Pack** button) into compressed top-level `bundles/<bundle>.bpack`, ship both `assets/` and `bundles/` in `dist/`, and verify with `BringPacker --verify-no-loose-textures dist` (or `AssetPackBuilder.VerifyNoLooseTextures`).
    - Only repeating 3D wrap textures (e.g., tiled ground/brick albedo) should opt out of atlasing via `"atlas": false, "wrap": true` in `pack.json` — and even those ship GPU-compressed (BC1/BC3 `BRTX`) inside the `.bpack`, never as loose PNGs.
 
 4. **9-Slice 2D UI Sprites (`SpriteDrawMode.Sliced`, `SlicedNoCenter`, `SliceBorders`)**:
@@ -32,7 +32,7 @@ Bring Engine ships a full **Unity-style asset bundling & compression pipeline** 
 
 ## Packing a Game Bundle with `BringPacker`
 
-Organize raw source files outside `assets/` (never copied to `dist/`):
+Organize raw source files under `raw_assets/<bundle>/` (separate from authored `assets/` and compiled `bundles/`, and never copied to `dist/`):
 ```text
 raw_assets/
 └── common/
@@ -74,7 +74,7 @@ Run `BringPacker` to emit the compressed `.bpack` bundle and enforce the zero-lo
 # Build compressed bundle (Brotli for smallest release size, or --compression lz4 for fastest load)
 dotnet run --project tools/BringPacker/BringPacker.csproj -c Release -- \
   --input raw_assets/common \
-  --output assets/common.bpack \
+  --output bundles/common.bpack \
   --compression brotli
 
 # Guardrail: fail CI / Final Gate if any loose .png/.jpg/.bmp/.tga exists in dist/
@@ -92,7 +92,7 @@ BundleId commonBundle = BundleSystem.RegisterPack(
     ref bundles,
     "common",
     arenaCapacityBytes: 16 * 1024 * 1024,
-    bpackPath: "assets/common.bpack",
+    bpackPath: "bundles/common.bpack",
     postLoadHook: &OnCommonPostLoad); // optional extra procedural setup
 
 // 2. Inside Scene OnLoad (resolve handles ONCE and cache in GameViewState — never per frame!)
@@ -131,7 +131,7 @@ panelSprite.DrawMode = SpriteDrawMode.SlicedNoCenter;
 
 // 6. Optional compressed RawBlob lookup (e.g. tuning.json stored inside common.bpack):
 ArenaMarker mark = alloc.Scratch.SaveMarker();
-if (AssetPackLoader.TryReadRawBlob("assets/common.bpack", StringId.Hash("tuning.json"), ref alloc.Scratch, out NativeSlice<byte> jsonBytes))
+if (AssetPackLoader.TryReadRawBlob("bundles/common.bpack", StringId.Hash("tuning.json"), ref alloc.Scratch, out NativeSlice<byte> jsonBytes))
 {
     // Parse with Utf8JsonReader...
 }

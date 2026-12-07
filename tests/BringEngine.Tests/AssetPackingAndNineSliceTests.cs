@@ -322,12 +322,16 @@ public static unsafe class AssetPackingAndNineSliceTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         string tmpRoot = Path.Combine(Path.GetTempPath(), $"bring_bpack_test_{Guid.NewGuid():N}");
-        string rawDir = Path.Combine(tmpRoot, "raw_assets");
-        string outDir = Path.Combine(tmpRoot, "dist_assets");
+        string rawDir = Path.Combine(tmpRoot, "raw_assets", "common");
+        string distDir = Path.Combine(tmpRoot, "dist");
+        string distAssetsDir = Path.Combine(distDir, "assets", "scenes");
+        string outDir = Path.Combine(distDir, "bundles");
         Directory.CreateDirectory(Path.Combine(rawDir, "ui"));
         Directory.CreateDirectory(Path.Combine(rawDir, "textures"));
         Directory.CreateDirectory(Path.Combine(rawDir, "models"));
+        Directory.CreateDirectory(distAssetsDir);
         Directory.CreateDirectory(outDir);
+        File.WriteAllText(Path.Combine(distAssetsDir, "main.blevel.json"), "{}", new UTF8Encoding(false));
 
         var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 2 * 1024 * 1024, 256 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, 256, 128);
@@ -376,8 +380,8 @@ public static unsafe class AssetPackingAndNineSliceTests
             AssetPackBuildSummary sLz4 = AssetPackBuilder.BuildPackFromDirectory(rawDir, lz4Pack, PackCompressionMode.Lz4);
             Assert.True(sBrotli.PackedOutputBytes <= sLz4.PackedOutputBytes, $"Brotli pack ({sBrotli.PackedOutputBytes}B) <= LZ4 pack ({sLz4.PackedOutputBytes}B)");
 
-            // Guardrail MUST PASS on dist output folder (ZERO loose textures!)
-            Assert.True(AssetPackBuilder.VerifyNoLooseTextures(outDir, out string[] distOffenders), "dist output passes zero-loose-texture check");
+            // Guardrail MUST PASS on dist output folder shipping authored assets/ + top-level bundles/*.bpack (ZERO loose textures!)
+            Assert.True(AssetPackBuilder.VerifyNoLooseTextures(distDir, out string[] distOffenders), "dist output (assets/ + bundles/) passes zero-loose-texture check");
             Assert.Equal(0, distOffenders.Length, "0 loose textures in dist output");
 
             // Load via BundleSystem.RegisterPack + Acquire

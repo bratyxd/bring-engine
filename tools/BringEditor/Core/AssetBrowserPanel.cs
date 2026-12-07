@@ -83,7 +83,8 @@ public readonly struct AssetBrowserAction
 /// <summary>
 /// Two-pane studio Asset Browser scoped strictly to canonical <c>assets/</c> and <c>raw_assets/</c>
 /// content roots (Unreal Content-directory model), with collapsible folder tree, clickable breadcrumbs,
-/// category filters, lazy GPU 2D image thumbnails, and Grid/List views. Compiled <c>.bpack</c> outputs are hidden.
+/// category filters, lazy GPU 2D image thumbnails, and Grid/List views. Top-level compiled <c>bundles/</c>
+/// (<c>.bpack</c>) outputs are not mounted, and any stray <c>.bpack</c> files are ignored by <see cref="TryClassify"/>.
 /// </summary>
 public sealed class AssetBrowserPanel
 {
@@ -184,7 +185,9 @@ public sealed class AssetBrowserPanel
             return;
         }
 
-        // Canonical Unreal-style content roots only: assets/ (authored docs) + raw_assets/ (source media)
+        // Canonical 3-folder layout: mount strictly assets/ (authored docs) + raw_assets/ (source media).
+        // Top-level bundles/ (compiled .bpack outputs) is intentionally not mounted; stray .bpack files
+        // under assets/ or raw_assets/ are defensively ignored by TryClassify (without hiding user folders).
         string assetsDir = Path.Combine(_projectRoot, EditorPackController.AssetsFolderName);
         string rawAssetsDir = Path.Combine(_projectRoot, EditorPackController.RawAssetsFolderName);
         _hasAssetsDir = Directory.Exists(assetsDir);
@@ -192,12 +195,12 @@ public sealed class AssetBrowserPanel
 
         if (_hasAssetsDir)
         {
-            ScanDirectory(assetsDir, depth: 1, skipBundlesSubdir: true);
+            ScanDirectory(assetsDir, depth: 1);
         }
 
         if (_hasRawAssetsDir)
         {
-            ScanDirectory(rawAssetsDir, depth: 1, skipBundlesSubdir: false);
+            ScanDirectory(rawAssetsDir, depth: 1);
         }
 
         _items.Sort(static (a, b) =>
@@ -1086,7 +1089,7 @@ public sealed class AssetBrowserPanel
         _ => default,
     };
 
-    private void ScanDirectory(string dir, int depth, bool skipBundlesSubdir)
+    private void ScanDirectory(string dir, int depth)
     {
         if (depth > 8 || _items.Count >= 4096)
         {
@@ -1125,14 +1128,7 @@ public sealed class AssetBrowserPanel
                     continue;
                 }
 
-                if (skipBundlesSubdir &&
-                    depth == 1 &&
-                    string.Equals(name, EditorPackController.BundlesSubfolderName, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                ScanDirectory(sub, depth + 1, skipBundlesSubdir: false);
+                ScanDirectory(sub, depth + 1);
             }
         }
         catch
@@ -1216,6 +1212,7 @@ public sealed class AssetBrowserPanel
             return true;
         }
 
+        // Compiled .bpack archives and other non-authoring files are intentionally excluded.
         category = AssetCategory.All;
         return false;
     }

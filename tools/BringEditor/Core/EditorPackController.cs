@@ -34,14 +34,14 @@ public readonly struct EditorPackJob
 /// <summary>
 /// Hardcoded Unreal-style content packer controller for Bring Editor.
 /// Discovers bundle folders under required <c>raw_assets/</c> and runs <c>BringPacker</c>
-/// asynchronously to emit <c>assets/bundles/&lt;bundle&gt;.bpack</c>, streaming stdout/stderr
+/// asynchronously to emit top-level <c>bundles/&lt;bundle&gt;.bpack</c>, streaming stdout/stderr
 /// to <see cref="EditorConsoleLog"/> via a bounded lock-free queue.
 /// </summary>
 public sealed class EditorPackController
 {
     public const string RawAssetsFolderName = "raw_assets";
     public const string AssetsFolderName = "assets";
-    public const string BundlesSubfolderName = "bundles";
+    public const string BundlesFolderName = "bundles";
     public const string DefaultBundleName = "common";
 
     public const int MaxQueuedLogLines = 1024;
@@ -260,7 +260,7 @@ public sealed class EditorPackController
 
     /// <summary>
     /// Resolves canonical bundle pack jobs strictly from <c>&lt;projectRoot&gt;/raw_assets/</c>
-    /// into <c>&lt;projectRoot&gt;/assets/bundles/&lt;bundle&gt;.bpack</c>.
+    /// into top-level <c>&lt;projectRoot&gt;/bundles/&lt;bundle&gt;.bpack</c>.
     /// </summary>
     public static List<EditorPackJob> ResolvePackJobs(string projectRoot, out List<string> warnings, out string error)
     {
@@ -295,7 +295,7 @@ public sealed class EditorPackController
         }
 
         hasRawAssetsDir = true;
-        string bundlesOutDir = Path.Combine(fullRoot, AssetsFolderName, BundlesSubfolderName);
+        string bundlesOutDir = Path.Combine(fullRoot, BundlesFolderName);
 
         // Single-bundle root mode when raw_assets/pack.json exists directly at root.
         if (File.Exists(Path.Combine(rawRoot, "pack.json")))
@@ -307,7 +307,7 @@ public sealed class EditorPackController
             return jobs;
         }
 
-        // Standard multi-bundle mode: each direct non-empty subfolder raw_assets/<bundle>/ -> assets/bundles/<bundle>.bpack
+        // Standard multi-bundle mode: each direct non-empty subfolder raw_assets/<bundle>/ -> bundles/<bundle>.bpack
         string[] rawSubdirs;
         try
         {
@@ -505,7 +505,7 @@ public sealed class EditorPackController
         }
 
         string fullRoot = Path.GetFullPath(projectRoot);
-        string bundlesOutDir = Path.Combine(fullRoot, AssetsFolderName, BundlesSubfolderName);
+        string bundlesOutDir = Path.Combine(fullRoot, BundlesFolderName);
         try
         {
             Directory.CreateDirectory(bundlesOutDir);
@@ -545,7 +545,7 @@ public sealed class EditorPackController
             }
             else
             {
-                console.Info($"[Pack] Packing {jobs.Count} bundle(s) from '{RawAssetsFolderName}/' -> '{AssetsFolderName}/{BundlesSubfolderName}/'...");
+                console.Info($"[Pack] Packing {jobs.Count} bundle(s) from '{RawAssetsFolderName}/' -> '{BundlesFolderName}/'...");
             }
 
             worker.Start();
@@ -716,7 +716,7 @@ public sealed class EditorPackController
             }
             else if (succeeded)
             {
-                EnqueueLog(EditorLogLevel.Info, $"[Pack] Finished: packed 1/1 bundle(s) into '{AssetsFolderName}/{BundlesSubfolderName}/'.");
+                EnqueueLog(EditorLogLevel.Info, $"[Pack] Finished: packed 1/1 bundle(s) into '{BundlesFolderName}/'.");
             }
             else
             {
@@ -827,7 +827,7 @@ public sealed class EditorPackController
             }
             else if (failed == 0)
             {
-                EnqueueLog(EditorLogLevel.Info, $"[Pack] Finished: packed {succeeded}/{jobs.Count} bundle(s) into '{AssetsFolderName}/{BundlesSubfolderName}/'.");
+                EnqueueLog(EditorLogLevel.Info, $"[Pack] Finished: packed {succeeded}/{jobs.Count} bundle(s) into '{BundlesFolderName}/'.");
             }
             else
             {

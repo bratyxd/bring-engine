@@ -95,7 +95,7 @@ AudioStreamHandle bgm = AudioSystem.OpenStreamFromFile(audio, "Assets/music/boss
 
 // Or from a compressed .bpack bundle:
 AudioStreamHandle amb = AudioSystem.OpenStreamFromBpack(
-    audio, "assets/level1.bpack", StringId.Hash("audio/forest_wind.ogg"),
+    audio, "bundles/level1.bpack", StringId.Hash("audio/forest_wind.ogg"),
     ref alloc.Scratch, AudioStreamParams.Ambient(volume: 0.4f, loop: true));
 
 // Zero-GC live controls & smooth mixer-side crossfades:

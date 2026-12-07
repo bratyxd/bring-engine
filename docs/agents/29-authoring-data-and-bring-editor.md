@@ -11,7 +11,7 @@ Bring Engine separates **visual authoring** from **runtime gameplay simulation**
 - **`src/BringEngine/` stays 100% Zero-OOP, Zero-GC, and ImGui-free**: All authoring formats are unmanaged `[StructLayout(LayoutKind.Sequential)]` structs allocated inside caller `LinearArena`s and parsed via zero-reflection `Utf8JsonReader` / `Utf8JsonWriter`.
 - **`tools/BringEditor/` is a standalone CoreCLR `.NET 10` desktop tool** (Windows `win-x64`, Linux `linux-x64`, macOS `osx-arm64`). It embeds Bring Engine's own `SDL3_gpu` renderer via `BatchRenderer.SubmitRenderPacket(..., presentToSwapchain: false, overrideTargetWidth, overrideTargetHeight)` (1:1 PBR, shadows, HDR bloom, particles, Rig2D, SDF text, and `UiSystem` parity) and draws studio chrome with `Hexa.NET.ImGui` on a pure-C# `SDL3-CS` + `SDL_shadercross` backend.
 - **No Play-In-Editor assembly reload**: Gameplay logic remains 100% in deterministic C# `Simulation` systems. Levels export placed visuals, colliders, and **named gameplay markers**; saving files in `BringEditor` triggers live hot-reload in running games via `AssetWatchSystem`.
-- **Release shipping**: Pack `.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`, `.ldtk`, and `.tmj` inside `.bpack` via `BringPacker` (`PackEntryKind.RawBlob`) and load from memory via `AssetPackLoader.TryReadRawBlob` + `TryLoadFromBytes`.
+- **Release shipping**: In the standard 3-folder layout (Section 10), ship authored `assets/` (`.vfx.json`, `.look.json`, `.blevel.json`, `.ui.json`, `.ldtk`, `.tmj`, shaders, audio, tuning) alongside compiled `bundles/*.bpack` in `dist/` (never `raw_assets/`). Optionally, you can also pack authoring JSONs into `.bpack` via `BringPacker` (`PackEntryKind.RawBlob`) and load them from memory via `AssetPackLoader.TryReadRawBlob` + `TryLoadFromBytes`.
 
 ---
 
@@ -126,7 +126,7 @@ Every Bring Engine game project can declare an Unreal-style root `<ProjectName>.
   "project_file": "ShowcaseGame.csproj",
   "game_exe": "bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe",
   "assets_dir": "Assets",
-  "raw_assets_dir": "Assets",
+  "raw_assets_dir": "raw_assets",
   "startup_scene": "",
   "default_workspace": "level"
 }
@@ -183,8 +183,8 @@ Every tagged code release in `.github/workflows/release.yml` publishes prebuilt,
 - **Single-Pass SDL3 + Dear ImGui 1.92**: All chrome, panels, icons, 2D thumbnails, 9-slice guides, and overlays render inside `ImGuiSdl3GpuRenderer`'s existing single batched draw pass with zero extra GPU passes or runtime engine dependencies.
 - **Embedded Open-Source Typography**: `Inter-Regular.ttf`, `Inter-SemiBold.ttf`, `JetBrainsMonoNL-Regular.ttf` (SIL OFL 1.1), and `lucide.ttf` (ISC/MIT) are embedded directly into `BringEditor` as `<EmbeddedResource>` streams (single-file ReadyToRun safe across all 3 OSes), and `Fonts/THIRD_PARTY_LICENSES.txt` (containing complete verbatim SIL OFL 1.1, ISC, and MIT license texts) is copied to build output and shipped alongside `BringEditor` release archives. Private-use glyph exclusion (`0xE000..0xF8FF`) on base text fonts ensures Lucide icons merge cleanly into all 3 fonts on ImGui 1.92's on-demand dynamic font atlas.
 - **Studio Shell & Widgets (`EditorTheme`, `EditorIcons`, `EditorUi`)**: Dedicated top studio toolbar (Save/Undo/Redo, segmented workspace switcher, centered Play/Stop/Restart + Build/Exe + Windowed controls, Live Hot-Reload pill, Pack), bottom status bar (active document, console error/warn counts, viewport resolution, FPS/ms), edge-to-edge live viewport with translucent floating HUD pills, 2-column inspector property grids with RGB `X / Y / Z` reset controls and 2×2 edge padding controls, and severity-filtered monospace Console.
-- **Two-Pane Asset Browser Scoped to Canonical Content Roots (`AssetBrowserPanel`, `EditorThumbnailCache`)**: Following an Unreal `Content/`-directory model, the Asset Browser mounts **strictly `assets/`** (authored `.blevel.json`, `.ui.json`, `.look.json`, `.vfx.json`, tilemaps) and **`raw_assets/`** (source `.png`/`.jpg`, `.glb`/`.gltf`, `.rig2d.json`) — hiding compiled `.bpack` outputs and non-content folders (`build/`, `dist/`, scratch workspaces). Pairs a collapsible folder tree (with recursive asset counts), clickable breadcrumbs, subfolder toggle, wrapping category pills, and Grid/List views. For `.png`/`.jpg`/`.jpeg` 2D assets, `EditorThumbnailCache` decodes at most 3 visible images per frame into aspect-preserving 96×96 RGBA8 LRU GPU thumbnails (128-entry VRAM cap) rendered over a dark alpha checkerboard, with 128×128 hover previews and exact pixel dimensions.
-- **Hardcoded Multi-Bundle Async Pack & Smart Stale Detection (`EditorPackController`)**: Clicking **`Pack`** on the toolbar (or `Tools → Pack Assets`) requires the canonical `raw_assets/` folder, discovers every bundle subfolder `raw_assets/<bundle>/` (or single root `raw_assets/pack.json`), runs `BringPacker` asynchronously in the background (preferring a prebuilt sibling `BringPacker[.exe]` beside `BringEditor`, falling back to building `BringPacker.csproj` once when running from source across multiple bundles) to compile **`assets/bundles/<bundle>.bpack`**, streams stdout/stderr into the **Console**, and refreshes the Asset Browser upon completion. An event-driven stale check (triggered on project open, window focus regain, Asset Browser refresh, 9-Slice `pack.json` save, hot-reload events, and pack completion — zero per-frame disk I/O) flips the toolbar button to amber **`Pack *`** with a stale-bundle tooltip whenever any bundle `.bpack` is missing, empty, or older than its `raw_assets/<bundle>/` files or directories. Clicking the active amber **`Packing...`** button cancels packing cleanly.
+- **Two-Pane Asset Browser Scoped to Canonical Content Roots (`AssetBrowserPanel`, `EditorThumbnailCache`)**: Following an Unreal `Content/`-directory model, the Asset Browser mounts **strictly `assets/`** (authored `.blevel.json`, `.ui.json`, `.look.json`, `.vfx.json`, tilemaps) and **`raw_assets/`** (source `.png`/`.jpg`, `.glb`/`.gltf`, `.rig2d.json`) — excluding top-level compiled `bundles/` outputs and non-content folders (`build/`, `dist/`, scratch workspaces), while defensively ignoring any stray `.bpack` files via `TryClassify`. Pairs a collapsible folder tree (with recursive asset counts), clickable breadcrumbs, subfolder toggle, wrapping category pills, and Grid/List views. For `.png`/`.jpg`/`.jpeg` 2D assets, `EditorThumbnailCache` decodes at most 3 visible images per frame into aspect-preserving 96×96 RGBA8 LRU GPU thumbnails (128-entry VRAM cap) rendered over a dark alpha checkerboard, with 128×128 hover previews and exact pixel dimensions.
+- **Hardcoded Multi-Bundle Async Pack & Smart Stale Detection (`EditorPackController`)**: Clicking **`Pack`** on the toolbar (or `Tools → Pack Assets`) requires the canonical `raw_assets/` folder, discovers every bundle subfolder `raw_assets/<bundle>/` (or single root `raw_assets/pack.json`), runs `BringPacker` asynchronously in the background (preferring a prebuilt sibling `BringPacker[.exe]` beside `BringEditor`, falling back to building `BringPacker.csproj` once when running from source across multiple bundles) to compile top-level **`bundles/<bundle>.bpack`** (ignored by hot-reload watching alongside `build/`, `dist/`, `bin/`, `obj/`), streams stdout/stderr into the **Console**, and refreshes the Asset Browser upon completion. An event-driven stale check (triggered on project open, window focus regain, Asset Browser refresh, 9-Slice `pack.json` save, hot-reload events, and pack completion — zero per-frame disk I/O) flips the toolbar button to amber **`Pack *`** with a stale-bundle tooltip whenever any bundle `.bpack` is missing, empty, or older than its `raw_assets/<bundle>/` files or directories. Clicking the active amber **`Packing...`** button cancels packing cleanly.
 - **Visual Sprite 9-Slice & Pivot Editor (`SpriteSliceEditor`)**: Open via right-click (`Edit 9-Slice & Pivot (pack.json)...`) or the List view `9-Slice` button on any `.png`/`.jpg` asset. Displays the full-res sprite over an alpha checkerboard with draggable emerald 9-slice border lines (`Left`/`Bottom`/`Right`/`Top` in source pixels), draggable sky-blue pivot crosshair + 3×3 quick presets, `Auto 25%` / `Sym` / `0-Slice` reset controls, a live stretched 9-quad UV preview matching `BatchRenderer.EmitNineSliceSubQuads`, and atomic `.tmp` write directly into the bundle's `pack.json` (preserving all unrelated manifest keys).
 
 ### Three Focused Visual Workspaces
@@ -194,18 +194,17 @@ Every tagged code release in `.github/workflows/release.yml` publishes prebuilt,
 
 ---
 
-## 10. Authoring-First Game Folder Structure & Hybrid Scene Convention (Mandatory for AI Game Agents)
+## 10. Authoring-First 3-Folder Game Structure & Hybrid Scene Convention (Mandatory for AI Game Agents)
 
-Every new Bring Engine game MUST structure its folders and author its scenes in Bring Engine's serialized editor formats so the project can always be opened, inspected, and tweaked visually in `BringEditor`:
+Every new Bring Engine game MUST structure its folders using the clean **3-folder canonical layout** (`raw_assets/`, `assets/`, `bundles/`) and author its scenes in Bring Engine's serialized editor formats so the project can always be opened, inspected, and tweaked visually in `BringEditor`:
 
 ```text
 <GameRoot>/
 ├── <GameName>.bproj          # startup_scene -> primary assets/scenes/*.blevel.json
-├── raw_assets/               # REQUIRED canonical source media root (Unreal Content model; never shipped)
-│   └── <bundle>/             # e.g. common/, level1/ — each subfolder packs to assets/bundles/<bundle>.bpack
+├── raw_assets/               # REQUIRED canonical source media root (shown in Asset Browser; NEVER shipped)
+│   └── <bundle>/             # e.g. common/, level1/ — each subfolder packs to bundles/<bundle>.bpack
 │       └── pack.json         # 9-slice borders ("slice": [L,B,R,T]), pivots, atlas & font settings
-├── assets/                   # REQUIRED canonical runtime content root (ZERO loose PNG/JPGs)
-│   ├── bundles/              # compiled compressed *.bpack bundles emitted by Pack / BringPacker (hidden in Asset Browser)
+├── assets/                   # REQUIRED canonical authored runtime content root (100% editable, shown in Asset Browser; shipped in dist/)
 │   ├── scenes/               # *.blevel.json — every inspectable base game scene / stage / diorama
 │   ├── ui/                   # *.ui.json — title, HUD shell, pause, settings, shop, victory/defeat layouts
 │   ├── looks/                # *.look.json — directional lighting, shadows, fog, HDR bloom & tone-mapping presets
@@ -213,7 +212,9 @@ Every new Bring Engine game MUST structure its folders and author its scenes in 
 │   ├── shaders/              # custom *.hlsl shaders
 │   ├── audio/                # *.ogg / *.wav music & SFX
 │   └── tuning.json           # gameplay balance parameters
-└── src/                      # Simulation/ (deterministic rules) + View/ (loads authoring files + dynamic spawns)
+├── bundles/                  # Compiled compressed *.bpack bundles emitted by Pack / BringPacker (generated; NOT mounted in Asset Browser; easy to .gitignore; shipped alongside assets/ in dist/)
+│   └── <bundle>.bpack        # e.g. common.bpack, level1.bpack
+└── src/                      # Simulation/ (deterministic rules) + View/ (loads authoring files + bundles + dynamic spawns)
 ```
 
 ### Hybrid Authoring vs. Runtime Boundary

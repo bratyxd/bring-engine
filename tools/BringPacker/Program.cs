@@ -12,7 +12,7 @@ namespace BringPacker;
 /// Bring Engine build-time asset bundler & compressor CLI (NativeAOT, Zero-OOP).
 ///
 /// Usage:
-///   BringPacker --input raw_assets/common --output assets/common.bpack [--compression brotli|lz4|none]
+///   BringPacker --input raw_assets/common --output bundles/common.bpack [--compression brotli|lz4|none]
 ///               [--atlas-compression auto|bc1|bc3|none] [--gltf-compression auto|bc1|bc3|none]
 ///               [--max-atlas 2048] [--padding 2]
 ///   BringPacker --verify-no-loose-textures dist
@@ -184,6 +184,8 @@ public static unsafe class Program
         Console.WriteLine("              [--atlas-compression auto|bc1|bc3|none] [--gltf-compression auto|bc1|bc3|none]");
         Console.WriteLine("              [--max-atlas 2048] [--padding 2]");
         Console.WriteLine("  BringPacker --verify-no-loose-textures <dist_dir>");
+        Console.WriteLine("Example:");
+        Console.WriteLine("  BringPacker --input raw_assets/common --output bundles/common.bpack --compression brotli");
     }
 
     private static bool IsKnownFlag(string arg) => arg is

@@ -36,7 +36,7 @@ Built-in zero-dependency `WavDecoder` supports **8/16/24/32-bit PCM** and **32-b
 // Option A: From a compressed .bpack bundle (RECOMMENDED for shipped games — Brotli/LZ4 compressed!)
 // Place raw .wav files in raw_assets/<bundle>/audio/ -> BringPacker packs them as compressed RawBlobs
 AudioClipHandle hitSfx = AudioSystem.LoadClipFromBpack(
-    audio, "assets/common.bpack", StringId.Hash("audio/hit.wav"), ref alloc.Scratch);
+    audio, "bundles/common.bpack", StringId.Hash("audio/hit.wav"), ref alloc.Scratch);
 
 // Option B: Direct from disk or memory
 AudioClipHandle bgm = AudioSystem.LoadClipFromWavFile(audio, "Assets/music.wav", StringId.Hash("bgm"));
