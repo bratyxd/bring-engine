@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using BringEngine.Core.Logging;
 using BringEngine.Core.Math;
+using BringEngine.Core.Memory;
 using BringEngine.Simulation.Input;
 using SDL3;
 
@@ -13,6 +14,26 @@ public enum WindowMode : byte
     /// <summary>Default for all Bring Engine games: borderless fullscreen window at native desktop resolution.</summary>
     BorderlessFullscreen = 0,
     Windowed = 1,
+}
+
+/// <summary>
+/// Unmanaged snapshot of a connected OS display / monitor / projector (0 GC, zero pointers).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct DisplayInfo
+{
+    public uint DisplayId;
+    public int BoundsX;
+    public int BoundsY;
+    public int BoundsWidth;
+    public int BoundsHeight;
+    public int UsableX;
+    public int UsableY;
+    public int UsableWidth;
+    public int UsableHeight;
+    public float ContentScale;
+    public byte IsPrimary;
+    public FixedString64 Name;
 }
 
 /// <summary>
@@ -31,6 +52,7 @@ public unsafe struct PlatformWindow
     public int PixelHeight;
     public int WindowedWidth;
     public int WindowedHeight;
+    public int DisplayIndex;
     public ulong LastTicksNs;
     public fixed long GamepadHandles[InputState.MaxGamepads];
     public fixed uint GamepadIds[InputState.MaxGamepads];
@@ -46,12 +68,22 @@ public unsafe struct PlatformWindow
     public byte TextInputActive;
 }
 
-public static unsafe class PlatformSystem
+public static unsafe partial class PlatformSystem
 {
+    [LibraryImport("SDL3", EntryPoint = "SDL_GetDisplays")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static partial uint* SdlGetDisplaysRaw(out int count);
+
+    [LibraryImport("SDL3", EntryPoint = "SDL_GetDisplayName")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static partial byte* SdlGetDisplayNameRaw(uint displayId);
+
     /// <summary>
     /// Creates an SDL3 window (with Gamepad subsystem initialized for Xbox / PlayStation / Steam Deck / Steam Input).
     /// All Bring Engine games default to BorderlessFullscreen (desktop borderless full window).
     /// Hidden windows (used by --verify-render and GPU unit tests) stay at exact (width, height) in Windowed mode.
+    /// Pass <paramref name="displayIndex"/> >= 0 to target a specific connected display/projector (falls back to
+    /// primary display with a warning if out of range).
     /// </summary>
     public static PlatformWindow InitWindow(
         string title,
@@ -59,7 +91,8 @@ public static unsafe class PlatformSystem
         int height = 720,
         bool hidden = false,
         WindowMode mode = WindowMode.BorderlessFullscreen,
-        LogState* log = null)
+        LogState* log = null,
+        int displayIndex = -1)
     {
         byte gamepadReady = 1;
         SDL.InitFlags initFlags = SDL.InitFlags.Video | SDL.InitFlags.Events | SDL.InitFlags.Gamepad;
@@ -102,7 +135,76 @@ public static unsafe class PlatformSystem
             flags |= SDL.WindowFlags.Resizable;
         }
 
-        nint win = SDL.CreateWindow(title, width, height, flags);
+        bool hasTargetDisplay = false;
+        DisplayInfo targetDisplay = default;
+        int targetX = 0;
+        int targetY = 0;
+
+        if (!hidden && displayIndex >= 0)
+        {
+            if (TryGetDisplayByIndex(displayIndex, out targetDisplay, out int totalDisplays))
+            {
+                hasTargetDisplay = true;
+                ComputeWindowPositionForDisplay(in targetDisplay, width, height, effectiveMode, out targetX, out targetY);
+                if (targetDisplay.BoundsWidth <= 0 || targetDisplay.BoundsHeight <= 0)
+                {
+                    int centeredPos = unchecked((int)SDL.WindowPosCenteredDisplay(unchecked((int)targetDisplay.DisplayId)));
+                    targetX = centeredPos;
+                    targetY = centeredPos;
+                }
+            }
+            else if (log != null)
+            {
+                LogSystem.Warn(log, $"Requested displayIndex={displayIndex} is out of range (connected displays={totalDisplays}); falling back to primary display");
+            }
+        }
+
+        nint win = nint.Zero;
+        if (hasTargetDisplay)
+        {
+            uint props = SDL.CreateProperties();
+            if (props != 0)
+            {
+                try
+                {
+                    SDL.SetStringProperty(props, SDL.Props.WindowCreateTitleString, title);
+                    SDL.SetNumberProperty(props, SDL.Props.WindowCreateXNumber, targetX);
+                    SDL.SetNumberProperty(props, SDL.Props.WindowCreateYNumber, targetY);
+                    if (effectiveMode == WindowMode.BorderlessFullscreen
+                        && targetDisplay.BoundsWidth > 0
+                        && targetDisplay.BoundsHeight > 0)
+                    {
+                        SDL.SetNumberProperty(props, SDL.Props.WindowCreateWidthNumber, targetDisplay.BoundsWidth);
+                        SDL.SetNumberProperty(props, SDL.Props.WindowCreateHeightNumber, targetDisplay.BoundsHeight);
+                    }
+                    else
+                    {
+                        SDL.SetNumberProperty(props, SDL.Props.WindowCreateWidthNumber, width);
+                        SDL.SetNumberProperty(props, SDL.Props.WindowCreateHeightNumber, height);
+                    }
+
+                    SDL.SetNumberProperty(props, SDL.Props.WindowCreateFlagsNumber, unchecked((long)(ulong)flags));
+                    win = SDL.CreateWindowWithProperties(props);
+                }
+                finally
+                {
+                    SDL.DestroyProperties(props);
+                }
+            }
+            else
+            {
+                win = SDL.CreateWindow(title, width, height, flags);
+                if (win != nint.Zero)
+                {
+                    SDL.SetWindowPosition(win, targetX, targetY);
+                }
+            }
+        }
+        else
+        {
+            win = SDL.CreateWindow(title, width, height, flags);
+        }
+
         if (win == nint.Zero)
         {
             string err = SDL.GetError();
@@ -117,8 +219,20 @@ public static unsafe class PlatformSystem
 
         if (!hidden && effectiveMode == WindowMode.BorderlessFullscreen)
         {
+            if (hasTargetDisplay && SDL.GetDisplayForWindow(win) != targetDisplay.DisplayId)
+            {
+                SDL.SetWindowFullscreen(win, false);
+                SDL.SyncWindow(win);
+                SDL.SetWindowPosition(win, targetX, targetY);
+                SDL.SyncWindow(win);
+            }
+
             SDL.SetWindowFullscreenMode(win, nint.Zero); // NULL = borderless desktop fullscreen
             SDL.SetWindowFullscreen(win, true);
+            if (hasTargetDisplay)
+            {
+                SDL.SyncWindow(win);
+            }
         }
 
         SDL.GetWindowSize(win, out int lw, out int lh);
@@ -143,9 +257,18 @@ public static unsafe class PlatformSystem
             ph = lh;
         }
 
+        int actualDisplayIndex = GetDisplayIndexForWindowHandle(win);
+        if (actualDisplayIndex < 0)
+        {
+            actualDisplayIndex = hasTargetDisplay ? displayIndex : 0;
+        }
+
         if (log != null)
         {
-            LogSystem.Info(log, $"Platform window initialized: '{title}' mode={(hidden ? "HiddenWindowed" : effectiveMode.ToString())} pixels={pw}x{ph} logical={lw}x{lh} windowed={width}x{height} gamepad={(gamepadReady != 0 ? "ON" : "OFF")}");
+            string modeLabel = hidden
+                ? "HiddenWindowed"
+                : (effectiveMode == WindowMode.BorderlessFullscreen ? "BorderlessFullscreen" : "Windowed");
+            LogSystem.Info(log, $"Platform window initialized: '{title}' mode={modeLabel} display={actualDisplayIndex} pixels={pw}x{ph} logical={lw}x{lh} windowed={width}x{height} gamepad={(gamepadReady != 0 ? "ON" : "OFF")}");
         }
 
         return new PlatformWindow
@@ -159,6 +282,7 @@ public static unsafe class PlatformSystem
             PixelHeight = ph,
             WindowedWidth = width,
             WindowedHeight = height,
+            DisplayIndex = actualDisplayIndex,
             LastTicksNs = SDL.GetTicksNS(),
             Mode = effectiveMode,
             Initialized = 1,
@@ -169,6 +293,364 @@ public static unsafe class PlatformSystem
             CursorHidden = 0,
             TextInputActive = 0,
         };
+    }
+
+    /// <summary>
+    /// Returns the number of currently connected OS displays/monitors/projectors (0 GC, Main Thread ONLY).
+    /// Returns 0 if the SDL video subsystem is not initialized or no displays are reported.
+    /// </summary>
+    public static int GetDisplayCount()
+    {
+        uint* ids = SdlGetDisplaysRaw(out int count);
+        if (ids == null)
+        {
+            return 0;
+        }
+
+        SDL.Free((nint)ids);
+        return count > 0 ? count : 0;
+    }
+
+    /// <summary>
+    /// Populates <paramref name="destination"/> with connected OS display metadata (0 GC, 0 native leaks, Main Thread ONLY).
+    /// Returns the number of entries written (<c>min(connectedCount, destination.Length)</c>).
+    /// </summary>
+    public static int GetDisplays(Span<DisplayInfo> destination)
+    {
+        uint* ids = SdlGetDisplaysRaw(out int count);
+        if (ids == null)
+        {
+            return 0;
+        }
+
+        try
+        {
+            if (count <= 0 || destination.IsEmpty)
+            {
+                return 0;
+            }
+
+            uint primaryId = SDL.GetPrimaryDisplay();
+            int toCopy = count < destination.Length ? count : destination.Length;
+            for (int i = 0; i < toCopy; i++)
+            {
+                destination[i] = QueryDisplayInfo(ids[i], primaryId);
+            }
+
+            return toCopy;
+        }
+        finally
+        {
+            SDL.Free((nint)ids);
+        }
+    }
+
+    /// <summary>
+    /// Returns the 0-based index of the display currently containing <paramref name="win"/>,
+    /// or -1 if the window handle is null or the display cannot be resolved (0 GC, Main Thread ONLY).
+    /// </summary>
+    public static int GetCurrentDisplayIndex(in PlatformWindow win)
+        => GetDisplayIndexForWindowHandle(win.Window);
+
+    /// <summary>
+    /// Moves a running window (both <see cref="WindowMode.Windowed"/> and <see cref="WindowMode.BorderlessFullscreen"/>)
+    /// onto the specified 0-based <paramref name="displayIndex"/> at runtime, syncing pixel/logical sizes
+    /// and logging diagnostics via <see cref="LogSystem"/>. Main Thread ONLY.
+    /// </summary>
+    public static bool MoveToDisplay(ref PlatformWindow win, int displayIndex, LogState* log = null)
+    {
+        if (win.Window == nint.Zero)
+        {
+            if (log != null)
+            {
+                LogSystem.Warn(log, $"MoveToDisplay({displayIndex}) ignored: window handle is null");
+            }
+
+            return false;
+        }
+
+        if (!TryGetDisplayByIndex(displayIndex, out DisplayInfo targetDisplay, out int displayCount))
+        {
+            if (log != null)
+            {
+                LogSystem.Warn(log, $"MoveToDisplay({displayIndex}) failed: out of range (connected displays={displayCount})");
+            }
+
+            return false;
+        }
+
+        int targetW = win.Mode == WindowMode.Windowed && win.WindowedWidth > 0 ? win.WindowedWidth : win.LogicalWidth;
+        int targetH = win.Mode == WindowMode.Windowed && win.WindowedHeight > 0 ? win.WindowedHeight : win.LogicalHeight;
+        ComputeWindowPositionForDisplay(in targetDisplay, targetW, targetH, win.Mode, out int targetX, out int targetY);
+        if (targetDisplay.BoundsWidth <= 0 || targetDisplay.BoundsHeight <= 0)
+        {
+            int centeredPos = unchecked((int)SDL.WindowPosCenteredDisplay(unchecked((int)targetDisplay.DisplayId)));
+            targetX = centeredPos;
+            targetY = centeredPos;
+        }
+
+        uint currentDisplayId = SDL.GetDisplayForWindow(win.Window);
+        bool moved = true;
+
+        if (win.Mode == WindowMode.BorderlessFullscreen)
+        {
+            if (currentDisplayId != targetDisplay.DisplayId)
+            {
+                SDL.SetWindowFullscreen(win.Window, false);
+                SDL.SyncWindow(win.Window);
+                bool posOk = SDL.SetWindowPosition(win.Window, targetX, targetY);
+                SDL.SyncWindow(win.Window);
+                SDL.SetWindowFullscreenMode(win.Window, nint.Zero);
+                bool fsOk = SDL.SetWindowFullscreen(win.Window, true);
+                SDL.SyncWindow(win.Window);
+                moved = posOk && fsOk;
+                if (!moved && log != null)
+                {
+                    LogSystem.Warn(log, $"MoveToDisplay({displayIndex}) encountered SDL error while repositioning fullscreen window: {SDL.GetError()}");
+                }
+            }
+        }
+        else
+        {
+            moved = SDL.SetWindowPosition(win.Window, targetX, targetY);
+            SDL.SyncWindow(win.Window);
+            if (!moved && log != null)
+            {
+                LogSystem.Warn(log, $"MoveToDisplay({displayIndex}) failed to reposition windowed display: {SDL.GetError()}");
+            }
+        }
+
+        SyncPixelSize(ref win);
+        if (currentDisplayId != targetDisplay.DisplayId)
+        {
+            win.Resized = 1;
+        }
+
+        int actualIdx = GetDisplayIndexForWindowHandle(win.Window);
+        win.DisplayIndex = actualIdx >= 0 ? actualIdx : displayIndex;
+
+        if (moved && log != null)
+        {
+            string modeLabel = win.Mode == WindowMode.BorderlessFullscreen ? "BorderlessFullscreen" : "Windowed";
+            LogSystem.Info(log, $"Moved window to display={win.DisplayIndex} id={targetDisplay.DisplayId} name='{targetDisplay.Name}' mode={modeLabel} bounds=({targetDisplay.BoundsX},{targetDisplay.BoundsY},{targetDisplay.BoundsWidth}x{targetDisplay.BoundsHeight}) pixels={win.PixelWidth}x{win.PixelHeight} logical={win.LogicalWidth}x{win.LogicalHeight}");
+        }
+
+        return moved;
+    }
+
+    /// <summary>
+    /// Resolves a requested 0-based display index against <paramref name="displays"/> (headless-safe pure helper).
+    /// Returns <c>true</c> if <paramref name="requestedDisplayIndex"/> is valid (or negative for default primary);
+    /// returns <c>false</c> and outputs the primary/fallback index when <paramref name="requestedDisplayIndex"/>
+    /// is out of range (or <c>-1</c> if <paramref name="displays"/> is empty).
+    /// </summary>
+    public static bool TryResolveDisplayIndex(
+        ReadOnlySpan<DisplayInfo> displays,
+        int requestedDisplayIndex,
+        out int resolvedIndex)
+    {
+        if (displays.IsEmpty)
+        {
+            resolvedIndex = -1;
+            return false;
+        }
+
+        int primaryIndex = 0;
+        for (int i = 0; i < displays.Length; i++)
+        {
+            if (displays[i].IsPrimary != 0)
+            {
+                primaryIndex = i;
+                break;
+            }
+        }
+
+        if (requestedDisplayIndex < 0)
+        {
+            resolvedIndex = primaryIndex;
+            return true;
+        }
+
+        if (requestedDisplayIndex < displays.Length)
+        {
+            resolvedIndex = requestedDisplayIndex;
+            return true;
+        }
+
+        resolvedIndex = primaryIndex;
+        return false;
+    }
+
+    /// <summary>
+    /// Finds the 0-based index of <paramref name="displayId"/> inside <paramref name="displays"/>, or -1 if not found.
+    /// </summary>
+    public static int FindDisplayIndexById(ReadOnlySpan<DisplayInfo> displays, uint displayId)
+    {
+        if (displayId == 0)
+        {
+            return -1;
+        }
+
+        for (int i = 0; i < displays.Length; i++)
+        {
+            if (displays[i].DisplayId == displayId)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>
+    /// Computes target top-left desktop coordinates for placing a window of size (<paramref name="windowWidth"/>,
+    /// <paramref name="windowHeight"/>) on <paramref name="display"/> (headless-safe pure helper).
+    /// </summary>
+    public static void ComputeWindowPositionForDisplay(
+        in DisplayInfo display,
+        int windowWidth,
+        int windowHeight,
+        WindowMode mode,
+        out int x,
+        out int y)
+    {
+        if (mode == WindowMode.BorderlessFullscreen)
+        {
+            x = display.BoundsX;
+            y = display.BoundsY;
+            return;
+        }
+
+        bool hasUsable = display.UsableWidth > 0 && display.UsableHeight > 0;
+        int areaX = hasUsable ? display.UsableX : display.BoundsX;
+        int areaY = hasUsable ? display.UsableY : display.BoundsY;
+        int areaW = hasUsable ? display.UsableWidth : display.BoundsWidth;
+        int areaH = hasUsable ? display.UsableHeight : display.BoundsHeight;
+
+        int w = windowWidth > 0 ? windowWidth : areaW;
+        int h = windowHeight > 0 ? windowHeight : areaH;
+        int offsetX = areaW > w ? (areaW - w) / 2 : 0;
+        int offsetY = areaH > h ? (areaH - h) / 2 : 0;
+        x = areaX + offsetX;
+        y = areaY + offsetY;
+    }
+
+    private static int GetDisplayIndexForWindowHandle(nint windowHandle)
+    {
+        if (windowHandle == nint.Zero)
+        {
+            return -1;
+        }
+
+        uint currentId = SDL.GetDisplayForWindow(windowHandle);
+        if (currentId == 0)
+        {
+            return -1;
+        }
+
+        uint* ids = SdlGetDisplaysRaw(out int count);
+        if (ids == null)
+        {
+            return -1;
+        }
+
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (ids[i] == currentId)
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+        finally
+        {
+            SDL.Free((nint)ids);
+        }
+    }
+
+    private static bool TryGetDisplayByIndex(int displayIndex, out DisplayInfo info, out int totalDisplays)
+    {
+        info = default;
+        totalDisplays = 0;
+
+        uint* ids = SdlGetDisplaysRaw(out int count);
+        if (ids == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            totalDisplays = count > 0 ? count : 0;
+            if (displayIndex < 0 || displayIndex >= totalDisplays)
+            {
+                return false;
+            }
+
+            uint primaryId = SDL.GetPrimaryDisplay();
+            info = QueryDisplayInfo(ids[displayIndex], primaryId);
+            return true;
+        }
+        finally
+        {
+            SDL.Free((nint)ids);
+        }
+    }
+
+    private static DisplayInfo QueryDisplayInfo(uint displayId, uint primaryId)
+    {
+        SDL.Rect bounds = default;
+        bool hasBounds = SDL.GetDisplayBounds(displayId, out bounds);
+
+        SDL.Rect usable = default;
+        if (!SDL.GetDisplayUsableBounds(displayId, out usable) && hasBounds)
+        {
+            usable = bounds;
+        }
+
+        float scale = SDL.GetDisplayContentScale(displayId);
+        if (!float.IsFinite(scale) || scale <= 0f)
+        {
+            scale = 1f;
+        }
+
+        return new DisplayInfo
+        {
+            DisplayId = displayId,
+            BoundsX = bounds.X,
+            BoundsY = bounds.Y,
+            BoundsWidth = bounds.W,
+            BoundsHeight = bounds.H,
+            UsableX = usable.X,
+            UsableY = usable.Y,
+            UsableWidth = usable.W,
+            UsableHeight = usable.H,
+            ContentScale = scale,
+            IsPrimary = (byte)(primaryId != 0 && displayId == primaryId ? 1 : 0),
+            Name = ReadDisplayNameUtf8(displayId),
+        };
+    }
+
+    private static FixedString64 ReadDisplayNameUtf8(uint displayId)
+    {
+        byte* namePtr = SdlGetDisplayNameRaw(displayId);
+        if (namePtr == null)
+        {
+            return default;
+        }
+
+        int len = 0;
+        int scanLimit = FixedString64.MaxBytes + 4;
+        while (len < scanLimit && namePtr[len] != 0)
+        {
+            len++;
+        }
+
+        return FixedString64.FromUtf8(new ReadOnlySpan<byte>(namePtr, len));
     }
 
     /// <summary>
@@ -312,6 +794,25 @@ public static unsafe class PlatformSystem
         py = ly * sy;
     }
 
+    /// <summary>
+    /// Converts normalized [0..1] touch coordinates into backing-pixel coordinates matching
+    /// <see cref="InputState.MouseX"/>/<see cref="InputState.MouseY"/> (sanitizes NaN/Inf and clamps to [0..1]).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ScaleNormalizedToPixel(
+        float nx,
+        float ny,
+        int pixelW,
+        int pixelH,
+        out float px,
+        out float py)
+    {
+        float sx = float.IsFinite(nx) ? DetMath.Clamp01(nx) : 0f;
+        float sy = float.IsFinite(ny) ? DetMath.Clamp01(ny) : 0f;
+        px = pixelW > 0 ? sx * pixelW : 0f;
+        py = pixelH > 0 ? sy * pixelH : 0f;
+    }
+
     public static void SyncPixelSize(ref PlatformWindow win)
     {
         if (win.Window == nint.Zero)
@@ -443,6 +944,17 @@ public static unsafe class PlatformSystem
                     }
                     break;
 
+                case SDL.EventType.WindowDisplayChanged:
+                {
+                    int displayIdx = GetDisplayIndexForWindowHandle(win.Window);
+                    if (displayIdx >= 0)
+                    {
+                        win.DisplayIndex = displayIdx;
+                    }
+
+                    break;
+                }
+
                 case SDL.EventType.KeyDown:
                     input.SetKey((int)ev.Key.Scancode, true);
                     break;
@@ -486,6 +998,33 @@ public static unsafe class PlatformSystem
                 case SDL.EventType.MouseWheel:
                     input.MouseWheelY += ev.Wheel.Y;
                     break;
+
+                case SDL.EventType.FingerDown:
+                case SDL.EventType.FingerMotion:
+                {
+                    ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
+                    input.UpsertTouch(
+                        unchecked((long)ev.TFinger.TouchID),
+                        unchecked((long)ev.TFinger.FingerID),
+                        tx,
+                        ty,
+                        ev.TFinger.Pressure,
+                        TouchSource.SdlTouch);
+                    break;
+                }
+
+                case SDL.EventType.FingerUp:
+                case SDL.EventType.FingerCanceled:
+                {
+                    ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
+                    input.EndTouch(
+                        unchecked((long)ev.TFinger.TouchID),
+                        unchecked((long)ev.TFinger.FingerID),
+                        tx,
+                        ty,
+                        cancelled: type == SDL.EventType.FingerCanceled);
+                    break;
+                }
 
                 case SDL.EventType.GamepadAdded:
                     HandleGamepadAdded(ref win, ref input, ev.GDevice.Which);

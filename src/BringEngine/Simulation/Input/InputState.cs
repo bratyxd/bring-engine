@@ -81,6 +81,68 @@ public enum GamepadAxis : byte
 }
 
 /// <summary>
+/// Lifecycle phase of a multi-touch contact point for the current frame.
+/// </summary>
+public enum TouchPhase : byte
+{
+    None = 0,
+    Began = 1,
+    Moved = 2,
+    Stationary = 3,
+    Ended = 4,
+    Cancelled = 5,
+}
+
+/// <summary>
+/// Input backend origin of a multi-touch contact point.
+/// </summary>
+public enum TouchSource : byte
+{
+    Unknown = 0,
+    SdlTouch = 1,
+    Tuio = 2,
+    Synthetic = 3,
+}
+
+/// <summary>
+/// Unmanaged per-finger multi-touch state in backing-pixel coordinates (matching MouseX / MouseY).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TouchPoint
+{
+    public long TouchDeviceId;
+    public long FingerId;
+    public float X;
+    public float Y;
+    public float PrevX;
+    public float PrevY;
+    public float DeltaX;
+    public float DeltaY;
+    public float Pressure;
+    public TouchPhase Phase;
+    public TouchSource Source;
+    public byte Active;
+
+    public readonly bool IsActive => Active != 0;
+
+    public readonly bool IsDown =>
+        Active != 0 && (Phase == TouchPhase.Began || Phase == TouchPhase.Moved || Phase == TouchPhase.Stationary);
+
+    public readonly bool IsEndedOrCancelled =>
+        Active != 0 && (Phase == TouchPhase.Ended || Phase == TouchPhase.Cancelled);
+}
+
+/// <summary>
+/// Inline fixed-capacity storage for <see cref="InputState.MaxTouchPoints"/> touch contacts.
+/// Unmanaged, pointer-free, and zero-GC so <see cref="InputState"/> copies cleanly by value across threads.
+/// </summary>
+[InlineArray(InputState.MaxTouchPoints)]
+public struct TouchPointBuffer
+{
+    private TouchPoint _element0;
+}
+
+/// <summary>
 /// Per-controller unmanaged state snapshot (zero pointers, zero GC, deterministic across headless tests & 2-thread pipeline).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -258,13 +320,14 @@ public struct GamepadState
 }
 
 /// <summary>
-/// Unmanaged input snapshot populated by SDL3 platform (keyboard, mouse, up to 4 gamepads)
-/// OR fed synthetically in headless tests and deterministic playtests.
+/// Unmanaged input snapshot populated by SDL3 platform (keyboard, mouse, up to 4 gamepads,
+/// and up to 32 multi-touch contacts) OR fed synthetically in headless tests and deterministic playtests.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public unsafe struct InputState
 {
     public const int MaxGamepads = 4;
+    public const int MaxTouchPoints = 32;
 
     public fixed ulong KeysDown[8];     // 512 scancodes bitset
     public fixed ulong KeysPrev[8];
@@ -295,6 +358,10 @@ public unsafe struct InputState
     public byte WindowMinimized;
     public byte MouseLocked;
 
+    // Inline fixed multi-touch contact buffer (0 pointers, 0 GC, copies cleanly across Logic/Render threads)
+    public TouchPointBuffer Touches;
+    public int TouchCount;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void BeginFrame()
     {
@@ -313,6 +380,7 @@ public unsafe struct InputState
         Gamepad1.BeginFrame();
         Gamepad2.BeginFrame();
         Gamepad3.BeginFrame();
+        AdvanceTouchesBeginFrame();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -426,9 +494,10 @@ public unsafe struct InputState
     public void ClearTextInput() => TextInputLength = 0;
 
     /// <summary>
-    /// Applies window focus loss: marks the window unfocused and zeroes held keyboard, mouse,
-    /// and gamepad buttons + analog axes while preserving previous-frame masks so release edges
-    /// fire cleanly on the focus-lost frame.
+    /// Applies window focus loss: marks the window unfocused, zeroes held keyboard, mouse,
+    /// and gamepad buttons + analog axes (preserving previous-frame masks so release edges
+    /// fire cleanly), and transitions any active multi-touch contacts to <see cref="TouchPhase.Cancelled"/>
+    /// for one frame so gameplay can observe cancel edges.
     /// </summary>
     public void ApplyFocusLost()
     {
@@ -443,6 +512,310 @@ public unsafe struct InputState
         ClearGamepadFocusState(ref Gamepad1);
         ClearGamepadFocusState(ref Gamepad2);
         ClearGamepadFocusState(ref Gamepad3);
+        CancelActiveTouches();
+    }
+
+    /// <summary>
+    /// Number of currently held-down touch contacts (<see cref="TouchPhase.Began"/>,
+    /// <see cref="TouchPhase.Moved"/>, or <see cref="TouchPhase.Stationary"/>), excluding
+    /// single-frame <see cref="TouchPhase.Ended"/> and <see cref="TouchPhase.Cancelled"/> edges.
+    /// </summary>
+    public readonly int ActiveTouchCount
+    {
+        get
+        {
+            int count = ClampTouchCount(TouchCount);
+            int active = 0;
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly TouchPoint tp = ref GetTouchSlotReadOnly(i);
+                if (tp.IsDown)
+                {
+                    active++;
+                }
+            }
+
+            return active;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampTouchCount(int count)
+    {
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        return count > MaxTouchPoints ? MaxTouchPoints : count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SanitizeFinite(float value) => float.IsFinite(value) ? value : 0f;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SanitizePressure(float pressure)
+        => float.IsFinite(pressure) ? DetMath.Clamp01(pressure) : 0f;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly ref readonly TouchPoint GetTouchSlotReadOnly(int index)
+        => ref Unsafe.Add(
+            ref Unsafe.As<TouchPointBuffer, TouchPoint>(ref Unsafe.AsRef(in Touches)),
+            index);
+
+    /// <summary>
+    /// Returns the touch contact at dense index <paramref name="index"/> (<c>0..TouchCount - 1</c>),
+    /// or <c>default</c> (with <see cref="TouchPoint.Active"/> == 0) if out of range.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly TouchPoint GetTouch(int index)
+    {
+        int count = ClampTouchCount(TouchCount);
+        if ((uint)index >= (uint)count)
+        {
+            return default;
+        }
+
+        return GetTouchSlotReadOnly(index);
+    }
+
+    /// <summary>
+    /// Finds a touch contact by (<paramref name="touchDeviceId"/>, <paramref name="fingerId"/>)
+    /// across all readable contacts this frame (including one-frame Ended/Cancelled edges).
+    /// </summary>
+    public readonly bool TryGetTouch(long touchDeviceId, long fingerId, out TouchPoint touch)
+    {
+        int count = ClampTouchCount(TouchCount);
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly TouchPoint tp = ref GetTouchSlotReadOnly(i);
+            if (tp.Active != 0 && tp.TouchDeviceId == touchDeviceId && tp.FingerId == fingerId)
+            {
+                touch = tp;
+                return true;
+            }
+        }
+
+        touch = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Inserts a new <see cref="TouchPhase.Began"/> contact or updates an existing active contact
+    /// (updating <see cref="TouchPoint.DeltaX"/>/<see cref="TouchPoint.DeltaY"/> relative to frame-start
+    /// <see cref="TouchPoint.PrevX"/>/<see cref="TouchPoint.PrevY"/> and setting
+    /// <see cref="TouchPhase.Moved"/> unless the contact began this frame).
+    /// Non-finite coordinates and pressure are sanitized cleanly. Returns <c>false</c> if the
+    /// fixed <see cref="MaxTouchPoints"/> capacity is full for a new contact.
+    /// </summary>
+    public bool UpsertTouch(
+        long touchDeviceId,
+        long fingerId,
+        float x,
+        float y,
+        float pressure = 1f,
+        TouchSource source = TouchSource.Synthetic)
+    {
+        float sx = SanitizeFinite(x);
+        float sy = SanitizeFinite(y);
+        float sp = SanitizePressure(pressure);
+
+        int count = ClampTouchCount(TouchCount);
+        TouchCount = count;
+
+        for (int i = 0; i < count; i++)
+        {
+            ref TouchPoint existing = ref Touches[i];
+            if (existing.Active != 0 && existing.TouchDeviceId == touchDeviceId && existing.FingerId == fingerId)
+            {
+                if (existing.Phase == TouchPhase.Ended || existing.Phase == TouchPhase.Cancelled || existing.Phase == TouchPhase.None)
+                {
+                    // Same finger touched down again within the same frame: start a fresh Began contact in place
+                    existing.X = sx;
+                    existing.Y = sy;
+                    existing.PrevX = sx;
+                    existing.PrevY = sy;
+                    existing.DeltaX = 0f;
+                    existing.DeltaY = 0f;
+                    existing.Pressure = sp;
+                    existing.Phase = TouchPhase.Began;
+                    existing.Source = source;
+                    existing.Active = 1;
+                    return true;
+                }
+
+                existing.X = sx;
+                existing.Y = sy;
+                existing.DeltaX = sx - existing.PrevX;
+                existing.DeltaY = sy - existing.PrevY;
+                existing.Pressure = sp;
+                existing.Source = source;
+                if (existing.Phase != TouchPhase.Began)
+                {
+                    existing.Phase = TouchPhase.Moved;
+                }
+
+                return true;
+            }
+        }
+
+        if (count >= MaxTouchPoints)
+        {
+            return false;
+        }
+
+        ref TouchPoint slot = ref Touches[count];
+        slot.TouchDeviceId = touchDeviceId;
+        slot.FingerId = fingerId;
+        slot.X = sx;
+        slot.Y = sy;
+        slot.PrevX = sx;
+        slot.PrevY = sy;
+        slot.DeltaX = 0f;
+        slot.DeltaY = 0f;
+        slot.Pressure = sp;
+        slot.Phase = TouchPhase.Began;
+        slot.Source = source;
+        slot.Active = 1;
+        TouchCount = count + 1;
+        return true;
+    }
+
+    /// <summary>
+    /// Marks an active touch contact as <see cref="TouchPhase.Ended"/> (or <see cref="TouchPhase.Cancelled"/>
+    /// when <paramref name="cancelled"/> is true). The contact remains readable in <see cref="Touches"/>
+    /// for the rest of the current frame so gameplay can observe release/cancel edges, and is removed
+    /// automatically on the next <see cref="BeginFrame"/>.
+    /// </summary>
+    public bool EndTouch(long touchDeviceId, long fingerId, float x, float y, bool cancelled = false)
+    {
+        float sx = SanitizeFinite(x);
+        float sy = SanitizeFinite(y);
+
+        int count = ClampTouchCount(TouchCount);
+        TouchCount = count;
+
+        for (int i = 0; i < count; i++)
+        {
+            ref TouchPoint existing = ref Touches[i];
+            if (existing.Active != 0 && existing.TouchDeviceId == touchDeviceId && existing.FingerId == fingerId)
+            {
+                if (existing.Phase == TouchPhase.None || existing.Phase == TouchPhase.Ended || existing.Phase == TouchPhase.Cancelled)
+                {
+                    return false;
+                }
+
+                existing.X = sx;
+                existing.Y = sy;
+                existing.DeltaX = sx - existing.PrevX;
+                existing.DeltaY = sy - existing.PrevY;
+                existing.Pressure = 0f;
+                existing.Phase = cancelled ? TouchPhase.Cancelled : TouchPhase.Ended;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Immediately clears all multi-touch contacts and resets <see cref="TouchCount"/> to 0.
+    /// </summary>
+    public void ClearTouches()
+    {
+        int count = ClampTouchCount(TouchCount);
+        for (int i = 0; i < count; i++)
+        {
+            Touches[i] = default;
+        }
+
+        TouchCount = 0;
+    }
+
+    /// <summary>
+    /// Immediately removes all multi-touch contacts matching <paramref name="source"/> while preserving
+    /// the order and state of contacts from all other sources (e.g. clearing TUIO without affecting SDL touch).
+    /// </summary>
+    public void ClearTouchesBySource(TouchSource source)
+    {
+        int count = ClampTouchCount(TouchCount);
+        int writeIdx = 0;
+        for (int i = 0; i < count; i++)
+        {
+            ref TouchPoint src = ref Touches[i];
+            if (src.Active == 0 || src.Source == source)
+            {
+                continue;
+            }
+
+            if (writeIdx != i)
+            {
+                Touches[writeIdx] = src;
+            }
+
+            writeIdx++;
+        }
+
+        for (int i = writeIdx; i < count; i++)
+        {
+            Touches[i] = default;
+        }
+
+        TouchCount = writeIdx;
+    }
+
+    private void AdvanceTouchesBeginFrame()
+    {
+        int count = ClampTouchCount(TouchCount);
+        int writeIdx = 0;
+        for (int i = 0; i < count; i++)
+        {
+            ref TouchPoint src = ref Touches[i];
+            if (src.Active == 0
+                || src.Phase == TouchPhase.None
+                || src.Phase == TouchPhase.Ended
+                || src.Phase == TouchPhase.Cancelled)
+            {
+                continue;
+            }
+
+            src.PrevX = src.X;
+            src.PrevY = src.Y;
+            src.DeltaX = 0f;
+            src.DeltaY = 0f;
+            src.Phase = TouchPhase.Stationary;
+
+            if (writeIdx != i)
+            {
+                Touches[writeIdx] = src;
+            }
+
+            writeIdx++;
+        }
+
+        for (int i = writeIdx; i < count; i++)
+        {
+            Touches[i] = default;
+        }
+
+        TouchCount = writeIdx;
+    }
+
+    private void CancelActiveTouches()
+    {
+        int count = ClampTouchCount(TouchCount);
+        for (int i = 0; i < count; i++)
+        {
+            ref TouchPoint tp = ref Touches[i];
+            if (tp.Active != 0
+                && tp.Phase != TouchPhase.None
+                && tp.Phase != TouchPhase.Ended
+                && tp.Phase != TouchPhase.Cancelled)
+            {
+                tp.Phase = TouchPhase.Cancelled;
+                tp.Pressure = 0f;
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -874,9 +1247,41 @@ public unsafe struct InputState
 public static unsafe class InputSystem
 {
     /// <summary>
-    /// Applies window focus loss across keyboard, mouse, and all 4 gamepads, preserving
-    /// previous-frame masks so IsKeyReleased / IsMouseReleased / IsGamepadButtonReleased fire cleanly.
+    /// Applies window focus loss across keyboard, mouse, all 4 gamepads, and active multi-touch contacts,
+    /// preserving previous-frame masks and cancelling active touches so release/cancel edges fire cleanly.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void ApplyFocusLost(ref InputState input) => input.ApplyFocusLost();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool UpsertTouch(
+        ref InputState input,
+        long touchDeviceId,
+        long fingerId,
+        float x,
+        float y,
+        float pressure = 1f,
+        TouchSource source = TouchSource.Synthetic)
+        => input.UpsertTouch(touchDeviceId, fingerId, x, y, pressure, source);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool EndTouch(
+        ref InputState input,
+        long touchDeviceId,
+        long fingerId,
+        float x,
+        float y,
+        bool cancelled = false)
+        => input.EndTouch(touchDeviceId, fingerId, x, y, cancelled);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ClearTouches(ref InputState input) => input.ClearTouches();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ClearTouchesBySource(ref InputState input, TouchSource source)
+        => input.ClearTouchesBySource(source);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryGetTouch(in InputState input, long touchDeviceId, long fingerId, out TouchPoint touch)
+        => input.TryGetTouch(touchDeviceId, fingerId, out touch);
 }
