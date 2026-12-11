@@ -1,4 +1,4 @@
-# Agent Guide 03 — Data-Driven ECS World, Transforms & Input (Keyboard, Mouse & SDL3 Gamepads)
+# Agent Guide 03 — Data-Driven ECS World, Transforms & Input (Keyboard, Mouse, Multi-Touch & SDL3 Gamepads)
 
 ## Entity Lifecycle (`EntityTable` + `EntitySystem`)
 Entities are lightweight 32-bit generational handles (`EntityId`), tagged with their owning `SceneId`.
@@ -49,8 +49,8 @@ Follow the exact same pattern in your game project:
 2. Iterate `0..set.Count` densely in `public static unsafe class MyGameSystem`.
 3. Remove components cleanly when destroying an entity or unloading a scene.
 
-## Platform-Agnostic `InputState` (Keyboard, Mouse & Up to 4 SDL3 Gamepads)
-`InputState` is a single flat unmanaged struct (zero pointers, zero GC) that copies atomically across the 2-thread pipeline. In windowed mode, `PlatformSystem.PollEvents` populates keyboard, mouse, and all connected SDL3 gamepads (Xbox, PlayStation, Nintendo, and **Steam Deck** / Steam Input, including hot-plug and Steam Deck's 4 back grip paddles `LeftPaddle1`, `LeftPaddle2`, `RightPaddle1`, `RightPaddle2` and `Touchpad` click).
+## Platform-Agnostic `InputState` (Keyboard, Mouse, Multi-Touch & Up to 4 SDL3 Gamepads)
+`InputState` is a single flat unmanaged struct (zero pointers, zero GC) that copies atomically across the 2-thread pipeline. In windowed mode, `PlatformSystem.PollEvents` populates keyboard, mouse, up to **32 multi-touch contacts** (`InputState.Touches`), and all connected SDL3 gamepads (Xbox, PlayStation, Nintendo, and **Steam Deck** / Steam Input, including hot-plug and Steam Deck's 4 back grip paddles `LeftPaddle1`, `LeftPaddle2`, `RightPaddle1`, `RightPaddle2` and `Touchpad` click).
 
 ### Unified Keyboard + Controller Movement (Desktop & Steam Deck Ready!)
 ```csharp
@@ -115,6 +115,11 @@ PlatformSystem.RumbleGamepad(ref window, slot: 0, lowFreq01: 0.6f, highFreq01: 0
 // Optional impulse triggers (Xbox controllers)
 PlatformSystem.RumbleGamepadTriggers(ref window, slot: 0, left01: 0.3f, right01: 0.7f, durationMs: 100);
 ```
+
+### Multi-Touch Input & Multi-Display Projector Targeting
+- **Multi-Touch (`InputState.Touches`, `InputState.MaxTouchPoints = 32`)**: Zero-GC inline `TouchPoint` buffer in backing-pixel coordinates (matching `MouseX`/`MouseY`), populated automatically from SDL3 `FingerDown`/`FingerMotion`/`FingerUp`/`FingerCanceled` events (`TouchSource.SdlTouch`), external TUIO 1.1 UDP trackers (`TuioSystem.ApplyToInput`, `TouchSource.Tuio`), or synthetic headless tests (`InputSystem.UpsertTouch`/`EndTouch`, `TouchSource.Synthetic`). `BeginFrame()` compacts 1-frame `Ended`/`Cancelled` edges and transitions held contacts to `TouchPhase.Stationary`; `ApplyFocusLost()` cancels active touches for 1 frame cleanly.
+- **Multi-Display Projector Targeting (`PlatformSystem` + `DisplayInfo`)**: Query connected monitors/projectors with 0 GC via `PlatformSystem.GetDisplayCount()` and `PlatformSystem.GetDisplays(Span<DisplayInfo>)`, launch directly onto a specific display via `PlatformSystem.InitWindow(..., displayIndex)` (auto-falling back to primary with a `LogSystem.Warn` if out of range), and move running windows between displays at runtime via `PlatformSystem.MoveToDisplay(ref window, displayIndex, log)` (with `PlatformWindow.DisplayIndex` synced automatically on `WindowDisplayChanged`).
+- See [`30-multitouch-tuio-and-displays.md`](30-multitouch-tuio-and-displays.md) for the complete multi-touch, TUIO 1.1 UDP bridge, and dual-monitor/projector kiosk guide.
 
 ### Deterministic Headless Testing & Synthetic Replay
 ```csharp
