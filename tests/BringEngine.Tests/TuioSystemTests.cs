@@ -638,14 +638,18 @@ public static class TuioSystemTests
         NativeMemoryTracker.ResetStatsForTest();
         var alloc = EngineAllocators.Create(1 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
         string tempLogDir = Path.Combine(Path.GetTempPath(), $"bring_tuio_test_{Guid.NewGuid():N}");
-        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(log, ref alloc.Persistent, appName: "TuioTest", directoryOverride: tempLogDir, hookExceptions: false);
+        LogState* log = null;
+        bool logStarted = false;
 
         TuioState tuio = default;
         Socket? sender = null;
 
         try
         {
+            log = alloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(log, ref alloc.Persistent, appName: "TuioTest", directoryOverride: tempLogDir, hookExceptions: false);
+            logStarted = true;
+
             TuioSystem.Init(ref tuio, ref alloc.Persistent, log, maxReceivers: 3);
 
             TuioConfig loopbackCfg = TuioConfig.Loopback;
@@ -771,7 +775,11 @@ public static class TuioSystemTests
         {
             sender?.Dispose();
             TuioSystem.Shutdown(ref tuio);
-            LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             alloc.Dispose();
             try
             {
@@ -1726,14 +1734,18 @@ public static class TuioSystemTests
         NativeMemoryTracker.ResetStatsForTest();
         var alloc = EngineAllocators.Create(1 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
         string tempLogDir = Path.Combine(Path.GetTempPath(), $"bring_tuio_hook_{Guid.NewGuid():N}");
-        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(log, ref alloc.Persistent, appName: "TuioHookTest", directoryOverride: tempLogDir, hookExceptions: true);
+        LogState* log = null;
+        bool logStarted = false;
 
         TuioState tuio = default;
         Socket? sender = null;
 
         try
         {
+            log = alloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(log, ref alloc.Persistent, appName: "TuioHookTest", directoryOverride: tempLogDir, hookExceptions: true);
+            logStarted = true;
+
             TuioSystem.Init(ref tuio, ref alloc.Persistent, log, maxReceivers: 2);
             TuioConfig loopbackCfg = TuioConfig.Loopback;
             TuioReceiverHandle h1 = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
@@ -1760,7 +1772,11 @@ public static class TuioSystemTests
         {
             sender?.Dispose();
             TuioSystem.Shutdown(ref tuio);
-            LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             alloc.Dispose();
             try
             {
@@ -1827,13 +1843,17 @@ public static class TuioSystemTests
     private static unsafe void TestLogZeroGcTuioReceiverHandleFormatting()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        var alloc = EngineAllocators.Create(512 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        var alloc = EngineAllocators.Create(1 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
         string tempLogDir = Path.Combine(Path.GetTempPath(), $"bring_tuio_logfmt_{Guid.NewGuid():N}");
-        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(log, ref alloc.Persistent, appName: "TuioLogFmt", directoryOverride: tempLogDir, hookExceptions: false);
+        LogState* log = null;
+        bool logStarted = false;
 
         try
         {
+            log = alloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(log, ref alloc.Persistent, appName: "TuioLogFmt", directoryOverride: tempLogDir, hookExceptions: false);
+            logStarted = true;
+
             TuioReceiverHandle validHandle = TuioReceiverHandle.Create(3u, 2u);
             TuioReceiverHandle invalidHandle = TuioReceiverHandle.Invalid;
 
@@ -1851,7 +1871,10 @@ public static class TuioSystemTests
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfter - gcBefore, "Logging valid and invalid TuioReceiverHandle allocates 0 GC bytes");
 
-            LogSystem.Flush(log);
+            // Stop and flush LogSystem before File.ReadAllText so Windows does not reject FileShare.Read on the open writer handle
+            LogSystem.Stop(log);
+            logStarted = false;
+
             string logPath = Path.Combine(tempLogDir, LogState.DefaultFileName);
             string content = File.ReadAllText(logPath);
             Assert.True(content.Contains("rx=TuioReceiver(3:g2)", StringComparison.Ordinal), "Valid TuioReceiverHandle formatted cleanly");
@@ -1859,7 +1882,11 @@ public static class TuioSystemTests
         }
         finally
         {
-            LogSystem.Stop(log);
+            if (logStarted)
+            {
+                LogSystem.Stop(log);
+            }
+
             alloc.Dispose();
             try
             {
