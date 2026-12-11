@@ -1,0 +1,2569 @@
+using System;
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using BringEngine.Core.Handles;
+using BringEngine.Core.Logging;
+using BringEngine.Core.Memory;
+using BringEngine.Core.Threading;
+
+namespace BringEngine.Networking;
+
+/// <summary>
+/// Configuration and coordinate calibration settings for a TUIO 1.1 UDP receiver.
+/// Calibration order: NaN/Inf sanitize -&gt; ROI crop ([MinX..MaxX], [MinY..MaxY] -&gt; [0..1])
+/// -&gt; SwapXY -&gt; FlipX/FlipY -&gt; optional ClampToUnitRect.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TuioConfig
+{
+    public byte BindLoopbackOnly;
+    public byte FlipX;
+    public byte FlipY;
+    public byte SwapXY;
+    public byte ClampToUnitRect;
+    public float MinX;
+    public float MinY;
+    public float MaxX;
+    public float MaxY;
+
+    public TuioConfig()
+    {
+        BindLoopbackOnly = 0;
+        FlipX = 0;
+        FlipY = 0;
+        SwapXY = 0;
+        ClampToUnitRect = 1;
+        MinX = 0f;
+        MinY = 0f;
+        MaxX = 1f;
+        MaxY = 1f;
+    }
+
+    public static TuioConfig Default => new TuioConfig();
+
+    public static TuioConfig Loopback => new TuioConfig
+    {
+        BindLoopbackOnly = 1,
+    };
+}
+
+/// <summary>
+/// TUIO 1.1 <c>/tuio/2Dcur</c> active pointer/cursor sample (touch, LiDAR foot/hand blob, optical tracking point).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TuioCursor
+{
+    public int SessionId;
+    public float X;
+    public float Y;
+    public float VelocityX;
+    public float VelocityY;
+    public float Acceleration;
+}
+
+/// <summary>
+/// TUIO 1.1 <c>/tuio/2Dobj</c> active tangible marker/puck sample (fiducials on interactive tables).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TuioObject
+{
+    public int SessionId;
+    public int ClassId;
+    public float X;
+    public float Y;
+    public float Angle;
+    public float VelocityX;
+    public float VelocityY;
+    public float RotationVelocity;
+    public float Acceleration;
+    public float RotationAcceleration;
+}
+
+/// <summary>
+/// Per-receiver diagnostic counters and last applied TUIO frame metadata (zero GC).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TuioStats
+{
+    public ulong PacketsReceived;
+    public ulong FramesCommitted;
+    public ulong DroppedStaleFseq;
+    public ulong MalformedPackets;
+    public ulong MailboxOverwrites;
+    public int ActiveCursorCount;
+    public int ActiveObjectCount;
+    public int LastFseq;
+    public int LastCursorFseq;
+    public int LastObjectFseq;
+    public FixedString64 Source;
+}
+
+[InlineArray(TuioSystem.MaxCursors)]
+internal struct TuioCursorBuffer
+{
+    private TuioCursor _element0;
+}
+
+[InlineArray(TuioSystem.MaxObjects)]
+internal struct TuioObjectBuffer
+{
+    private TuioObject _element0;
+}
+
+[InlineArray(TuioSystem.MaxCursors)]
+internal struct TuioCursorIdBuffer
+{
+    private int _element0;
+}
+
+[InlineArray(TuioSystem.MaxObjects)]
+internal struct TuioObjectIdBuffer
+{
+    private int _element0;
+}
+
+/// <summary>
+/// Self-contained unmanaged parser state for zero-GC binary OSC 1.0 + TUIO 1.1 decoding.
+/// Can be driven directly via <see cref="TuioSystem.ProcessPacket"/> in headless tests without sockets,
+/// or owned internally by each active UDP receiver slot.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TuioParserState
+{
+    internal TuioCursorBuffer ActiveCursors;
+    internal int ActiveCursorCount;
+
+    internal TuioObjectBuffer ActiveObjects;
+    internal int ActiveObjectCount;
+
+    internal TuioCursorBuffer StagedCursors;
+    internal int StagedCursorCount;
+    internal TuioCursorIdBuffer StagedCursorAliveIds;
+    internal int StagedCursorAliveCount;
+    internal byte HasStagedCursorAlive;
+    internal FixedString64 StagedCursorSource;
+    internal byte HasStagedCursorSource;
+
+    internal TuioObjectBuffer StagedObjects;
+    internal int StagedObjectCount;
+    internal TuioObjectIdBuffer StagedObjectAliveIds;
+    internal int StagedObjectAliveCount;
+    internal byte HasStagedObjectAlive;
+    internal FixedString64 StagedObjectSource;
+    internal byte HasStagedObjectSource;
+
+    internal int LastCursorOrderedFseq;
+    internal byte HasCursorOrderedFseq;
+    internal int LastObjectOrderedFseq;
+    internal byte HasObjectOrderedFseq;
+
+    public TuioStats Stats;
+
+    public readonly int CursorCount => ActiveCursorCount;
+    public readonly int ObjectCount => ActiveObjectCount;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct TuioFrameSnapshot
+{
+    public TuioCursorBuffer Cursors;
+    public int CursorCount;
+    public TuioObjectBuffer Objects;
+    public int ObjectCount;
+    public TuioStats Stats;
+}
+
+[InlineArray(TuioSystem.MailboxCapacity)]
+internal struct TuioSnapshotRingBuffer
+{
+    private TuioFrameSnapshot _element0;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TuioReceiverRuntime
+{
+    public TuioParserState Parser;
+    public TuioSnapshotRingBuffer Mailbox;
+    public int RingHead;
+    public int RingTail;
+    public CachePaddedInt MailboxLock;
+    public TuioFrameSnapshot PolledSnapshot;
+
+    public CachePaddedLong LivePacketsReceived;
+    public CachePaddedLong LiveFramesCommitted;
+    public CachePaddedLong LiveDroppedStaleFseq;
+    public CachePaddedLong LiveMalformedPackets;
+    public CachePaddedLong LiveMailboxOverwrites;
+
+    public fixed byte ReceiveBuffer[TuioSystem.MaxPacketBytes];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct TuioReceiverSlot
+{
+    public TuioReceiverRuntime* Runtime;
+    public LogState* Log;
+    public TuioConfig Config;
+    public uint Generation;
+    public int Active; // 0 = Free, 1 = Active, 2 = Starting/Stopping
+    public int StopRequested;
+    public int PoolSlot;
+    public int SlotIndex;
+    public int ReceiverThreadId;
+    public ushort RequestedPort;
+    public ushort BoundPort;
+}
+
+/// <summary>
+/// Unmanaged TUIO 1.1 UDP receiver pool header.
+/// Receiver slot metadata is allocated inside the caller's <see cref="LinearArena"/> so background threads
+/// only ever reference stable pinned native memory even if <see cref="TuioState"/> lives on the stack.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct TuioState
+{
+    public const int DefaultMaxReceivers = 8;
+    public const ushort DefaultPort = 3333;
+
+    internal TuioReceiverSlot* Receivers;
+    public int MaxReceivers;
+    public int PoolSlot;
+    public LogState* Log;
+    public byte Initialized;
+}
+
+/// <summary>
+/// Zone-1 zero-OOP, zero-GC TUIO 1.1 / OSC 1.0 UDP input bridge for interactive walls, floors,
+/// LiDAR trackers, optical cameras, and multi-touch tangible tables.
+/// - Generational handles (<see cref="TuioReceiverHandle"/>) for multiple concurrent UDP receivers.
+/// - Quarantined dedicated background receiver thread (<c>BringEngine.TuioReceiver</c>) per active receiver
+///   reading into a pre-allocated native buffer with zero per-packet GC allocations.
+/// - Native ring-buffer snapshot mailbox drained on the Logic Thread with 0 GC via <see cref="Poll"/>.
+/// - Pure deterministic binary OSC 1.0 + TUIO 1.1 parser (<c>/tuio/2Dcur</c> and <c>/tuio/2Dobj</c>)
+///   callable headlessly via <see cref="ProcessPacket"/>.
+/// </summary>
+public static unsafe class TuioSystem
+{
+    public const int MaxCursors = 64;
+    public const int MaxObjects = 64;
+    public const int MaxBundleDepth = 8;
+    public const int MaxPacketBytes = 65536;
+    public const ushort DefaultPort = 3333;
+
+    internal const int MailboxCapacity = 4;
+    private const int MailboxMask = MailboxCapacity - 1;
+    private const int MaxInstances = 8;
+    private const int MaxReceiversLimit = 32;
+    private const int ReceiveTimeoutMs = 50;
+    private const float RoiMinSpan = 1e-6f;
+
+    private struct ManagedReceiverEntry
+    {
+        public Socket? Socket;
+        public Thread? ReceiverThread;
+    }
+
+    private struct ManagedTuioPool
+    {
+        public bool InUse;
+        public object? SlotLock;
+        public ManagedReceiverEntry[]? Receivers;
+    }
+
+    private static readonly ManagedTuioPool[] s_pools = new ManagedTuioPool[MaxInstances];
+    private static readonly object s_poolLock = new();
+
+    // =========================================================================
+    // LIFECYCLE & RECEIVER MANAGEMENT
+    // =========================================================================
+
+    /// <summary>
+    /// Initializes a <see cref="TuioState"/> by allocating its receiver slot table in <paramref name="arena"/>.
+    /// Call <see cref="Shutdown"/> cleanly before stopping <see cref="LogSystem"/> and disposing <paramref name="arena"/>.
+    /// </summary>
+    public static void Init(
+        ref TuioState state,
+        ref LinearArena arena,
+        LogState* log = null,
+        int maxReceivers = TuioState.DefaultMaxReceivers)
+    {
+        if (state.Initialized != 0)
+        {
+            throw new InvalidOperationException("TuioSystem is already initialized for this state.");
+        }
+
+        if (maxReceivers < 1)
+        {
+            maxReceivers = 1;
+        }
+
+        if (maxReceivers > MaxReceiversLimit)
+        {
+            maxReceivers = MaxReceiversLimit;
+        }
+
+        object slotLock = new object();
+        var entries = new ManagedReceiverEntry[maxReceivers];
+
+        int poolSlot = -1;
+        lock (s_poolLock)
+        {
+            for (int i = 0; i < MaxInstances; i++)
+            {
+                if (!s_pools[i].InUse)
+                {
+                    s_pools[i].InUse = true;
+                    s_pools[i].SlotLock = slotLock;
+                    s_pools[i].Receivers = entries;
+                    poolSlot = i;
+                    break;
+                }
+            }
+        }
+
+        if (poolSlot < 0)
+        {
+            throw new InvalidOperationException("Maximum concurrent TuioState instances exceeded.");
+        }
+
+        ArenaMarker mark = arena.SaveMarker();
+        try
+        {
+            TuioReceiverSlot* slots = arena.Alloc<TuioReceiverSlot>(maxReceivers, 64);
+            for (int i = 0; i < maxReceivers; i++)
+            {
+                slots[i].Generation = 1;
+                slots[i].Active = 0;
+                slots[i].PoolSlot = poolSlot;
+                slots[i].SlotIndex = i;
+                slots[i].Log = log;
+            }
+
+            state = default;
+            state.Receivers = slots;
+            state.MaxReceivers = maxReceivers;
+            state.PoolSlot = poolSlot;
+            state.Log = log;
+            state.Initialized = 1;
+        }
+        catch
+        {
+            state = default;
+            arena.Rollback(mark);
+            lock (s_poolLock)
+            {
+                s_pools[poolSlot] = default;
+            }
+
+            throw;
+        }
+
+        LogSystem.Info(log, $"TuioSystem initialized (maxReceivers={maxReceivers})");
+    }
+
+    /// <summary>
+    /// Binds a UDP socket on <paramref name="port"/> (pass <c>0</c> for an OS-assigned ephemeral port),
+    /// starts a quarantined <c>BringEngine.TuioReceiver</c> background thread, and returns its generational handle.
+    /// Returns <see cref="TuioReceiverHandle.Invalid"/> on pool exhaustion or bind failure.
+    /// </summary>
+    public static TuioReceiverHandle StartReceiver(
+        ref TuioState state,
+        ushort port = DefaultPort,
+        in TuioConfig config = default)
+    {
+        if (state.Initialized == 0 || state.Receivers == null)
+        {
+            return TuioReceiverHandle.Invalid;
+        }
+
+        int poolSlot = state.PoolSlot;
+        if ((uint)poolSlot >= MaxInstances)
+        {
+            return TuioReceiverHandle.Invalid;
+        }
+
+        object? slotLock;
+        ManagedReceiverEntry[]? entries;
+        lock (s_poolLock)
+        {
+            if (!s_pools[poolSlot].InUse)
+            {
+                return TuioReceiverHandle.Invalid;
+            }
+
+            slotLock = s_pools[poolSlot].SlotLock;
+            entries = s_pools[poolSlot].Receivers;
+        }
+
+        if (slotLock == null || entries == null)
+        {
+            return TuioReceiverHandle.Invalid;
+        }
+
+        TuioConfig effConfig = NormalizeConfig(in config);
+        int slotIdx = -1;
+        uint generation = 0;
+
+        lock (slotLock)
+        {
+            for (int i = 0; i < state.MaxReceivers; i++)
+            {
+                if (Volatile.Read(ref state.Receivers[i].Active) == 0)
+                {
+                    TuioReceiverSlot* candidate = state.Receivers + i;
+                    uint nextGen = HandlePacking.NextGeneration(candidate->Generation);
+                    candidate->Generation = nextGen;
+                    candidate->Config = effConfig;
+                    candidate->RequestedPort = port;
+                    candidate->BoundPort = 0;
+                    candidate->ReceiverThreadId = 0;
+                    candidate->Log = state.Log;
+                    candidate->PoolSlot = poolSlot;
+                    candidate->SlotIndex = i;
+                    candidate->Runtime = null;
+                    Volatile.Write(ref candidate->StopRequested, 0);
+                    Volatile.Write(ref candidate->Active, 2); // Starting
+                    slotIdx = i;
+                    generation = nextGen;
+                    break;
+                }
+            }
+        }
+
+        if (slotIdx < 0)
+        {
+            LogSystem.Warn(state.Log, $"TuioSystem receiver pool full (maxReceivers={state.MaxReceivers}, requestedPort={port})");
+            return TuioReceiverHandle.Invalid;
+        }
+
+        TuioReceiverSlot* slot = state.Receivers + slotIdx;
+        TuioReceiverHandle handle = TuioReceiverHandle.Create((uint)slotIdx, generation);
+        TuioReceiverRuntime* runtime = null;
+        Socket? socket = null;
+        ushort boundPort = 0;
+
+        try
+        {
+            runtime = (TuioReceiverRuntime*)NativeMemoryTracker.AlignedAllocZeroed((nuint)sizeof(TuioReceiverRuntime), 64);
+
+            IPAddress bindIp = effConfig.BindLoopbackOnly != 0 ? IPAddress.Loopback : IPAddress.Any;
+            socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.ReceiveTimeout = ReceiveTimeoutMs;
+            socket.Bind(new IPEndPoint(bindIp, port));
+
+            if (socket.LocalEndPoint is IPEndPoint localEp)
+            {
+                boundPort = (ushort)localEp.Port;
+            }
+
+            var thread = new Thread(ReceiverThreadEntry)
+            {
+                Name = "BringEngine.TuioReceiver",
+                IsBackground = true,
+            };
+
+            lock (slotLock)
+            {
+                slot->Runtime = runtime;
+                slot->BoundPort = boundPort;
+                Volatile.Write(ref slot->ReceiverThreadId, thread.ManagedThreadId);
+                entries[slotIdx].Socket = socket;
+                entries[slotIdx].ReceiverThread = thread;
+                Thread.MemoryBarrier();
+                thread.Start((nint)slot);
+                Volatile.Write(ref slot->Active, 1);
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (slotLock)
+            {
+                Volatile.Write(ref slot->StopRequested, 1);
+                Volatile.Write(ref slot->Active, 0);
+                slot->Runtime = null;
+                slot->BoundPort = 0;
+                slot->RequestedPort = 0;
+                slot->ReceiverThreadId = 0;
+                entries[slotIdx] = default;
+            }
+
+            if (socket != null)
+            {
+                try
+                {
+                    socket.Dispose();
+                }
+                catch
+                {
+                }
+            }
+
+            if (runtime != null)
+            {
+                NativeMemoryTracker.AlignedFree(runtime, (nuint)sizeof(TuioReceiverRuntime));
+            }
+
+            ReadOnlySpan<char> bindLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
+            LogSystem.Error(state.Log, $"TuioReceiver({handle.Index}:g{handle.Generation}) start failed on {bindLabel}:{port}: {ex.Message}");
+            return TuioReceiverHandle.Invalid;
+        }
+
+        ReadOnlySpan<char> addrLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
+        LogSystem.Info(state.Log, $"TuioReceiver({handle.Index}:g{handle.Generation}) started on {addrLabel}:{boundPort} (requestedPort={port})");
+        return handle;
+    }
+
+    /// <summary>
+    /// Returns the actual UDP port bound by the receiver (useful when started with <c>port = 0</c>), or <c>0</c> if inactive/invalid.
+    /// Allocates 0 GC bytes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ushort GetBoundPort(in TuioState state, TuioReceiverHandle handle)
+    {
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        return slot != null ? slot->BoundPort : (ushort)0;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="handle"/> refers to an active TUIO receiver slot.
+    /// Allocates 0 GC bytes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsActive(in TuioState state, TuioReceiverHandle handle)
+    {
+        return TryGetActiveSlot(in state, handle) != null;
+    }
+
+    /// <summary>
+    /// Drains the native mailbox for <paramref name="handle"/> on the Logic Thread and promotes the newest
+    /// committed TUIO frame snapshot to the active polled state.
+    /// Returns <c>true</c> if at least one new TUIO frame arrived since the last <see cref="Poll"/> call.
+    /// Allocates 0 GC bytes.
+    /// </summary>
+    public static bool Poll(ref TuioState state, TuioReceiverHandle handle)
+    {
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        if (slot == null)
+        {
+            return false;
+        }
+
+        TuioReceiverRuntime* rt = slot->Runtime;
+        if (rt == null)
+        {
+            return false;
+        }
+
+        bool hasNewFrame = false;
+        AcquireSpinLock(ref rt->MailboxLock.Value);
+        if (rt->RingHead != rt->RingTail)
+        {
+            int latestIndex = (rt->RingTail - 1) & MailboxMask;
+            CopySnapshot(in rt->Mailbox[latestIndex], ref rt->PolledSnapshot);
+            rt->RingHead = rt->RingTail;
+            hasNewFrame = true;
+        }
+
+        ReleaseSpinLock(ref rt->MailboxLock.Value);
+        return hasNewFrame;
+    }
+
+    /// <summary>
+    /// Copies the receiver's latest polled <c>/tuio/2Dcur</c> cursors into <paramref name="destination"/>.
+    /// Returns the number of cursors copied. Allocates 0 GC bytes.
+    /// </summary>
+    public static int GetCursors(in TuioState state, TuioReceiverHandle handle, Span<TuioCursor> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        if (slot == null || slot->Runtime == null)
+        {
+            return 0;
+        }
+
+        return CopyCursors(in slot->Runtime->PolledSnapshot.Cursors, slot->Runtime->PolledSnapshot.CursorCount, destination);
+    }
+
+    /// <summary>
+    /// Copies the receiver's latest polled <c>/tuio/2Dobj</c> objects into <paramref name="destination"/>.
+    /// Returns the number of objects copied. Allocates 0 GC bytes.
+    /// </summary>
+    public static int GetObjects(in TuioState state, TuioReceiverHandle handle, Span<TuioObject> destination)
+    {
+        if (destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        if (slot == null || slot->Runtime == null)
+        {
+            return 0;
+        }
+
+        return CopyObjects(in slot->Runtime->PolledSnapshot.Objects, slot->Runtime->PolledSnapshot.ObjectCount, destination);
+    }
+
+    /// <summary>
+    /// Returns live receiver packet statistics combined with the latest polled snapshot metadata.
+    /// Allocates 0 GC bytes.
+    /// </summary>
+    public static TuioStats GetStats(in TuioState state, TuioReceiverHandle handle)
+    {
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        if (slot == null || slot->Runtime == null)
+        {
+            return default;
+        }
+
+        TuioReceiverRuntime* rt = slot->Runtime;
+        TuioStats stats = rt->PolledSnapshot.Stats;
+        stats.PacketsReceived = (ulong)Volatile.Read(ref rt->LivePacketsReceived.Value);
+        stats.FramesCommitted = (ulong)Volatile.Read(ref rt->LiveFramesCommitted.Value);
+        stats.DroppedStaleFseq = (ulong)Volatile.Read(ref rt->LiveDroppedStaleFseq.Value);
+        stats.MalformedPackets = (ulong)Volatile.Read(ref rt->LiveMalformedPackets.Value);
+        stats.MailboxOverwrites = (ulong)Volatile.Read(ref rt->LiveMailboxOverwrites.Value);
+        return stats;
+    }
+
+    /// <summary>
+    /// Stops the receiver referenced by <paramref name="handle"/>, closes its UDP socket, joins its background thread,
+    /// frees its native runtime buffers, and invalidates <paramref name="handle"/>. Idempotent.
+    /// </summary>
+    public static void StopReceiver(ref TuioState state, TuioReceiverHandle handle)
+    {
+        if (state.Initialized == 0 || state.Receivers == null || !handle.IsValid)
+        {
+            return;
+        }
+
+        uint idx = handle.Index;
+        if (idx >= (uint)state.MaxReceivers)
+        {
+            return;
+        }
+
+        int poolSlot = state.PoolSlot;
+        if ((uint)poolSlot >= MaxInstances)
+        {
+            return;
+        }
+
+        object? slotLock;
+        ManagedReceiverEntry[]? entries;
+        lock (s_poolLock)
+        {
+            if (!s_pools[poolSlot].InUse)
+            {
+                return;
+            }
+
+            slotLock = s_pools[poolSlot].SlotLock;
+            entries = s_pools[poolSlot].Receivers;
+        }
+
+        if (slotLock == null || entries == null)
+        {
+            return;
+        }
+
+        TuioReceiverSlot* slot = state.Receivers + idx;
+        Socket? socketToClose = null;
+        Thread? threadToJoin = null;
+        TuioReceiverRuntime* runtimeToFree = null;
+        ushort boundPort = 0;
+
+        lock (slotLock)
+        {
+            if (Volatile.Read(ref slot->Active) != 1 || Volatile.Read(ref slot->Generation) != handle.Generation)
+            {
+                return;
+            }
+
+            Volatile.Write(ref slot->Active, 2); // Stopping
+            Volatile.Write(ref slot->StopRequested, 1);
+            uint nextGen = HandlePacking.NextGeneration(slot->Generation);
+            Volatile.Write(ref slot->Generation, nextGen);
+
+            socketToClose = entries[idx].Socket;
+            threadToJoin = entries[idx].ReceiverThread;
+            runtimeToFree = slot->Runtime;
+            boundPort = slot->BoundPort;
+        }
+
+        CloseSocketSafe(socketToClose);
+
+        bool threadExited = true;
+        if (threadToJoin != null)
+        {
+            try
+            {
+                threadExited = threadToJoin.Join(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                threadExited = !threadToJoin.IsAlive;
+            }
+        }
+
+        ulong packets = 0;
+        ulong frames = 0;
+        ulong stale = 0;
+        ulong malformed = 0;
+        if (runtimeToFree != null)
+        {
+            packets = (ulong)Volatile.Read(ref runtimeToFree->LivePacketsReceived.Value);
+            frames = (ulong)Volatile.Read(ref runtimeToFree->LiveFramesCommitted.Value);
+            stale = (ulong)Volatile.Read(ref runtimeToFree->LiveDroppedStaleFseq.Value);
+            malformed = (ulong)Volatile.Read(ref runtimeToFree->LiveMalformedPackets.Value);
+        }
+
+        lock (slotLock)
+        {
+            entries[idx] = default;
+            if (threadExited)
+            {
+                if (runtimeToFree != null)
+                {
+                    NativeMemoryTracker.AlignedFree(runtimeToFree, (nuint)sizeof(TuioReceiverRuntime));
+                }
+
+                slot->Runtime = null;
+                slot->BoundPort = 0;
+                slot->RequestedPort = 0;
+                slot->ReceiverThreadId = 0;
+                Volatile.Write(ref slot->Active, 0);
+            }
+        }
+
+        LogSystem.Info(
+            state.Log,
+            $"TuioReceiver({handle.Index}:g{handle.Generation}) stopped (port={boundPort}, packets={packets}, frames={frames}, stale={stale}, malformed={malformed})");
+    }
+
+    /// <summary>
+    /// Alias for <see cref="StopReceiver"/> following Bring Engine's Zone-1 handle release convention.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Release(ref TuioState state, TuioReceiverHandle handle)
+    {
+        StopReceiver(ref state, handle);
+    }
+
+    /// <summary>
+    /// Stops all active TUIO receivers, closes all sockets, joins all background threads, frees all tracked native
+    /// allocations, and releases the pool slot. Must be called BEFORE <see cref="LogSystem.Stop"/> and arena disposal.
+    /// Idempotent.
+    /// </summary>
+    public static void Shutdown(ref TuioState state)
+    {
+        if (state.Initialized == 0 || state.Receivers == null)
+        {
+            return;
+        }
+
+        int poolSlot = state.PoolSlot;
+        int maxReceivers = state.MaxReceivers;
+        LogState* log = state.Log;
+        TuioReceiverSlot* slots = state.Receivers;
+
+        object? slotLock = null;
+        ManagedReceiverEntry[]? entries = null;
+        if ((uint)poolSlot < MaxInstances)
+        {
+            lock (s_poolLock)
+            {
+                if (s_pools[poolSlot].InUse)
+                {
+                    slotLock = s_pools[poolSlot].SlotLock;
+                    entries = s_pools[poolSlot].Receivers;
+                }
+            }
+        }
+
+        int stoppedCount = 0;
+        if (slotLock != null && entries != null)
+        {
+            Socket?[] socketsToClose = new Socket?[maxReceivers];
+            Thread?[] threadsToJoin = new Thread?[maxReceivers];
+            TuioReceiverRuntime*[] runtimesToFree = new TuioReceiverRuntime*[maxReceivers];
+
+            lock (slotLock)
+            {
+                for (int i = 0; i < maxReceivers; i++)
+                {
+                    TuioReceiverSlot* slot = slots + i;
+                    int activeState = Volatile.Read(ref slot->Active);
+                    if (activeState != 0 || entries[i].Socket != null || entries[i].ReceiverThread != null || slot->Runtime != null)
+                    {
+                        Volatile.Write(ref slot->Active, 2);
+                        Volatile.Write(ref slot->StopRequested, 1);
+                        Volatile.Write(ref slot->Generation, HandlePacking.NextGeneration(slot->Generation));
+
+                        socketsToClose[i] = entries[i].Socket;
+                        threadsToJoin[i] = entries[i].ReceiverThread;
+                        runtimesToFree[i] = slot->Runtime;
+                        entries[i] = default;
+
+                        if (activeState == 1)
+                        {
+                            stoppedCount++;
+                        }
+                    }
+                }
+            }
+
+            // Close all sockets first so all receiver threads unblock in parallel
+            for (int i = 0; i < maxReceivers; i++)
+            {
+                CloseSocketSafe(socketsToClose[i]);
+            }
+
+            // Join all receiver threads and free native runtimes only once each thread has exited
+            for (int i = 0; i < maxReceivers; i++)
+            {
+                bool exited = true;
+                Thread? thread = threadsToJoin[i];
+                if (thread != null)
+                {
+                    try
+                    {
+                        exited = thread.Join(TimeSpan.FromSeconds(5));
+                    }
+                    catch
+                    {
+                        exited = !thread.IsAlive;
+                    }
+                }
+
+                TuioReceiverSlot* slot = slots + i;
+                if (exited)
+                {
+                    if (runtimesToFree[i] != null)
+                    {
+                        NativeMemoryTracker.AlignedFree(runtimesToFree[i], (nuint)sizeof(TuioReceiverRuntime));
+                    }
+
+                    slot->Runtime = null;
+                    slot->BoundPort = 0;
+                    slot->RequestedPort = 0;
+                    slot->ReceiverThreadId = 0;
+                    Volatile.Write(ref slot->Active, 0);
+                }
+            }
+        }
+
+        if ((uint)poolSlot < MaxInstances)
+        {
+            lock (s_poolLock)
+            {
+                s_pools[poolSlot] = default;
+            }
+        }
+
+        state.Initialized = 0;
+        state.Receivers = null;
+        state.MaxReceivers = 0;
+        state.PoolSlot = -1;
+        state.Log = null;
+
+        LogSystem.Info(log, $"TuioSystem shutdown complete (stoppedReceivers={stoppedCount})");
+    }
+
+    // =========================================================================
+    // HEADLESS DETERMINISTIC PARSER HELPERS (0 GC)
+    // =========================================================================
+
+    /// <summary>
+    /// Parses a raw big-endian OSC 1.0 / TUIO 1.1 datagram (<c>#bundle</c> or single OSC message) into
+    /// <paramref name="parserState"/> using calibration <paramref name="config"/>.
+    /// Strictly bounds-checked and exception-free; malformed packets fail cleanly and increment
+    /// <see cref="TuioStats.MalformedPackets"/> without mutating committed or staged state.
+    /// Returns <c>true</c> if at least one TUIO frame (<c>fseq</c>) was committed. Allocates 0 GC bytes.
+    /// </summary>
+    public static bool ProcessPacket(
+        ref TuioParserState parserState,
+        ReadOnlySpan<byte> datagram,
+        in TuioConfig config = default)
+    {
+        parserState.Stats.PacketsReceived++;
+
+        if (datagram.IsEmpty || datagram.Length > MaxPacketBytes || (datagram.Length & 3) != 0)
+        {
+            parserState.Stats.MalformedPackets++;
+            return false;
+        }
+
+        if (!ValidateOscPacket(datagram, depth: 0))
+        {
+            parserState.Stats.MalformedPackets++;
+            return false;
+        }
+
+        TuioConfig effConfig = NormalizeConfig(in config);
+        bool committedAny = false;
+        DispatchOscPacket(ref parserState, datagram, in effConfig, depth: 0, ref committedAny);
+        return committedAny;
+    }
+
+    /// <summary>
+    /// Copies active <c>/tuio/2Dcur</c> cursors from a standalone <see cref="TuioParserState"/> into <paramref name="destination"/> (0 GC).
+    /// </summary>
+    public static int GetCursors(in TuioParserState parserState, Span<TuioCursor> destination)
+    {
+        return CopyCursors(in parserState.ActiveCursors, parserState.ActiveCursorCount, destination);
+    }
+
+    /// <summary>
+    /// Copies active <c>/tuio/2Dobj</c> tangible objects from a standalone <see cref="TuioParserState"/> into <paramref name="destination"/> (0 GC).
+    /// </summary>
+    public static int GetObjects(in TuioParserState parserState, Span<TuioObject> destination)
+    {
+        return CopyObjects(in parserState.ActiveObjects, parserState.ActiveObjectCount, destination);
+    }
+
+    /// <summary>
+    /// Returns the statistics snapshot from a standalone <see cref="TuioParserState"/> (0 GC).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static TuioStats GetStats(in TuioParserState parserState)
+    {
+        return parserState.Stats;
+    }
+
+    /// <summary>
+    /// Clears all active cursors, objects, staging state, fseq history, and stats in <paramref name="parserState"/> (0 GC).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ResetParser(ref TuioParserState parserState)
+    {
+        parserState = default;
+    }
+
+    // =========================================================================
+    // QUARANTINED BACKGROUND UDP RECEIVER THREAD (0 PER-PACKET GC)
+    // =========================================================================
+
+    private static void ReceiverThreadEntry(object? arg)
+    {
+        if (arg is not nint rawSlot || rawSlot == nint.Zero)
+        {
+            return;
+        }
+
+        TuioReceiverSlot* slot = (TuioReceiverSlot*)rawSlot;
+        if (Volatile.Read(ref slot->StopRequested) != 0)
+        {
+            return;
+        }
+
+        TuioReceiverRuntime* runtime = slot->Runtime;
+        int poolSlot = slot->PoolSlot;
+        int slotIdx = slot->SlotIndex;
+        if (runtime == null || (uint)poolSlot >= MaxInstances)
+        {
+            return;
+        }
+
+        ManagedReceiverEntry[]? entries = s_pools[poolSlot].Receivers;
+        if (entries == null || (uint)slotIdx >= (uint)entries.Length)
+        {
+            return;
+        }
+
+        Socket? socket = Volatile.Read(ref entries[slotIdx].Socket);
+        if (socket == null)
+        {
+            return;
+        }
+
+        TuioConfig config = slot->Config;
+
+        while (Volatile.Read(ref slot->StopRequested) == 0)
+        {
+            int received = 0;
+            SocketError socketError;
+            try
+            {
+                Span<byte> recvSpan = new Span<byte>(runtime->ReceiveBuffer, MaxPacketBytes);
+                received = socket.Receive(recvSpan, SocketFlags.None, out socketError);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                if (Volatile.Read(ref slot->StopRequested) != 0)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            if (Volatile.Read(ref slot->StopRequested) != 0)
+            {
+                break;
+            }
+
+            if (socketError == SocketError.TimedOut)
+            {
+                continue;
+            }
+
+            if (socketError == SocketError.ConnectionReset)
+            {
+                // Transient ICMP Port Unreachable reported on Windows UDP sockets; keep receiving.
+                continue;
+            }
+
+            if (socketError == SocketError.Interrupted ||
+                socketError == SocketError.OperationAborted ||
+                socketError == SocketError.Shutdown ||
+                socketError == SocketError.NotSocket)
+            {
+                break;
+            }
+
+            if (socketError == SocketError.MessageSize)
+            {
+                runtime->Parser.Stats.PacketsReceived++;
+                runtime->Parser.Stats.MalformedPackets++;
+                SyncLiveCounters(runtime);
+                continue;
+            }
+
+            if (socketError != SocketError.Success)
+            {
+                continue;
+            }
+
+            if (received <= 0 || received > MaxPacketBytes)
+            {
+                runtime->Parser.Stats.PacketsReceived++;
+                runtime->Parser.Stats.MalformedPackets++;
+                SyncLiveCounters(runtime);
+                continue;
+            }
+
+            ReadOnlySpan<byte> datagram = new ReadOnlySpan<byte>(runtime->ReceiveBuffer, received);
+            bool committed = ProcessPacket(ref runtime->Parser, datagram, in config);
+            SyncLiveCounters(runtime);
+
+            if (committed)
+            {
+                PublishSnapshot(runtime);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SyncLiveCounters(TuioReceiverRuntime* runtime)
+    {
+        Volatile.Write(ref runtime->LivePacketsReceived.Value, (long)runtime->Parser.Stats.PacketsReceived);
+        Volatile.Write(ref runtime->LiveFramesCommitted.Value, (long)runtime->Parser.Stats.FramesCommitted);
+        Volatile.Write(ref runtime->LiveDroppedStaleFseq.Value, (long)runtime->Parser.Stats.DroppedStaleFseq);
+        Volatile.Write(ref runtime->LiveMalformedPackets.Value, (long)runtime->Parser.Stats.MalformedPackets);
+    }
+
+    private static void PublishSnapshot(TuioReceiverRuntime* runtime)
+    {
+        AcquireSpinLock(ref runtime->MailboxLock.Value);
+        if (runtime->RingTail - runtime->RingHead >= MailboxCapacity)
+        {
+            runtime->RingHead++;
+            runtime->Parser.Stats.MailboxOverwrites++;
+            Volatile.Write(ref runtime->LiveMailboxOverwrites.Value, (long)runtime->Parser.Stats.MailboxOverwrites);
+        }
+
+        int slotIndex = runtime->RingTail & MailboxMask;
+        ref TuioFrameSnapshot dst = ref runtime->Mailbox[slotIndex];
+
+        int cursorCount = runtime->Parser.ActiveCursorCount;
+        if (cursorCount < 0)
+        {
+            cursorCount = 0;
+        }
+        else if (cursorCount > MaxCursors)
+        {
+            cursorCount = MaxCursors;
+        }
+
+        dst.CursorCount = cursorCount;
+        if (cursorCount > 0)
+        {
+            ReadOnlySpan<TuioCursor> srcCursors = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref runtime->Parser.ActiveCursors),
+                cursorCount);
+            Span<TuioCursor> dstCursors = MemoryMarshal.CreateSpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref dst.Cursors),
+                cursorCount);
+            srcCursors.CopyTo(dstCursors);
+        }
+
+        int objectCount = runtime->Parser.ActiveObjectCount;
+        if (objectCount < 0)
+        {
+            objectCount = 0;
+        }
+        else if (objectCount > MaxObjects)
+        {
+            objectCount = MaxObjects;
+        }
+
+        dst.ObjectCount = objectCount;
+        if (objectCount > 0)
+        {
+            ReadOnlySpan<TuioObject> srcObjects = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref runtime->Parser.ActiveObjects),
+                objectCount);
+            Span<TuioObject> dstObjects = MemoryMarshal.CreateSpan(
+                ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref dst.Objects),
+                objectCount);
+            srcObjects.CopyTo(dstObjects);
+        }
+
+        dst.Stats = runtime->Parser.Stats;
+        runtime->RingTail++;
+        ReleaseSpinLock(ref runtime->MailboxLock.Value);
+    }
+
+    // =========================================================================
+    // OSC 1.0 VALIDATION PASS (READ-ONLY, BOUNDS-CHECKED, DEPTH-BOUNDED)
+    // =========================================================================
+
+    private static bool ValidateOscPacket(ReadOnlySpan<byte> packet, int depth)
+    {
+        if (depth > MaxBundleDepth || packet.IsEmpty || (packet.Length & 3) != 0)
+        {
+            return false;
+        }
+
+        byte first = packet[0];
+        if (first == (byte)'#')
+        {
+            if (packet.Length < 16 || !packet.Slice(0, 8).SequenceEqual("#bundle\0"u8))
+            {
+                return false;
+            }
+
+            int offset = 16; // Skip "#bundle\0" + 8-byte timetag
+            while (offset < packet.Length)
+            {
+                if (packet.Length - offset < 4)
+                {
+                    return false;
+                }
+
+                int elemSize = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+                offset += 4;
+                if (elemSize <= 0 || (elemSize & 3) != 0 || elemSize > packet.Length - offset)
+                {
+                    return false;
+                }
+
+                if (!ValidateOscPacket(packet.Slice(offset, elemSize), depth + 1))
+                {
+                    return false;
+                }
+
+                offset += elemSize;
+            }
+
+            return true;
+        }
+
+        if (first != (byte)'/')
+        {
+            return false;
+        }
+
+        int msgOffset = 0;
+        if (!TryReadOscString(packet, ref msgOffset, out ReadOnlySpan<byte> address))
+        {
+            return false;
+        }
+
+        if (address.IsEmpty || address[0] != (byte)'/')
+        {
+            return false;
+        }
+
+        if (!TryReadOscString(packet, ref msgOffset, out ReadOnlySpan<byte> typeTags))
+        {
+            return false;
+        }
+
+        if (typeTags.IsEmpty || typeTags[0] != (byte)',')
+        {
+            return false;
+        }
+
+        int argsStart = msgOffset;
+        for (int i = 1; i < typeTags.Length; i++)
+        {
+            byte tag = typeTags[i];
+            switch (tag)
+            {
+                case (byte)'i':
+                case (byte)'f':
+                case (byte)'c':
+                case (byte)'r':
+                case (byte)'m':
+                    if (packet.Length - msgOffset < 4)
+                    {
+                        return false;
+                    }
+
+                    msgOffset += 4;
+                    break;
+
+                case (byte)'d':
+                case (byte)'h':
+                case (byte)'t':
+                    if (packet.Length - msgOffset < 8)
+                    {
+                        return false;
+                    }
+
+                    msgOffset += 8;
+                    break;
+
+                case (byte)'s':
+                case (byte)'S':
+                    if (!TryReadOscString(packet, ref msgOffset, out _))
+                    {
+                        return false;
+                    }
+
+                    break;
+
+                case (byte)'b':
+                    if (packet.Length - msgOffset < 4)
+                    {
+                        return false;
+                    }
+
+                    int blobLen = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(msgOffset, 4));
+                    msgOffset += 4;
+                    if (blobLen < 0 || blobLen > packet.Length - msgOffset)
+                    {
+                        return false;
+                    }
+
+                    int paddedBlobLen = (blobLen + 3) & ~3;
+                    if (paddedBlobLen < 0 || paddedBlobLen > packet.Length - msgOffset)
+                    {
+                        return false;
+                    }
+
+                    msgOffset += paddedBlobLen;
+                    break;
+
+                case (byte)'T':
+                case (byte)'F':
+                case (byte)'N':
+                case (byte)'I':
+                case (byte)'[':
+                case (byte)']':
+                    break;
+
+                default:
+                    return false;
+            }
+        }
+
+        if (msgOffset != packet.Length)
+        {
+            return false;
+        }
+
+        // Validate TUIO 1.1 semantic argument signatures before any state mutation
+        if (address.SequenceEqual("/tuio/2Dcur"u8))
+        {
+            return ValidateTuioMessage(packet, argsStart, typeTags, isObjectProfile: false);
+        }
+
+        if (address.SequenceEqual("/tuio/2Dobj"u8))
+        {
+            return ValidateTuioMessage(packet, argsStart, typeTags, isObjectProfile: true);
+        }
+
+        return true;
+    }
+
+    private static bool ValidateTuioMessage(
+        ReadOnlySpan<byte> packet,
+        int argsStart,
+        ReadOnlySpan<byte> typeTags,
+        bool isObjectProfile)
+    {
+        if (typeTags.Length < 2 || !IsStringTag(typeTags[1]))
+        {
+            return false;
+        }
+
+        int offset = argsStart;
+        if (!TryReadOscString(packet, ref offset, out ReadOnlySpan<byte> command))
+        {
+            return false;
+        }
+
+        if (command.SequenceEqual("source"u8))
+        {
+            return typeTags.Length == 3 && IsStringTag(typeTags[2]);
+        }
+
+        if (command.SequenceEqual("alive"u8))
+        {
+            for (int i = 2; i < typeTags.Length; i++)
+            {
+                if (typeTags[i] != (byte)'i')
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if (command.SequenceEqual("fseq"u8))
+        {
+            return typeTags.Length == 3 && typeTags[2] == (byte)'i';
+        }
+
+        if (command.SequenceEqual("set"u8))
+        {
+            if (!isObjectProfile)
+            {
+                return typeTags.Length == 8 &&
+                    typeTags[2] == (byte)'i' &&
+                    IsFloatTag(typeTags[3]) &&
+                    IsFloatTag(typeTags[4]) &&
+                    IsFloatTag(typeTags[5]) &&
+                    IsFloatTag(typeTags[6]) &&
+                    IsFloatTag(typeTags[7]);
+            }
+
+            return typeTags.Length == 12 &&
+                typeTags[2] == (byte)'i' &&
+                typeTags[3] == (byte)'i' &&
+                IsFloatTag(typeTags[4]) &&
+                IsFloatTag(typeTags[5]) &&
+                IsFloatTag(typeTags[6]) &&
+                IsFloatTag(typeTags[7]) &&
+                IsFloatTag(typeTags[8]) &&
+                IsFloatTag(typeTags[9]) &&
+                IsFloatTag(typeTags[10]) &&
+                IsFloatTag(typeTags[11]);
+        }
+
+        // Unknown TUIO extension sub-command on a structurally valid OSC message: ignore safely.
+        return true;
+    }
+
+    // =========================================================================
+    // OSC 1.0 + TUIO 1.1 DISPATCH PASS (VALIDATED INPUT, ZERO GC)
+    // =========================================================================
+
+    private static void DispatchOscPacket(
+        ref TuioParserState parserState,
+        ReadOnlySpan<byte> packet,
+        in TuioConfig config,
+        int depth,
+        ref bool committedAny)
+    {
+        if (depth > MaxBundleDepth || packet.IsEmpty)
+        {
+            return;
+        }
+
+        if (packet[0] == (byte)'#')
+        {
+            int offset = 16;
+            while (offset + 4 <= packet.Length)
+            {
+                int elemSize = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+                offset += 4;
+                if (elemSize <= 0 || elemSize > packet.Length - offset)
+                {
+                    return;
+                }
+
+                DispatchOscPacket(ref parserState, packet.Slice(offset, elemSize), in config, depth + 1, ref committedAny);
+                offset += elemSize;
+            }
+
+            return;
+        }
+
+        int msgOffset = 0;
+        if (!TryReadOscString(packet, ref msgOffset, out ReadOnlySpan<byte> address))
+        {
+            return;
+        }
+
+        if (!TryReadOscString(packet, ref msgOffset, out ReadOnlySpan<byte> typeTags))
+        {
+            return;
+        }
+
+        if (address.SequenceEqual("/tuio/2Dcur"u8))
+        {
+            DispatchTuio2Dcur(ref parserState, packet, msgOffset, typeTags, in config, ref committedAny);
+        }
+        else if (address.SequenceEqual("/tuio/2Dobj"u8))
+        {
+            DispatchTuio2Dobj(ref parserState, packet, msgOffset, typeTags, in config, ref committedAny);
+        }
+    }
+
+    private static void DispatchTuio2Dcur(
+        ref TuioParserState parserState,
+        ReadOnlySpan<byte> packet,
+        int offset,
+        ReadOnlySpan<byte> typeTags,
+        in TuioConfig config,
+        ref bool committedAny)
+    {
+        if (!TryReadOscString(packet, ref offset, out ReadOnlySpan<byte> command))
+        {
+            return;
+        }
+
+        if (command.SequenceEqual("source"u8))
+        {
+            if (TryReadOscString(packet, ref offset, out ReadOnlySpan<byte> srcBytes))
+            {
+                parserState.StagedCursorSource = FixedString64.FromUtf8(srcBytes);
+                parserState.HasStagedCursorSource = 1;
+            }
+
+            return;
+        }
+
+        if (command.SequenceEqual("alive"u8))
+        {
+            parserState.HasStagedCursorAlive = 1;
+            parserState.StagedCursorAliveCount = 0;
+            for (int i = 2; i < typeTags.Length; i++)
+            {
+                int sessionId = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+                offset += 4;
+                if (parserState.StagedCursorAliveCount < MaxCursors)
+                {
+                    parserState.StagedCursorAliveIds[parserState.StagedCursorAliveCount++] = sessionId;
+                }
+            }
+
+            return;
+        }
+
+        if (command.SequenceEqual("set"u8))
+        {
+            int sessionId = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+            offset += 4;
+            float x = ReadFloatArg(packet, ref offset, typeTags[3]);
+            float y = ReadFloatArg(packet, ref offset, typeTags[4]);
+            float vx = ReadFloatArg(packet, ref offset, typeTags[5]);
+            float vy = ReadFloatArg(packet, ref offset, typeTags[6]);
+            float accel = ReadFloatArg(packet, ref offset, typeTags[7]);
+
+            CalibratePositionAndVelocity(in config, ref x, ref y, ref vx, ref vy);
+            accel = SanitizeFinite(accel);
+
+            var cursor = new TuioCursor
+            {
+                SessionId = sessionId,
+                X = x,
+                Y = y,
+                VelocityX = vx,
+                VelocityY = vy,
+                Acceleration = accel,
+            };
+            UpsertStagedCursor(ref parserState, in cursor);
+            return;
+        }
+
+        if (command.SequenceEqual("fseq"u8))
+        {
+            int fseq = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+            if (fseq == -1)
+            {
+                CommitCursorFrame(ref parserState, fseq);
+                committedAny = true;
+            }
+            else if (parserState.HasCursorOrderedFseq != 0 &&
+                unchecked(fseq - parserState.LastCursorOrderedFseq) <= 0)
+            {
+                parserState.Stats.DroppedStaleFseq++;
+                ClearCursorStaging(ref parserState);
+            }
+            else
+            {
+                parserState.LastCursorOrderedFseq = fseq;
+                parserState.HasCursorOrderedFseq = 1;
+                CommitCursorFrame(ref parserState, fseq);
+                committedAny = true;
+            }
+        }
+    }
+
+    private static void DispatchTuio2Dobj(
+        ref TuioParserState parserState,
+        ReadOnlySpan<byte> packet,
+        int offset,
+        ReadOnlySpan<byte> typeTags,
+        in TuioConfig config,
+        ref bool committedAny)
+    {
+        if (!TryReadOscString(packet, ref offset, out ReadOnlySpan<byte> command))
+        {
+            return;
+        }
+
+        if (command.SequenceEqual("source"u8))
+        {
+            if (TryReadOscString(packet, ref offset, out ReadOnlySpan<byte> srcBytes))
+            {
+                parserState.StagedObjectSource = FixedString64.FromUtf8(srcBytes);
+                parserState.HasStagedObjectSource = 1;
+            }
+
+            return;
+        }
+
+        if (command.SequenceEqual("alive"u8))
+        {
+            parserState.HasStagedObjectAlive = 1;
+            parserState.StagedObjectAliveCount = 0;
+            for (int i = 2; i < typeTags.Length; i++)
+            {
+                int sessionId = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+                offset += 4;
+                if (parserState.StagedObjectAliveCount < MaxObjects)
+                {
+                    parserState.StagedObjectAliveIds[parserState.StagedObjectAliveCount++] = sessionId;
+                }
+            }
+
+            return;
+        }
+
+        if (command.SequenceEqual("set"u8))
+        {
+            int sessionId = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+            offset += 4;
+            int classId = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+            offset += 4;
+            float x = ReadFloatArg(packet, ref offset, typeTags[4]);
+            float y = ReadFloatArg(packet, ref offset, typeTags[5]);
+            float angle = ReadFloatArg(packet, ref offset, typeTags[6]);
+            float vx = ReadFloatArg(packet, ref offset, typeTags[7]);
+            float vy = ReadFloatArg(packet, ref offset, typeTags[8]);
+            float rotVel = ReadFloatArg(packet, ref offset, typeTags[9]);
+            float accel = ReadFloatArg(packet, ref offset, typeTags[10]);
+            float rotAccel = ReadFloatArg(packet, ref offset, typeTags[11]);
+
+            CalibratePositionAndVelocity(in config, ref x, ref y, ref vx, ref vy);
+            CalibrateObjectAngle(in config, ref angle, ref rotVel, ref rotAccel);
+            accel = SanitizeFinite(accel);
+
+            var obj = new TuioObject
+            {
+                SessionId = sessionId,
+                ClassId = classId,
+                X = x,
+                Y = y,
+                Angle = angle,
+                VelocityX = vx,
+                VelocityY = vy,
+                RotationVelocity = rotVel,
+                Acceleration = accel,
+                RotationAcceleration = rotAccel,
+            };
+            UpsertStagedObject(ref parserState, in obj);
+            return;
+        }
+
+        if (command.SequenceEqual("fseq"u8))
+        {
+            int fseq = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset, 4));
+            if (fseq == -1)
+            {
+                CommitObjectFrame(ref parserState, fseq);
+                committedAny = true;
+            }
+            else if (parserState.HasObjectOrderedFseq != 0 &&
+                unchecked(fseq - parserState.LastObjectOrderedFseq) <= 0)
+            {
+                parserState.Stats.DroppedStaleFseq++;
+                ClearObjectStaging(ref parserState);
+            }
+            else
+            {
+                parserState.LastObjectOrderedFseq = fseq;
+                parserState.HasObjectOrderedFseq = 1;
+                CommitObjectFrame(ref parserState, fseq);
+                committedAny = true;
+            }
+        }
+    }
+
+    // =========================================================================
+    // STAGING & COMMIT LOGIC
+    // =========================================================================
+
+    private static void UpsertStagedCursor(ref TuioParserState parserState, in TuioCursor cursor)
+    {
+        for (int i = 0; i < parserState.StagedCursorCount; i++)
+        {
+            if (parserState.StagedCursors[i].SessionId == cursor.SessionId)
+            {
+                parserState.StagedCursors[i] = cursor;
+                return;
+            }
+        }
+
+        if (parserState.StagedCursorCount < MaxCursors)
+        {
+            parserState.StagedCursors[parserState.StagedCursorCount++] = cursor;
+        }
+    }
+
+    private static void UpsertStagedObject(ref TuioParserState parserState, in TuioObject obj)
+    {
+        for (int i = 0; i < parserState.StagedObjectCount; i++)
+        {
+            if (parserState.StagedObjects[i].SessionId == obj.SessionId)
+            {
+                parserState.StagedObjects[i] = obj;
+                return;
+            }
+        }
+
+        if (parserState.StagedObjectCount < MaxObjects)
+        {
+            parserState.StagedObjects[parserState.StagedObjectCount++] = obj;
+        }
+    }
+
+    private static void CommitCursorFrame(ref TuioParserState parserState, int fseq)
+    {
+        if (parserState.HasStagedCursorAlive != 0)
+        {
+            TuioCursor* nextActive = stackalloc TuioCursor[MaxCursors];
+            int nextCount = 0;
+
+            for (int i = 0; i < parserState.StagedCursorAliveCount && nextCount < MaxCursors; i++)
+            {
+                int id = parserState.StagedCursorAliveIds[i];
+
+                // Deduplicate repeated session IDs in the same alive list
+                bool duplicate = false;
+                for (int d = 0; d < nextCount; d++)
+                {
+                    if (nextActive[d].SessionId == id)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+
+                if (duplicate)
+                {
+                    continue;
+                }
+
+                // Prefer staged set sample; fall back to previously active cursor (stationary alive point)
+                bool found = false;
+                for (int s = 0; s < parserState.StagedCursorCount; s++)
+                {
+                    if (parserState.StagedCursors[s].SessionId == id)
+                    {
+                        nextActive[nextCount++] = parserState.StagedCursors[s];
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                {
+                    for (int a = 0; a < parserState.ActiveCursorCount; a++)
+                    {
+                        if (parserState.ActiveCursors[a].SessionId == id)
+                        {
+                            nextActive[nextCount++] = parserState.ActiveCursors[a];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            parserState.ActiveCursorCount = nextCount;
+            if (nextCount > 0)
+            {
+                ReadOnlySpan<TuioCursor> src = new ReadOnlySpan<TuioCursor>(nextActive, nextCount);
+                Span<TuioCursor> dst = MemoryMarshal.CreateSpan(
+                    ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref parserState.ActiveCursors),
+                    nextCount);
+                src.CopyTo(dst);
+            }
+        }
+        else if (parserState.StagedCursorCount > 0)
+        {
+            for (int s = 0; s < parserState.StagedCursorCount; s++)
+            {
+                TuioCursor staged = parserState.StagedCursors[s];
+                bool updated = false;
+                for (int a = 0; a < parserState.ActiveCursorCount; a++)
+                {
+                    if (parserState.ActiveCursors[a].SessionId == staged.SessionId)
+                    {
+                        parserState.ActiveCursors[a] = staged;
+                        updated = true;
+                        break;
+                    }
+                }
+
+                if (!updated && parserState.ActiveCursorCount < MaxCursors)
+                {
+                    parserState.ActiveCursors[parserState.ActiveCursorCount++] = staged;
+                }
+            }
+        }
+
+        if (parserState.HasStagedCursorSource != 0)
+        {
+            parserState.Stats.Source = parserState.StagedCursorSource;
+        }
+
+        parserState.Stats.ActiveCursorCount = parserState.ActiveCursorCount;
+        parserState.Stats.LastFseq = fseq;
+        parserState.Stats.LastCursorFseq = fseq;
+        parserState.Stats.FramesCommitted++;
+        ClearCursorStaging(ref parserState);
+    }
+
+    private static void CommitObjectFrame(ref TuioParserState parserState, int fseq)
+    {
+        if (parserState.HasStagedObjectAlive != 0)
+        {
+            TuioObject* nextActive = stackalloc TuioObject[MaxObjects];
+            int nextCount = 0;
+
+            for (int i = 0; i < parserState.StagedObjectAliveCount && nextCount < MaxObjects; i++)
+            {
+                int id = parserState.StagedObjectAliveIds[i];
+
+                bool duplicate = false;
+                for (int d = 0; d < nextCount; d++)
+                {
+                    if (nextActive[d].SessionId == id)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+
+                if (duplicate)
+                {
+                    continue;
+                }
+
+                bool found = false;
+                for (int s = 0; s < parserState.StagedObjectCount; s++)
+                {
+                    if (parserState.StagedObjects[s].SessionId == id)
+                    {
+                        nextActive[nextCount++] = parserState.StagedObjects[s];
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                {
+                    for (int a = 0; a < parserState.ActiveObjectCount; a++)
+                    {
+                        if (parserState.ActiveObjects[a].SessionId == id)
+                        {
+                            nextActive[nextCount++] = parserState.ActiveObjects[a];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            parserState.ActiveObjectCount = nextCount;
+            if (nextCount > 0)
+            {
+                ReadOnlySpan<TuioObject> src = new ReadOnlySpan<TuioObject>(nextActive, nextCount);
+                Span<TuioObject> dst = MemoryMarshal.CreateSpan(
+                    ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref parserState.ActiveObjects),
+                    nextCount);
+                src.CopyTo(dst);
+            }
+        }
+        else if (parserState.StagedObjectCount > 0)
+        {
+            for (int s = 0; s < parserState.StagedObjectCount; s++)
+            {
+                TuioObject staged = parserState.StagedObjects[s];
+                bool updated = false;
+                for (int a = 0; a < parserState.ActiveObjectCount; a++)
+                {
+                    if (parserState.ActiveObjects[a].SessionId == staged.SessionId)
+                    {
+                        parserState.ActiveObjects[a] = staged;
+                        updated = true;
+                        break;
+                    }
+                }
+
+                if (!updated && parserState.ActiveObjectCount < MaxObjects)
+                {
+                    parserState.ActiveObjects[parserState.ActiveObjectCount++] = staged;
+                }
+            }
+        }
+
+        if (parserState.HasStagedObjectSource != 0)
+        {
+            parserState.Stats.Source = parserState.StagedObjectSource;
+        }
+
+        parserState.Stats.ActiveObjectCount = parserState.ActiveObjectCount;
+        parserState.Stats.LastFseq = fseq;
+        parserState.Stats.LastObjectFseq = fseq;
+        parserState.Stats.FramesCommitted++;
+        ClearObjectStaging(ref parserState);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ClearCursorStaging(ref TuioParserState parserState)
+    {
+        parserState.StagedCursorCount = 0;
+        parserState.StagedCursorAliveCount = 0;
+        parserState.HasStagedCursorAlive = 0;
+        parserState.HasStagedCursorSource = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ClearObjectStaging(ref TuioParserState parserState)
+    {
+        parserState.StagedObjectCount = 0;
+        parserState.StagedObjectAliveCount = 0;
+        parserState.HasStagedObjectAlive = 0;
+        parserState.HasStagedObjectSource = 0;
+    }
+
+    // =========================================================================
+    // COORDINATE CALIBRATION & SANITIZATION
+    // =========================================================================
+
+    private static TuioConfig NormalizeConfig(in TuioConfig config)
+    {
+        if (config.BindLoopbackOnly == 0 &&
+            config.FlipX == 0 &&
+            config.FlipY == 0 &&
+            config.SwapXY == 0 &&
+            config.ClampToUnitRect == 0 &&
+            config.MinX == 0f &&
+            config.MinY == 0f &&
+            config.MaxX == 0f &&
+            config.MaxY == 0f)
+        {
+            return TuioConfig.Default;
+        }
+
+        return config;
+    }
+
+    private static void CalibratePositionAndVelocity(
+        in TuioConfig config,
+        ref float x,
+        ref float y,
+        ref float vx,
+        ref float vy)
+    {
+        x = SanitizeFinite(x);
+        y = SanitizeFinite(y);
+        vx = SanitizeFinite(vx);
+        vy = SanitizeFinite(vy);
+
+        // 1. Safe ROI crop remap ([Min..Max] -> [0..1]); degenerate or non-finite ranges fall back to [0..1].
+        float minX = 0f;
+        float spanX = 1f;
+        if (float.IsFinite(config.MinX) && float.IsFinite(config.MaxX))
+        {
+            float dx = config.MaxX - config.MinX;
+            if (float.IsFinite(dx) && dx > RoiMinSpan)
+            {
+                minX = config.MinX;
+                spanX = dx;
+            }
+        }
+
+        float minY = 0f;
+        float spanY = 1f;
+        if (float.IsFinite(config.MinY) && float.IsFinite(config.MaxY))
+        {
+            float dy = config.MaxY - config.MinY;
+            if (float.IsFinite(dy) && dy > RoiMinSpan)
+            {
+                minY = config.MinY;
+                spanY = dy;
+            }
+        }
+
+        if (minX != 0f || spanX != 1f)
+        {
+            float invSpanX = 1f / spanX;
+            x = (x - minX) * invSpanX;
+            vx *= invSpanX;
+        }
+
+        if (minY != 0f || spanY != 1f)
+        {
+            float invSpanY = 1f / spanY;
+            y = (y - minY) * invSpanY;
+            vy *= invSpanY;
+        }
+
+        // 2. Axis swap
+        if (config.SwapXY != 0)
+        {
+            float tmpPos = x;
+            x = y;
+            y = tmpPos;
+
+            float tmpVel = vx;
+            vx = vy;
+            vy = tmpVel;
+        }
+
+        // 3. Axis flips
+        if (config.FlipX != 0)
+        {
+            x = 1f - x;
+            vx = -vx;
+        }
+
+        if (config.FlipY != 0)
+        {
+            y = 1f - y;
+            vy = -vy;
+        }
+
+        // 4. Optional clamp to [0, 1]
+        if (config.ClampToUnitRect != 0)
+        {
+            x = Math.Clamp(SanitizeFinite(x), 0f, 1f);
+            y = Math.Clamp(SanitizeFinite(y), 0f, 1f);
+        }
+        else
+        {
+            x = SanitizeFinite(x);
+            y = SanitizeFinite(y);
+        }
+
+        vx = SanitizeFinite(vx);
+        vy = SanitizeFinite(vy);
+    }
+
+    private static void CalibrateObjectAngle(
+        in TuioConfig config,
+        ref float angle,
+        ref float rotVel,
+        ref float rotAccel)
+    {
+        angle = SanitizeFinite(angle);
+        rotVel = SanitizeFinite(rotVel);
+        rotAccel = SanitizeFinite(rotAccel);
+
+        if (config.SwapXY != 0)
+        {
+            angle = (MathF.PI * 0.5f) - angle;
+            rotVel = -rotVel;
+            rotAccel = -rotAccel;
+        }
+
+        if (config.FlipX != 0)
+        {
+            angle = MathF.PI - angle;
+            rotVel = -rotVel;
+            rotAccel = -rotAccel;
+        }
+
+        if (config.FlipY != 0)
+        {
+            angle = -angle;
+            rotVel = -rotVel;
+            rotAccel = -rotAccel;
+        }
+
+        angle = SanitizeFinite(angle);
+        rotVel = SanitizeFinite(rotVel);
+        rotAccel = SanitizeFinite(rotAccel);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SanitizeFinite(float value)
+    {
+        return float.IsFinite(value) ? value : 0f;
+    }
+
+    // =========================================================================
+    // LOW-LEVEL OSC WIRE & BUFFER HELPERS
+    // =========================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsStringTag(byte tag)
+    {
+        return tag == (byte)'s' || tag == (byte)'S';
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsFloatTag(byte tag)
+    {
+        return tag == (byte)'f' || tag == (byte)'d';
+    }
+
+    private static bool TryReadOscString(ReadOnlySpan<byte> data, ref int offset, out ReadOnlySpan<byte> strBytes)
+    {
+        if (offset < 0 || offset >= data.Length)
+        {
+            strBytes = default;
+            return false;
+        }
+
+        int relNull = data.Slice(offset).IndexOf((byte)0);
+        if (relNull < 0)
+        {
+            strBytes = default;
+            return false;
+        }
+
+        int nullPos = offset + relNull;
+        int nextOffset = (nullPos + 4) & ~3;
+        if (nextOffset > data.Length)
+        {
+            strBytes = default;
+            return false;
+        }
+
+        for (int p = nullPos + 1; p < nextOffset; p++)
+        {
+            if (data[p] != 0)
+            {
+                strBytes = default;
+                return false;
+            }
+        }
+
+        strBytes = data.Slice(offset, relNull);
+        offset = nextOffset;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ReadFloatArg(ReadOnlySpan<byte> data, ref int offset, byte tag)
+    {
+        if (tag == (byte)'d')
+        {
+            double d = BinaryPrimitives.ReadDoubleBigEndian(data.Slice(offset, 8));
+            offset += 8;
+            return (float)d;
+        }
+
+        float f = BinaryPrimitives.ReadSingleBigEndian(data.Slice(offset, 4));
+        offset += 4;
+        return f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TuioReceiverSlot* TryGetActiveSlot(in TuioState state, TuioReceiverHandle handle)
+    {
+        if (state.Initialized == 0 || state.Receivers == null || !handle.IsValid)
+        {
+            return null;
+        }
+
+        uint idx = handle.Index;
+        if (idx >= (uint)state.MaxReceivers)
+        {
+            return null;
+        }
+
+        TuioReceiverSlot* slot = state.Receivers + idx;
+        if (Volatile.Read(ref slot->Active) != 1 || Volatile.Read(ref slot->Generation) != handle.Generation)
+        {
+            return null;
+        }
+
+        return slot;
+    }
+
+    private static void CopySnapshot(in TuioFrameSnapshot src, ref TuioFrameSnapshot dst)
+    {
+        int cursorCount = src.CursorCount;
+        if (cursorCount < 0)
+        {
+            cursorCount = 0;
+        }
+        else if (cursorCount > MaxCursors)
+        {
+            cursorCount = MaxCursors;
+        }
+
+        dst.CursorCount = cursorCount;
+        if (cursorCount > 0)
+        {
+            ReadOnlySpan<TuioCursor> srcCursors = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref Unsafe.AsRef(in src.Cursors)),
+                cursorCount);
+            Span<TuioCursor> dstCursors = MemoryMarshal.CreateSpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref dst.Cursors),
+                cursorCount);
+            srcCursors.CopyTo(dstCursors);
+        }
+
+        int objectCount = src.ObjectCount;
+        if (objectCount < 0)
+        {
+            objectCount = 0;
+        }
+        else if (objectCount > MaxObjects)
+        {
+            objectCount = MaxObjects;
+        }
+
+        dst.ObjectCount = objectCount;
+        if (objectCount > 0)
+        {
+            ReadOnlySpan<TuioObject> srcObjects = MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref Unsafe.AsRef(in src.Objects)),
+                objectCount);
+            Span<TuioObject> dstObjects = MemoryMarshal.CreateSpan(
+                ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref dst.Objects),
+                objectCount);
+            srcObjects.CopyTo(dstObjects);
+        }
+
+        dst.Stats = src.Stats;
+    }
+
+    private static int CopyCursors(in TuioCursorBuffer buffer, int count, Span<TuioCursor> destination)
+    {
+        if (count <= 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        if (count > MaxCursors)
+        {
+            count = MaxCursors;
+        }
+
+        int toCopy = count < destination.Length ? count : destination.Length;
+        ReadOnlySpan<TuioCursor> src = MemoryMarshal.CreateReadOnlySpan(
+            ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref Unsafe.AsRef(in buffer)),
+            toCopy);
+        src.CopyTo(destination);
+        return toCopy;
+    }
+
+    private static int CopyObjects(in TuioObjectBuffer buffer, int count, Span<TuioObject> destination)
+    {
+        if (count <= 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        if (count > MaxObjects)
+        {
+            count = MaxObjects;
+        }
+
+        int toCopy = count < destination.Length ? count : destination.Length;
+        ReadOnlySpan<TuioObject> src = MemoryMarshal.CreateReadOnlySpan(
+            ref Unsafe.As<TuioObjectBuffer, TuioObject>(ref Unsafe.AsRef(in buffer)),
+            toCopy);
+        src.CopyTo(destination);
+        return toCopy;
+    }
+
+    private static void CloseSocketSafe(Socket? socket)
+    {
+        if (socket == null)
+        {
+            return;
+        }
+
+        try
+        {
+            socket.Close();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            socket.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AcquireSpinLock(ref int lockWord)
+    {
+        if (Interlocked.Exchange(ref lockWord, 1) == 0)
+        {
+            return;
+        }
+
+        int spins = 0;
+        while (Interlocked.Exchange(ref lockWord, 1) != 0)
+        {
+            if (++spins < 32)
+            {
+                Thread.SpinWait(16);
+            }
+            else
+            {
+                Thread.Yield();
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReleaseSpinLock(ref int lockWord)
+    {
+        Volatile.Write(ref lockWord, 0);
+    }
+}
+
+/// <summary>
+/// Zero-GC big-endian binary OSC 1.0 / TUIO 1.1 packet writer for deterministic headless tests and tooling.
+/// </summary>
+internal ref struct TuioOscWriter
+{
+    private Span<byte> _buffer;
+    private int _offset;
+    private bool _overflow;
+
+    public TuioOscWriter(Span<byte> buffer)
+    {
+        _buffer = buffer;
+        _offset = 0;
+        _overflow = false;
+    }
+
+    public readonly int BytesWritten => _offset;
+    public readonly bool HasOverflow => _overflow;
+    public readonly ReadOnlySpan<byte> WrittenSpan() => _overflow ? ReadOnlySpan<byte>.Empty : _buffer.Slice(0, _offset);
+
+    public void Reset()
+    {
+        _offset = 0;
+        _overflow = false;
+    }
+
+    public void BeginBundle(ulong timetag = 1UL)
+    {
+        WriteRawBytes("#bundle\0"u8);
+        WriteUInt64(timetag);
+    }
+
+    public int BeginBundleElement()
+    {
+        int sizeOffset = _offset;
+        WriteInt32(0);
+        return sizeOffset;
+    }
+
+    public void EndBundleElement(int sizeOffset)
+    {
+        if (_overflow || sizeOffset < 0 || sizeOffset + 4 > _offset)
+        {
+            _overflow = true;
+            return;
+        }
+
+        int elementSize = _offset - (sizeOffset + 4);
+        BinaryPrimitives.WriteInt32BigEndian(_buffer.Slice(sizeOffset, 4), elementSize);
+    }
+
+    public void BeginMessage(scoped ReadOnlySpan<byte> address, scoped ReadOnlySpan<byte> typeTags)
+    {
+        WriteString(address);
+        WriteString(typeTags);
+    }
+
+    public void WriteString(scoped ReadOnlySpan<byte> utf8)
+    {
+        if (_overflow || utf8.Length >= _buffer.Length - _offset)
+        {
+            _overflow = true;
+            return;
+        }
+
+        int paddedLen = (utf8.Length + 4) & ~3;
+        if (paddedLen < 4 || _buffer.Length - _offset < paddedLen)
+        {
+            _overflow = true;
+            return;
+        }
+
+        utf8.CopyTo(_buffer.Slice(_offset, utf8.Length));
+        _buffer.Slice(_offset + utf8.Length, paddedLen - utf8.Length).Clear();
+        _offset += paddedLen;
+    }
+
+    public void WriteBlob(scoped ReadOnlySpan<byte> payload)
+    {
+        WriteInt32(payload.Length);
+        if (_overflow || payload.Length > _buffer.Length - _offset)
+        {
+            _overflow = true;
+            return;
+        }
+
+        int paddedLen = (payload.Length + 3) & ~3;
+        if (paddedLen < 0 || _buffer.Length - _offset < paddedLen)
+        {
+            _overflow = true;
+            return;
+        }
+
+        if (!payload.IsEmpty)
+        {
+            payload.CopyTo(_buffer.Slice(_offset, payload.Length));
+        }
+
+        if (paddedLen > payload.Length)
+        {
+            _buffer.Slice(_offset + payload.Length, paddedLen - payload.Length).Clear();
+        }
+
+        _offset += paddedLen;
+    }
+
+    public void WriteInt32(int value)
+    {
+        if (_overflow || _buffer.Length - _offset < 4)
+        {
+            _overflow = true;
+            return;
+        }
+
+        BinaryPrimitives.WriteInt32BigEndian(_buffer.Slice(_offset, 4), value);
+        _offset += 4;
+    }
+
+    public void WriteFloat(float value)
+    {
+        if (_overflow || _buffer.Length - _offset < 4)
+        {
+            _overflow = true;
+            return;
+        }
+
+        BinaryPrimitives.WriteSingleBigEndian(_buffer.Slice(_offset, 4), value);
+        _offset += 4;
+    }
+
+    public void WriteDouble(double value)
+    {
+        if (_overflow || _buffer.Length - _offset < 8)
+        {
+            _overflow = true;
+            return;
+        }
+
+        BinaryPrimitives.WriteDoubleBigEndian(_buffer.Slice(_offset, 8), value);
+        _offset += 8;
+    }
+
+    public void WriteInt64(long value)
+    {
+        if (_overflow || _buffer.Length - _offset < 8)
+        {
+            _overflow = true;
+            return;
+        }
+
+        BinaryPrimitives.WriteInt64BigEndian(_buffer.Slice(_offset, 8), value);
+        _offset += 8;
+    }
+
+    public void WriteUInt64(ulong value)
+    {
+        if (_overflow || _buffer.Length - _offset < 8)
+        {
+            _overflow = true;
+            return;
+        }
+
+        BinaryPrimitives.WriteUInt64BigEndian(_buffer.Slice(_offset, 8), value);
+        _offset += 8;
+    }
+
+    public void Write2DcurSourceElement(scoped ReadOnlySpan<byte> source)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dcur"u8, ",ss"u8);
+        WriteString("source"u8);
+        WriteString(source);
+        EndBundleElement(elem);
+    }
+
+    public void Write2DcurAliveElement(scoped ReadOnlySpan<int> sessionIds)
+    {
+        int elem = BeginBundleElement();
+        WriteString("/tuio/2Dcur"u8);
+        WriteAliveTypeTags(sessionIds.Length);
+        WriteString("alive"u8);
+        for (int i = 0; i < sessionIds.Length; i++)
+        {
+            WriteInt32(sessionIds[i]);
+        }
+
+        EndBundleElement(elem);
+    }
+
+    public void Write2DcurSetElement(int sessionId, float x, float y, float vx, float vy, float accel)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dcur"u8, ",sifffff"u8);
+        WriteString("set"u8);
+        WriteInt32(sessionId);
+        WriteFloat(x);
+        WriteFloat(y);
+        WriteFloat(vx);
+        WriteFloat(vy);
+        WriteFloat(accel);
+        EndBundleElement(elem);
+    }
+
+    public void Write2DcurFseqElement(int fseq)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dcur"u8, ",si"u8);
+        WriteString("fseq"u8);
+        WriteInt32(fseq);
+        EndBundleElement(elem);
+    }
+
+    public void Write2DobjSourceElement(scoped ReadOnlySpan<byte> source)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dobj"u8, ",ss"u8);
+        WriteString("source"u8);
+        WriteString(source);
+        EndBundleElement(elem);
+    }
+
+    public void Write2DobjAliveElement(scoped ReadOnlySpan<int> sessionIds)
+    {
+        int elem = BeginBundleElement();
+        WriteString("/tuio/2Dobj"u8);
+        WriteAliveTypeTags(sessionIds.Length);
+        WriteString("alive"u8);
+        for (int i = 0; i < sessionIds.Length; i++)
+        {
+            WriteInt32(sessionIds[i]);
+        }
+
+        EndBundleElement(elem);
+    }
+
+    public void Write2DobjSetElement(
+        int sessionId,
+        int classId,
+        float x,
+        float y,
+        float angle,
+        float vx,
+        float vy,
+        float rotVel,
+        float accel,
+        float rotAccel)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dobj"u8, ",siiffffffff"u8);
+        WriteString("set"u8);
+        WriteInt32(sessionId);
+        WriteInt32(classId);
+        WriteFloat(x);
+        WriteFloat(y);
+        WriteFloat(angle);
+        WriteFloat(vx);
+        WriteFloat(vy);
+        WriteFloat(rotVel);
+        WriteFloat(accel);
+        WriteFloat(rotAccel);
+        EndBundleElement(elem);
+    }
+
+    public void Write2DobjFseqElement(int fseq)
+    {
+        int elem = BeginBundleElement();
+        BeginMessage("/tuio/2Dobj"u8, ",si"u8);
+        WriteString("fseq"u8);
+        WriteInt32(fseq);
+        EndBundleElement(elem);
+    }
+
+    private void WriteAliveTypeTags(int idCount)
+    {
+        if (idCount < 0)
+        {
+            _overflow = true;
+            return;
+        }
+
+        int tagStrLen = 2 + idCount; // ",s" + idCount * 'i'
+        int paddedLen = (tagStrLen + 4) & ~3;
+        if (_overflow || _buffer.Length - _offset < paddedLen)
+        {
+            _overflow = true;
+            return;
+        }
+
+        _buffer[_offset] = (byte)',';
+        _buffer[_offset + 1] = (byte)'s';
+        for (int i = 0; i < idCount; i++)
+        {
+            _buffer[_offset + 2 + i] = (byte)'i';
+        }
+
+        _buffer.Slice(_offset + tagStrLen, paddedLen - tagStrLen).Clear();
+        _offset += paddedLen;
+    }
+
+    private void WriteRawBytes(scoped ReadOnlySpan<byte> bytes)
+    {
+        if (_overflow || _buffer.Length - _offset < bytes.Length)
+        {
+            _overflow = true;
+            return;
+        }
+
+        bytes.CopyTo(_buffer.Slice(_offset, bytes.Length));
+        _offset += bytes.Length;
+    }
+}

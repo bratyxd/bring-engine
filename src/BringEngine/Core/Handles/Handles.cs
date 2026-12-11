@@ -632,3 +632,24 @@ public readonly struct AssetWatchHandle : IEquatable<AssetWatchHandle>
     public static bool operator !=(AssetWatchHandle a, AssetWatchHandle b) => a.Raw != b.Raw;
     public override string ToString() => IsValid ? $"AssetWatch({Index}:g{Generation})" : "AssetWatch(Invalid)";
 }
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct TuioReceiverHandle : IEquatable<TuioReceiverHandle>
+{
+    public readonly uint Raw;
+    public static readonly TuioReceiverHandle Invalid = default;
+    public bool IsValid => (Raw >> HandlePacking.GenerationShift) != 0;
+    public uint Index => HandlePacking.UnpackIndex(Raw);
+    public uint Generation => HandlePacking.UnpackGeneration(Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public TuioReceiverHandle(uint raw) => Raw = raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static TuioReceiverHandle Create(uint index, uint generation) => new TuioReceiverHandle(HandlePacking.Pack(index, generation));
+    public bool Equals(TuioReceiverHandle other) => Raw == other.Raw;
+    public override bool Equals(object? obj) => obj is TuioReceiverHandle other && Raw == other.Raw;
+    public override int GetHashCode() => (int)Raw;
+    public static bool operator ==(TuioReceiverHandle a, TuioReceiverHandle b) => a.Raw == b.Raw;
+    public static bool operator !=(TuioReceiverHandle a, TuioReceiverHandle b) => a.Raw != b.Raw;
+    public override string ToString() => IsValid ? $"TuioReceiver({Index}:g{Generation})" : "TuioReceiver(Invalid)";
+}
