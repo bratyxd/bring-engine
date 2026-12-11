@@ -7,8 +7,10 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
+using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Core.Threading;
+using BringEngine.Simulation.Input;
 
 namespace BringEngine.Networking;
 
@@ -253,6 +255,12 @@ public static unsafe class TuioSystem
     public const int MaxBundleDepth = 8;
     public const int MaxPacketBytes = 65536;
     public const ushort DefaultPort = 3333;
+
+    /// <summary>
+    /// Base non-zero <see cref="TouchPoint.TouchDeviceId"/> namespace (<c>"TUIO" &lt;&lt; 32</c>) used when
+    /// <c>touchDeviceId == 0</c> so TUIO contacts never collide with SDL touch devices or synthetic IDs.
+    /// </summary>
+    public const long DefaultTouchDeviceId = 0x5455_494F_0000_0000L;
 
     internal const int MailboxCapacity = 4;
     private const int MailboxMask = MailboxCapacity - 1;
@@ -946,6 +954,203 @@ public static unsafe class TuioSystem
     public static void ResetParser(ref TuioParserState parserState)
     {
         parserState = default;
+    }
+
+    // =========================================================================
+    // ZERO-GC TUIO -> INPUTSTATE TOUCH BRIDGE
+    // =========================================================================
+
+    /// <summary>
+    /// Computes the stable non-zero default <see cref="TouchPoint.TouchDeviceId"/> for a TUIO receiver handle
+    /// (<see cref="DefaultTouchDeviceId"/> OR <see cref="TuioReceiverHandle.Raw"/>) so concurrent TUIO receivers
+    /// never collide in <see cref="InputState"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long GetDefaultTouchDeviceId(TuioReceiverHandle handle)
+    {
+        return DefaultTouchDeviceId | handle.Raw;
+    }
+
+    /// <summary>
+    /// Projects a span of active <see cref="TuioCursor"/> samples into <paramref name="input"/> as
+    /// <see cref="TouchSource.Tuio"/> contacts scaled from normalized <c>[0..1]</c> to backing pixels
+    /// (<paramref name="pixelWidth"/> x <paramref name="pixelHeight"/>).
+    /// Active <see cref="TouchSource.Tuio"/> contacts for the resolved <paramref name="touchDeviceId"/>
+    /// whose session ID is no longer in <paramref name="cursors"/> transition cleanly to a 1-frame
+    /// <see cref="TouchPhase.Ended"/> release edge. Stationary cursors at unchanged pixel coordinates
+    /// preserve <see cref="TouchPhase.Stationary"/>. Never disturbs <see cref="TouchSource.SdlTouch"/>,
+    /// <see cref="TouchSource.Synthetic"/>, or other TUIO receiver device IDs. Allocates 0 GC bytes.
+    /// Returns the number of active (<see cref="TouchPoint.IsDown"/>) TUIO contacts for the resolved device in <paramref name="input"/>.
+    /// </summary>
+    public static int ApplyCursorsToInput(
+        ReadOnlySpan<TuioCursor> cursors,
+        ref InputState input,
+        int pixelWidth,
+        int pixelHeight,
+        long touchDeviceId = 0)
+    {
+        long resolvedDeviceId = touchDeviceId != 0 ? touchDeviceId : DefaultTouchDeviceId;
+
+        // Pass 1: Transition active TUIO contacts for this device that are no longer present in cursors to Ended
+        int existingCount = input.TouchCount;
+        if (existingCount > InputState.MaxTouchPoints)
+        {
+            existingCount = InputState.MaxTouchPoints;
+        }
+
+        for (int i = 0; i < existingCount; i++)
+        {
+            TouchPoint existing = input.GetTouch(i);
+            if (!existing.IsDown || existing.Source != TouchSource.Tuio || existing.TouchDeviceId != resolvedDeviceId)
+            {
+                continue;
+            }
+
+            if (!ContainsCursorSessionId(cursors, existing.FingerId))
+            {
+                input.EndTouch(resolvedDeviceId, existing.FingerId, existing.X, existing.Y, cancelled: false);
+            }
+        }
+
+        // Pass 2: Upsert each active cursor (preserving Stationary when pixel position & pressure are unchanged)
+        for (int i = 0; i < cursors.Length; i++)
+        {
+            ref readonly TuioCursor cursor = ref cursors[i];
+            long fingerId = cursor.SessionId;
+            ScaleNormalizedToPixel(cursor.X, cursor.Y, pixelWidth, pixelHeight, out float px, out float py);
+
+            if (input.TryGetTouch(resolvedDeviceId, fingerId, out TouchPoint existing))
+            {
+                if (existing.Source != TouchSource.Tuio)
+                {
+                    continue;
+                }
+
+                if (existing.IsDown && existing.X == px && existing.Y == py && existing.Pressure == 1f)
+                {
+                    continue;
+                }
+            }
+
+            input.UpsertTouch(resolvedDeviceId, fingerId, px, py, pressure: 1f, source: TouchSource.Tuio);
+        }
+
+        int finalCount = input.TouchCount;
+        if (finalCount > InputState.MaxTouchPoints)
+        {
+            finalCount = InputState.MaxTouchPoints;
+        }
+
+        int activeForDevice = 0;
+        for (int i = 0; i < finalCount; i++)
+        {
+            TouchPoint tp = input.GetTouch(i);
+            if (tp.IsDown && tp.Source == TouchSource.Tuio && tp.TouchDeviceId == resolvedDeviceId)
+            {
+                activeForDevice++;
+            }
+        }
+
+        return activeForDevice;
+    }
+
+    /// <summary>
+    /// Projects the latest polled cursors from active TUIO receiver <paramref name="handle"/> into
+    /// <paramref name="input"/> with 0 GC allocations. When <paramref name="touchDeviceId"/> is <c>0</c>,
+    /// defaults to <see cref="GetDefaultTouchDeviceId"/> so concurrent TUIO receivers never collide.
+    /// Returns <c>0</c> without modifying <paramref name="input"/> if <paramref name="handle"/> is invalid or inactive.
+    /// </summary>
+    public static int ApplyToInput(
+        in TuioState state,
+        TuioReceiverHandle handle,
+        ref InputState input,
+        int pixelWidth,
+        int pixelHeight,
+        long touchDeviceId = 0)
+    {
+        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
+        if (slot == null || slot->Runtime == null)
+        {
+            return 0;
+        }
+
+        int count = slot->Runtime->PolledSnapshot.CursorCount;
+        if (count < 0)
+        {
+            count = 0;
+        }
+        else if (count > MaxCursors)
+        {
+            count = MaxCursors;
+        }
+
+        ReadOnlySpan<TuioCursor> cursors = count > 0
+            ? MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref slot->Runtime->PolledSnapshot.Cursors),
+                count)
+            : ReadOnlySpan<TuioCursor>.Empty;
+
+        long resolvedDeviceId = touchDeviceId != 0 ? touchDeviceId : GetDefaultTouchDeviceId(handle);
+        return ApplyCursorsToInput(cursors, ref input, pixelWidth, pixelHeight, resolvedDeviceId);
+    }
+
+    /// <summary>
+    /// Projects active cursors from a standalone headless <see cref="TuioParserState"/> into
+    /// <paramref name="input"/> with 0 GC allocations.
+    /// </summary>
+    public static int ApplyToInput(
+        in TuioParserState parserState,
+        ref InputState input,
+        int pixelWidth,
+        int pixelHeight,
+        long touchDeviceId = 0)
+    {
+        int count = parserState.ActiveCursorCount;
+        if (count < 0)
+        {
+            count = 0;
+        }
+        else if (count > MaxCursors)
+        {
+            count = MaxCursors;
+        }
+
+        ReadOnlySpan<TuioCursor> cursors = count > 0
+            ? MemoryMarshal.CreateReadOnlySpan(
+                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref Unsafe.AsRef(in parserState.ActiveCursors)),
+                count)
+            : ReadOnlySpan<TuioCursor>.Empty;
+
+        return ApplyCursorsToInput(cursors, ref input, pixelWidth, pixelHeight, touchDeviceId);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScaleNormalizedToPixel(
+        float nx,
+        float ny,
+        int pixelWidth,
+        int pixelHeight,
+        out float px,
+        out float py)
+    {
+        float sx = float.IsFinite(nx) ? DetMath.Clamp01(nx) : 0f;
+        float sy = float.IsFinite(ny) ? DetMath.Clamp01(ny) : 0f;
+        px = pixelWidth > 0 ? sx * pixelWidth : 0f;
+        py = pixelHeight > 0 ? sy * pixelHeight : 0f;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ContainsCursorSessionId(ReadOnlySpan<TuioCursor> cursors, long fingerId)
+    {
+        for (int i = 0; i < cursors.Length; i++)
+        {
+            if (cursors[i].SessionId == fingerId)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // =========================================================================

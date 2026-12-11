@@ -26,6 +26,7 @@ public static class Program
         DeterministicNetTests.RunAll();
         SimulationTests.RunAll();
         TouchAndDisplayTests.RunAll();
+        TuioSystemTests.RunAll();
         CollisionTests.RunAll();
         TweenAnimParticleTests.RunAll();
         AssetBundleSceneGltfTests.RunAll();

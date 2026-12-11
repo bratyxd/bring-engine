@@ -9,6 +9,7 @@ using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
 using BringEngine.Core.Memory;
 using BringEngine.Networking;
+using BringEngine.Simulation.Input;
 
 namespace BringEngine.Tests;
 
@@ -25,6 +26,10 @@ public static class TuioSystemTests
         Assert.Run("Tuio_UdpLoopback_MultiReceiverStopRestartHandlesAndZeroLeak", &TestUdpLoopbackMultiReceiverLifecycleAndZeroLeak);
         Assert.Run("Tuio_ZeroGcHotPath_ProcessPacketAndUdpPoll", &TestZeroGcHotPaths);
         Assert.Run("Tuio_InitOom_RollsBackLinearArenaAndZeroLeak", &TestInitOomArenaRollback);
+        Assert.Run("Tuio_InputBridge_LifecycleBeganMovedStationaryEndedAndScaling", &TestInputBridgeLifecycleAndScaling);
+        Assert.Run("Tuio_InputBridge_SimultaneousMultiCursorWallAndCapacity", &TestInputBridgeSimultaneousMultiCursorWall);
+        Assert.Run("Tuio_InputBridge_CoexistenceSdlSyntheticAndMultiReceiverUdp", &TestInputBridgeCoexistenceAndMultiReceiverUdp);
+        Assert.Run("Tuio_InputBridge_ZeroGcHotPath", &TestInputBridgeZeroGcHotPath);
     }
 
     // =========================================================================
@@ -924,6 +929,538 @@ public static class TuioSystemTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after Init OOM rollback");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after Init OOM rollback");
+    }
+
+    // =========================================================================
+    // 9. TUIO -> InputState Touch Bridge: Began -> Moved -> Stationary -> Ended
+    // =========================================================================
+
+    private static unsafe void TestInputBridgeLifecycleAndScaling()
+    {
+        InputState input = default;
+        TuioCursor* cursorBuf = stackalloc TuioCursor[4];
+        Span<TuioCursor> cursors = new Span<TuioCursor>(cursorBuf, 4);
+
+        // Frame 1: Cursor 10 arrives at (0.25, 0.50) on 1920x1080 -> Began at (480, 540)
+        input.BeginFrame();
+        cursors[0] = new TuioCursor
+        {
+            SessionId = 10,
+            X = 0.25f,
+            Y = 0.50f,
+        };
+
+        int applied1 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(1, applied1, "Frame 1 applied 1 cursor");
+        Assert.Equal(1, input.TouchCount, "Frame 1 TouchCount == 1");
+        Assert.Equal(1, input.ActiveTouchCount, "Frame 1 ActiveTouchCount == 1");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out TouchPoint tp), "Default TUIO device ID resolves cursor 10");
+        Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, "Frame 1 phase == Began");
+        Assert.Equal((byte)TouchSource.Tuio, (byte)tp.Source, "Frame 1 source == Tuio");
+        Assert.Near(480f, tp.X, 1e-3f, "Frame 1 scaled X == 480");
+        Assert.Near(540f, tp.Y, 1e-3f, "Frame 1 scaled Y == 540");
+        Assert.Near(0f, tp.DeltaX, 1e-4f, "Frame 1 DeltaX == 0");
+        Assert.Near(0f, tp.DeltaY, 1e-4f, "Frame 1 DeltaY == 0");
+        Assert.Near(1f, tp.Pressure, 1e-4f, "Frame 1 pressure == 1");
+
+        // Re-applying identical snapshot in same frame preserves Began
+        int applied1Again = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(1, applied1Again, "Same-frame reapply returns 1");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out tp), "Same-frame reapply cursor exists");
+        Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, "Same-frame reapply preserves Began");
+
+        // Frame 2: Cursor 10 moves to (0.50, 0.75) -> Moved to (960, 810), Delta = (480, 270)
+        input.BeginFrame();
+        cursors[0].X = 0.50f;
+        cursors[0].Y = 0.75f;
+        int applied2 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(1, applied2, "Frame 2 applied 1 cursor");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out tp), "Frame 2 cursor 10 exists");
+        Assert.Equal((byte)TouchPhase.Moved, (byte)tp.Phase, "Frame 2 phase == Moved");
+        Assert.Near(960f, tp.X, 1e-3f, "Frame 2 X == 960");
+        Assert.Near(810f, tp.Y, 1e-3f, "Frame 2 Y == 810");
+        Assert.Near(480f, tp.PrevX, 1e-3f, "Frame 2 PrevX == 480");
+        Assert.Near(540f, tp.PrevY, 1e-3f, "Frame 2 PrevY == 540");
+        Assert.Near(480f, tp.DeltaX, 1e-3f, "Frame 2 DeltaX == 480");
+        Assert.Near(270f, tp.DeltaY, 1e-3f, "Frame 2 DeltaY == 270");
+
+        // Frame 3: Cursor 10 holds still at (0.50, 0.75) -> Stationary, Delta = (0, 0)
+        input.BeginFrame();
+        int applied3 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(1, applied3, "Frame 3 stationary applied 1 cursor");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out tp), "Frame 3 cursor 10 exists");
+        Assert.Equal((byte)TouchPhase.Stationary, (byte)tp.Phase, "Frame 3 phase == Stationary when coords unchanged");
+        Assert.Near(960f, tp.X, 1e-3f, "Frame 3 X preserved");
+        Assert.Near(810f, tp.Y, 1e-3f, "Frame 3 Y preserved");
+        Assert.Near(0f, tp.DeltaX, 1e-4f, "Frame 3 DeltaX == 0");
+        Assert.Near(0f, tp.DeltaY, 1e-4f, "Frame 3 DeltaY == 0");
+
+        // Frame 4: Cursor 10 lifts (empty cursor span) -> 1-frame Ended release edge
+        input.BeginFrame();
+        int applied4 = TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor>.Empty, ref input, 1920, 1080);
+        Assert.Equal(0, applied4, "Frame 4 active applied count == 0");
+        Assert.Equal(1, input.TouchCount, "Ended touch stays readable for 1 frame");
+        Assert.Equal(0, input.ActiveTouchCount, "ActiveTouchCount == 0 when Ended");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out tp), "Frame 4 Ended touch readable");
+        Assert.Equal((byte)TouchPhase.Ended, (byte)tp.Phase, "Frame 4 phase == Ended");
+        Assert.True(tp.IsEndedOrCancelled && !tp.IsDown, "Frame 4 Ended flags");
+        Assert.Near(960f, tp.X, 1e-3f, "Frame 4 Ended X preserved");
+        Assert.Near(810f, tp.Y, 1e-3f, "Frame 4 Ended Y preserved");
+        Assert.Near(0f, tp.Pressure, 1e-4f, "Frame 4 Ended pressure == 0");
+
+        // Frame 5: Next BeginFrame compacts Ended touch completely
+        input.BeginFrame();
+        int applied5 = TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor>.Empty, ref input, 1920, 1080);
+        Assert.Equal(0, applied5, "Frame 5 applied count == 0");
+        Assert.Equal(0, input.TouchCount, "Ended touch compacted on Frame 5 BeginFrame");
+        Assert.True(!input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 10L, out _), "Cursor 10 removed after compaction");
+
+        // Headless TuioParserState -> ApplyToInput + NaN/Inf/out-of-range clamping + non-positive dimensions
+        TuioParserState parser = default;
+        TuioConfig config = TuioConfig.Default;
+        byte* pktBuf = stackalloc byte[512];
+        Span<byte> pktSpan = new Span<byte>(pktBuf, 512);
+        WriteSingleCursorBundle(pktSpan, 77, 0.5f, 0.25f, fseq: 1, out int pktLen);
+        Assert.True(TuioSystem.ProcessPacket(ref parser, pktSpan.Slice(0, pktLen), in config), "Parser committed frame 1");
+
+        input.BeginFrame();
+        int parserApplied = TuioSystem.ApplyToInput(in parser, ref input, 3840, 2160, touchDeviceId: 500L);
+        Assert.Equal(1, parserApplied, "ApplyToInput(TuioParserState) applied 1 cursor");
+        Assert.True(input.TryGetTouch(500L, 77L, out tp), "Parser touch found under custom deviceId 500");
+        Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, "Parser touch Began");
+        Assert.Near(1920f, tp.X, 1e-3f, "HiDPI scaled X == 1920");
+        Assert.Near(540f, tp.Y, 1e-3f, "HiDPI scaled Y == 540");
+
+        // Out-of-range / NaN / Inf coordinates clamped cleanly; non-positive pixel dims clamp to 0
+        input.BeginFrame();
+        cursors[0] = new TuioCursor
+        {
+            SessionId = 88,
+            X = -0.5f,
+            Y = 2.0f,
+        };
+        cursors[1] = new TuioCursor
+        {
+            SessionId = 89,
+            X = float.NaN,
+            Y = float.PositiveInfinity,
+        };
+        int clampedApplied = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 2), ref input, 1920, 1080, touchDeviceId: 600L);
+        Assert.Equal(2, clampedApplied, "Clamped/sanitized cursors applied");
+        Assert.True(input.TryGetTouch(600L, 88L, out TouchPoint c1), "Out-of-range cursor exists");
+        Assert.Near(0f, c1.X, 1e-4f, "Negative X clamped to 0");
+        Assert.Near(1080f, c1.Y, 1e-3f, "Y > 1 clamped to pixelHeight");
+        Assert.True(input.TryGetTouch(600L, 89L, out TouchPoint c2), "NaN/Inf cursor exists");
+        Assert.Equal(0f, c2.X, "NaN X sanitized to 0");
+        Assert.Equal(0f, c2.Y, "+Inf Y sanitized to 0");
+
+        input.BeginFrame();
+        cursors[0] = new TuioCursor
+        {
+            SessionId = 90,
+            X = 0.5f,
+            Y = 0.5f,
+        };
+        TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 0, -1080, touchDeviceId: 700L);
+        Assert.True(input.TryGetTouch(700L, 90L, out TouchPoint zeroDim), "Zero/negative pixel dim cursor exists");
+        Assert.Equal(0f, zeroDim.X, "Zero pixelWidth produces X == 0");
+        Assert.Equal(0f, zeroDim.Y, "Negative pixelHeight produces Y == 0");
+    }
+
+    // =========================================================================
+    // 10. TUIO -> InputState: Simultaneous Multi-Cursor Wall & Capacity Guard
+    // =========================================================================
+
+    private static unsafe void TestInputBridgeSimultaneousMultiCursorWall()
+    {
+        const int WallContacts = 16;
+        const long WallDeviceId = 0x5455_494F_0000_00A1L;
+
+        InputState input = default;
+        TuioCursor* cursorBuf = stackalloc TuioCursor[40];
+        Span<TuioCursor> cursors = new Span<TuioCursor>(cursorBuf, 40);
+
+        // Frame 1: 16 simultaneous wall contacts (kids/balls hitting an interactive wall)
+        input.BeginFrame();
+        for (int i = 0; i < WallContacts; i++)
+        {
+            cursors[i] = new TuioCursor
+            {
+                SessionId = 1000 + i,
+                X = (i + 0.5f) / WallContacts,
+                Y = 0.25f,
+            };
+        }
+
+        int count1 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, WallContacts), ref input, 3840, 2160, WallDeviceId);
+        Assert.Equal(WallContacts, count1, "16 simultaneous cursors applied");
+        Assert.Equal(WallContacts, input.TouchCount, "16 touches in InputState");
+        Assert.Equal(WallContacts, input.ActiveTouchCount, "16 active touches");
+
+        for (int i = 0; i < WallContacts; i++)
+        {
+            Assert.True(input.TryGetTouch(WallDeviceId, 1000L + i, out TouchPoint tp), $"Wall cursor {i} present");
+            Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, $"Wall cursor {i} Began");
+            Assert.Near(((i + 0.5f) / WallContacts) * 3840f, tp.X, 1e-2f, $"Wall cursor {i} X");
+            Assert.Near(540f, tp.Y, 1e-2f, $"Wall cursor {i} Y");
+        }
+
+        // Frame 2:
+        // - 0..5 move (+0.05 in Y -> +108 px)
+        // - 6..11 stay stationary
+        // - 12..15 leave (removed -> Ended)
+        // - 16..19 new arrivals (Began)
+        input.BeginFrame();
+        int writeIdx = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            cursors[writeIdx++] = new TuioCursor
+            {
+                SessionId = 1000 + i,
+                X = (i + 0.5f) / WallContacts,
+                Y = 0.30f,
+            };
+        }
+
+        for (int i = 6; i < 12; i++)
+        {
+            cursors[writeIdx++] = new TuioCursor
+            {
+                SessionId = 1000 + i,
+                X = (i + 0.5f) / WallContacts,
+                Y = 0.25f,
+            };
+        }
+
+        for (int i = 16; i < 20; i++)
+        {
+            cursors[writeIdx++] = new TuioCursor
+            {
+                SessionId = 1000 + i,
+                X = 0.75f,
+                Y = 0.50f,
+            };
+        }
+
+        int count2 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, writeIdx), ref input, 3840, 2160, WallDeviceId);
+        Assert.Equal(16, count2, "Frame 2 has 16 active TUIO touches (6 moved + 6 stationary + 4 new)");
+        Assert.Equal(20, input.TouchCount, "Frame 2 TouchCount == 20 (16 active + 4 Ended)");
+        Assert.Equal(16, input.ActiveTouchCount, "Frame 2 ActiveTouchCount == 16");
+
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.True(input.TryGetTouch(WallDeviceId, 1000L + i, out TouchPoint tp), $"Moved cursor {i} exists");
+            Assert.Equal((byte)TouchPhase.Moved, (byte)tp.Phase, $"Cursor {i} Moved");
+            Assert.Near(108f, tp.DeltaY, 1e-2f, $"Cursor {i} DeltaY == 108");
+        }
+
+        for (int i = 6; i < 12; i++)
+        {
+            Assert.True(input.TryGetTouch(WallDeviceId, 1000L + i, out TouchPoint tp), $"Stationary cursor {i} exists");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)tp.Phase, $"Cursor {i} Stationary");
+            Assert.Near(0f, tp.DeltaX, 1e-4f, $"Cursor {i} DeltaX == 0");
+            Assert.Near(0f, tp.DeltaY, 1e-4f, $"Cursor {i} DeltaY == 0");
+        }
+
+        for (int i = 12; i < 16; i++)
+        {
+            Assert.True(input.TryGetTouch(WallDeviceId, 1000L + i, out TouchPoint tp), $"Ended cursor {i} readable");
+            Assert.Equal((byte)TouchPhase.Ended, (byte)tp.Phase, $"Cursor {i} Ended");
+            Assert.Near(0f, tp.Pressure, 1e-4f, $"Ended cursor {i} pressure == 0");
+        }
+
+        for (int i = 16; i < 20; i++)
+        {
+            Assert.True(input.TryGetTouch(WallDeviceId, 1000L + i, out TouchPoint tp), $"New cursor {i} exists");
+            Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, $"New cursor {i} Began");
+        }
+
+        // Frame 3: Ended cursors compacted; verify 36-cursor overflow caps cleanly at MaxTouchPoints (32)
+        input.BeginFrame();
+        Assert.Equal(16, input.TouchCount, "Frame 3 compacted 4 Ended touches back to 16");
+        for (int i = 0; i < 36; i++)
+        {
+            cursors[i] = new TuioCursor
+            {
+                SessionId = 2000 + i,
+                X = 0.5f,
+                Y = 0.5f,
+            };
+        }
+
+        input.ClearTouches();
+        int capped = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 36), ref input, 1920, 1080, WallDeviceId);
+        Assert.Equal(InputState.MaxTouchPoints, capped, "36 cursors gracefully capped at MaxTouchPoints (32)");
+        Assert.Equal(InputState.MaxTouchPoints, input.TouchCount, "TouchCount capped at 32");
+    }
+
+    // =========================================================================
+    // 11. TUIO -> InputState: Coexistence (SDL + Synthetic + Multi-Receiver UDP)
+    // =========================================================================
+
+    private static unsafe void TestInputBridgeCoexistenceAndMultiReceiverUdp()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(512 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+
+        TuioState tuio = default;
+        Socket? sender = null;
+
+        try
+        {
+            TuioSystem.Init(ref tuio, ref alloc.Persistent, log: null, maxReceivers: 4);
+            TuioConfig loopbackCfg = TuioConfig.Loopback;
+
+            TuioReceiverHandle h1 = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
+            TuioReceiverHandle h2 = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
+            Assert.True(h1.IsValid && h2.IsValid, "Two loopback TUIO receivers started");
+
+            long dev1 = TuioSystem.GetDefaultTouchDeviceId(h1);
+            long dev2 = TuioSystem.GetDefaultTouchDeviceId(h2);
+            Assert.True(dev1 != 0L && dev2 != 0L, "Derived receiver device IDs are non-zero");
+            Assert.True(dev1 != dev2, "Two TUIO receivers derive distinct TouchDeviceIds");
+            Assert.Equal(TuioSystem.DefaultTouchDeviceId | h1.Raw, dev1, "Receiver 1 derived device ID matches handle");
+            Assert.Equal(TuioSystem.DefaultTouchDeviceId | h2.Raw, dev2, "Receiver 2 derived device ID matches handle");
+
+            ushort port1 = TuioSystem.GetBoundPort(in tuio, h1);
+            ushort port2 = TuioSystem.GetBoundPort(in tuio, h2);
+
+            sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            byte[] sendBuf = new byte[1024];
+
+            // Both TUIO receivers send overlapping SessionId = 101 at distinct coordinates
+            WriteSingleCursorBundle(sendBuf, 101, 0.25f, 0.50f, fseq: 1, out int len1);
+            sender.SendTo(sendBuf, 0, len1, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, port1));
+
+            WriteSingleCursorBundle(sendBuf, 101, 0.75f, 0.25f, fseq: 1, out int len2);
+            sender.SendTo(sendBuf, 0, len2, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, port2));
+
+            Assert.True(WaitForPoll(ref tuio, h1, timeoutMs: 5000), "Receiver 1 polled frame 1");
+            Assert.True(WaitForPoll(ref tuio, h2, timeoutMs: 5000), "Receiver 2 polled frame 1");
+
+            // Frame 1: SDL touch (dev 1, finger 101) + Synthetic (dev 2, finger 101) + TUIO h1 (finger 101) + TUIO h2 (finger 101)
+            InputState input = default;
+            input.BeginFrame();
+            Assert.True(input.UpsertTouch(1L, 101L, 100f, 200f, pressure: 0.8f, source: TouchSource.SdlTouch), "SDL touch inserted");
+            Assert.True(input.UpsertTouch(2L, 101L, 300f, 400f, pressure: 0.6f, source: TouchSource.Synthetic), "Synthetic touch inserted");
+
+            Assert.Equal(1, TuioSystem.ApplyToInput(in tuio, h1, ref input, 1920, 1080), "Receiver 1 applied 1 cursor");
+            Assert.Equal(1, TuioSystem.ApplyToInput(in tuio, h2, ref input, 1920, 1080), "Receiver 2 applied 1 cursor");
+
+            Assert.Equal(4, input.TouchCount, "All 4 overlapping-fingerId touches coexist cleanly");
+            Assert.Equal(4, input.ActiveTouchCount, "All 4 touches active");
+
+            Assert.True(input.TryGetTouch(1L, 101L, out TouchPoint sdlTp), "SDL touch intact");
+            Assert.Equal((byte)TouchSource.SdlTouch, (byte)sdlTp.Source, "SDL source preserved");
+            Assert.Near(100f, sdlTp.X, 1e-3f, "SDL X preserved");
+
+            Assert.True(input.TryGetTouch(2L, 101L, out TouchPoint synTp), "Synthetic touch intact");
+            Assert.Equal((byte)TouchSource.Synthetic, (byte)synTp.Source, "Synthetic source preserved");
+            Assert.Near(300f, synTp.X, 1e-3f, "Synthetic X preserved");
+
+            Assert.True(input.TryGetTouch(dev1, 101L, out TouchPoint t1), "Receiver 1 TUIO touch present");
+            Assert.Equal((byte)TouchSource.Tuio, (byte)t1.Source, "Receiver 1 source == Tuio");
+            Assert.Near(480f, t1.X, 1e-3f, "Receiver 1 X == 480");
+            Assert.Near(540f, t1.Y, 1e-3f, "Receiver 1 Y == 540");
+
+            Assert.True(input.TryGetTouch(dev2, 101L, out TouchPoint t2), "Receiver 2 TUIO touch present");
+            Assert.Equal((byte)TouchSource.Tuio, (byte)t2.Source, "Receiver 2 source == Tuio");
+            Assert.Near(1440f, t2.X, 1e-3f, "Receiver 2 X == 1440");
+            Assert.Near(270f, t2.Y, 1e-3f, "Receiver 2 Y == 270");
+
+            // Frame 2: Receiver 1 releases cursor 101 (empty alive), Receiver 2 holds still, SDL & Synthetic untouched
+            var emptyWriter = new TuioOscWriter(sendBuf);
+            emptyWriter.BeginBundle(2UL);
+            emptyWriter.Write2DcurAliveElement(ReadOnlySpan<int>.Empty);
+            emptyWriter.Write2DcurFseqElement(2);
+            Assert.True(!emptyWriter.HasOverflow, "Empty alive bundle encoded");
+            sender.SendTo(sendBuf, 0, emptyWriter.BytesWritten, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, port1));
+            Assert.True(WaitForPoll(ref tuio, h1, timeoutMs: 5000), "Receiver 1 polled empty alive frame 2");
+
+            input.BeginFrame();
+            Assert.Equal(0, TuioSystem.ApplyToInput(in tuio, h1, ref input, 1920, 1080), "Receiver 1 now has 0 active cursors");
+            Assert.Equal(1, TuioSystem.ApplyToInput(in tuio, h2, ref input, 1920, 1080), "Receiver 2 still has 1 active cursor");
+
+            Assert.Equal(4, input.TouchCount, "Ended receiver 1 touch readable for 1 frame alongside 3 active");
+            Assert.Equal(3, input.ActiveTouchCount, "3 active touches remain (SDL + Synthetic + Receiver 2)");
+
+            Assert.True(input.TryGetTouch(dev1, 101L, out t1), "Receiver 1 touch readable as Ended");
+            Assert.Equal((byte)TouchPhase.Ended, (byte)t1.Phase, "Receiver 1 touch transitioned to Ended");
+
+            Assert.True(input.TryGetTouch(dev2, 101L, out t2), "Receiver 2 touch still active");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)t2.Phase, "Receiver 2 touch stayed Stationary");
+
+            Assert.True(input.TryGetTouch(1L, 101L, out sdlTp), "SDL touch untouched");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)sdlTp.Phase, "SDL touch still Stationary");
+            Assert.Equal((byte)TouchSource.SdlTouch, (byte)sdlTp.Source, "SDL touch source undisturbed");
+
+            Assert.True(input.TryGetTouch(2L, 101L, out synTp), "Synthetic touch untouched");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)synTp.Phase, "Synthetic touch still Stationary");
+            Assert.Equal((byte)TouchSource.Synthetic, (byte)synTp.Source, "Synthetic touch source undisturbed");
+
+            // Colliding explicit touchDeviceId with an existing SdlTouch must NEVER clobber SdlTouch
+            TuioCursor* collideBuf = stackalloc TuioCursor[1];
+            collideBuf[0] = new TuioCursor
+            {
+                SessionId = 101,
+                X = 0.99f,
+                Y = 0.99f,
+            };
+            TuioSystem.ApplyCursorsToInput(new ReadOnlySpan<TuioCursor>(collideBuf, 1), ref input, 1920, 1080, touchDeviceId: 1L);
+            Assert.True(input.TryGetTouch(1L, 101L, out sdlTp), "SDL touch survived colliding touchDeviceId");
+            Assert.Equal((byte)TouchSource.SdlTouch, (byte)sdlTp.Source, "SDL touch source not overwritten by TUIO");
+            Assert.Near(100f, sdlTp.X, 1e-3f, "SDL touch X not overwritten by TUIO");
+
+            // Invalid and stopped handles must return 0 without mutating InputState
+            Assert.Equal(0, TuioSystem.ApplyToInput(in tuio, TuioReceiverHandle.Invalid, ref input, 1920, 1080), "Invalid handle returns 0");
+            TuioSystem.StopReceiver(ref tuio, h2);
+            Assert.Equal(0, TuioSystem.ApplyToInput(in tuio, h2, ref input, 1920, 1080), "Stopped handle returns 0");
+            Assert.True(input.TryGetTouch(dev2, 101L, out t2), "Stopped handle does not mutate existing InputState");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)t2.Phase, "Stopped handle left existing touch unchanged");
+
+            // Two separate explicit touchDeviceIds via ApplyCursorsToInput remain completely isolated
+            input.BeginFrame();
+            TuioCursor* explicitBuf = stackalloc TuioCursor[2];
+            explicitBuf[0] = new TuioCursor
+            {
+                SessionId = 5,
+                X = 0.1f,
+                Y = 0.2f,
+            };
+            explicitBuf[1] = new TuioCursor
+            {
+                SessionId = 5,
+                X = 0.9f,
+                Y = 0.8f,
+            };
+            Assert.Equal(1, TuioSystem.ApplyCursorsToInput(new ReadOnlySpan<TuioCursor>(explicitBuf, 1), ref input, 1000, 1000, touchDeviceId: 9001L), "Explicit device 9001 added");
+            Assert.Equal(1, TuioSystem.ApplyCursorsToInput(new ReadOnlySpan<TuioCursor>(explicitBuf + 1, 1), ref input, 1000, 1000, touchDeviceId: 9002L), "Explicit device 9002 added");
+
+            input.BeginFrame();
+            Assert.Equal(0, TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor>.Empty, ref input, 1000, 1000, touchDeviceId: 9001L), "Explicit device 9001 ended");
+            Assert.True(input.TryGetTouch(9001L, 5L, out TouchPoint d1Tp), "Explicit device 9001 touch Ended");
+            Assert.Equal((byte)TouchPhase.Ended, (byte)d1Tp.Phase, "Device 9001 Ended");
+            Assert.True(input.TryGetTouch(9002L, 5L, out TouchPoint d2Tp), "Explicit device 9002 unaffected");
+            Assert.Equal((byte)TouchPhase.Stationary, (byte)d2Tp.Phase, "Device 9002 stayed Stationary");
+            Assert.Near(900f, d2Tp.X, 1e-3f, "Device 9002 X preserved");
+        }
+        finally
+        {
+            sender?.Dispose();
+            TuioSystem.Shutdown(ref tuio);
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after coexistence test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after coexistence test");
+    }
+
+    // =========================================================================
+    // 12. TUIO -> InputState: Zero-GC Verification on ApplyCursorsToInput & ApplyToInput
+    // =========================================================================
+
+    private static unsafe void TestInputBridgeZeroGcHotPath()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(512 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+
+        TuioState tuio = default;
+        Socket? sender = null;
+
+        try
+        {
+            TuioSystem.Init(ref tuio, ref alloc.Persistent, log: null, maxReceivers: 2);
+            TuioConfig loopbackCfg = TuioConfig.Loopback;
+            TuioReceiverHandle h = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
+            Assert.True(h.IsValid, "Zero-GC bridge receiver started");
+            ushort port = TuioSystem.GetBoundPort(in tuio, h);
+
+            sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            var ep = new IPEndPoint(IPAddress.Loopback, port);
+            byte[] udpBuf = new byte[512];
+            WriteSingleCursorBundle(udpBuf, 42, 0.4f, 0.6f, fseq: 1, out int udpLen);
+            sender.SendTo(udpBuf, 0, udpLen, SocketFlags.None, ep);
+            Assert.True(WaitForPoll(ref tuio, h, timeoutMs: 5000), "Zero-GC bridge initial UDP frame polled");
+
+            InputState input = default;
+            TuioParserState parser = default;
+            TuioConfig cfg = TuioConfig.Default;
+            byte* pktBuf = stackalloc byte[512];
+            Span<byte> pktSpan = new Span<byte>(pktBuf, 512);
+            TuioCursor* cursorBuf = stackalloc TuioCursor[8];
+            Span<TuioCursor> cursors = new Span<TuioCursor>(cursorBuf, 8);
+
+            // Warmup all paths so JIT compilation happens before GC measurement
+            input.BeginFrame();
+            WriteSingleCursorBundle(pktSpan, 7, 0.2f, 0.3f, fseq: 1, out int len);
+            TuioSystem.ProcessPacket(ref parser, pktSpan.Slice(0, len), in cfg);
+            cursors[0] = new TuioCursor
+            {
+                SessionId = 1,
+                X = 0.1f,
+                Y = 0.2f,
+            };
+            cursors[1] = new TuioCursor
+            {
+                SessionId = 2,
+                X = 0.8f,
+                Y = 0.9f,
+            };
+            _ = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 2), ref input, 1920, 1080, touchDeviceId: 4001L);
+            _ = TuioSystem.ApplyToInput(in parser, ref input, 1920, 1080, touchDeviceId: 4002L);
+            _ = TuioSystem.ApplyToInput(in tuio, h, ref input, 1920, 1080);
+            input.BeginFrame();
+            _ = TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor>.Empty, ref input, 1920, 1080, touchDeviceId: 4001L);
+
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            int totalApplied = 0;
+            for (int frame = 0; frame < 500; frame++)
+            {
+                input.BeginFrame();
+
+                if ((frame & 3) == 3)
+                {
+                    totalApplied += TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor>.Empty, ref input, 1920, 1080, touchDeviceId: 4001L);
+                }
+                else
+                {
+                    float t = (frame & 15) / 15f;
+                    cursors[0] = new TuioCursor
+                    {
+                        SessionId = 1,
+                        X = t,
+                        Y = 0.25f,
+                    };
+                    cursors[1] = new TuioCursor
+                    {
+                        SessionId = 2,
+                        X = 0.50f,
+                        Y = 0.75f,
+                    };
+                    totalApplied += TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 2), ref input, 1920, 1080, touchDeviceId: 4001L);
+                }
+
+                WriteSingleCursorBundle(pktSpan, 7, (frame & 31) / 31f, 0.5f, fseq: frame + 2, out len);
+                TuioSystem.ProcessPacket(ref parser, pktSpan.Slice(0, len), in cfg);
+                totalApplied += TuioSystem.ApplyToInput(in parser, ref input, 1920, 1080, touchDeviceId: 4002L);
+
+                _ = TuioSystem.Poll(ref tuio, h);
+                totalApplied += TuioSystem.ApplyToInput(in tuio, h, ref input, 1920, 1080);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.True(totalApplied > 0, "Zero-GC bridge loop applied touches");
+            Assert.Equal(0L, gcAfter - gcBefore, "ApplyCursorsToInput & ApplyToInput allocate 0 GC bytes");
+        }
+        finally
+        {
+            sender?.Dispose();
+            TuioSystem.Shutdown(ref tuio);
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after zero-GC bridge test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after zero-GC bridge test");
     }
 
     // =========================================================================
