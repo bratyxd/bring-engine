@@ -109,14 +109,19 @@ TuioReceiverHandle wallRx = TuioSystem.StartReceiver(ref tuio, port: TuioSystem.
 bool active = TuioSystem.IsActive(in tuio, wallRx);
 ushort boundPort = TuioSystem.GetBoundPort(in tuio, wallRx);
 
-// 3. Per Logic-Thread frame (0 GC — call after PlatformSystem.PollEvents / input.BeginFrame)
+// 3. Per-frame TUIO poll & bridge (0 GC):
+// - In 2-thread pipelined games (EnginePipelineSystem): call Poll + ApplyToInput on the persistent
+//   Main-Thread `mainInput` right after `PlatformSystem.PollEvents(ref window, ref mainInput)` at the
+//   quiescent frame barrier (BEFORE snapshotting `PipelineFrameInput.Input = mainInput`), so Logic Thread
+//   reads unified `world.Input.Touches` without overwriting prior TUIO contact history each frame.
+// - In single-threaded or headless loops: call Poll + ApplyToInput right after `input.BeginFrame()`.
 bool hasNewTuioFrame = TuioSystem.Poll(ref tuio, wallRx);
 
-// Project /tuio/2Dcur cursors directly into InputState.Touches as TouchSource.Tuio (0 GC)
+// Project /tuio/2Dcur cursors directly into persistent InputState.Touches as TouchSource.Tuio (0 GC)
 int activeTuioTouches = TuioSystem.ApplyToInput(
     in tuio,
     wallRx,
-    ref input,
+    ref mainInput,
     window.PixelWidth,
     window.PixelHeight);
 
@@ -145,7 +150,7 @@ TuioSystem.Shutdown(ref tuio);
 | `FlipX`, `FlipY` | `0`, `0` | Mirrors horizontal (`1 - x`, `-vx`) or vertical (`1 - y`, `-vy`) axes (ceiling/rear projectors or Y-up sensors); transforms `TuioObject.Angle` and angular rates consistently. |
 | `ClampToUnitRect` | `1` | Clamps calibrated `X`/`Y` to `[0..1]` after crop/swap/flip. |
 
-**Exact calibration pipeline order**: `NaN/Inf → 0f` sanitize → ROI crop (`[Min..Max] → [0..1]`) → `SwapXY` → `FlipX`/`FlipY` → optional `ClampToUnitRect`. Passing an all-zero `default(TuioConfig)` is normalized automatically to `TuioConfig.Default` (`ClampToUnitRect = 1`, `[0..1]`).
+**Exact calibration pipeline order**: `NaN/Inf → 0f` sanitize → ROI crop (`[Min..Max] → [0..1]`) → `SwapXY` → `FlipX`/`FlipY` → optional `ClampToUnitRect`. Passing an all-zero `default(TuioConfig)` is normalized automatically to `TuioConfig.Default` (`ClampToUnitRect = 1`, `[0..1]`). Always initialize partial `TuioConfig` overrides from `TuioConfig.Default`, `TuioConfig.Loopback`, or `new TuioConfig { ... }` (never `default(TuioConfig)` followed by mutating a single field, which leaves `ClampToUnitRect == 0`).
 
 ### Multi-Receiver & SDL Touch Coexistence (`DefaultTouchDeviceId`)
 - `TuioSystem.DefaultTouchDeviceId = 0x5455_494F_0000_0000L` (`"TUIO" << 32`).
@@ -184,30 +189,37 @@ TuioSystem.ResetParser(ref parser);
 `TuioSystem.ApplyCursorsToInput(ReadOnlySpan<TuioCursor> cursors, ref InputState input, int pixelWidth, int pixelHeight, long touchDeviceId = 0)` is also available when you want to project custom-filtered or merged cursor spans into `InputState` with 0 GC.
 
 ### Interactive 3D Wall Example (`InputState.Touches` + `CameraSystem.ScreenToWorldRay`)
-Because both native SDL3 touchscreens (`TouchSource.SdlTouch`) and TUIO trackers (`TouchSource.Tuio`) write backing-pixel coordinates into `InputState.Touches`, a single View/Logic loop handles both identically with 0 GC:
+Because both native SDL3 touchscreens (`TouchSource.SdlTouch`) and TUIO trackers (`TouchSource.Tuio`) write backing-pixel coordinates into `InputState.Touches`, a single View/Logic loop handles both identically with 0 GC.
+
+> [!IMPORTANT]
+> **2-Thread Pipeline & Fixed-Timestep Rules**:
+> - In 2-thread pipelined games (`EnginePipelineSystem`), `world.Input = frameIn.Input` overwrites `world.Input` every frame from the Main Thread's `mainInput`. Always call `TuioSystem.Poll` + `TuioSystem.ApplyToInput(..., ref mainInput, window.PixelWidth, window.PixelHeight)` on the persistent `mainInput` right after `PlatformSystem.PollEvents(ref window, ref mainInput)` at the quiescent frame barrier (before snapshotting `PipelineFrameInput.Input = mainInput`). Calling `ApplyToInput` on `world.Input` inside the Logic Thread would wipe prior TUIO contacts each frame and break `Began`/`Moved`/`Stationary`/`Ended` transitions and deltas.
+> - In single-threaded or headless loops, call `TuioSystem.Poll` + `TuioSystem.ApplyToInput` right after `input.BeginFrame()`.
+> - Note on `TickInputLatch`: `TickInputLatchSystem.ConsumeTick` passes `InputState.Touches` through unchanged across multi-tick frames; process 1-frame `TouchPhase.Began`/`Ended`/`Cancelled` edges once per frame (or guard them on fixed tick `0`) so multi-tick catch-up frames do not double-fire touch edges.
 
 ```csharp
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Networking;
+using BringEngine.Rendering.Platform;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Input;
 using BringEngine.Simulation.World;
 
+// Main Thread frame barrier (before snapshotting PipelineFrameInput.Input = mainInput):
+// PlatformSystem.PollEvents(ref window, ref mainInput);
+// TuioSystem.Poll(ref tuio, wallRx);
+// TuioSystem.ApplyToInput(in tuio, wallRx, ref mainInput, window.PixelWidth, window.PixelHeight);
+
 public static unsafe class InteractiveWallSystem
 {
+    // Logic Thread (reads unified SDL3 + TUIO contacts from world.Input.Touches; 0 GC)
     public static void UpdateWallTouches(
         ref EngineWorld world,
-        ref TuioState tuio,
-        TuioReceiverHandle wallRx,
         CameraHandle wallCam,
         int pixelWidth,
         int pixelHeight)
     {
-        // 1. Drain latest TUIO UDP snapshot and bridge /tuio/2Dcur into world.Input.Touches (0 GC)
-        TuioSystem.Poll(ref tuio, wallRx);
-        TuioSystem.ApplyToInput(in tuio, wallRx, ref world.Input, pixelWidth, pixelHeight);
-
         if (!CameraSystem.TryReadCamera(in world.Cameras, wallCam, out CameraData cam))
         {
             return;
@@ -216,7 +228,7 @@ public static unsafe class InteractiveWallSystem
         // Interactive wall surface at Z = 0 facing +Z toward the camera
         Plane wallPlane = Plane.FromEquation(0f, 0f, 1f, 0f);
 
-        // 2. Iterate all active & 1-frame Ended/Cancelled contacts (SDL touch + TUIO unified)
+        // Iterate all active & 1-frame Ended/Cancelled contacts (SDL touch + TUIO unified)
         for (int i = 0; i < world.Input.TouchCount; i++)
         {
             TouchPoint tp = world.Input.GetTouch(i);
@@ -272,7 +284,7 @@ Namespace: `BringEngine.Rendering.Platform` ([`SdlPlatform.cs`](../../src/BringE
 | `PlatformSystem.GetDisplayCount()` | Returns connected display count (`0` if video not initialized). **0 GC, Main Thread only.** |
 | `PlatformSystem.GetDisplays(Span<DisplayInfo> destination)` | Fills `destination` with up to `min(connected, destination.Length)` entries (`0` GC, `0` native leaks via `SDL_GetDisplays` + `SDL.Free`). **Main Thread only.** |
 | `PlatformSystem.InitWindow(title, width, height, hidden, mode, log, int displayIndex = -1)` | Pass `displayIndex >= 0` (when `hidden == false`) to open directly on that monitor/projector via `SDL_CreateWindowWithProperties`. In `BorderlessFullscreen`, sizes to `BoundsWidth x BoundsHeight` at `(BoundsX, BoundsY)` and enters borderless desktop fullscreen; in `Windowed`, centers inside usable bounds. If `displayIndex` is out of range, logs a `[WARN]` via `LogSystem` and falls back cleanly to the primary display. |
-| `PlatformSystem.MoveToDisplay(ref PlatformWindow win, int displayIndex, LogState* log = null)` | Moves a running `BorderlessFullscreen` or `Windowed` window onto `displayIndex` at runtime (safely toggling fullscreen off/on with `SDL.SyncWindow` when needed), syncs pixel/logical sizes, sets `win.Resized = 1` when the display changes, updates `win.DisplayIndex`, and logs `[INFO]` (or `[WARN]` on invalid handle / out-of-range index / SDL error). **Main Thread only.** |
+| `PlatformSystem.MoveToDisplay(ref PlatformWindow win, int displayIndex, LogState* log = null)` | Moves a running `BorderlessFullscreen` or `Windowed` window onto `displayIndex` at runtime (staging size+position inside target bounds before re-entering fullscreen with `SDL.SyncWindow`), syncs pixel/logical sizes, verifies actual display ID (returning `false` with `[WARN]` if the window manager refuses/overrides the move), sets `win.Resized = 1` when the display changes, updates `win.DisplayIndex`, and logs `[INFO]` (or `[WARN]` on invalid handle / out-of-range index / SDL error). **Main Thread only.** |
 | `PlatformSystem.GetCurrentDisplayIndex(in PlatformWindow win)` | Returns current 0-based display index for `win`, or `-1` if null/unresolved. **0 GC, Main Thread only.** |
 
 ### Headless-Safe Pure Display Helpers
@@ -280,6 +292,7 @@ For CLI validation and deterministic tests without initializing SDL video:
 - `PlatformSystem.TryResolveDisplayIndex(ReadOnlySpan<DisplayInfo> displays, int requestedDisplayIndex, out int resolvedIndex)` — returns `true` for negative (default → primary) or in-range indices; returns `false` with primary fallback index (or `-1` if empty) when out of range.
 - `PlatformSystem.FindDisplayIndexById(ReadOnlySpan<DisplayInfo> displays, uint displayId)` — returns 0-based index or `-1`.
 - `PlatformSystem.ComputeWindowPositionForDisplay(in DisplayInfo display, int windowWidth, int windowHeight, WindowMode mode, out int x, out int y)` — returns `(BoundsX, BoundsY)` for `BorderlessFullscreen`, or centered coordinates within `Usable*` (falling back to `Bounds*`) for `Windowed`.
+- `PlatformSystem.ComputeFullscreenStagingRectForDisplay(in DisplayInfo display, int currentWidth, int currentHeight, out int x, out int y, out int width, out int height)` — clamps and centers an un-fullscreened staging rect strictly inside `display` bounds so transitioning from a larger monitor onto a smaller negative-origin display never snaps back.
 
 ### Kiosk & Dual-Monitor Projector Example
 ```csharp

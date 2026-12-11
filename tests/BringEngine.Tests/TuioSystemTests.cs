@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
@@ -30,6 +31,11 @@ public static class TuioSystemTests
         Assert.Run("Tuio_InputBridge_SimultaneousMultiCursorWallAndCapacity", &TestInputBridgeSimultaneousMultiCursorWall);
         Assert.Run("Tuio_InputBridge_CoexistenceSdlSyntheticAndMultiReceiverUdp", &TestInputBridgeCoexistenceAndMultiReceiverUdp);
         Assert.Run("Tuio_InputBridge_ZeroGcHotPath", &TestInputBridgeZeroGcHotPath);
+        Assert.Run("Tuio_ConcurrentLifecycle_PollStopAndDoubleShutdownZeroLeak", &TestConcurrentLifecyclePollStopAndDoubleShutdown);
+        Assert.Run("Tuio_ReceiveErrorPolicy_InterruptedRetryAndFatalExit", &TestReceiveErrorContinueHelper);
+        Assert.Run("Tuio_CleanShutdown_ZeroFirstChanceExceptionsWithHookEnabled", &TestCleanShutdownZeroExceptionsWithHookEnabled);
+        Assert.Run("Tuio_InputBridge_FocusLostPreservesSameFrameCancelledEdge", &TestInputBridgeFocusLostPreservesCancelledEdge);
+        Assert.Run("Tuio_Logging_ZeroGcTuioReceiverHandleFormatting", &TestLogZeroGcTuioReceiverHandleFormatting);
     }
 
     // =========================================================================
@@ -852,37 +858,46 @@ public static class TuioSystemTests
             _ = TuioSystem.IsActive(in tuio, h);
             _ = TuioSystem.GetBoundPort(in tuio, h);
 
-            // Send a burst of frames and wait for the background receiver thread to enqueue them
-            for (int f = 2; f <= 6; f++)
+            // Send bursts and verify PublishSnapshot happens-before LiveFramesCommitted (R3):
+            // as soon as GetStats().FramesCommitted reaches expectedTotal, Poll() MUST immediately yield that frame with 0 GC.
+            int nextFseq = 2;
+            for (int burst = 0; burst < 3; burst++)
             {
-                WriteSingleCursorBundle(udpBuf, 9, 0.1f * f, 0.5f, fseq: f, out udpLen);
-                sender.SendTo(udpBuf, 0, udpLen, SocketFlags.None, endpoint);
+                int burstEnd = nextFseq + 4;
+                for (int f = nextFseq; f <= burstEnd; f++)
+                {
+                    WriteSingleCursorBundle(udpBuf, 9, 0.05f * f, 0.5f, fseq: f, out udpLen);
+                    sender.SendTo(udpBuf, 0, udpLen, SocketFlags.None, endpoint);
+                }
+
+                ulong expectedFrames = (ulong)burstEnd;
+                Stopwatch sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 5000 && TuioSystem.GetStats(in tuio, h).FramesCommitted < expectedFrames)
+                {
+                    Thread.Sleep(1);
+                }
+
+                Assert.True(TuioSystem.GetStats(in tuio, h).FramesCommitted >= expectedFrames, $"UDP burst {burst} received by background thread");
+
+                // Measure Logic-Thread Poll (with queued frames) + empty Poll + GetCursors + GetObjects + GetStats
+                long gcBeforePoll = GC.GetAllocatedBytesForCurrentThread();
+                bool gotFrame = TuioSystem.Poll(ref tuio, h);
+                bool gotEmpty = TuioSystem.Poll(ref tuio, h);
+                int polledCursors = TuioSystem.GetCursors(in tuio, h, cursors);
+                int polledObjects = TuioSystem.GetObjects(in tuio, h, objects);
+                TuioStats polledStats = TuioSystem.GetStats(in tuio, h);
+                bool activeCheck = TuioSystem.IsActive(in tuio, h);
+                ushort portCheck = TuioSystem.GetBoundPort(in tuio, h);
+                long gcAfterPoll = GC.GetAllocatedBytesForCurrentThread();
+
+                Assert.True(gotFrame && !gotEmpty && activeCheck && portCheck == port, $"UDP Poll state valid (burst {burst})");
+                Assert.Equal(1, polledCursors, $"Polled cursor count == 1 (burst {burst})");
+                Assert.Equal(0, polledObjects, $"Polled object count == 0 (burst {burst})");
+                Assert.Equal(burstEnd, polledStats.LastFseq, $"Latest burst {burst} fseq == {burstEnd}");
+                Assert.Equal(0L, gcAfterPoll - gcBeforePoll, $"TuioSystem UDP Poll + GetCursors/Objects/Stats allocates 0 GC bytes (burst {burst})");
+
+                nextFseq = burstEnd + 1;
             }
-
-            Stopwatch sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 5000 && TuioSystem.GetStats(in tuio, h).FramesCommitted < 6)
-            {
-                Thread.Sleep(1);
-            }
-
-            Assert.True(TuioSystem.GetStats(in tuio, h).FramesCommitted >= 6, "UDP burst received by background thread");
-
-            // Measure Logic-Thread Poll (with queued frames) + empty Poll + GetCursors + GetObjects + GetStats
-            long gcBeforePoll = GC.GetAllocatedBytesForCurrentThread();
-            bool gotFrame = TuioSystem.Poll(ref tuio, h);
-            bool gotEmpty = TuioSystem.Poll(ref tuio, h);
-            int polledCursors = TuioSystem.GetCursors(in tuio, h, cursors);
-            int polledObjects = TuioSystem.GetObjects(in tuio, h, objects);
-            TuioStats polledStats = TuioSystem.GetStats(in tuio, h);
-            bool activeCheck = TuioSystem.IsActive(in tuio, h);
-            ushort portCheck = TuioSystem.GetBoundPort(in tuio, h);
-            long gcAfterPoll = GC.GetAllocatedBytesForCurrentThread();
-
-            Assert.True(gotFrame && !gotEmpty && activeCheck && portCheck == port, "UDP Poll state valid");
-            Assert.Equal(1, polledCursors, "Polled cursor count == 1");
-            Assert.Equal(0, polledObjects, "Polled object count == 0");
-            Assert.Equal(6, polledStats.LastFseq, "Latest burst fseq == 6");
-            Assert.Equal(0L, gcAfterPoll - gcBeforePoll, "TuioSystem UDP Poll + GetCursors/Objects/Stats allocates 0 GC bytes");
         }
         finally
         {
@@ -1461,6 +1476,405 @@ public static class TuioSystemTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after zero-GC bridge test");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after zero-GC bridge test");
+    }
+
+    // =========================================================================
+    // 13. Concurrent Lifecycle Stress (R1): Poll/GetStats + StopReceiver + Double Shutdown
+    // =========================================================================
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct ConcurrentLifecycleCtx
+    {
+        public TuioState* State;
+        public TuioReceiverHandle Handle1;
+        public TuioReceiverHandle Handle2;
+        public int GoFlag;
+        public int StopReaders;
+        public int ExceptionCount;
+    }
+
+    private static unsafe void ReaderWorkerEntry(object? arg)
+    {
+        if (arg is not nint raw || raw == nint.Zero)
+        {
+            return;
+        }
+
+        ConcurrentLifecycleCtx* ctx = (ConcurrentLifecycleCtx*)raw;
+        TuioCursor* curBuf = stackalloc TuioCursor[8];
+        TuioObject* objBuf = stackalloc TuioObject[8];
+        Span<TuioCursor> cursors = new Span<TuioCursor>(curBuf, 8);
+        Span<TuioObject> objects = new Span<TuioObject>(objBuf, 8);
+        InputState localInput = default;
+
+        while (Volatile.Read(ref ctx->GoFlag) == 0)
+        {
+            Thread.Yield();
+        }
+
+        try
+        {
+            while (Volatile.Read(ref ctx->StopReaders) == 0)
+            {
+                _ = TuioSystem.Poll(ref *ctx->State, ctx->Handle1);
+                _ = TuioSystem.GetStats(in *ctx->State, ctx->Handle1);
+                _ = TuioSystem.GetCursors(in *ctx->State, ctx->Handle1, cursors);
+                _ = TuioSystem.GetObjects(in *ctx->State, ctx->Handle1, objects);
+                _ = TuioSystem.IsActive(in *ctx->State, ctx->Handle1);
+                _ = TuioSystem.GetBoundPort(in *ctx->State, ctx->Handle1);
+                localInput.BeginFrame();
+                _ = TuioSystem.ApplyToInput(in *ctx->State, ctx->Handle1, ref localInput, 1920, 1080);
+
+                _ = TuioSystem.Poll(ref *ctx->State, ctx->Handle2);
+                _ = TuioSystem.GetStats(in *ctx->State, ctx->Handle2);
+            }
+        }
+        catch
+        {
+            Interlocked.Increment(ref ctx->ExceptionCount);
+        }
+    }
+
+    private static unsafe void StopReceiverWorkerEntry(object? arg)
+    {
+        if (arg is not nint raw || raw == nint.Zero)
+        {
+            return;
+        }
+
+        ConcurrentLifecycleCtx* ctx = (ConcurrentLifecycleCtx*)raw;
+        while (Volatile.Read(ref ctx->GoFlag) == 0)
+        {
+            Thread.Yield();
+        }
+
+        try
+        {
+            TuioSystem.StopReceiver(ref *ctx->State, ctx->Handle1);
+        }
+        catch
+        {
+            Interlocked.Increment(ref ctx->ExceptionCount);
+        }
+    }
+
+    private static unsafe void StartReceiverWorkerEntry(object? arg)
+    {
+        if (arg is not nint raw || raw == nint.Zero)
+        {
+            return;
+        }
+
+        ConcurrentLifecycleCtx* ctx = (ConcurrentLifecycleCtx*)raw;
+        while (Volatile.Read(ref ctx->GoFlag) == 0)
+        {
+            Thread.Yield();
+        }
+
+        try
+        {
+            TuioConfig cfg = TuioConfig.Loopback;
+            _ = TuioSystem.StartReceiver(ref *ctx->State, port: 0, in cfg);
+        }
+        catch
+        {
+            Interlocked.Increment(ref ctx->ExceptionCount);
+        }
+    }
+
+    private static unsafe void ShutdownWorkerEntry(object? arg)
+    {
+        if (arg is not nint raw || raw == nint.Zero)
+        {
+            return;
+        }
+
+        ConcurrentLifecycleCtx* ctx = (ConcurrentLifecycleCtx*)raw;
+        while (Volatile.Read(ref ctx->GoFlag) == 0)
+        {
+            Thread.Yield();
+        }
+
+        try
+        {
+            TuioSystem.Shutdown(ref *ctx->State);
+        }
+        catch
+        {
+            Interlocked.Increment(ref ctx->ExceptionCount);
+        }
+    }
+
+    private static unsafe void TestConcurrentLifecyclePollStopAndDoubleShutdown()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        for (int iter = 0; iter < 5; iter++)
+        {
+            var alloc = EngineAllocators.Create(512 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+            TuioState* tuio = alloc.Persistent.Alloc<TuioState>(1, 64);
+            *tuio = default;
+            ConcurrentLifecycleCtx* ctx = alloc.Persistent.Alloc<ConcurrentLifecycleCtx>(1, 64);
+            *ctx = default;
+            Socket? sender = null;
+
+            try
+            {
+                TuioSystem.Init(ref *tuio, ref alloc.Persistent, log: null, maxReceivers: 4);
+                TuioConfig loopbackCfg = TuioConfig.Loopback;
+                TuioReceiverHandle h1 = TuioSystem.StartReceiver(ref *tuio, port: 0, in loopbackCfg);
+                TuioReceiverHandle h2 = TuioSystem.StartReceiver(ref *tuio, port: 0, in loopbackCfg);
+                Assert.True(h1.IsValid && h2.IsValid, $"Concurrent iter {iter}: both receivers started");
+
+                // Push a real UDP packet so Poll/GetCursors/ApplyToInput exercise populated snapshots
+                sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                byte[] pkt = new byte[256];
+                WriteSingleCursorBundle(pkt, 77, 0.4f, 0.6f, fseq: 1, out int pktLen);
+                sender.SendTo(pkt, 0, pktLen, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, TuioSystem.GetBoundPort(in *tuio, h1)));
+                Assert.True(WaitForPoll(ref *tuio, h1, timeoutMs: 3000), $"Concurrent iter {iter}: initial packet polled");
+
+                ctx->State = tuio;
+                ctx->Handle1 = h1;
+                ctx->Handle2 = h2;
+
+                var reader1 = new Thread(ReaderWorkerEntry) { IsBackground = true };
+                var reader2 = new Thread(ReaderWorkerEntry) { IsBackground = true };
+                var stopper = new Thread(StopReceiverWorkerEntry) { IsBackground = true };
+                var starter = new Thread(StartReceiverWorkerEntry) { IsBackground = true };
+                var shutdownA = new Thread(ShutdownWorkerEntry) { IsBackground = true };
+                var shutdownB = new Thread(ShutdownWorkerEntry) { IsBackground = true };
+
+                nint ctxPtr = (nint)ctx;
+                reader1.Start(ctxPtr);
+                reader2.Start(ctxPtr);
+                stopper.Start(ctxPtr);
+                starter.Start(ctxPtr);
+                shutdownA.Start(ctxPtr);
+                shutdownB.Start(ctxPtr);
+
+                Volatile.Write(ref ctx->GoFlag, 1);
+
+                Assert.True(stopper.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: stopper joined");
+                Assert.True(starter.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: starter joined");
+                Assert.True(shutdownA.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: shutdownA joined");
+                Assert.True(shutdownB.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: shutdownB joined");
+
+                Volatile.Write(ref ctx->StopReaders, 1);
+                Assert.True(reader1.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: reader1 joined");
+                Assert.True(reader2.Join(TimeSpan.FromSeconds(10)), $"Concurrent iter {iter}: reader2 joined");
+
+                Assert.Equal(0, Volatile.Read(ref ctx->ExceptionCount), $"Concurrent iter {iter}: zero exceptions across all racing threads");
+            }
+            finally
+            {
+                sender?.Dispose();
+                TuioSystem.Shutdown(ref *tuio);
+                alloc.Dispose();
+            }
+
+            Assert.Equal(0L, NativeMemoryTracker.LiveBytes, $"Concurrent iter {iter}: zero native leaks");
+            Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, $"Concurrent iter {iter}: zero live native blocks");
+        }
+    }
+
+    // =========================================================================
+    // 14. Socket Receive Error Policy (R2): EINTR Retry vs Fatal Exit
+    // =========================================================================
+
+    private static void TestReceiveErrorContinueHelper()
+    {
+        // Linux/macOS EINTR (SocketError.Interrupted) MUST retry when StopRequested == false, and exit when true
+        Assert.True(
+            TuioSystem.ShouldContinueAfterReceiveError(SocketError.Interrupted, stopRequested: false),
+            "Interrupted retries when stopRequested=false");
+        Assert.True(
+            !TuioSystem.ShouldContinueAfterReceiveError(SocketError.Interrupted, stopRequested: true),
+            "Interrupted exits when stopRequested=true");
+
+        // Transient errors retry when running and exit on stop
+        Assert.True(
+            TuioSystem.ShouldContinueAfterReceiveError(SocketError.TimedOut, stopRequested: false),
+            "TimedOut retries when stopRequested=false");
+        Assert.True(
+            !TuioSystem.ShouldContinueAfterReceiveError(SocketError.TimedOut, stopRequested: true),
+            "TimedOut exits when stopRequested=true");
+        Assert.True(
+            TuioSystem.ShouldContinueAfterReceiveError(SocketError.ConnectionReset, stopRequested: false),
+            "ConnectionReset retries when stopRequested=false");
+        Assert.True(
+            TuioSystem.ShouldContinueAfterReceiveError(SocketError.WouldBlock, stopRequested: false),
+            "WouldBlock retries when stopRequested=false");
+
+        // Fatal socket errors always exit even when stopRequested == false
+        Assert.True(
+            !TuioSystem.ShouldContinueAfterReceiveError(SocketError.OperationAborted, stopRequested: false),
+            "OperationAborted exits when stopRequested=false");
+        Assert.True(
+            !TuioSystem.ShouldContinueAfterReceiveError(SocketError.Shutdown, stopRequested: false),
+            "Shutdown exits when stopRequested=false");
+        Assert.True(
+            !TuioSystem.ShouldContinueAfterReceiveError(SocketError.NotSocket, stopRequested: false),
+            "NotSocket exits when stopRequested=false");
+    }
+
+    // =========================================================================
+    // 15. Clean Shutdown with LogSystem FirstChanceException Hook Enabled (R4)
+    // =========================================================================
+
+    private static unsafe void TestCleanShutdownZeroExceptionsWithHookEnabled()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(1 * 1024 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"bring_tuio_hook_{Guid.NewGuid():N}");
+        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
+        LogSystem.Start(log, ref alloc.Persistent, appName: "TuioHookTest", directoryOverride: tempLogDir, hookExceptions: true);
+
+        TuioState tuio = default;
+        Socket? sender = null;
+
+        try
+        {
+            TuioSystem.Init(ref tuio, ref alloc.Persistent, log, maxReceivers: 2);
+            TuioConfig loopbackCfg = TuioConfig.Loopback;
+            TuioReceiverHandle h1 = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
+            TuioReceiverHandle h2 = TuioSystem.StartReceiver(ref tuio, port: 0, in loopbackCfg);
+            Assert.True(h1.IsValid && h2.IsValid, "Hook test: both receivers started");
+
+            sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            byte[] sendBuf = new byte[256];
+            WriteSingleCursorBundle(sendBuf, 12, 0.3f, 0.7f, fseq: 1, out int len);
+            sender.SendTo(sendBuf, 0, len, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, TuioSystem.GetBoundPort(in tuio, h1)));
+            sender.SendTo(sendBuf, 0, len, SocketFlags.None, new IPEndPoint(IPAddress.Loopback, TuioSystem.GetBoundPort(in tuio, h2)));
+            Assert.True(WaitForPoll(ref tuio, h1, timeoutMs: 5000), "Hook test: receiver 1 polled");
+            Assert.True(WaitForPoll(ref tuio, h2, timeoutMs: 5000), "Hook test: receiver 2 polled");
+
+            // Clean StopReceiver + Shutdown must NOT throw ObjectDisposedException on Socket.Receive
+            TuioSystem.StopReceiver(ref tuio, h1);
+            TuioSystem.Shutdown(ref tuio);
+
+            LogSystem.Flush(log);
+            long exceptionsLogged = Volatile.Read(ref log->TotalExceptionsLogged.Value);
+            Assert.Equal(0L, exceptionsLogged, "Clean StartReceiver -> UDP -> StopReceiver -> Shutdown logs 0 FirstChanceExceptions");
+        }
+        finally
+        {
+            sender?.Dispose();
+            TuioSystem.Shutdown(ref tuio);
+            LogSystem.Stop(log);
+            alloc.Dispose();
+            try
+            {
+                if (Directory.Exists(tempLogDir))
+                {
+                    Directory.Delete(tempLogDir, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after hook-enabled clean shutdown test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after hook-enabled clean shutdown test");
+    }
+
+    // =========================================================================
+    // 16. Same-Frame Focus-Lost Cancelled Edge Preservation (R5)
+    // =========================================================================
+
+    private static unsafe void TestInputBridgeFocusLostPreservesCancelledEdge()
+    {
+        InputState input = default;
+        TuioCursor* cursorBuf = stackalloc TuioCursor[2];
+        Span<TuioCursor> cursors = new Span<TuioCursor>(cursorBuf, 2);
+        cursors[0] = new TuioCursor
+        {
+            SessionId = 55,
+            X = 0.5f,
+            Y = 0.5f,
+        };
+
+        // Frame 1: cursor begins
+        input.BeginFrame();
+        Assert.Equal(1, TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080), "Frame 1 applied cursor");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 55L, out TouchPoint tp), "Frame 1 touch found");
+        Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, "Frame 1 phase == Began");
+
+        // Frame 2: BeginFrame -> Stationary -> ApplyFocusLost marks Cancelled -> same-frame ApplyCursorsToInput MUST NOT overwrite Cancelled
+        input.BeginFrame();
+        InputSystem.ApplyFocusLost(ref input);
+        int activeAfterFocusLoss = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(0, activeAfterFocusLoss, "Zero active TUIO touches on focus-loss frame");
+        Assert.Equal(1, input.TouchCount, "Cancelled touch remains readable for 1 frame");
+        Assert.Equal(0, input.ActiveTouchCount, "ActiveTouchCount == 0 while Cancelled");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 55L, out tp), "Cancelled touch readable");
+        Assert.Equal((byte)TouchPhase.Cancelled, (byte)tp.Phase, "Same-frame ApplyCursorsToInput preserves TouchPhase.Cancelled");
+        Assert.Near(0f, tp.Pressure, 1e-4f, "Cancelled touch pressure stays 0");
+
+        // Frame 3: BeginFrame compacts Cancelled slot, and persistent cursor cleanly fires fresh Began
+        input.BeginFrame();
+        Assert.Equal(0, input.TouchCount, "Cancelled touch compacted on Frame 3 BeginFrame");
+        int activeFrame3 = TuioSystem.ApplyCursorsToInput(cursors.Slice(0, 1), ref input, 1920, 1080);
+        Assert.Equal(1, activeFrame3, "Frame 3 cursor re-applied cleanly");
+        Assert.True(input.TryGetTouch(TuioSystem.DefaultTouchDeviceId, 55L, out tp), "Frame 3 touch present");
+        Assert.Equal((byte)TouchPhase.Began, (byte)tp.Phase, "Frame 3 cleanly re-begins as TouchPhase.Began");
+    }
+
+    // =========================================================================
+    // 17. Zero-GC LogInterpolatedStringHandler Formatting for TuioReceiverHandle (R6)
+    // =========================================================================
+
+    private static unsafe void TestLogZeroGcTuioReceiverHandleFormatting()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(512 * 1024, 64 * 1024, 64 * 1024, 64 * 1024);
+        string tempLogDir = Path.Combine(Path.GetTempPath(), $"bring_tuio_logfmt_{Guid.NewGuid():N}");
+        LogState* log = alloc.Persistent.Alloc<LogState>(1, 64);
+        LogSystem.Start(log, ref alloc.Persistent, appName: "TuioLogFmt", directoryOverride: tempLogDir, hookExceptions: false);
+
+        try
+        {
+            TuioReceiverHandle validHandle = TuioReceiverHandle.Create(3u, 2u);
+            TuioReceiverHandle invalidHandle = TuioReceiverHandle.Invalid;
+
+            // Warm up JIT for interpolated handler path
+            LogSystem.Info(log, $"warmup rx={validHandle} bad={invalidHandle}");
+            LogSystem.Flush(log);
+
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 64; i++)
+            {
+                LogSystem.Info(log, $"rx={validHandle}");
+                LogSystem.Info(log, $"rx={invalidHandle}");
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Logging valid and invalid TuioReceiverHandle allocates 0 GC bytes");
+
+            LogSystem.Flush(log);
+            string logPath = Path.Combine(tempLogDir, LogState.DefaultFileName);
+            string content = File.ReadAllText(logPath);
+            Assert.True(content.Contains("rx=TuioReceiver(3:g2)", StringComparison.Ordinal), "Valid TuioReceiverHandle formatted cleanly");
+            Assert.True(content.Contains("rx=TuioReceiver(Invalid)", StringComparison.Ordinal), "Invalid TuioReceiverHandle formatted cleanly");
+        }
+        finally
+        {
+            LogSystem.Stop(log);
+            alloc.Dispose();
+            try
+            {
+                if (Directory.Exists(tempLogDir))
+                {
+                    Directory.Delete(tempLogDir, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after TuioReceiverHandle logging test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after TuioReceiverHandle logging test");
     }
 
     // =========================================================================

@@ -223,7 +223,25 @@ public static unsafe partial class PlatformSystem
             {
                 SDL.SetWindowFullscreen(win, false);
                 SDL.SyncWindow(win);
-                SDL.SetWindowPosition(win, targetX, targetY);
+
+                int stageX = targetX;
+                int stageY = targetY;
+                if (targetDisplay.BoundsWidth > 0 && targetDisplay.BoundsHeight > 0)
+                {
+                    SDL.GetWindowSize(win, out int curW, out int curH);
+                    ComputeFullscreenStagingRectForDisplay(
+                        in targetDisplay,
+                        curW > 0 ? curW : width,
+                        curH > 0 ? curH : height,
+                        out stageX,
+                        out stageY,
+                        out int stageW,
+                        out int stageH);
+                    SDL.SetWindowSize(win, stageW, stageH);
+                    SDL.SyncWindow(win);
+                }
+
+                SDL.SetWindowPosition(win, stageX, stageY);
                 SDL.SyncWindow(win);
             }
 
@@ -398,7 +416,25 @@ public static unsafe partial class PlatformSystem
             {
                 SDL.SetWindowFullscreen(win.Window, false);
                 SDL.SyncWindow(win.Window);
-                bool posOk = SDL.SetWindowPosition(win.Window, targetX, targetY);
+
+                int stageX = targetX;
+                int stageY = targetY;
+                if (targetDisplay.BoundsWidth > 0 && targetDisplay.BoundsHeight > 0)
+                {
+                    SDL.GetWindowSize(win.Window, out int curW, out int curH);
+                    ComputeFullscreenStagingRectForDisplay(
+                        in targetDisplay,
+                        curW > 0 ? curW : win.LogicalWidth,
+                        curH > 0 ? curH : win.LogicalHeight,
+                        out stageX,
+                        out stageY,
+                        out int stageW,
+                        out int stageH);
+                    SDL.SetWindowSize(win.Window, stageW, stageH);
+                    SDL.SyncWindow(win.Window);
+                }
+
+                bool posOk = SDL.SetWindowPosition(win.Window, stageX, stageY);
                 SDL.SyncWindow(win.Window);
                 SDL.SetWindowFullscreenMode(win.Window, nint.Zero);
                 bool fsOk = SDL.SetWindowFullscreen(win.Window, true);
@@ -421,13 +457,40 @@ public static unsafe partial class PlatformSystem
         }
 
         SyncPixelSize(ref win);
+
+        uint actualDisplayId = SDL.GetDisplayForWindow(win.Window);
+        int actualIdx = GetDisplayIndexForWindowHandle(win.Window);
+        if (actualIdx >= 0)
+        {
+            win.DisplayIndex = actualIdx;
+        }
+
+        if (actualDisplayId != 0 && actualDisplayId != targetDisplay.DisplayId)
+        {
+            if (actualDisplayId != currentDisplayId)
+            {
+                win.Resized = 1;
+            }
+
+            if (log != null)
+            {
+                LogSystem.Warn(
+                    log,
+                    $"MoveToDisplay({displayIndex}) mismatch: requested display={displayIndex} id={targetDisplay.DisplayId} name='{targetDisplay.Name}', actual display={win.DisplayIndex} id={actualDisplayId}");
+            }
+
+            return false;
+        }
+
+        if (actualIdx < 0)
+        {
+            win.DisplayIndex = displayIndex;
+        }
+
         if (currentDisplayId != targetDisplay.DisplayId)
         {
             win.Resized = 1;
         }
-
-        int actualIdx = GetDisplayIndexForWindowHandle(win.Window);
-        win.DisplayIndex = actualIdx >= 0 ? actualIdx : displayIndex;
 
         if (moved && log != null)
         {
@@ -533,6 +596,33 @@ public static unsafe partial class PlatformSystem
         int offsetY = areaH > h ? (areaH - h) / 2 : 0;
         x = areaX + offsetX;
         y = areaY + offsetY;
+    }
+
+    /// <summary>
+    /// Computes an un-fullscreened staging size and top-left position whose center lies strictly inside
+    /// <paramref name="display"/> so SDL3 enters fullscreen on the intended monitor even when moving from
+    /// a larger display onto a smaller negative-origin (left/top) display (headless-safe pure helper).
+    /// </summary>
+    public static void ComputeFullscreenStagingRectForDisplay(
+        in DisplayInfo display,
+        int currentWidth,
+        int currentHeight,
+        out int x,
+        out int y,
+        out int width,
+        out int height)
+    {
+        int boundsW = display.BoundsWidth > 0 ? display.BoundsWidth : (currentWidth > 0 ? currentWidth : 640);
+        int boundsH = display.BoundsHeight > 0 ? display.BoundsHeight : (currentHeight > 0 ? currentHeight : 480);
+
+        int desiredW = currentWidth > 0 ? currentWidth : boundsW;
+        int desiredH = currentHeight > 0 ? currentHeight : boundsH;
+
+        width = desiredW <= boundsW ? desiredW : boundsW;
+        height = desiredH <= boundsH ? desiredH : boundsH;
+
+        x = display.BoundsX + ((boundsW - width) / 2);
+        y = display.BoundsY + ((boundsH - height) / 2);
     }
 
     private static int GetDisplayIndexForWindowHandle(nint windowHandle)

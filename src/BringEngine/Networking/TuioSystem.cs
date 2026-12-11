@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -205,6 +206,16 @@ internal unsafe struct TuioReceiverRuntime
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct TuioPoolHeader
+{
+    public int ShuttingDown;
+    public int StopClaimed;
+    public int StopCompleted;
+    public CachePaddedInt InFlightCalls;
+    public CachePaddedInt InFlightLifecycle;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct TuioReceiverSlot
 {
     public TuioReceiverRuntime* Runtime;
@@ -213,9 +224,11 @@ internal unsafe struct TuioReceiverSlot
     public uint Generation;
     public int Active; // 0 = Free, 1 = Active, 2 = Starting/Stopping
     public int StopRequested;
+    public int StopClaimed; // 0 = Unclaimed, 1 = Claimed by StopReceiver or Shutdown
     public int PoolSlot;
     public int SlotIndex;
     public int ReceiverThreadId;
+    public CachePaddedInt InFlightCalls;
     public ushort RequestedPort;
     public ushort BoundPort;
 }
@@ -232,6 +245,7 @@ public unsafe struct TuioState
     public const ushort DefaultPort = 3333;
 
     internal TuioReceiverSlot* Receivers;
+    internal TuioPoolHeader* Header;
     public int MaxReceivers;
     public int PoolSlot;
     public LogState* Log;
@@ -341,11 +355,16 @@ public static unsafe class TuioSystem
         ArenaMarker mark = arena.SaveMarker();
         try
         {
+            TuioPoolHeader* header = arena.Alloc<TuioPoolHeader>(1, 64);
+            *header = default;
+
             TuioReceiverSlot* slots = arena.Alloc<TuioReceiverSlot>(maxReceivers, 64);
             for (int i = 0; i < maxReceivers; i++)
             {
+                slots[i] = default;
                 slots[i].Generation = 1;
                 slots[i].Active = 0;
+                slots[i].StopClaimed = 0;
                 slots[i].PoolSlot = poolSlot;
                 slots[i].SlotIndex = i;
                 slots[i].Log = log;
@@ -353,6 +372,7 @@ public static unsafe class TuioSystem
 
             state = default;
             state.Receivers = slots;
+            state.Header = header;
             state.MaxReceivers = maxReceivers;
             state.PoolSlot = poolSlot;
             state.Log = log;
@@ -383,146 +403,204 @@ public static unsafe class TuioSystem
         ushort port = DefaultPort,
         in TuioConfig config = default)
     {
-        if (state.Initialized == 0 || state.Receivers == null)
-        {
-            return TuioReceiverHandle.Invalid;
-        }
-
+        TuioPoolHeader* header = state.Header;
+        TuioReceiverSlot* slots = state.Receivers;
+        int maxReceivers = state.MaxReceivers;
         int poolSlot = state.PoolSlot;
-        if ((uint)poolSlot >= MaxInstances)
+        LogState* log = state.Log;
+
+        if (state.Initialized == 0 || slots == null || header == null || (uint)poolSlot >= MaxInstances)
         {
             return TuioReceiverHandle.Invalid;
         }
 
-        object? slotLock;
-        ManagedReceiverEntry[]? entries;
-        lock (s_poolLock)
+        if (Volatile.Read(ref header->ShuttingDown) != 0)
         {
-            if (!s_pools[poolSlot].InUse)
+            return TuioReceiverHandle.Invalid;
+        }
+
+        Interlocked.Increment(ref header->InFlightLifecycle.Value);
+        try
+        {
+            if (Volatile.Read(ref header->ShuttingDown) != 0)
             {
                 return TuioReceiverHandle.Invalid;
             }
 
-            slotLock = s_pools[poolSlot].SlotLock;
-            entries = s_pools[poolSlot].Receivers;
-        }
-
-        if (slotLock == null || entries == null)
-        {
-            return TuioReceiverHandle.Invalid;
-        }
-
-        TuioConfig effConfig = NormalizeConfig(in config);
-        int slotIdx = -1;
-        uint generation = 0;
-
-        lock (slotLock)
-        {
-            for (int i = 0; i < state.MaxReceivers; i++)
+            object? slotLock;
+            ManagedReceiverEntry[]? entries;
+            lock (s_poolLock)
             {
-                if (Volatile.Read(ref state.Receivers[i].Active) == 0)
+                if (!s_pools[poolSlot].InUse)
                 {
-                    TuioReceiverSlot* candidate = state.Receivers + i;
-                    uint nextGen = HandlePacking.NextGeneration(candidate->Generation);
-                    candidate->Generation = nextGen;
-                    candidate->Config = effConfig;
-                    candidate->RequestedPort = port;
-                    candidate->BoundPort = 0;
-                    candidate->ReceiverThreadId = 0;
-                    candidate->Log = state.Log;
-                    candidate->PoolSlot = poolSlot;
-                    candidate->SlotIndex = i;
-                    candidate->Runtime = null;
-                    Volatile.Write(ref candidate->StopRequested, 0);
-                    Volatile.Write(ref candidate->Active, 2); // Starting
-                    slotIdx = i;
-                    generation = nextGen;
-                    break;
+                    return TuioReceiverHandle.Invalid;
                 }
-            }
-        }
 
-        if (slotIdx < 0)
-        {
-            LogSystem.Warn(state.Log, $"TuioSystem receiver pool full (maxReceivers={state.MaxReceivers}, requestedPort={port})");
-            return TuioReceiverHandle.Invalid;
-        }
-
-        TuioReceiverSlot* slot = state.Receivers + slotIdx;
-        TuioReceiverHandle handle = TuioReceiverHandle.Create((uint)slotIdx, generation);
-        TuioReceiverRuntime* runtime = null;
-        Socket? socket = null;
-        ushort boundPort = 0;
-
-        try
-        {
-            runtime = (TuioReceiverRuntime*)NativeMemoryTracker.AlignedAllocZeroed((nuint)sizeof(TuioReceiverRuntime), 64);
-
-            IPAddress bindIp = effConfig.BindLoopbackOnly != 0 ? IPAddress.Loopback : IPAddress.Any;
-            socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            socket.ReceiveTimeout = ReceiveTimeoutMs;
-            socket.Bind(new IPEndPoint(bindIp, port));
-
-            if (socket.LocalEndPoint is IPEndPoint localEp)
-            {
-                boundPort = (ushort)localEp.Port;
+                slotLock = s_pools[poolSlot].SlotLock;
+                entries = s_pools[poolSlot].Receivers;
             }
 
-            var thread = new Thread(ReceiverThreadEntry)
+            if (slotLock == null || entries == null)
             {
-                Name = "BringEngine.TuioReceiver",
-                IsBackground = true,
-            };
+                return TuioReceiverHandle.Invalid;
+            }
+
+            TuioConfig effConfig = NormalizeConfig(in config);
+            int slotIdx = -1;
+            uint generation = 0;
 
             lock (slotLock)
             {
-                slot->Runtime = runtime;
-                slot->BoundPort = boundPort;
-                Volatile.Write(ref slot->ReceiverThreadId, thread.ManagedThreadId);
-                entries[slotIdx].Socket = socket;
-                entries[slotIdx].ReceiverThread = thread;
-                Thread.MemoryBarrier();
-                thread.Start((nint)slot);
-                Volatile.Write(ref slot->Active, 1);
+                if (Volatile.Read(ref header->ShuttingDown) != 0)
+                {
+                    return TuioReceiverHandle.Invalid;
+                }
+
+                for (int i = 0; i < maxReceivers; i++)
+                {
+                    if (Volatile.Read(ref slots[i].Active) == 0 && Volatile.Read(ref slots[i].StopClaimed) == 0)
+                    {
+                        TuioReceiverSlot* candidate = slots + i;
+                        uint nextGen = HandlePacking.NextGeneration(candidate->Generation);
+                        candidate->Generation = nextGen;
+                        candidate->Config = effConfig;
+                        candidate->RequestedPort = port;
+                        candidate->BoundPort = 0;
+                        candidate->ReceiverThreadId = 0;
+                        candidate->Log = log;
+                        candidate->PoolSlot = poolSlot;
+                        candidate->SlotIndex = i;
+                        Volatile.Write(ref *(nint*)&candidate->Runtime, nint.Zero);
+                        Volatile.Write(ref candidate->StopClaimed, 0);
+                        Volatile.Write(ref candidate->StopRequested, 0);
+                        Volatile.Write(ref candidate->Active, 2); // Starting
+                        slotIdx = i;
+                        generation = nextGen;
+                        break;
+                    }
+                }
             }
+
+            if (slotIdx < 0)
+            {
+                LogSystem.Warn(log, $"TuioSystem receiver pool full (maxReceivers={maxReceivers}, requestedPort={port})");
+                return TuioReceiverHandle.Invalid;
+            }
+
+            TuioReceiverSlot* slot = slots + slotIdx;
+            TuioReceiverHandle handle = TuioReceiverHandle.Create((uint)slotIdx, generation);
+            TuioReceiverRuntime* runtime = null;
+            Socket? socket = null;
+            ushort boundPort = 0;
+            bool started = false;
+
+            try
+            {
+                runtime = (TuioReceiverRuntime*)NativeMemoryTracker.AlignedAllocZeroed((nuint)sizeof(TuioReceiverRuntime), 64);
+
+                IPAddress bindIp = effConfig.BindLoopbackOnly != 0 ? IPAddress.Loopback : IPAddress.Any;
+                socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                socket.ReceiveTimeout = ReceiveTimeoutMs;
+                socket.Bind(new IPEndPoint(bindIp, port));
+
+                if (socket.LocalEndPoint is IPEndPoint localEp)
+                {
+                    boundPort = (ushort)localEp.Port;
+                }
+
+                var thread = new Thread(ReceiverThreadEntry)
+                {
+                    Name = "BringEngine.TuioReceiver",
+                    IsBackground = true,
+                };
+
+                lock (slotLock)
+                {
+                    if (Volatile.Read(ref header->ShuttingDown) != 0 || Volatile.Read(ref slot->StopRequested) != 0)
+                    {
+                        Volatile.Write(ref slot->StopRequested, 1);
+                        Volatile.Write(ref *(nint*)&slot->Runtime, nint.Zero);
+                        slot->BoundPort = 0;
+                        slot->RequestedPort = 0;
+                        slot->ReceiverThreadId = 0;
+                        entries[slotIdx] = default;
+                        Volatile.Write(ref slot->StopClaimed, 0);
+                        Volatile.Write(ref slot->Active, 0);
+                    }
+                    else
+                    {
+                        Volatile.Write(ref *(nint*)&slot->Runtime, (nint)runtime);
+                        slot->BoundPort = boundPort;
+                        Volatile.Write(ref slot->ReceiverThreadId, thread.ManagedThreadId);
+                        entries[slotIdx].Socket = socket;
+                        entries[slotIdx].ReceiverThread = thread;
+                        Thread.MemoryBarrier();
+                        try
+                        {
+                            thread.Start((nint)slot);
+                            Volatile.Write(ref slot->Active, 1);
+                            started = true;
+                        }
+                        catch
+                        {
+                            Volatile.Write(ref slot->StopRequested, 1);
+                            Volatile.Write(ref *(nint*)&slot->Runtime, nint.Zero);
+                            slot->BoundPort = 0;
+                            slot->RequestedPort = 0;
+                            slot->ReceiverThreadId = 0;
+                            entries[slotIdx] = default;
+                            Volatile.Write(ref slot->StopClaimed, 0);
+                            Volatile.Write(ref slot->Active, 0);
+                            throw;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (slotLock)
+                {
+                    Volatile.Write(ref slot->StopRequested, 1);
+                    Volatile.Write(ref *(nint*)&slot->Runtime, nint.Zero);
+                    slot->BoundPort = 0;
+                    slot->RequestedPort = 0;
+                    slot->ReceiverThreadId = 0;
+                    entries[slotIdx] = default;
+                    Volatile.Write(ref slot->StopClaimed, 0);
+                    Volatile.Write(ref slot->Active, 0);
+                }
+
+                CloseSocketSafe(socket);
+
+                if (runtime != null)
+                {
+                    NativeMemoryTracker.AlignedFree(runtime, (nuint)sizeof(TuioReceiverRuntime));
+                }
+
+                ReadOnlySpan<char> bindLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
+                LogSystem.Error(log, $"{handle} start failed on {bindLabel}:{port}: {ex.Message}");
+                return TuioReceiverHandle.Invalid;
+            }
+
+            if (!started)
+            {
+                CloseSocketSafe(socket);
+                if (runtime != null)
+                {
+                    NativeMemoryTracker.AlignedFree(runtime, (nuint)sizeof(TuioReceiverRuntime));
+                }
+
+                return TuioReceiverHandle.Invalid;
+            }
+
+            ReadOnlySpan<char> addrLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
+            LogSystem.Info(log, $"{handle} started on {addrLabel}:{boundPort} (requestedPort={port})");
+            return handle;
         }
-        catch (Exception ex)
+        finally
         {
-            lock (slotLock)
-            {
-                Volatile.Write(ref slot->StopRequested, 1);
-                Volatile.Write(ref slot->Active, 0);
-                slot->Runtime = null;
-                slot->BoundPort = 0;
-                slot->RequestedPort = 0;
-                slot->ReceiverThreadId = 0;
-                entries[slotIdx] = default;
-            }
-
-            if (socket != null)
-            {
-                try
-                {
-                    socket.Dispose();
-                }
-                catch
-                {
-                }
-            }
-
-            if (runtime != null)
-            {
-                NativeMemoryTracker.AlignedFree(runtime, (nuint)sizeof(TuioReceiverRuntime));
-            }
-
-            ReadOnlySpan<char> bindLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
-            LogSystem.Error(state.Log, $"TuioReceiver({handle.Index}:g{handle.Generation}) start failed on {bindLabel}:{port}: {ex.Message}");
-            return TuioReceiverHandle.Invalid;
+            Interlocked.Decrement(ref header->InFlightLifecycle.Value);
         }
-
-        ReadOnlySpan<char> addrLabel = effConfig.BindLoopbackOnly != 0 ? "127.0.0.1" : "0.0.0.0";
-        LogSystem.Info(state.Log, $"TuioReceiver({handle.Index}:g{handle.Generation}) started on {addrLabel}:{boundPort} (requestedPort={port})");
-        return handle;
     }
 
     /// <summary>
@@ -532,8 +610,19 @@ public static unsafe class TuioSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ushort GetBoundPort(in TuioState state, TuioReceiverHandle handle)
     {
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        return slot != null ? slot->BoundPort : (ushort)0;
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out _))
+        {
+            return 0;
+        }
+
+        try
+        {
+            return slot->BoundPort;
+        }
+        finally
+        {
+            ExitReaderSlot(header, slot);
+        }
     }
 
     /// <summary>
@@ -543,7 +632,13 @@ public static unsafe class TuioSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsActive(in TuioState state, TuioReceiverHandle handle)
     {
-        return TryGetActiveSlot(in state, handle) != null;
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out _))
+        {
+            return false;
+        }
+
+        ExitReaderSlot(header, slot);
+        return true;
     }
 
     /// <summary>
@@ -554,30 +649,30 @@ public static unsafe class TuioSystem
     /// </summary>
     public static bool Poll(ref TuioState state, TuioReceiverHandle handle)
     {
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        if (slot == null)
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out TuioReceiverRuntime* rt))
         {
             return false;
         }
 
-        TuioReceiverRuntime* rt = slot->Runtime;
-        if (rt == null)
+        try
         {
-            return false;
-        }
+            bool hasNewFrame = false;
+            AcquireSpinLock(ref rt->MailboxLock.Value);
+            if (rt->RingHead != rt->RingTail)
+            {
+                int latestIndex = unchecked(rt->RingTail - 1) & MailboxMask;
+                CopySnapshot(in rt->Mailbox[latestIndex], ref rt->PolledSnapshot);
+                rt->RingHead = rt->RingTail;
+                hasNewFrame = true;
+            }
 
-        bool hasNewFrame = false;
-        AcquireSpinLock(ref rt->MailboxLock.Value);
-        if (rt->RingHead != rt->RingTail)
+            ReleaseSpinLock(ref rt->MailboxLock.Value);
+            return hasNewFrame;
+        }
+        finally
         {
-            int latestIndex = (rt->RingTail - 1) & MailboxMask;
-            CopySnapshot(in rt->Mailbox[latestIndex], ref rt->PolledSnapshot);
-            rt->RingHead = rt->RingTail;
-            hasNewFrame = true;
+            ExitReaderSlot(header, slot);
         }
-
-        ReleaseSpinLock(ref rt->MailboxLock.Value);
-        return hasNewFrame;
     }
 
     /// <summary>
@@ -591,13 +686,19 @@ public static unsafe class TuioSystem
             return 0;
         }
 
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        if (slot == null || slot->Runtime == null)
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out TuioReceiverRuntime* rt))
         {
             return 0;
         }
 
-        return CopyCursors(in slot->Runtime->PolledSnapshot.Cursors, slot->Runtime->PolledSnapshot.CursorCount, destination);
+        try
+        {
+            return CopyCursors(in rt->PolledSnapshot.Cursors, rt->PolledSnapshot.CursorCount, destination);
+        }
+        finally
+        {
+            ExitReaderSlot(header, slot);
+        }
     }
 
     /// <summary>
@@ -611,13 +712,19 @@ public static unsafe class TuioSystem
             return 0;
         }
 
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        if (slot == null || slot->Runtime == null)
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out TuioReceiverRuntime* rt))
         {
             return 0;
         }
 
-        return CopyObjects(in slot->Runtime->PolledSnapshot.Objects, slot->Runtime->PolledSnapshot.ObjectCount, destination);
+        try
+        {
+            return CopyObjects(in rt->PolledSnapshot.Objects, rt->PolledSnapshot.ObjectCount, destination);
+        }
+        finally
+        {
+            ExitReaderSlot(header, slot);
+        }
     }
 
     /// <summary>
@@ -626,20 +733,25 @@ public static unsafe class TuioSystem
     /// </summary>
     public static TuioStats GetStats(in TuioState state, TuioReceiverHandle handle)
     {
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        if (slot == null || slot->Runtime == null)
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out TuioReceiverRuntime* rt))
         {
             return default;
         }
 
-        TuioReceiverRuntime* rt = slot->Runtime;
-        TuioStats stats = rt->PolledSnapshot.Stats;
-        stats.PacketsReceived = (ulong)Volatile.Read(ref rt->LivePacketsReceived.Value);
-        stats.FramesCommitted = (ulong)Volatile.Read(ref rt->LiveFramesCommitted.Value);
-        stats.DroppedStaleFseq = (ulong)Volatile.Read(ref rt->LiveDroppedStaleFseq.Value);
-        stats.MalformedPackets = (ulong)Volatile.Read(ref rt->LiveMalformedPackets.Value);
-        stats.MailboxOverwrites = (ulong)Volatile.Read(ref rt->LiveMailboxOverwrites.Value);
-        return stats;
+        try
+        {
+            TuioStats stats = rt->PolledSnapshot.Stats;
+            stats.PacketsReceived = (ulong)Volatile.Read(ref rt->LivePacketsReceived.Value);
+            stats.FramesCommitted = (ulong)Volatile.Read(ref rt->LiveFramesCommitted.Value);
+            stats.DroppedStaleFseq = (ulong)Volatile.Read(ref rt->LiveDroppedStaleFseq.Value);
+            stats.MalformedPackets = (ulong)Volatile.Read(ref rt->LiveMalformedPackets.Value);
+            stats.MailboxOverwrites = (ulong)Volatile.Read(ref rt->LiveMailboxOverwrites.Value);
+            return stats;
+        }
+        finally
+        {
+            ExitReaderSlot(header, slot);
+        }
     }
 
     /// <summary>
@@ -648,113 +760,138 @@ public static unsafe class TuioSystem
     /// </summary>
     public static void StopReceiver(ref TuioState state, TuioReceiverHandle handle)
     {
-        if (state.Initialized == 0 || state.Receivers == null || !handle.IsValid)
+        TuioPoolHeader* header = state.Header;
+        TuioReceiverSlot* slots = state.Receivers;
+        int maxReceivers = state.MaxReceivers;
+        int poolSlot = state.PoolSlot;
+        LogState* log = state.Log;
+
+        if (state.Initialized == 0 || slots == null || header == null || !handle.IsValid)
         {
             return;
         }
 
         uint idx = handle.Index;
-        if (idx >= (uint)state.MaxReceivers)
+        if (idx >= (uint)maxReceivers || (uint)poolSlot >= MaxInstances)
         {
             return;
         }
 
-        int poolSlot = state.PoolSlot;
-        if ((uint)poolSlot >= MaxInstances)
+        if (Volatile.Read(ref header->ShuttingDown) != 0)
         {
             return;
         }
 
-        object? slotLock;
-        ManagedReceiverEntry[]? entries;
-        lock (s_poolLock)
+        Interlocked.Increment(ref header->InFlightLifecycle.Value);
+        try
         {
-            if (!s_pools[poolSlot].InUse)
+            if (Volatile.Read(ref header->ShuttingDown) != 0)
             {
                 return;
             }
 
-            slotLock = s_pools[poolSlot].SlotLock;
-            entries = s_pools[poolSlot].Receivers;
-        }
-
-        if (slotLock == null || entries == null)
-        {
-            return;
-        }
-
-        TuioReceiverSlot* slot = state.Receivers + idx;
-        Socket? socketToClose = null;
-        Thread? threadToJoin = null;
-        TuioReceiverRuntime* runtimeToFree = null;
-        ushort boundPort = 0;
-
-        lock (slotLock)
-        {
-            if (Volatile.Read(ref slot->Active) != 1 || Volatile.Read(ref slot->Generation) != handle.Generation)
+            object? slotLock;
+            ManagedReceiverEntry[]? entries;
+            lock (s_poolLock)
             {
-                return;
-            }
-
-            Volatile.Write(ref slot->Active, 2); // Stopping
-            Volatile.Write(ref slot->StopRequested, 1);
-            uint nextGen = HandlePacking.NextGeneration(slot->Generation);
-            Volatile.Write(ref slot->Generation, nextGen);
-
-            socketToClose = entries[idx].Socket;
-            threadToJoin = entries[idx].ReceiverThread;
-            runtimeToFree = slot->Runtime;
-            boundPort = slot->BoundPort;
-        }
-
-        CloseSocketSafe(socketToClose);
-
-        bool threadExited = true;
-        if (threadToJoin != null)
-        {
-            try
-            {
-                threadExited = threadToJoin.Join(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                threadExited = !threadToJoin.IsAlive;
-            }
-        }
-
-        ulong packets = 0;
-        ulong frames = 0;
-        ulong stale = 0;
-        ulong malformed = 0;
-        if (runtimeToFree != null)
-        {
-            packets = (ulong)Volatile.Read(ref runtimeToFree->LivePacketsReceived.Value);
-            frames = (ulong)Volatile.Read(ref runtimeToFree->LiveFramesCommitted.Value);
-            stale = (ulong)Volatile.Read(ref runtimeToFree->LiveDroppedStaleFseq.Value);
-            malformed = (ulong)Volatile.Read(ref runtimeToFree->LiveMalformedPackets.Value);
-        }
-
-        lock (slotLock)
-        {
-            entries[idx] = default;
-            if (threadExited)
-            {
-                if (runtimeToFree != null)
+                if (!s_pools[poolSlot].InUse)
                 {
-                    NativeMemoryTracker.AlignedFree(runtimeToFree, (nuint)sizeof(TuioReceiverRuntime));
+                    return;
                 }
 
-                slot->Runtime = null;
-                slot->BoundPort = 0;
-                slot->RequestedPort = 0;
-                slot->ReceiverThreadId = 0;
-                Volatile.Write(ref slot->Active, 0);
+                slotLock = s_pools[poolSlot].SlotLock;
+                entries = s_pools[poolSlot].Receivers;
             }
-        }
 
-        LogSystem.Info(
-            state.Log,
-            $"TuioReceiver({handle.Index}:g{handle.Generation}) stopped (port={boundPort}, packets={packets}, frames={frames}, stale={stale}, malformed={malformed})");
+            if (slotLock == null || entries == null)
+            {
+                return;
+            }
+
+            TuioReceiverSlot* slot = slots + idx;
+            Socket? socketToClose = null;
+            Thread? threadToJoin = null;
+            TuioReceiverRuntime* runtimeToFree = null;
+            ushort boundPort = 0;
+
+            lock (slotLock)
+            {
+                if (Volatile.Read(ref slot->Active) != 1 ||
+                    Volatile.Read(ref slot->Generation) != handle.Generation ||
+                    Volatile.Read(ref slot->StopClaimed) != 0)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref slot->StopClaimed, 1);
+                Volatile.Write(ref slot->Active, 2); // Stopping
+                Volatile.Write(ref slot->StopRequested, 1);
+                uint nextGen = HandlePacking.NextGeneration(slot->Generation);
+                Volatile.Write(ref slot->Generation, nextGen);
+
+                // Transfer sole ownership of socket and native runtime atomically under slotLock
+                socketToClose = entries[idx].Socket;
+                entries[idx].Socket = null;
+                threadToJoin = entries[idx].ReceiverThread;
+                runtimeToFree = (TuioReceiverRuntime*)Volatile.Read(ref *(nint*)&slot->Runtime);
+                Volatile.Write(ref *(nint*)&slot->Runtime, nint.Zero);
+                boundPort = slot->BoundPort;
+            }
+
+            Thread.MemoryBarrier();
+            bool threadExited = JoinReceiverThreadGracefully(threadToJoin, socketToClose);
+
+            while (Volatile.Read(ref slot->InFlightCalls.Value) > 0)
+            {
+                Thread.Yield();
+            }
+
+            ulong packets = 0;
+            ulong frames = 0;
+            ulong stale = 0;
+            ulong malformed = 0;
+            if (runtimeToFree != null)
+            {
+                packets = (ulong)Volatile.Read(ref runtimeToFree->LivePacketsReceived.Value);
+                frames = (ulong)Volatile.Read(ref runtimeToFree->LiveFramesCommitted.Value);
+                stale = (ulong)Volatile.Read(ref runtimeToFree->LiveDroppedStaleFseq.Value);
+                malformed = (ulong)Volatile.Read(ref runtimeToFree->LiveMalformedPackets.Value);
+            }
+
+            lock (slotLock)
+            {
+                if (threadExited)
+                {
+                    entries[idx] = default;
+                    if (runtimeToFree != null)
+                    {
+                        NativeMemoryTracker.AlignedFree(runtimeToFree, (nuint)sizeof(TuioReceiverRuntime));
+                    }
+
+                    slot->BoundPort = 0;
+                    slot->RequestedPort = 0;
+                    slot->ReceiverThreadId = 0;
+                    Volatile.Write(ref slot->StopClaimed, 0);
+                    Volatile.Write(ref slot->Active, 0);
+                }
+            }
+
+            if (!threadExited)
+            {
+                LogSystem.Error(
+                    log,
+                    $"{handle} stop timed out waiting for receiver thread to exit (port={boundPort}); skipping native runtime free to prevent UAF");
+                return;
+            }
+
+            LogSystem.Info(
+                log,
+                $"{handle} stopped (port={boundPort}, packets={packets}, frames={frames}, stale={stale}, malformed={malformed})");
+        }
+        finally
+        {
+            Interlocked.Decrement(ref header->InFlightLifecycle.Value);
+        }
     }
 
     /// <summary>
@@ -773,117 +910,235 @@ public static unsafe class TuioSystem
     /// </summary>
     public static void Shutdown(ref TuioState state)
     {
-        if (state.Initialized == 0 || state.Receivers == null)
+        TuioPoolHeader* header = state.Header;
+        TuioReceiverSlot* slots = state.Receivers;
+        if (state.Initialized == 0 || slots == null || header == null)
         {
             return;
         }
 
-        int poolSlot = state.PoolSlot;
-        int maxReceivers = state.MaxReceivers;
-        LogState* log = state.Log;
-        TuioReceiverSlot* slots = state.Receivers;
-
-        object? slotLock = null;
-        ManagedReceiverEntry[]? entries = null;
-        if ((uint)poolSlot < MaxInstances)
+        if (Volatile.Read(ref header->StopCompleted) != 0)
         {
-            lock (s_poolLock)
-            {
-                if (s_pools[poolSlot].InUse)
-                {
-                    slotLock = s_pools[poolSlot].SlotLock;
-                    entries = s_pools[poolSlot].Receivers;
-                }
-            }
+            return;
         }
 
-        int stoppedCount = 0;
-        if (slotLock != null && entries != null)
+        if (Interlocked.CompareExchange(ref header->StopClaimed, 1, 0) != 0)
         {
-            Socket?[] socketsToClose = new Socket?[maxReceivers];
-            Thread?[] threadsToJoin = new Thread?[maxReceivers];
-            TuioReceiverRuntime*[] runtimesToFree = new TuioReceiverRuntime*[maxReceivers];
-
-            lock (slotLock)
+            int spins = 0;
+            while (Volatile.Read(ref header->StopCompleted) == 0)
             {
+                if (++spins < 16)
+                {
+                    Thread.Yield();
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+
+            return;
+        }
+
+        try
+        {
+            int poolSlot = state.PoolSlot;
+            int maxReceivers = state.MaxReceivers;
+            LogState* log = state.Log;
+
+            Volatile.Write(ref header->ShuttingDown, 1);
+            Thread.MemoryBarrier();
+
+            object? slotLock = null;
+            ManagedReceiverEntry[]? entries = null;
+            if ((uint)poolSlot < MaxInstances)
+            {
+                lock (s_poolLock)
+                {
+                    if (s_pools[poolSlot].InUse)
+                    {
+                        slotLock = s_pools[poolSlot].SlotLock;
+                        entries = s_pools[poolSlot].Receivers;
+                    }
+                }
+            }
+
+            int stoppedCount = 0;
+            if (slotLock != null && entries != null)
+            {
+                Socket?[] socketsToClose = new Socket?[maxReceivers];
+                Thread?[] threadsToJoin = new Thread?[maxReceivers];
+                TuioReceiverRuntime*[] runtimesToFree = new TuioReceiverRuntime*[maxReceivers];
+                bool[] claimedSlots = new bool[maxReceivers];
+
+                lock (slotLock)
+                {
+                    for (int i = 0; i < maxReceivers; i++)
+                    {
+                        TuioReceiverSlot* slot = slots + i;
+                        if (Volatile.Read(ref slot->StopClaimed) != 0)
+                        {
+                            // Already owned by an in-flight StopReceiver (awaited via InFlightLifecycle below)
+                            // or a previously timed-out receiver thread whose runtime was intentionally not freed.
+                            continue;
+                        }
+
+                        int activeState = Volatile.Read(ref slot->Active);
+                        TuioReceiverRuntime* rt = (TuioReceiverRuntime*)Volatile.Read(ref *(nint*)&slot->Runtime);
+                        if (activeState != 0 || entries[i].Socket != null || entries[i].ReceiverThread != null || rt != null)
+                        {
+                            Volatile.Write(ref slot->StopRequested, 1);
+
+                            if (activeState == 2 && entries[i].Socket == null && entries[i].ReceiverThread == null && rt == null)
+                            {
+                                // Slot is mid-StartReceiver (before socket/runtime publication); StartReceiver
+                                // will observe ShuttingDown/StopRequested under slotLock and clean up its own resources.
+                                continue;
+                            }
+
+                            Volatile.Write(ref slot->StopClaimed, 1);
+                            Volatile.Write(ref slot->Active, 2);
+                            Volatile.Write(ref slot->Generation, HandlePacking.NextGeneration(slot->Generation));
+
+                            socketsToClose[i] = entries[i].Socket;
+                            entries[i].Socket = null;
+                            threadsToJoin[i] = entries[i].ReceiverThread;
+                            runtimesToFree[i] = rt;
+                            Volatile.Write(ref *(nint*)&slot->Runtime, nint.Zero);
+                            claimedSlots[i] = true;
+
+                            if (activeState == 1)
+                            {
+                                stoppedCount++;
+                            }
+                        }
+                    }
+                }
+
+                // Grace window: let all receiver threads observe StopRequested via 50ms ReceiveTimeout without throwing
+                bool[] threadExited = new bool[maxReceivers];
+                long graceStart = Stopwatch.GetTimestamp();
+                long graceTicks = (long)((ReceiveTimeoutMs * 4) * (Stopwatch.Frequency / 1000.0));
                 for (int i = 0; i < maxReceivers; i++)
                 {
-                    TuioReceiverSlot* slot = slots + i;
-                    int activeState = Volatile.Read(ref slot->Active);
-                    if (activeState != 0 || entries[i].Socket != null || entries[i].ReceiverThread != null || slot->Runtime != null)
+                    Thread? thread = threadsToJoin[i];
+                    if (thread == null)
                     {
-                        Volatile.Write(ref slot->Active, 2);
-                        Volatile.Write(ref slot->StopRequested, 1);
-                        Volatile.Write(ref slot->Generation, HandlePacking.NextGeneration(slot->Generation));
+                        threadExited[i] = true;
+                        continue;
+                    }
 
-                        socketsToClose[i] = entries[i].Socket;
-                        threadsToJoin[i] = entries[i].ReceiverThread;
-                        runtimesToFree[i] = slot->Runtime;
-                        entries[i] = default;
+                    long remainingTicks = graceTicks - (Stopwatch.GetTimestamp() - graceStart);
+                    int remainingMs = remainingTicks > 0
+                        ? (int)Math.Max(1L, (remainingTicks * 1000L) / Stopwatch.Frequency)
+                        : 1;
+                    try
+                    {
+                        threadExited[i] = thread.Join(remainingMs);
+                    }
+                    catch
+                    {
+                        threadExited[i] = !thread.IsAlive;
+                    }
+                }
 
-                        if (activeState == 1)
+                // Only force-close sockets before final join if a thread did not exit during the grace window
+                for (int i = 0; i < maxReceivers; i++)
+                {
+                    if (!threadExited[i])
+                    {
+                        CloseSocketSafe(socketsToClose[i]);
+                    }
+                }
+
+                for (int i = 0; i < maxReceivers; i++)
+                {
+                    Thread? thread = threadsToJoin[i];
+                    if (!threadExited[i] && thread != null)
+                    {
+                        try
                         {
-                            stoppedCount++;
+                            threadExited[i] = thread.Join(TimeSpan.FromSeconds(5));
+                        }
+                        catch
+                        {
+                            threadExited[i] = !thread.IsAlive;
+                        }
+                    }
+
+                    CloseSocketSafe(socketsToClose[i]);
+                }
+
+                // Wait for any in-flight readers and concurrent StartReceiver/StopReceiver calls before freeing runtimes or pool
+                while (Volatile.Read(ref header->InFlightCalls.Value) > 0 ||
+                    Volatile.Read(ref header->InFlightLifecycle.Value) > 0)
+                {
+                    Thread.Yield();
+                }
+
+                lock (slotLock)
+                {
+                    for (int i = 0; i < maxReceivers; i++)
+                    {
+                        if (!claimedSlots[i])
+                        {
+                            continue;
+                        }
+
+                        TuioReceiverSlot* slot = slots + i;
+                        if (threadExited[i])
+                        {
+                            entries[i] = default;
+                            if (runtimesToFree[i] != null)
+                            {
+                                NativeMemoryTracker.AlignedFree(runtimesToFree[i], (nuint)sizeof(TuioReceiverRuntime));
+                            }
+
+                            slot->BoundPort = 0;
+                            slot->RequestedPort = 0;
+                            slot->ReceiverThreadId = 0;
+                            Volatile.Write(ref slot->StopClaimed, 0);
+                            Volatile.Write(ref slot->Active, 0);
+                        }
+                        else
+                        {
+                            LogSystem.Error(
+                                log,
+                                $"TuioSystem shutdown timed out waiting for receiver slot {i} thread to exit; skipping native runtime free to prevent UAF");
                         }
                     }
                 }
             }
-
-            // Close all sockets first so all receiver threads unblock in parallel
-            for (int i = 0; i < maxReceivers; i++)
+            else
             {
-                CloseSocketSafe(socketsToClose[i]);
-            }
-
-            // Join all receiver threads and free native runtimes only once each thread has exited
-            for (int i = 0; i < maxReceivers; i++)
-            {
-                bool exited = true;
-                Thread? thread = threadsToJoin[i];
-                if (thread != null)
+                while (Volatile.Read(ref header->InFlightCalls.Value) > 0 ||
+                    Volatile.Read(ref header->InFlightLifecycle.Value) > 0)
                 {
-                    try
-                    {
-                        exited = thread.Join(TimeSpan.FromSeconds(5));
-                    }
-                    catch
-                    {
-                        exited = !thread.IsAlive;
-                    }
-                }
-
-                TuioReceiverSlot* slot = slots + i;
-                if (exited)
-                {
-                    if (runtimesToFree[i] != null)
-                    {
-                        NativeMemoryTracker.AlignedFree(runtimesToFree[i], (nuint)sizeof(TuioReceiverRuntime));
-                    }
-
-                    slot->Runtime = null;
-                    slot->BoundPort = 0;
-                    slot->RequestedPort = 0;
-                    slot->ReceiverThreadId = 0;
-                    Volatile.Write(ref slot->Active, 0);
+                    Thread.Yield();
                 }
             }
+
+            if ((uint)poolSlot < MaxInstances)
+            {
+                lock (s_poolLock)
+                {
+                    s_pools[poolSlot] = default;
+                }
+            }
+
+            state.Initialized = 0;
+            state.Receivers = null;
+            state.Header = null;
+            state.MaxReceivers = 0;
+            state.PoolSlot = -1;
+            state.Log = null;
+
+            LogSystem.Info(log, $"TuioSystem shutdown complete (stoppedReceivers={stoppedCount})");
         }
-
-        if ((uint)poolSlot < MaxInstances)
+        finally
         {
-            lock (s_poolLock)
-            {
-                s_pools[poolSlot] = default;
-            }
+            Volatile.Write(ref header->StopCompleted, 1);
         }
-
-        state.Initialized = 0;
-        state.Receivers = null;
-        state.MaxReceivers = 0;
-        state.PoolSlot = -1;
-        state.Log = null;
-
-        LogSystem.Info(log, $"TuioSystem shutdown complete (stoppedReceivers={stoppedCount})");
     }
 
     // =========================================================================
@@ -1026,6 +1281,11 @@ public static unsafe class TuioSystem
                     continue;
                 }
 
+                if (existing.Phase == TouchPhase.Cancelled)
+                {
+                    continue;
+                }
+
                 if (existing.IsDown && existing.X == px && existing.Y == py && existing.Pressure == 1f)
                 {
                     continue;
@@ -1068,30 +1328,36 @@ public static unsafe class TuioSystem
         int pixelHeight,
         long touchDeviceId = 0)
     {
-        TuioReceiverSlot* slot = TryGetActiveSlot(in state, handle);
-        if (slot == null || slot->Runtime == null)
+        if (!TryEnterReaderSlot(in state, handle, out TuioPoolHeader* header, out TuioReceiverSlot* slot, out TuioReceiverRuntime* rt))
         {
             return 0;
         }
 
-        int count = slot->Runtime->PolledSnapshot.CursorCount;
-        if (count < 0)
+        try
         {
-            count = 0;
+            int count = rt->PolledSnapshot.CursorCount;
+            if (count < 0)
+            {
+                count = 0;
+            }
+            else if (count > MaxCursors)
+            {
+                count = MaxCursors;
+            }
+
+            ReadOnlySpan<TuioCursor> cursors = count > 0
+                ? MemoryMarshal.CreateReadOnlySpan(
+                    ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref rt->PolledSnapshot.Cursors),
+                    count)
+                : ReadOnlySpan<TuioCursor>.Empty;
+
+            long resolvedDeviceId = touchDeviceId != 0 ? touchDeviceId : GetDefaultTouchDeviceId(handle);
+            return ApplyCursorsToInput(cursors, ref input, pixelWidth, pixelHeight, resolvedDeviceId);
         }
-        else if (count > MaxCursors)
+        finally
         {
-            count = MaxCursors;
+            ExitReaderSlot(header, slot);
         }
-
-        ReadOnlySpan<TuioCursor> cursors = count > 0
-            ? MemoryMarshal.CreateReadOnlySpan(
-                ref Unsafe.As<TuioCursorBuffer, TuioCursor>(ref slot->Runtime->PolledSnapshot.Cursors),
-                count)
-            : ReadOnlySpan<TuioCursor>.Empty;
-
-        long resolvedDeviceId = touchDeviceId != 0 ? touchDeviceId : GetDefaultTouchDeviceId(handle);
-        return ApplyCursorsToInput(cursors, ref input, pixelWidth, pixelHeight, resolvedDeviceId);
     }
 
     /// <summary>
@@ -1157,6 +1423,28 @@ public static unsafe class TuioSystem
     // QUARANTINED BACKGROUND UDP RECEIVER THREAD (0 PER-PACKET GC)
     // =========================================================================
 
+    internal static bool ShouldContinueAfterReceiveError(SocketError error, bool stopRequested)
+    {
+        if (stopRequested)
+        {
+            return false;
+        }
+
+        if (error == SocketError.Interrupted)
+        {
+            return true;
+        }
+
+        if (error == SocketError.OperationAborted ||
+            error == SocketError.Shutdown ||
+            error == SocketError.NotSocket)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static void ReceiverThreadEntry(object? arg)
     {
         if (arg is not nint rawSlot || rawSlot == nint.Zero)
@@ -1170,7 +1458,7 @@ public static unsafe class TuioSystem
             return;
         }
 
-        TuioReceiverRuntime* runtime = slot->Runtime;
+        TuioReceiverRuntime* runtime = (TuioReceiverRuntime*)Volatile.Read(ref *(nint*)&slot->Runtime);
         int poolSlot = slot->PoolSlot;
         int slotIdx = slot->SlotIndex;
         if (runtime == null || (uint)poolSlot >= MaxInstances)
@@ -1205,10 +1493,18 @@ public static unsafe class TuioSystem
             {
                 break;
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
-                if (Volatile.Read(ref slot->StopRequested) != 0)
+                bool stopReq = Volatile.Read(ref slot->StopRequested) != 0;
+                if (!ShouldContinueAfterReceiveError(ex.SocketErrorCode, stopReq))
                 {
+                    if (!stopReq)
+                    {
+                        LogSystem.Error(
+                            slot->Log,
+                            $"TuioReceiver slot {slotIdx} (port={slot->BoundPort}) fatal SocketException: {ex.SocketErrorCode} ({ex.Message})");
+                    }
+
                     break;
                 }
 
@@ -1231,14 +1527,6 @@ public static unsafe class TuioSystem
                 continue;
             }
 
-            if (socketError == SocketError.Interrupted ||
-                socketError == SocketError.OperationAborted ||
-                socketError == SocketError.Shutdown ||
-                socketError == SocketError.NotSocket)
-            {
-                break;
-            }
-
             if (socketError == SocketError.MessageSize)
             {
                 runtime->Parser.Stats.PacketsReceived++;
@@ -1249,6 +1537,19 @@ public static unsafe class TuioSystem
 
             if (socketError != SocketError.Success)
             {
+                bool stopReq = Volatile.Read(ref slot->StopRequested) != 0;
+                if (!ShouldContinueAfterReceiveError(socketError, stopReq))
+                {
+                    if (!stopReq)
+                    {
+                        LogSystem.Error(
+                            slot->Log,
+                            $"TuioReceiver slot {slotIdx} (port={slot->BoundPort}) fatal socket receive error: {socketError}");
+                    }
+
+                    break;
+                }
+
                 continue;
             }
 
@@ -1262,12 +1563,12 @@ public static unsafe class TuioSystem
 
             ReadOnlySpan<byte> datagram = new ReadOnlySpan<byte>(runtime->ReceiveBuffer, received);
             bool committed = ProcessPacket(ref runtime->Parser, datagram, in config);
-            SyncLiveCounters(runtime);
-
             if (committed)
             {
                 PublishSnapshot(runtime);
             }
+
+            SyncLiveCounters(runtime);
         }
     }
 
@@ -1283,9 +1584,9 @@ public static unsafe class TuioSystem
     private static void PublishSnapshot(TuioReceiverRuntime* runtime)
     {
         AcquireSpinLock(ref runtime->MailboxLock.Value);
-        if (runtime->RingTail - runtime->RingHead >= MailboxCapacity)
+        if (unchecked(runtime->RingTail - runtime->RingHead) >= MailboxCapacity)
         {
-            runtime->RingHead++;
+            runtime->RingHead = unchecked(runtime->RingHead + 1);
             runtime->Parser.Stats.MailboxOverwrites++;
             Volatile.Write(ref runtime->LiveMailboxOverwrites.Value, (long)runtime->Parser.Stats.MailboxOverwrites);
         }
@@ -1338,7 +1639,7 @@ public static unsafe class TuioSystem
         }
 
         dst.Stats = runtime->Parser.Stats;
-        runtime->RingTail++;
+        runtime->RingTail = unchecked(runtime->RingTail + 1);
         ReleaseSpinLock(ref runtime->MailboxLock.Value);
     }
 
@@ -2173,8 +2474,8 @@ public static unsafe class TuioSystem
         // 4. Optional clamp to [0, 1]
         if (config.ClampToUnitRect != 0)
         {
-            x = Math.Clamp(SanitizeFinite(x), 0f, 1f);
-            y = Math.Clamp(SanitizeFinite(y), 0f, 1f);
+            x = DetMath.Clamp01(SanitizeFinite(x));
+            y = DetMath.Clamp01(SanitizeFinite(y));
         }
         else
         {
@@ -2198,14 +2499,14 @@ public static unsafe class TuioSystem
 
         if (config.SwapXY != 0)
         {
-            angle = (MathF.PI * 0.5f) - angle;
+            angle = (DetMath.Pi * 0.5f) - angle;
             rotVel = -rotVel;
             rotAccel = -rotAccel;
         }
 
         if (config.FlipX != 0)
         {
-            angle = MathF.PI - angle;
+            angle = DetMath.Pi - angle;
             rotVel = -rotVel;
             rotAccel = -rotAccel;
         }
@@ -2297,26 +2598,102 @@ public static unsafe class TuioSystem
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static TuioReceiverSlot* TryGetActiveSlot(in TuioState state, TuioReceiverHandle handle)
+    private static bool TryEnterReaderSlot(
+        in TuioState state,
+        TuioReceiverHandle handle,
+        out TuioPoolHeader* header,
+        out TuioReceiverSlot* slot,
+        out TuioReceiverRuntime* runtime)
     {
-        if (state.Initialized == 0 || state.Receivers == null || !handle.IsValid)
+        header = state.Header;
+        slot = null;
+        runtime = null;
+
+        TuioReceiverSlot* receivers = state.Receivers;
+        if (state.Initialized == 0 || receivers == null || header == null || !handle.IsValid)
         {
-            return null;
+            return false;
+        }
+
+        if (Volatile.Read(ref header->ShuttingDown) != 0)
+        {
+            return false;
         }
 
         uint idx = handle.Index;
         if (idx >= (uint)state.MaxReceivers)
         {
-            return null;
+            return false;
         }
 
-        TuioReceiverSlot* slot = state.Receivers + idx;
-        if (Volatile.Read(ref slot->Active) != 1 || Volatile.Read(ref slot->Generation) != handle.Generation)
+        TuioReceiverSlot* candidate = receivers + idx;
+        if (Volatile.Read(ref candidate->Active) != 1 || Volatile.Read(ref candidate->Generation) != handle.Generation)
         {
-            return null;
+            return false;
         }
 
-        return slot;
+        Interlocked.Increment(ref header->InFlightCalls.Value);
+        Interlocked.Increment(ref candidate->InFlightCalls.Value);
+
+        if (Volatile.Read(ref header->ShuttingDown) != 0 ||
+            Volatile.Read(ref candidate->Active) != 1 ||
+            Volatile.Read(ref candidate->Generation) != handle.Generation)
+        {
+            Interlocked.Decrement(ref candidate->InFlightCalls.Value);
+            Interlocked.Decrement(ref header->InFlightCalls.Value);
+            return false;
+        }
+
+        TuioReceiverRuntime* rt = (TuioReceiverRuntime*)Volatile.Read(ref *(nint*)&candidate->Runtime);
+        if (rt == null)
+        {
+            Interlocked.Decrement(ref candidate->InFlightCalls.Value);
+            Interlocked.Decrement(ref header->InFlightCalls.Value);
+            return false;
+        }
+
+        slot = candidate;
+        runtime = rt;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExitReaderSlot(TuioPoolHeader* header, TuioReceiverSlot* slot)
+    {
+        Interlocked.Decrement(ref slot->InFlightCalls.Value);
+        Interlocked.Decrement(ref header->InFlightCalls.Value);
+    }
+
+    private static bool JoinReceiverThreadGracefully(Thread? thread, Socket? socket)
+    {
+        bool exited = true;
+        if (thread != null)
+        {
+            try
+            {
+                exited = thread.Join(ReceiveTimeoutMs * 4);
+            }
+            catch
+            {
+                exited = !thread.IsAlive;
+            }
+
+            if (!exited)
+            {
+                CloseSocketSafe(socket);
+                try
+                {
+                    exited = thread.Join(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    exited = !thread.IsAlive;
+                }
+            }
+        }
+
+        CloseSocketSafe(socket);
+        return exited;
     }
 
     private static void CopySnapshot(in TuioFrameSnapshot src, ref TuioFrameSnapshot dst)
@@ -2413,14 +2790,6 @@ public static unsafe class TuioSystem
         if (socket == null)
         {
             return;
-        }
-
-        try
-        {
-            socket.Close();
-        }
-        catch
-        {
         }
 
         try

@@ -646,8 +646,8 @@ public unsafe struct InputState
 
                 existing.X = sx;
                 existing.Y = sy;
-                existing.DeltaX = sx - existing.PrevX;
-                existing.DeltaY = sy - existing.PrevY;
+                existing.DeltaX = SanitizeFinite(sx - existing.PrevX);
+                existing.DeltaY = SanitizeFinite(sy - existing.PrevY);
                 existing.Pressure = sp;
                 existing.Source = source;
                 if (existing.Phase != TouchPhase.Began)
@@ -707,8 +707,8 @@ public unsafe struct InputState
 
                 existing.X = sx;
                 existing.Y = sy;
-                existing.DeltaX = sx - existing.PrevX;
-                existing.DeltaY = sy - existing.PrevY;
+                existing.DeltaX = SanitizeFinite(sx - existing.PrevX);
+                existing.DeltaY = SanitizeFinite(sy - existing.PrevY);
                 existing.Pressure = 0f;
                 existing.Phase = cancelled ? TouchPhase.Cancelled : TouchPhase.Ended;
                 return true;

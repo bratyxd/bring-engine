@@ -8,7 +8,7 @@ namespace BringEngine.Tests;
 
 public static unsafe class TouchAndDisplayTests
 {
-    public static void RunAll()
+    public static void RunAll(bool headlessOnly = false)
     {
         Console.WriteLine("=== Touch Input & Multi-Display Platform Tests ===");
         Assert.Run("TouchInput_LifecycleBeganMovedStationaryEndedCancelled", &TestTouchLifecycle);
@@ -17,6 +17,10 @@ public static unsafe class TouchAndDisplayTests
         Assert.Run("TouchInput_NanInfSanitizationAndScaleNormalizedToPixel", &TestTouchSanitizationAndScaling);
         Assert.Run("TouchInput_UnmanagedBlittableValueCopyAndZeroGcHotLoop", &TestTouchUnmanagedAndZeroGc);
         Assert.Run("DisplayTargeting_PureSelectionPositioningAndNullWindowGuards", &TestDisplaySelectionAndPositioning);
+        if (!headlessOnly)
+        {
+            Assert.Run("DisplayTargeting_SdlDisplaysZeroGcAndMoveToDisplay", &TestSdlDisplayEnumerationAndMove);
+        }
     }
 
     private static void TestTouchLifecycle()
@@ -240,6 +244,21 @@ public static unsafe class TouchAndDisplayTests
         Assert.Equal(0f, t.Y, "EndTouch +Inf Y sanitized to 0");
         Assert.True(float.IsFinite(t.DeltaX) && float.IsFinite(t.DeltaY), "EndTouch deltas finite");
 
+        // Extreme-finite coordinate subtraction overflow guard (R10): MaxValue - (-MaxValue) must not produce +/-Infinity
+        input.BeginFrame();
+        Assert.True(input.UpsertTouch(2L, 2L, -float.MaxValue, float.MaxValue, 1f, TouchSource.Synthetic), "Insert extreme-finite touch");
+        input.BeginFrame();
+        Assert.True(input.UpsertTouch(2L, 2L, float.MaxValue, -float.MaxValue, 1f, TouchSource.Synthetic), "Move extreme-finite touch");
+        Assert.True(input.TryGetTouch(2L, 2L, out t), "Extreme-finite moved touch exists");
+        Assert.True(float.IsFinite(t.DeltaX) && t.DeltaX == 0f, "UpsertTouch overflowed DeltaX sanitized to 0");
+        Assert.True(float.IsFinite(t.DeltaY) && t.DeltaY == 0f, "UpsertTouch overflowed DeltaY sanitized to 0");
+
+        input.BeginFrame();
+        Assert.True(input.EndTouch(2L, 2L, -float.MaxValue, float.MaxValue, cancelled: false), "EndTouch extreme-finite touch");
+        Assert.True(input.TryGetTouch(2L, 2L, out t), "Extreme-finite ended touch exists");
+        Assert.True(float.IsFinite(t.DeltaX) && t.DeltaX == 0f, "EndTouch overflowed DeltaX sanitized to 0");
+        Assert.True(float.IsFinite(t.DeltaY) && t.DeltaY == 0f, "EndTouch overflowed DeltaY sanitized to 0");
+
         // ScaleNormalizedToPixel tests
         PlatformSystem.ScaleNormalizedToPixel(0f, 0f, 1920, 1080, out float px, out float py);
         Assert.Near(0f, px, 1e-4f, "Origin X");
@@ -455,6 +474,61 @@ public static unsafe class TouchAndDisplayTests
         Assert.Equal(2560, wx, "Oversized window X clamped to display origin");
         Assert.Equal(0, wy, "Oversized window Y clamped to display origin");
 
+        // Fullscreen staging rect (R7): moving a 4K window (3840x2160) onto smaller negative-origin displays (left & top)
+        // must clamp size and position so the window center lies strictly inside the target display bounds.
+        DisplayInfo smallerLeft = new DisplayInfo
+        {
+            DisplayId = 40u,
+            BoundsX = -1280,
+            BoundsY = 0,
+            BoundsWidth = 1280,
+            BoundsHeight = 720,
+            UsableX = -1280,
+            UsableY = 0,
+            UsableWidth = 1280,
+            UsableHeight = 720,
+            ContentScale = 1f,
+            IsPrimary = 0,
+        };
+        PlatformSystem.ComputeFullscreenStagingRectForDisplay(in smallerLeft, 3840, 2160, out int sx, out int sy, out int sw, out int sh);
+        Assert.True(sw <= smallerLeft.BoundsWidth && sh <= smallerLeft.BoundsHeight, "Left staging size fits within smaller display");
+        int leftCenterX = sx + (sw / 2);
+        int leftCenterY = sy + (sh / 2);
+        Assert.True(
+            leftCenterX > smallerLeft.BoundsX && leftCenterX < smallerLeft.BoundsX + smallerLeft.BoundsWidth &&
+            leftCenterY > smallerLeft.BoundsY && leftCenterY < smallerLeft.BoundsY + smallerLeft.BoundsHeight,
+            $"Left negative-origin staging center ({leftCenterX},{leftCenterY}) strictly inside target display");
+
+        DisplayInfo smallerTop = new DisplayInfo
+        {
+            DisplayId = 41u,
+            BoundsX = 0,
+            BoundsY = -720,
+            BoundsWidth = 1280,
+            BoundsHeight = 720,
+            UsableX = 0,
+            UsableY = -720,
+            UsableWidth = 1280,
+            UsableHeight = 720,
+            ContentScale = 1f,
+            IsPrimary = 0,
+        };
+        PlatformSystem.ComputeFullscreenStagingRectForDisplay(in smallerTop, 3840, 2160, out sx, out sy, out sw, out sh);
+        Assert.True(sw <= smallerTop.BoundsWidth && sh <= smallerTop.BoundsHeight, "Top staging size fits within smaller display");
+        int topCenterX = sx + (sw / 2);
+        int topCenterY = sy + (sh / 2);
+        Assert.True(
+            topCenterX > smallerTop.BoundsX && topCenterX < smallerTop.BoundsX + smallerTop.BoundsWidth &&
+            topCenterY > smallerTop.BoundsY && topCenterY < smallerTop.BoundsY + smallerTop.BoundsHeight,
+            $"Top negative-origin staging center ({topCenterX},{topCenterY}) strictly inside target display");
+
+        // Smaller window moving onto larger display preserves size and centers strictly inside target
+        PlatformSystem.ComputeFullscreenStagingRectForDisplay(in displays[0], 1280, 720, out sx, out sy, out sw, out sh);
+        Assert.Equal(1280, sw, "Smaller window width preserved on larger display");
+        Assert.Equal(720, sh, "Smaller window height preserved on larger display");
+        Assert.Equal(640, sx, "Smaller window centered X on larger display");
+        Assert.Equal(360, sy, "Smaller window centered Y on larger display");
+
         // Headless-safe null-window guards + 0 GC verification
         PlatformWindow emptyWin = default;
         long gcBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -464,15 +538,84 @@ public static unsafe class TouchAndDisplayTests
             PlatformSystem.TryResolveDisplayIndex(displays, i & 3, out int r);
             int byId = PlatformSystem.FindDisplayIndexById(displays, 20u);
             PlatformSystem.ComputeWindowPositionForDisplay(in displays[1], 1280, 720, WindowMode.Windowed, out int px, out int py);
+            PlatformSystem.ComputeFullscreenStagingRectForDisplay(in smallerLeft, 3840, 2160, out int stx, out int sty, out int stw, out int sth);
             int curIdx = PlatformSystem.GetCurrentDisplayIndex(in emptyWin);
             bool moved = PlatformSystem.MoveToDisplay(ref emptyWin, 0, log: null);
             Assert.Equal(-1, curIdx, "Null window current display index is -1");
             Assert.True(!moved, "Null window MoveToDisplay returns false");
-            idxAcc += r + byId + px + py;
+            idxAcc += r + byId + px + py + stx + sty + stw + sth;
         }
 
         long gcAfter = GC.GetAllocatedBytesForCurrentThread();
         Assert.Equal(0L, gcAfter - gcBefore, "Display selection, positioning & null-window guards allocate 0 GC bytes");
         Assert.True(idxAcc != 0, "Display helper loop executed");
+    }
+
+    private static void TestSdlDisplayEnumerationAndMove()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        PlatformWindow win = PlatformSystem.InitWindow(
+            title: "BringEngine Display Test",
+            width: 640,
+            height: 480,
+            hidden: true,
+            mode: WindowMode.Windowed,
+            log: null,
+            displayIndex: -1);
+
+        try
+        {
+            int count = PlatformSystem.GetDisplayCount();
+            Assert.True(count >= 0, $"GetDisplayCount returned non-negative ({count})");
+
+            Span<DisplayInfo> displays = stackalloc DisplayInfo[8];
+            int warmupCount = PlatformSystem.GetDisplays(displays);
+            Assert.True(warmupCount >= 0 && warmupCount <= displays.Length, $"GetDisplays warmup count valid ({warmupCount})");
+            _ = PlatformSystem.GetCurrentDisplayIndex(in win);
+
+            // Warmed zero-GC loop exercising SdlGetDisplaysRaw, SdlGetDisplayNameRaw, GetDisplays, GetDisplayCount
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            int written = 0;
+            int totalSeen = 0;
+            for (int iter = 0; iter < 50; iter++)
+            {
+                int c = PlatformSystem.GetDisplayCount();
+                written = PlatformSystem.GetDisplays(displays);
+                int cur = PlatformSystem.GetCurrentDisplayIndex(in win);
+                totalSeen += c + written + (cur + 2);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "SDL GetDisplayCount/GetDisplays/GetCurrentDisplayIndex allocates 0 GC bytes");
+            Assert.True(totalSeen >= 0, "SDL display loop executed");
+
+            for (int i = 0; i < written; i++)
+            {
+                Assert.True(displays[i].DisplayId != 0u, $"Display[{i}] has non-zero DisplayId");
+                Assert.True(float.IsFinite(displays[i].ContentScale) && displays[i].ContentScale > 0f, $"Display[{i}] ContentScale sanitized positive finite");
+                Assert.True(displays[i].BoundsWidth > 0 && displays[i].BoundsHeight > 0, $"Display[{i}] Bounds dimensions positive");
+            }
+
+            int currentIdx = PlatformSystem.GetCurrentDisplayIndex(in win);
+            Assert.True(currentIdx >= -1 && (count == 0 || currentIdx < count), $"GetCurrentDisplayIndex in valid range ({currentIdx}, count={count})");
+
+            // Out-of-range MoveToDisplay returns false cleanly
+            Assert.True(!PlatformSystem.MoveToDisplay(ref win, -1, log: null), "MoveToDisplay(-1) returns false");
+            Assert.True(!PlatformSystem.MoveToDisplay(ref win, count + 5, log: null), "MoveToDisplay(out-of-range) returns false");
+
+            // In-range MoveToDisplay(0) succeeds when at least one display is reported
+            if (count > 0)
+            {
+                bool moved = PlatformSystem.MoveToDisplay(ref win, 0, log: null);
+                Assert.True(moved, "MoveToDisplay(0) succeeds on connected display 0");
+                Assert.Equal(0, win.DisplayIndex, "Window DisplayIndex updated to 0");
+            }
+        }
+        finally
+        {
+            PlatformSystem.Shutdown(ref win);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after SDL display enumeration test");
     }
 }

@@ -502,6 +502,11 @@ public unsafe ref struct LogUtf8Builder
             AppendHandle("WebSocket"u8, Unsafe.As<T, WebSocketHandle>(ref value).Raw);
             return;
         }
+        if (typeof(T) == typeof(TuioReceiverHandle))
+        {
+            AppendHandle("TuioReceiver"u8, Unsafe.As<T, TuioReceiverHandle>(ref value).Raw);
+            return;
+        }
         if (typeof(T) == typeof(LogFileHandle))
         {
             AppendHandle("LogFile"u8, Unsafe.As<T, LogFileHandle>(ref value).Raw);
