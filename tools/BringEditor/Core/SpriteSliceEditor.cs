@@ -89,6 +89,18 @@ public sealed class SpriteSliceEditor
 
     internal Vec4 CurrentBorders => new(_left, _bottom, _right, _top);
 
+    internal Vec2 CurrentPivot => _pivot;
+
+    internal Vector2 LastLeftInputCenterForTest
+    {
+        get; private set;
+    }
+
+    internal Vector2 LastPivotYInputCenterForTest
+    {
+        get; private set;
+    }
+
     public void SuspendForExternalModal()
     {
         if (!IsOpen)
@@ -637,7 +649,7 @@ public sealed class SpriteSliceEditor
             accentDot: isSliced ? EditorTheme.Success : EditorTheme.TextMuted);
     }
 
-    private void DrawControlsPane(bool hasPreview, in EditorThumbnailInfo preview, int srcW, int srcH)
+    internal void DrawControlsPane(bool hasPreview, in EditorThumbnailInfo preview, int srcW, int srcH)
     {
         EditorUi.DrawInspectorHeader(
             EditorIcons.Image,
@@ -655,16 +667,18 @@ public sealed class SpriteSliceEditor
                 int rInt = (int)MathF.Round(_right);
                 int maxLeft = hasPreview ? Math.Max(0, srcW - rInt) : int.MaxValue;
                 int l = (int)MathF.Round(_left);
-                if (EditorUi.PropertyDragInt("Left", ref l, out _, 1f, 0, maxLeft) && hasPreview)
+                if (EditorUi.PropertyDragInt("Left", ref l, out _, 1f, 0, maxLeft, "Left 9-slice border in pixels (click to type or drag)", clampZeroRange: hasPreview) && hasPreview)
                 {
                     _left = Math.Clamp(l, 0, maxLeft);
                     _isDirty = true;
                 }
 
+                LastLeftInputCenterForTest = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
                 int lInt = (int)MathF.Round(_left);
                 int maxRight = hasPreview ? Math.Max(0, srcW - lInt) : int.MaxValue;
                 int r = (int)MathF.Round(_right);
-                if (EditorUi.PropertyDragInt("Right", ref r, out _, 1f, 0, maxRight) && hasPreview)
+                if (EditorUi.PropertyDragInt("Right", ref r, out _, 1f, 0, maxRight, "Right 9-slice border in pixels (click to type or drag)", clampZeroRange: hasPreview) && hasPreview)
                 {
                     _right = Math.Clamp(r, 0, maxRight);
                     _isDirty = true;
@@ -673,7 +687,7 @@ public sealed class SpriteSliceEditor
                 int bInt = (int)MathF.Round(_bottom);
                 int maxTop = hasPreview ? Math.Max(0, srcH - bInt) : int.MaxValue;
                 int t = (int)MathF.Round(_top);
-                if (EditorUi.PropertyDragInt("Top", ref t, out _, 1f, 0, maxTop) && hasPreview)
+                if (EditorUi.PropertyDragInt("Top", ref t, out _, 1f, 0, maxTop, "Top 9-slice border in pixels (click to type or drag)", clampZeroRange: hasPreview) && hasPreview)
                 {
                     _top = Math.Clamp(t, 0, maxTop);
                     _isDirty = true;
@@ -682,7 +696,7 @@ public sealed class SpriteSliceEditor
                 int tInt = (int)MathF.Round(_top);
                 int maxBottom = hasPreview ? Math.Max(0, srcH - tInt) : int.MaxValue;
                 int b = (int)MathF.Round(_bottom);
-                if (EditorUi.PropertyDragInt("Bottom", ref b, out _, 1f, 0, maxBottom) && hasPreview)
+                if (EditorUi.PropertyDragInt("Bottom", ref b, out _, 1f, 0, maxBottom, "Bottom 9-slice border in pixels (click to type or drag)", clampZeroRange: hasPreview) && hasPreview)
                 {
                     _bottom = Math.Clamp(b, 0, maxBottom);
                     _isDirty = true;
@@ -731,11 +745,14 @@ public sealed class SpriteSliceEditor
             ImGui.BeginDisabled(!hasPreview);
             if (EditorUi.BeginPropertyGrid("SlicePivotGrid", 72f))
             {
-                if (EditorUi.PropertyVec2("Pivot", ref _pivot, out _, 0.01f, 0.5f, 0f, 1f, "%.2f") && hasPreview)
+                if (EditorUi.PropertyVec2("Pivot", ref _pivot, out _, 0.01f, 0.5f, 0f, 1f, "%.2f", "Normalized sprite pivot (0..1; click to type or drag)") && hasPreview)
                 {
+                    _pivot = new Vec2(Math.Clamp(_pivot.X, 0f, 1f), Math.Clamp(_pivot.Y, 0f, 1f));
                     _hasCustomPivot = true;
                     _isDirty = true;
                 }
+
+                LastPivotYInputCenterForTest = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
 
                 EditorUi.EndPropertyGrid();
             }

@@ -615,6 +615,10 @@ public sealed unsafe class EditorApp
         DrawConfirmQuitModal(projectRoot, ref world);
 
         ImGui.Render();
+        ImGuiSdl3Input.EndFrame(
+            ref win,
+            allowTextInputSync: !captureToOffscreen,
+            extraWantTextInput: _uiWorkspace.WantsOsTextInput);
 
         // 3. Submit ImGui to swapchain or CaptureColorTexture
         _imguiRenderer.Render(
@@ -8336,6 +8340,9 @@ public sealed unsafe class EditorApp
                 // 15. Wave 5: Headless Launch-Project Verification Regression Tests (startup_scene, project-relative --open, missing startup_scene, missing --add-scene)
                 RunLaunchProjectHeadlessVerificationSelfTest(tempDir);
 
+                // 15b. Keyboard Numeric Input Regression Tests (ConfigDragClickToInputText, ImGuiSdl3Input key/text routing, EditorUi numeric widgets, SpriteSliceEditor)
+                RunNumericKeyboardInputSelfTest(tempDir);
+
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
                 {
@@ -14494,6 +14501,599 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunLaunchProjectHeadlessVerificationSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void SendSyntheticSdlMouseMove(float x, float y)
+    {
+        SDL.Event ev = default;
+        ev.Type = (uint)SDL.EventType.MouseMotion;
+        ev.Motion.X = x;
+        ev.Motion.Y = y;
+        ImGuiSdl3Input.OnRawSdlEvent(in ev, null);
+    }
+
+    private static void SendSyntheticSdlMouseButton(byte sdlButton, bool down)
+    {
+        SDL.Event ev = default;
+        ev.Type = (uint)(down ? SDL.EventType.MouseButtonDown : SDL.EventType.MouseButtonUp);
+        ev.Button.Button = sdlButton;
+        ImGuiSdl3Input.OnRawSdlEvent(in ev, null);
+    }
+
+    private static void SendSyntheticSdlKey(SDL.Keycode keycode, SDL.Scancode scancode, bool down, SDL.Keymod mod = SDL.Keymod.None)
+    {
+        SDL.Event ev = default;
+        ev.Type = (uint)(down ? SDL.EventType.KeyDown : SDL.EventType.KeyUp);
+        ev.Key.Key = keycode;
+        ev.Key.Scancode = scancode;
+        ev.Key.Mod = mod;
+        ImGuiSdl3Input.OnRawSdlEvent(in ev, null);
+    }
+
+    private static void SendSyntheticSdlTextInput(string text)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(text + "\0");
+        fixed (byte* p = utf8)
+        {
+            SDL.Event ev = default;
+            ev.Type = (uint)SDL.EventType.TextInput;
+            ev.Text.Text = (nint)p;
+            ImGuiSdl3Input.OnRawSdlEvent(in ev, null);
+        }
+    }
+
+    private static void RunNumericKeyboardInputSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+
+        // 1. Pure helpers: WantTextInput sync, slider flag clamping, and SDL3 Keycode+Scancode mapping
+        if (ImGuiSdl3Input.ComputeDesiredTextInputActive(false, false) ||
+            !ImGuiSdl3Input.ComputeDesiredTextInputActive(true, false) ||
+            !ImGuiSdl3Input.ComputeDesiredTextInputActive(false, true) ||
+            !ImGuiSdl3Input.ComputeDesiredTextInputActive(true, true))
+        {
+            throw new InvalidOperationException("ImGuiSdl3Input.ComputeDesiredTextInputActive failed truth-table verification.");
+        }
+
+        ImGuiSliderFlags unboundedFloatFlags = EditorUi.ComputeNumericSliderFlags(0f, 0f);
+        ImGuiSliderFlags boundedFloatFlags = EditorUi.ComputeNumericSliderFlags(10f, 100f);
+        ImGuiSliderFlags zeroClampFloatFlags = EditorUi.ComputeNumericSliderFlags(0f, 0f, clampZeroRange: true);
+        ImGuiSliderFlags nanFloatFlags = EditorUi.ComputeNumericSliderFlags(float.NaN, 10f);
+        ImGuiSliderFlags unboundedIntFlags = EditorUi.ComputeNumericSliderFlags(0, 0);
+        ImGuiSliderFlags boundedIntFlags = EditorUi.ComputeNumericSliderFlags(0, 128);
+        ImGuiSliderFlags zeroClampIntFlags = EditorUi.ComputeNumericSliderFlags(0, 0, clampZeroRange: true);
+
+        if (unboundedFloatFlags != ImGuiSliderFlags.None ||
+            boundedFloatFlags != ImGuiSliderFlags.ClampOnInput ||
+            zeroClampFloatFlags != ImGuiSliderFlags.AlwaysClamp ||
+            nanFloatFlags != ImGuiSliderFlags.None ||
+            unboundedIntFlags != ImGuiSliderFlags.None ||
+            boundedIntFlags != ImGuiSliderFlags.ClampOnInput ||
+            zeroClampIntFlags != ImGuiSliderFlags.AlwaysClamp ||
+            (boundedFloatFlags & ImGuiSliderFlags.NoInput) != 0 ||
+            (boundedIntFlags & ImGuiSliderFlags.NoInput) != 0)
+        {
+            throw new InvalidOperationException("EditorUi.ComputeNumericSliderFlags returned unexpected flags.");
+        }
+
+        if (ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Alpha0, SDL.Scancode.Alpha0) != ImGuiKey.Key0 ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Alpha9, SDL.Scancode.Alpha9) != ImGuiKey.Key9 ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Alpha4, SDL.Scancode.Kp4) != ImGuiKey.Keypad4 ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.Kp0) != ImGuiKey.Keypad0 ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.KpPeriod) != ImGuiKey.KeypadDecimal ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.KpComma) != ImGuiKey.KeypadDecimal ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.DecimalSeparator) != ImGuiKey.KeypadDecimal ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.KpMinus) != ImGuiKey.KeypadSubtract ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.KpPlus) != ImGuiKey.KeypadAdd ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.KpEnter) != ImGuiKey.KeypadEnter ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.Return2) != ImGuiKey.Enter ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Backspace, SDL.Scancode.Backspace) != ImGuiKey.Backspace ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Delete, SDL.Scancode.Delete) != ImGuiKey.Delete ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Escape, SDL.Scancode.Escape) != ImGuiKey.Escape ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Home, SDL.Scancode.Home) != ImGuiKey.Home ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.End, SDL.Scancode.End) != ImGuiKey.End ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Minus, SDL.Scancode.Minus) != ImGuiKey.Minus ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.Period, SDL.Scancode.Period) != ImGuiKey.Period ||
+            ImGuiSdl3Input.MapKeyEvent(SDL.Keycode.A, SDL.Scancode.Q) != ImGuiKey.A ||
+            ImGuiSdl3Input.MapKeyEvent(0, SDL.Scancode.V) != ImGuiKey.V)
+        {
+            throw new InvalidOperationException("ImGuiSdl3Input.MapKeyEvent failed keypad/layout/fallback key mapping checks.");
+        }
+
+        // 2. Real headless Dear ImGui keyboard numeric input test across every EditorUi numeric control + SpriteSliceEditor
+        string sliceTestDir = Path.Combine(tempRoot, "numeric_slice_test");
+        Directory.CreateDirectory(sliceTestDir);
+        string sliceImgPath = Path.Combine(sliceTestDir, "panel.png");
+        File.WriteAllBytes(sliceImgPath, new byte[] { 137, 80, 78, 71 });
+        var sliceConsole = new EditorConsoleLog();
+        var sliceEditor = new SpriteSliceEditor();
+        sliceEditor.Open(sliceImgPath, sliceTestDir, sliceConsole);
+        sliceEditor.SyncBordersForPreview(hasPreview: true, srcW: 128, srcH: 64);
+        EditorThumbnailInfo dummyThumb = new(1UL, 128, 64, 128, 64, failed: false);
+
+        ImGuiContextPtr ctx = ImGui.CreateContext();
+        try
+        {
+            ImGui.SetCurrentContext(ctx);
+            ImGuiSdl3Input.ConfigureContext();
+            ImGuiIOPtr io = ImGui.GetIO();
+            if (!io.ConfigDragClickToInputText)
+            {
+                throw new InvalidOperationException("ImGuiSdl3Input.ConfigureContext must enable io.ConfigDragClickToInputText.");
+            }
+
+            int boundedInt = 10;
+            bool boundedIntCommitted = false;
+            int zeroClampInt = 0;
+            float unboundedFloat = 5f;
+            float boundedFloat = 25f;
+            Vec2 anchorOffset = Vec2.Zero;
+            Vec3 position = Vec3.Zero;
+            UiEdges padding = default;
+            Vec4 uvRect = new(0f, 0f, 1f, 1f);
+            float exposure = 1.0f;
+            int blurPasses = 2;
+            float inlineFloat = 1.0f;
+            int inlineInt = 7;
+            float narrowSlider = 2.0f;
+
+            Vector2 boundedIntCenter = default;
+            Vector2 zeroClampIntCenter = default;
+            Vector2 unboundedFloatCenter = default;
+            Vector2 boundedFloatCenter = default;
+            Vector2 anchorOffsetXCenter = default;
+            Vector2 positionXCenter = default;
+            Vector2 paddingLCenter = default;
+            Vector2 uvRectXCenter = default;
+            Vector2 exposureNumCenter = default;
+            Vector2 exposureTrackCenter = default;
+            Vector2 blurPassesNumCenter = default;
+            Vector2 inlineFloatCenter = default;
+            Vector2 inlineIntCenter = default;
+            Vector2 narrowSliderCenter = default;
+
+            void StepFrame()
+            {
+                io.DisplaySize = new Vector2(1280f, 720f);
+                io.DeltaTime = 1f / 60f;
+                ImGui.NewFrame();
+
+                ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(400f, 640f), ImGuiCond.Always);
+                if (ImGui.Begin("##NumericInputTestMain", ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize))
+                {
+                    if (EditorUi.BeginPropertyGrid("NumericTestGrid", 114f))
+                    {
+                        EditorUi.PropertyDragInt("BoundedInt", ref boundedInt, out bool cBi, 1f, 0, 128);
+                        boundedIntCommitted |= cBi;
+                        Vector2 rMin = ImGui.GetItemRectMin();
+                        Vector2 rMax = ImGui.GetItemRectMax();
+                        float col1MinX = rMin.X;
+                        float col1W = MathF.Max(100f, rMax.X - rMin.X);
+                        boundedIntCenter = (rMin + rMax) * 0.5f;
+
+                        EditorUi.PropertyDragInt("ZeroClampInt", ref zeroClampInt, out _, 1f, 0, 0, clampZeroRange: true);
+                        zeroClampIntCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
+                        EditorUi.PropertyFloat("UnboundedFloat", ref unboundedFloat, out _, 0.1f, 0f, 0f, "%.2f");
+                        unboundedFloatCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
+                        EditorUi.PropertyFloat("BoundedFloat", ref boundedFloat, out _, 0.1f, 10f, 100f, "%.2f");
+                        boundedFloatCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
+                        EditorUi.PropertyVec2("AnchorOffset", ref anchorOffset, out _, 1f, 0f, format: "%.0f");
+                        rMin = ImGui.GetItemRectMin();
+                        rMax = ImGui.GetItemRectMax();
+                        float vec2CellW = MathF.Max(46f, (col1W - 5f) * 0.5f);
+                        float vec2DragW = MathF.Max(26f, vec2CellW - 19f);
+                        anchorOffsetXCenter = new Vector2(col1MinX + 19f + vec2DragW * 0.5f, (rMin.Y + rMax.Y) * 0.5f);
+
+                        EditorUi.PropertyVec3("Position", ref position, out _, 0.05f, 0f, format: "%.2f");
+                        rMin = ImGui.GetItemRectMin();
+                        rMax = ImGui.GetItemRectMax();
+                        float vec3CellW = MathF.Max(36f, (col1W - 6f) / 3f);
+                        float vec3DragW = MathF.Max(20f, vec3CellW - 17f);
+                        positionXCenter = new Vector2(col1MinX + 17f + vec3DragW * 0.5f, (rMin.Y + rMax.Y) * 0.5f);
+
+                        EditorUi.PropertyEdges4("Padding", ref padding, out _, 1f);
+                        rMin = ImGui.GetItemRectMin();
+                        rMax = ImGui.GetItemRectMax();
+                        float edgeRowH = rMax.Y - rMin.Y;
+                        float edgePairW = MathF.Max(46f, (col1W - 5f) * 0.5f);
+                        float edgeDragW = MathF.Max(26f, edgePairW - 19f);
+                        paddingLCenter = new Vector2(
+                            col1MinX + 19f + edgeDragW * 0.5f,
+                            rMin.Y - ImGui.GetStyle().ItemSpacing.Y - edgeRowH * 0.5f);
+
+                        EditorUi.PropertyVec4("UvRect", ref uvRect, out _, 0.01f, new Vec4(0f, 0f, 1f, 1f), 0f, 1f, "%.2f");
+                        rMin = ImGui.GetItemRectMin();
+                        rMax = ImGui.GetItemRectMax();
+                        float vec4RowH = rMax.Y - rMin.Y;
+                        uvRectXCenter = new Vector2(
+                            col1MinX + 19f + edgeDragW * 0.5f,
+                            rMin.Y - ImGui.GetStyle().ItemSpacing.Y - vec4RowH * 0.5f);
+
+                        EditorUi.PropertySliderFloat("Exposure", ref exposure, 0.1f, 4f, out _, "%.2f");
+                        rMin = ImGui.GetItemRectMin();
+                        rMax = ImGui.GetItemRectMax();
+                        exposureNumCenter = (rMin + rMax) * 0.5f;
+                        exposureTrackCenter = new Vector2((col1MinX + (rMin.X - 4f)) * 0.5f, (rMin.Y + rMax.Y) * 0.5f);
+
+                        EditorUi.PropertySliderInt("BlurPasses", ref blurPasses, 1, 6, out _);
+                        blurPassesNumCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
+                        EditorUi.EndPropertyGrid();
+                    }
+
+                    ImGui.SetNextItemWidth(120f);
+                    EditorUi.NumericDragFloat("##InlineFloat", ref inlineFloat, out _, 0.05f, 0.05f, 10f, "%.2f");
+                    inlineFloatCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+
+                    ImGui.SameLine();
+                    ImGui.SetNextItemWidth(120f);
+                    EditorUi.NumericDragInt("##InlineInt", ref inlineInt, out _, 1f);
+                    inlineIntCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+                }
+
+                ImGui.End();
+
+                ImGui.SetNextWindowPos(new Vector2(440f, 20f), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(190f, 140f), ImGuiCond.Always);
+                if (ImGui.Begin("##NumericInputTestNarrow", ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize))
+                {
+                    if (EditorUi.BeginPropertyGrid("NarrowGrid", 76f))
+                    {
+                        EditorUi.PropertySliderFloat("Narrow", ref narrowSlider, 0f, 10f, out _, "%.2f");
+                        narrowSliderCenter = (ImGui.GetItemRectMin() + ImGui.GetItemRectMax()) * 0.5f;
+                        EditorUi.EndPropertyGrid();
+                    }
+                }
+
+                ImGui.End();
+
+                ImGui.SetNextWindowPos(new Vector2(650f, 20f), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(310f, 620f), ImGuiCond.Always);
+                if (ImGui.Begin("##NumericInputTestSlice", ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize))
+                {
+                    sliceEditor.DrawControlsPane(hasPreview: true, in dummyThumb, 128, 64);
+                }
+
+                ImGui.End();
+                ImGui.Render();
+            }
+
+            void SingleClick(Vector2 pos)
+            {
+                SendSyntheticSdlMouseMove(pos.X, pos.Y);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: true);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: false);
+                StepFrame();
+            }
+
+            void DoubleClick(Vector2 pos)
+            {
+                SendSyntheticSdlMouseMove(pos.X, pos.Y);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: true);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: false);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: true);
+                StepFrame();
+                SendSyntheticSdlMouseButton(1, down: false);
+                StepFrame();
+            }
+
+            void PressKey(SDL.Keycode kc, SDL.Scancode sc, SDL.Keymod mod = SDL.Keymod.None)
+            {
+                SendSyntheticSdlKey(kc, sc, down: true, mod);
+                StepFrame();
+                SendSyntheticSdlKey(kc, sc, down: false, SDL.Keymod.None);
+                StepFrame();
+            }
+
+            void TypeText(string txt)
+            {
+                SendSyntheticSdlTextInput(txt);
+                StepFrame();
+            }
+
+            // Initial layout frames to settle window/item rects
+            StepFrame();
+            StepFrame();
+
+            // 2a. Single-click PropertyDragInt -> type "42" -> Enter
+            SingleClick(boundedIntCenter);
+            if (!io.WantTextInput)
+            {
+                throw new InvalidOperationException("Single-clicking PropertyDragInt did not activate io.WantTextInput.");
+            }
+
+            TypeText("42");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (boundedInt != 42 || !boundedIntCommitted || io.WantTextInput)
+            {
+                throw new InvalidOperationException($"PropertyDragInt manual input mismatch: val={boundedInt}, committed={boundedIntCommitted}, wantText={io.WantTextInput}.");
+            }
+
+            // 2b. ClampOnInput on bounded PropertyDragInt [0..128] and zero-range clampZeroRange [0..0]
+            SingleClick(boundedIntCenter);
+            TypeText("999");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (boundedInt != 128)
+            {
+                throw new InvalidOperationException($"PropertyDragInt ClampOnInput failed: expected 128, got {boundedInt}.");
+            }
+
+            SingleClick(zeroClampIntCenter);
+            TypeText("55");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (zeroClampInt != 0)
+            {
+                throw new InvalidOperationException($"PropertyDragInt clampZeroRange failed: expected 0, got {zeroClampInt}.");
+            }
+
+            // 2c. Unbounded PropertyFloat: negative decimal + KpEnter, then Backspace/LeftArrow/Delete, then Escape cancel
+            SingleClick(unboundedFloatCenter);
+            TypeText("-125.75");
+            PressKey(SDL.Keycode.KpEnter, SDL.Scancode.KpEnter);
+            if (MathF.Abs(unboundedFloat - (-125.75f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Unbounded PropertyFloat negative/decimal/KpEnter mismatch: got {unboundedFloat}.");
+            }
+
+            SingleClick(unboundedFloatCenter);
+            TypeText("1234");
+            PressKey(SDL.Keycode.Backspace, SDL.Scancode.Backspace);
+            PressKey(SDL.Keycode.Left, SDL.Scancode.Left);
+            PressKey(SDL.Keycode.Left, SDL.Scancode.Left);
+            PressKey(SDL.Keycode.Delete, SDL.Scancode.Delete);
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(unboundedFloat - 13f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"PropertyFloat Backspace/Arrow/Delete edit mismatch: expected 13, got {unboundedFloat}.");
+            }
+
+            SingleClick(unboundedFloatCenter);
+            TypeText("888");
+            PressKey(SDL.Keycode.Escape, SDL.Scancode.Escape);
+            if (MathF.Abs(unboundedFloat - 13f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"PropertyFloat Escape cancel did not revert: expected 13, got {unboundedFloat}.");
+            }
+
+            // Ctrl+A (Cmd+A on macOS) select-all after moving cursor to end, then overwrite with new negative float
+            SingleClick(unboundedFloatCenter);
+            PressKey(SDL.Keycode.End, SDL.Scancode.End);
+            SDL.Keymod selectAllMod = io.ConfigMacOSXBehaviors ? SDL.Keymod.LGUI : SDL.Keymod.LCtrl;
+            PressKey(SDL.Keycode.A, SDL.Scancode.A, selectAllMod);
+            TypeText("-4.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(unboundedFloat - (-4.5f)) > 1e-3f)
+            {
+                throw new InvalidOperationException($"PropertyFloat Ctrl+A select-all overwrite mismatch: expected -4.5, got {unboundedFloat}.");
+            }
+
+            // 2d. Bounded PropertyFloat clamping [10..100]
+            SingleClick(boundedFloatCenter);
+            TypeText("500");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(boundedFloat - 100f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Bounded PropertyFloat upper clamp failed: expected 100, got {boundedFloat}.");
+            }
+
+            SingleClick(boundedFloatCenter);
+            TypeText("-5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(boundedFloat - 10f) > 1e-3f)
+            {
+                throw new InvalidOperationException($"Bounded PropertyFloat lower clamp failed: expected 10, got {boundedFloat}.");
+            }
+
+            // 2e. PropertyVec2 + Tab skipping Y reset pill (UI Anchor Offset workflow)
+            SingleClick(anchorOffsetXCenter);
+            TypeText("240");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("-80");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(anchorOffset.X - 240f) > 1e-2f || MathF.Abs(anchorOffset.Y - (-80f)) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertyVec2 Tab keyboard input mismatch: got {anchorOffset}.");
+            }
+
+            // 2f. PropertyVec3 + Tab across X -> Y -> Z (Level Position workflow)
+            SingleClick(positionXCenter);
+            TypeText("1.5");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("2.5");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("-3.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(position.X - 1.5f) > 1e-2f ||
+                MathF.Abs(position.Y - 2.5f) > 1e-2f ||
+                MathF.Abs(position.Z - (-3.5f)) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertyVec3 Tab keyboard input mismatch: got {position}.");
+            }
+
+            // 2g. PropertyEdges4 + Tab across L -> R -> T -> B (UI Padding workflow)
+            SingleClick(paddingLCenter);
+            TypeText("12");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("16");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("8");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("20");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(padding.Left - 12f) > 1e-2f ||
+                MathF.Abs(padding.Right - 16f) > 1e-2f ||
+                MathF.Abs(padding.Top - 8f) > 1e-2f ||
+                MathF.Abs(padding.Bottom - 20f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertyEdges4 Tab keyboard input mismatch: L={padding.Left}, R={padding.Right}, T={padding.Top}, B={padding.Bottom}.");
+            }
+
+            // 2h. PropertyVec4 + Tab across X -> Y -> Z -> W with [0..1] clamping
+            SingleClick(uvRectXCenter);
+            TypeText("0.25");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("0.5");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("0.75");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("1.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(uvRect.X - 0.25f) > 1e-2f ||
+                MathF.Abs(uvRect.Y - 0.5f) > 1e-2f ||
+                MathF.Abs(uvRect.Z - 0.75f) > 1e-2f ||
+                MathF.Abs(uvRect.W - 1.0f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertyVec4 Tab keyboard input/clamp mismatch: got {uvRect}.");
+            }
+
+            // 2i. PropertySliderFloat: single-click numeric box AND double-click slider track
+            SingleClick(exposureNumCenter);
+            TypeText("2.75");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(exposure - 2.75f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertySliderFloat numeric box input mismatch: expected 2.75, got {exposure}.");
+            }
+
+            DoubleClick(exposureTrackCenter);
+            if (!io.WantTextInput)
+            {
+                throw new InvalidOperationException("Double-clicking PropertySliderFloat track did not focus numeric input.");
+            }
+
+            TypeText("1.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(exposure - 1.5f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertySliderFloat slider double-click input mismatch: expected 1.5, got {exposure}.");
+            }
+
+            // 2j. PropertySliderInt: single-click numeric box + clamp
+            SingleClick(blurPassesNumCenter);
+            TypeText("5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (blurPasses != 5)
+            {
+                throw new InvalidOperationException($"PropertySliderInt manual input mismatch: expected 5, got {blurPasses}.");
+            }
+
+            SingleClick(blurPassesNumCenter);
+            TypeText("99");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (blurPasses != 6)
+            {
+                throw new InvalidOperationException($"PropertySliderInt clamp failed: expected 6, got {blurPasses}.");
+            }
+
+            // 2k. Narrow-panel (<120px) PropertySliderFloat double-click fallback
+            DoubleClick(narrowSliderCenter);
+            StepFrame();
+            if (!io.WantTextInput)
+            {
+                throw new InvalidOperationException("Double-clicking narrow PropertySliderFloat did not activate keyboard input.");
+            }
+
+            TypeText("7.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(narrowSlider - 7.5f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"Narrow PropertySliderFloat keyboard input mismatch: expected 7.5, got {narrowSlider}.");
+            }
+
+            // 2l. Standalone NumericDragFloat & NumericDragInt (used by snap step & marker properties)
+            SingleClick(inlineFloatCenter);
+            TypeText("2.5");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(inlineFloat - 2.5f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"NumericDragFloat standalone input mismatch: expected 2.5, got {inlineFloat}.");
+            }
+
+            SingleClick(inlineIntCenter);
+            TypeText("-42");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (inlineInt != -42)
+            {
+                throw new InvalidOperationException($"NumericDragInt standalone input mismatch: expected -42, got {inlineInt}.");
+            }
+
+            // 2m. Click-and-drag scrubbing STILL works smoothly without entering text-input mode
+            float beforeDrag = unboundedFloat;
+            SendSyntheticSdlMouseMove(unboundedFloatCenter.X, unboundedFloatCenter.Y);
+            StepFrame();
+            SendSyntheticSdlMouseButton(1, down: true);
+            StepFrame();
+            SendSyntheticSdlMouseMove(unboundedFloatCenter.X + 60f, unboundedFloatCenter.Y);
+            StepFrame();
+            SendSyntheticSdlMouseButton(1, down: false);
+            StepFrame();
+            if (unboundedFloat <= beforeDrag + 0.5f || io.WantTextInput)
+            {
+                throw new InvalidOperationException($"Click-and-drag scrubbing regressed: before={beforeDrag}, after={unboundedFloat}, wantText={io.WantTextInput}.");
+            }
+
+            // 2n. Real SpriteSliceEditor 9-slice Left/Right/Top/Bottom + Pivot keyboard entry & clamping
+            SingleClick(sliceEditor.LastLeftInputCenterForTest);
+            TypeText("20");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("24");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("12");
+            PressKey(SDL.Keycode.Tab, SDL.Scancode.Tab);
+            TypeText("14");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+
+            Vec4 borders = sliceEditor.CurrentBorders;
+            if (!sliceEditor.HasUnsavedChanges ||
+                MathF.Abs(borders.X - 20f) > 0.01f ||
+                MathF.Abs(borders.Y - 14f) > 0.01f ||
+                MathF.Abs(borders.Z - 24f) > 0.01f ||
+                MathF.Abs(borders.W - 12f) > 0.01f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor keyboard border entry mismatch: borders={borders}, dirty={sliceEditor.HasUnsavedChanges}.");
+            }
+
+            // Clamping Left against srcW - Right (128 - 24 = 104)
+            SingleClick(sliceEditor.LastLeftInputCenterForTest);
+            TypeText("500");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(sliceEditor.CurrentBorders.X - 104f) > 0.01f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor Left clamp failed: expected 104, got {sliceEditor.CurrentBorders.X}.");
+            }
+
+            // Pivot Y keyboard entry
+            SingleClick(sliceEditor.LastPivotYInputCenterForTest);
+            TypeText("0.25");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(sliceEditor.CurrentPivot.Y - 0.25f) > 0.01f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor Pivot Y keyboard input mismatch: expected 0.25, got {sliceEditor.CurrentPivot.Y}.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Numeric keyboard input self-test PASSED.");
+        }
+        finally
+        {
+            ImGui.DestroyContext(ctx);
+            ImGuiSdl3Input.Shutdown();
+            EditorTheme.ResetFontRefs();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunNumericKeyboardInputSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

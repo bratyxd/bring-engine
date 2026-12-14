@@ -967,9 +967,8 @@ public sealed unsafe class VfxLookWorkspace
                     commit = true;
                 }
 
-                EditorUi.PropertyRow("Base UV Rect");
-                changed |= ImGuiFieldHelpers.DragVec4("##BaseUv", ref p.BaseUvRect, 0.01f, 0f, 1f);
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
+                changed |= EditorUi.PropertyVec4("Base UV Rect", ref p.BaseUvRect, out bool cUv, 0.01f, new Vec4(0f, 0f, 1f, 1f), 0f, 1f, "%.2f");
+                commit |= cUv;
 
                 string curRegion = p.SpriteRegionName.Length > 0 ? p.SpriteRegionName.ToString() : string.Empty;
                 IReadOnlyList<AssetPickerOption>? regionOptions = assetBrowser?.SpriteRegionPickerOptions;
@@ -1369,14 +1368,13 @@ public sealed unsafe class VfxLookWorkspace
                 commit |= c3;
 
                 int passes = Math.Clamp((int)p.BloomBlurPasses, 1, 6);
-                EditorUi.PropertyRow("Blur Passes");
-                if (ImGui.SliderInt("##BlurPasses", ref passes, 1, 6))
+                if (EditorUi.PropertySliderInt("Blur Passes", ref passes, 1, 6, out bool cPasses))
                 {
-                    p.BloomBlurPasses = (byte)passes;
+                    p.BloomBlurPasses = (byte)Math.Clamp(passes, 1, 6);
                     LookDoc.IsDirty = true;
                 }
 
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
+                commit |= cPasses;
 
                 EditorUi.EndPropertyGrid();
             }
@@ -1469,21 +1467,19 @@ public sealed unsafe class VfxLookWorkspace
                     commit = true;
                 }
 
-                EditorUi.PropertyRow("Params 0");
-                if (ImGuiFieldHelpers.DragVec4("##CustomP0", ref p.CustomParams0, 0.02f))
+                if (EditorUi.PropertyVec4("Params 0", ref p.CustomParams0, out bool cP0, 0.02f))
                 {
                     LookDoc.IsDirty = true;
                 }
 
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
+                commit |= cP0;
 
-                EditorUi.PropertyRow("Params 1");
-                if (ImGuiFieldHelpers.DragVec4("##CustomP1", ref p.CustomParams1, 0.02f))
+                if (EditorUi.PropertyVec4("Params 1", ref p.CustomParams1, out bool cP1, 0.02f))
                 {
                     LookDoc.IsDirty = true;
                 }
 
-                commit |= ImGui.IsItemDeactivatedAfterEdit();
+                commit |= cP1;
 
                 EditorUi.EndPropertyGrid();
             }

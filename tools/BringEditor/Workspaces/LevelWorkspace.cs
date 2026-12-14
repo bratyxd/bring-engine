@@ -2672,36 +2672,39 @@ public sealed unsafe class LevelWorkspace
 
                 Vec3 fwd = ComputeCameraForward();
                 Vec3 right = Vec3.Cross(fwd, Vec3.Up).Normalized();
-                float speed = (io.KeyShift ? 18f : 6.5f) * Math.Max(0.001f, dt);
-
-                if (ImGui.IsKeyDown(ImGuiKey.W))
+                if (!io.WantTextInput)
                 {
-                    _camPos += fwd * speed;
-                }
+                    float speed = (io.KeyShift ? 18f : 6.5f) * Math.Max(0.001f, dt);
 
-                if (ImGui.IsKeyDown(ImGuiKey.S))
-                {
-                    _camPos -= fwd * speed;
-                }
+                    if (ImGui.IsKeyDown(ImGuiKey.W))
+                    {
+                        _camPos += fwd * speed;
+                    }
 
-                if (ImGui.IsKeyDown(ImGuiKey.D))
-                {
-                    _camPos += right * speed;
-                }
+                    if (ImGui.IsKeyDown(ImGuiKey.S))
+                    {
+                        _camPos -= fwd * speed;
+                    }
 
-                if (ImGui.IsKeyDown(ImGuiKey.A))
-                {
-                    _camPos -= right * speed;
-                }
+                    if (ImGui.IsKeyDown(ImGuiKey.D))
+                    {
+                        _camPos += right * speed;
+                    }
 
-                if (ImGui.IsKeyDown(ImGuiKey.E))
-                {
-                    _camPos += Vec3.Up * speed;
-                }
+                    if (ImGui.IsKeyDown(ImGuiKey.A))
+                    {
+                        _camPos -= right * speed;
+                    }
 
-                if (ImGui.IsKeyDown(ImGuiKey.Q))
-                {
-                    _camPos -= Vec3.Up * speed;
+                    if (ImGui.IsKeyDown(ImGuiKey.E))
+                    {
+                        _camPos += Vec3.Up * speed;
+                    }
+
+                    if (ImGui.IsKeyDown(ImGuiKey.Q))
+                    {
+                        _camPos -= Vec3.Up * speed;
+                    }
                 }
 
                 _orbitPivot = _camPos + fwd * _orbitDist;
@@ -3193,8 +3196,9 @@ public sealed unsafe class LevelWorkspace
         if (Gizmos.SnapEnabled)
         {
             ImGui.SameLine(0f, 4f);
-            ImGui.SetNextItemWidth(48f);
-            ImGui.DragFloat("##SnapT", ref Gizmos.SnapTranslate, 0.05f, 0.05f, 10f, "%.2f");
+            ImGui.SetNextItemWidth(52f);
+            EditorUi.NumericDragFloat("##SnapT", ref Gizmos.SnapTranslate, out _, 0.05f, 0.05f, 10f, "%.2f");
+            EditorUi.Tooltip("Grid snap step (click to type or drag)");
         }
 
         ImGui.SameLine(0f, 4f);
@@ -5480,22 +5484,22 @@ public sealed unsafe class LevelWorkspace
                         ImGui.SetNextItemWidth(valW);
                         if (prop.Kind == LevelPropertyKind.Float)
                         {
-                            if (ImGui.DragFloat("##Val", ref prop.FloatValue, 0.05f))
+                            if (EditorUi.NumericDragFloat("##Val", ref prop.FloatValue, out bool cVal, 0.05f))
                             {
                                 doc.IsDirty = true;
                             }
 
-                            commit |= ImGui.IsItemDeactivatedAfterEdit();
+                            commit |= cVal;
                         }
                         else if (prop.Kind == LevelPropertyKind.Int)
                         {
-                            if (ImGui.DragInt("##Val", ref prop.IntValue, 1f))
+                            if (EditorUi.NumericDragInt("##Val", ref prop.IntValue, out bool cVal, 1f))
                             {
                                 prop.FloatValue = prop.IntValue;
                                 doc.IsDirty = true;
                             }
 
-                            commit |= ImGui.IsItemDeactivatedAfterEdit();
+                            commit |= cVal;
                         }
                         else if (prop.Kind == LevelPropertyKind.Bool)
                         {

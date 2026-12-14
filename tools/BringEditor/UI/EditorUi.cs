@@ -407,6 +407,102 @@ public static unsafe class EditorUi
         return changed;
     }
 
+    /// <summary>
+    /// Computes Dear ImGui slider/drag flags that always preserve manual keyboard entry (never setting
+    /// <see cref="ImGuiSliderFlags.NoInput"/>) while clamping typed values whenever an explicit range is supplied.
+    /// </summary>
+    public static ImGuiSliderFlags ComputeNumericSliderFlags(float min, float max, bool clampZeroRange = false)
+    {
+        if (float.IsFinite(min) && float.IsFinite(max))
+        {
+            if (min < max)
+            {
+                return ImGuiSliderFlags.ClampOnInput;
+            }
+
+            if (clampZeroRange && min == max)
+            {
+                return ImGuiSliderFlags.AlwaysClamp;
+            }
+        }
+
+        return ImGuiSliderFlags.None;
+    }
+
+    /// <summary>
+    /// Integer overload of <see cref="ComputeNumericSliderFlags(float, float, bool)"/>.
+    /// </summary>
+    public static ImGuiSliderFlags ComputeNumericSliderFlags(int min, int max, bool clampZeroRange = false)
+    {
+        if (min < max)
+        {
+            return ImGuiSliderFlags.ClampOnInput;
+        }
+
+        if (clampZeroRange && min == max)
+        {
+            return ImGuiSliderFlags.AlwaysClamp;
+        }
+
+        return ImGuiSliderFlags.None;
+    }
+
+    internal static float ComputeSliderDragSpeed(float min, float max)
+    {
+        float span = max - min;
+        return float.IsFinite(span) && span > 0f
+            ? Math.Clamp(span * 0.005f, 1e-5f, 0.5f)
+            : 0.05f;
+    }
+
+    /// <summary>
+    /// Standalone numeric float field supporting single-click keyboard entry (via
+    /// <see cref="ImGuiIO.ConfigDragClickToInputText"/>), click-and-drag scrubbing, range clamping on manual input,
+    /// and non-finite input rejection.
+    /// </summary>
+    public static bool NumericDragFloat(
+        string id,
+        ref float value,
+        out bool committed,
+        float speed = 0.05f,
+        float min = 0f,
+        float max = 0f,
+        string format = "%.3f",
+        bool clampZeroRange = false)
+    {
+        float prev = value;
+        ImGuiSliderFlags flags = ComputeNumericSliderFlags(min, max, clampZeroRange);
+        bool changed = ImGui.DragFloat(id, ref value, speed, min, max, format, flags);
+        committed = ImGui.IsItemDeactivatedAfterEdit();
+        if (changed && !float.IsFinite(value))
+        {
+            value = prev;
+            changed = false;
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Standalone numeric integer field supporting single-click keyboard entry (via
+    /// <see cref="ImGuiIO.ConfigDragClickToInputText"/>), click-and-drag scrubbing, and range clamping on manual input.
+    /// </summary>
+    public static bool NumericDragInt(
+        string id,
+        ref int value,
+        out bool committed,
+        float speed = 1f,
+        int min = 0,
+        int max = 0,
+        string format = "%d",
+        bool clampZeroRange = false)
+    {
+        ImGuiSliderFlags flags = ComputeNumericSliderFlags(min, max, clampZeroRange);
+        bool changed = ImGui.DragInt(id, ref value, speed, min, max, format, flags);
+        committed = ImGui.IsItemDeactivatedAfterEdit();
+        return changed;
+    }
+
     public static bool PropertyFloat(
         string label,
         ref float value,
@@ -415,12 +511,12 @@ public static unsafe class EditorUi
         float min = 0f,
         float max = 0f,
         string format = "%.3f",
-        string? tooltip = null)
+        string? tooltip = null,
+        bool clampZeroRange = false)
     {
         PropertyRow(label, tooltip);
         ImGui.PushID(label);
-        bool changed = ImGui.DragFloat("##v", ref value, speed, min, max, format);
-        committed = ImGui.IsItemDeactivatedAfterEdit();
+        bool changed = NumericDragFloat("##v", ref value, out committed, speed, min, max, format, clampZeroRange);
         ImGui.PopID();
         return changed;
     }
@@ -436,8 +532,186 @@ public static unsafe class EditorUi
     {
         PropertyRow(label, tooltip);
         ImGui.PushID(label);
-        bool changed = ImGui.SliderFloat("##v", ref value, min, max, format);
-        committed = ImGui.IsItemDeactivatedAfterEdit();
+
+        float prev = value;
+        bool clampZero = float.IsFinite(min) && float.IsFinite(max) && min == max;
+        ImGuiSliderFlags flags = ComputeNumericSliderFlags(min, max, clampZero);
+        uint focusKey = ImGui.GetID("##dc_focus");
+        ImGuiStoragePtr storage = ImGui.GetStateStorage();
+
+        bool changed;
+        float availW = ImGui.GetContentRegionAvail().X;
+        if (availW >= 120f)
+        {
+            const float Gap = 4f;
+            float numW = Math.Clamp(availW * 0.36f, 58f, 80f);
+            float sliderW = MathF.Max(48f, availW - numW - Gap);
+
+            ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
+            ImGui.SetNextItemWidth(sliderW);
+            bool sliderChanged = ImGui.SliderFloat("##s", ref value, min, max, string.Empty, flags);
+            bool sliderDeactivated = ImGui.IsItemDeactivatedAfterEdit();
+            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, true);
+            }
+
+            ImGui.PopItemFlag();
+
+            if (storage.GetBool(focusKey, false) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, false);
+            }
+
+            ImGui.SameLine(0f, Gap);
+            if (storage.GetBool(focusKey, false) && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, false);
+                ImGui.SetKeyboardFocusHere();
+            }
+
+            ImGui.SetNextItemWidth(numW);
+            bool numChanged = NumericDragFloat(
+                "##v",
+                ref value,
+                out bool numDeactivated,
+                ComputeSliderDragSpeed(min, max),
+                min,
+                max,
+                format,
+                clampZero);
+
+            if (sliderChanged && !float.IsFinite(value))
+            {
+                value = prev;
+                sliderChanged = false;
+            }
+
+            changed = sliderChanged || numChanged;
+            committed = sliderDeactivated || numDeactivated;
+        }
+        else
+        {
+            int focusStage = storage.GetInt(focusKey, 0);
+            if (focusStage == 1 && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                focusStage = 0;
+                storage.SetInt(focusKey, 0);
+            }
+
+            if (focusStage == 2)
+            {
+                focusStage = 0;
+                storage.SetInt(focusKey, 0);
+                ImGui.SetKeyboardFocusHere();
+            }
+
+            ImGui.SetNextItemWidth(-1f);
+            changed = ImGui.SliderFloat("##v", ref value, min, max, format, flags);
+            committed = ImGui.IsItemDeactivatedAfterEdit();
+            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                storage.SetInt(focusKey, 1);
+            }
+            else if (focusStage == 1 && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                storage.SetInt(focusKey, 2);
+            }
+
+            if (changed && !float.IsFinite(value))
+            {
+                value = prev;
+                changed = false;
+            }
+        }
+
+        ImGui.PopID();
+        return changed;
+    }
+
+    public static bool PropertySliderInt(
+        string label,
+        ref int value,
+        int min,
+        int max,
+        out bool committed,
+        string format = "%d",
+        string? tooltip = null)
+    {
+        PropertyRow(label, tooltip);
+        ImGui.PushID(label);
+
+        bool clampZero = min == max;
+        ImGuiSliderFlags flags = ComputeNumericSliderFlags(min, max, clampZero);
+        uint focusKey = ImGui.GetID("##dc_focus");
+        ImGuiStoragePtr storage = ImGui.GetStateStorage();
+
+        bool changed;
+        float availW = ImGui.GetContentRegionAvail().X;
+        if (availW >= 120f)
+        {
+            const float Gap = 4f;
+            float numW = Math.Clamp(availW * 0.34f, 52f, 72f);
+            float sliderW = MathF.Max(48f, availW - numW - Gap);
+
+            ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
+            ImGui.SetNextItemWidth(sliderW);
+            bool sliderChanged = ImGui.SliderInt("##s", ref value, min, max, string.Empty, flags);
+            bool sliderDeactivated = ImGui.IsItemDeactivatedAfterEdit();
+            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, true);
+            }
+
+            ImGui.PopItemFlag();
+
+            if (storage.GetBool(focusKey, false) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, false);
+            }
+
+            ImGui.SameLine(0f, Gap);
+            if (storage.GetBool(focusKey, false) && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                storage.SetBool(focusKey, false);
+                ImGui.SetKeyboardFocusHere();
+            }
+
+            ImGui.SetNextItemWidth(numW);
+            bool numChanged = NumericDragInt("##v", ref value, out bool numDeactivated, 0.25f, min, max, format, clampZero);
+
+            changed = sliderChanged || numChanged;
+            committed = sliderDeactivated || numDeactivated;
+        }
+        else
+        {
+            int focusStage = storage.GetInt(focusKey, 0);
+            if (focusStage == 1 && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                focusStage = 0;
+                storage.SetInt(focusKey, 0);
+            }
+
+            if (focusStage == 2)
+            {
+                focusStage = 0;
+                storage.SetInt(focusKey, 0);
+                ImGui.SetKeyboardFocusHere();
+            }
+
+            ImGui.SetNextItemWidth(-1f);
+            changed = ImGui.SliderInt("##v", ref value, min, max, format, flags);
+            committed = ImGui.IsItemDeactivatedAfterEdit();
+            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                storage.SetInt(focusKey, 1);
+            }
+            else if (focusStage == 1 && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                storage.SetInt(focusKey, 2);
+            }
+        }
+
         ImGui.PopID();
         return changed;
     }
@@ -459,12 +733,12 @@ public static unsafe class EditorUi
         float speed = 1f,
         int min = 0,
         int max = 0,
-        string? tooltip = null)
+        string? tooltip = null,
+        bool clampZeroRange = false)
     {
         PropertyRow(label, tooltip);
         ImGui.PushID(label);
-        bool changed = ImGui.DragInt("##v", ref value, speed, min, max);
-        committed = ImGui.IsItemDeactivatedAfterEdit();
+        bool changed = NumericDragInt("##v", ref value, out committed, speed, min, max, "%d", clampZeroRange);
         ImGui.PopID();
         return changed;
     }
@@ -549,6 +823,21 @@ public static unsafe class EditorUi
     {
         PropertyRow(label, tooltip);
         return DrawVec2Control(label, ref value, out committed, speed, resetValue, min, max, format);
+    }
+
+    public static bool PropertyVec4(
+        string label,
+        ref Vec4 value,
+        out bool committed,
+        float speed = 0.02f,
+        Vec4 resetValue = default,
+        float min = 0f,
+        float max = 0f,
+        string format = "%.2f",
+        string? tooltip = null)
+    {
+        PropertyRow(label, tooltip);
+        return DrawVec4Control(label, ref value, out committed, speed, resetValue, min, max, format);
     }
 
     public static bool PropertyEdges4(string label, ref UiEdges edges, out bool committed, float speed = 1f, string? tooltip = null)
@@ -653,6 +942,48 @@ public static unsafe class EditorUi
         return changed;
     }
 
+    public static bool DrawVec4Control(
+        string id,
+        ref Vec4 value,
+        out bool committed,
+        float speed = 0.02f,
+        Vec4 resetValue = default,
+        float min = 0f,
+        float max = 0f,
+        string format = "%.2f")
+    {
+        bool changed = false;
+        committed = false;
+
+        ImGui.PushID(id);
+        float availW = MathF.Max(120f, ImGui.GetContentRegionAvail().X);
+        float gap = 5f;
+        float pairW = MathF.Max(46f, (availW - gap) * 0.5f);
+        float pillW = 18f;
+        float dragW = MathF.Max(26f, pairW - pillW - 1f);
+
+        float x = value.X;
+        float y = value.Y;
+        float z = value.Z;
+        float w = value.W;
+
+        changed |= DrawTaggedAxisFloat("X", "##X", ref x, EditorTheme.AxisX, EditorTheme.AxisXHover, pillW, dragW, speed, min, max, format, resetValue.X, ref committed);
+        ImGui.SameLine(0f, gap);
+        changed |= DrawTaggedAxisFloat("Y", "##Y", ref y, EditorTheme.AxisY, EditorTheme.AxisYHover, pillW, dragW, speed, min, max, format, resetValue.Y, ref committed);
+
+        changed |= DrawTaggedAxisFloat("Z", "##Z", ref z, EditorTheme.AxisZ, EditorTheme.AxisZHover, pillW, dragW, speed, min, max, format, resetValue.Z, ref committed);
+        ImGui.SameLine(0f, gap);
+        changed |= DrawTaggedAxisFloat("W", "##W", ref w, EditorTheme.BgElevated, EditorTheme.BgButtonHover, pillW, dragW, speed, min, max, format, resetValue.W, ref committed);
+
+        if (changed)
+        {
+            value = new Vec4(x, y, z, w);
+        }
+
+        ImGui.PopID();
+        return changed;
+    }
+
     private static bool DrawTaggedAxisFloat(
         string axisLabel,
         string dragId,
@@ -671,7 +1002,8 @@ public static unsafe class EditorUi
         bool changed = false;
         float h = ImGui.GetFrameHeight();
 
-        // Compact colored axis pill button
+        // Compact colored axis pill button (skip Tab stop so keyboard Tab flows straight across numeric fields)
+        ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
         ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(0f, ImGui.GetStyle().FramePadding.Y));
         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 3f);
         ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 0f);
@@ -689,16 +1021,17 @@ public static unsafe class EditorUi
         PopFont(bold);
         ImGui.PopStyleColor(3);
         ImGui.PopStyleVar(3);
+        ImGui.PopItemFlag();
         Tooltip($"Reset {axisLabel} to {resetValue:G}");
 
         ImGui.SameLine(0f, 1f);
         ImGui.SetNextItemWidth(dragW);
-        if (ImGui.DragFloat(dragId, ref val, speed, min, max, format))
+        if (NumericDragFloat(dragId, ref val, out bool dragCommitted, speed, min, max, format))
         {
             changed = true;
         }
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
+        if (dragCommitted)
         {
             committed = true;
         }
