@@ -215,6 +215,10 @@ public unsafe struct GpuContext
     public ShaderHandle BuiltinPostFxBloomExtractShader;
     public ShaderHandle BuiltinPostFxBlurShader;
     public ShaderHandle BuiltinPostFxCompositeShader;
+    public ShaderHandle BuiltinUiRoundedPanelShader;
+    public ShaderHandle BuiltinUiSheenShader;
+    public ShaderHandle BuiltinUiRadialFillShader;
+    public ShaderHandle BuiltinUiGradientShader;
 
     public LogState* Log;
     public RenderStats LastFrameStats;
@@ -853,7 +857,7 @@ public static unsafe class GpuSystem
         // Allocate per-frame storage buffers (grown dynamically on demand in BatchRenderer)
         ctx.Instance3DBufferBytes = 4 * 1024 * 1024;       // 32,768 3D instances
         ctx.JointPaletteBufferBytes = 2 * 1024 * 1024;     // 32,768 joint matrices
-        ctx.SpriteInstanceBufferBytes = 2 * 1024 * 1024;   // ~18k sprites
+        ctx.SpriteInstanceBufferBytes = 2 * 1024 * 1024;   // ~14.5k sprites (144B each)
         ctx.TextGlyphBufferBytes = 4 * 1024 * 1024;        // ~29,127 text glyphs
         ctx.ParticleInstanceBufferBytes = 2 * 1024 * 1024; // 32,768 particles
         ctx.Rig2DVertexBufferBytes = 2 * 1024 * 1024;      // 65,536 Rig2D vertices (32B each)
@@ -2298,6 +2302,18 @@ public static unsafe class GpuSystem
 
         SDL.DestroyGPUDevice(ctx.Device);
         ShaderCross.Quit();
+        ctx.BuiltinPbrShader = ShaderHandle.Invalid;
+        ctx.BuiltinSpriteShader = ShaderHandle.Invalid;
+        ctx.BuiltinRig2DShader = ShaderHandle.Invalid;
+        ctx.BuiltinSdfTextShader = ShaderHandle.Invalid;
+        ctx.BuiltinParticleShader = ShaderHandle.Invalid;
+        ctx.BuiltinPostFxBloomExtractShader = ShaderHandle.Invalid;
+        ctx.BuiltinPostFxBlurShader = ShaderHandle.Invalid;
+        ctx.BuiltinPostFxCompositeShader = ShaderHandle.Invalid;
+        ctx.BuiltinUiRoundedPanelShader = ShaderHandle.Invalid;
+        ctx.BuiltinUiSheenShader = ShaderHandle.Invalid;
+        ctx.BuiltinUiRadialFillShader = ShaderHandle.Invalid;
+        ctx.BuiltinUiGradientShader = ShaderHandle.Invalid;
         ctx.Device = nint.Zero;
         ctx.Initialized = 0;
     }

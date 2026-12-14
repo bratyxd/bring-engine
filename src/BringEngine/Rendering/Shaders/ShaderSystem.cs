@@ -12,6 +12,22 @@ using SDL3;
 namespace BringEngine.Rendering.Shaders;
 
 /// <summary>
+/// Canonical registry names and cached <see cref="StringId"/> hashes for Bring Engine's built-in reusable UI shaders.
+/// </summary>
+public static class BuiltInUiShaders
+{
+    public const string RoundedPanel = "builtin/ui_rounded_panel";
+    public const string Sheen = "builtin/ui_sheen";
+    public const string RadialFill = "builtin/ui_radial_fill";
+    public const string Gradient = "builtin/ui_gradient";
+
+    public static readonly StringId RoundedPanelId = StringId.Hash(RoundedPanel);
+    public static readonly StringId SheenId = StringId.Hash(Sheen);
+    public static readonly StringId RadialFillId = StringId.Hash(RadialFill);
+    public static readonly StringId GradientId = StringId.Hash(Gradient);
+}
+
+/// <summary>
 /// Cross-platform HLSL shader compiler &amp; pipeline builder powered by SDL_shadercross.
 /// Compiles a single HLSL source into SPIR-V -&gt; auto-reflects bindings -&gt; builds DXIL/SPIR-V/MSL
 /// SDL_GPUShader + cached Opaque / AlphaBlend / Additive / NoDepth / CullNone pipelines.
@@ -64,6 +80,30 @@ public static unsafe class ShaderSystem
             ctx.BuiltinPostFxCompositeShader = CompileFromFile(ref ctx, compositePath, "builtin_postfx_composite", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
         }
 
+        string uiRoundedPath = Path.Combine(baseDir, "ui_rounded_panel.hlsl");
+        if (File.Exists(uiRoundedPath))
+        {
+            ctx.BuiltinUiRoundedPanelShader = CompileFromFile(ref ctx, uiRoundedPath, BuiltInUiShaders.RoundedPanel, ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
+        }
+
+        string uiSheenPath = Path.Combine(baseDir, "ui_sheen.hlsl");
+        if (File.Exists(uiSheenPath))
+        {
+            ctx.BuiltinUiSheenShader = CompileFromFile(ref ctx, uiSheenPath, BuiltInUiShaders.Sheen, ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
+        }
+
+        string uiRadialPath = Path.Combine(baseDir, "ui_radial_fill.hlsl");
+        if (File.Exists(uiRadialPath))
+        {
+            ctx.BuiltinUiRadialFillShader = CompileFromFile(ref ctx, uiRadialPath, BuiltInUiShaders.RadialFill, ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
+        }
+
+        string uiGradientPath = Path.Combine(baseDir, "ui_gradient.hlsl");
+        if (File.Exists(uiGradientPath))
+        {
+            ctx.BuiltinUiGradientShader = CompileFromFile(ref ctx, uiGradientPath, BuiltInUiShaders.Gradient, ShaderVertexLayout.InstancedQuad, SDL.GPUCullMode.None);
+        }
+
         if (ctx.ShadowMapSupported == 0)
         {
             if (activeLog != null)
@@ -100,8 +140,83 @@ public static unsafe class ShaderSystem
 
         if (activeLog != null)
         {
-            LogSystem.Info(activeLog, $"Builtin shaders compiled from '{baseDir}' (shadows={(ctx.ShadowPipeline != nint.Zero ? "ON" : "OFF")}, maskShadows={(ctx.ShadowMaskPipeline != nint.Zero ? "ON" : "OFF")})");
+            LogSystem.Info(activeLog, $"Builtin shaders compiled from '{baseDir}' (shadows={(ctx.ShadowPipeline != nint.Zero ? "ON" : "OFF")}, maskShadows={(ctx.ShadowMaskPipeline != nint.Zero ? "ON" : "OFF")}, uiShaders={(ctx.BuiltinUiRoundedPanelShader.IsValid ? 1 : 0) + (ctx.BuiltinUiSheenShader.IsValid ? 1 : 0) + (ctx.BuiltinUiRadialFillShader.IsValid ? 1 : 0) + (ctx.BuiltinUiGradientShader.IsValid ? 1 : 0)}/4)");
         }
+    }
+
+    /// <summary>
+    /// Registers all compiled built-in UI shaders from <paramref name="gpu"/> into <paramref name="assets"/>
+    /// under their canonical <see cref="BuiltInUiShaders"/> names (0 GC).
+    /// Returns the number of valid built-in UI shaders registered.
+    /// </summary>
+    public static int RegisterBuiltInUiShaders(in GpuContext gpu, ref AssetRegistry assets)
+    {
+        int registered = 0;
+        if (gpu.BuiltinUiRoundedPanelShader.IsValid &&
+            AssetSystem.RegisterShader(ref assets, BuiltInUiShaders.RoundedPanelId, gpu.BuiltinUiRoundedPanelShader))
+        {
+            registered++;
+        }
+
+        if (gpu.BuiltinUiSheenShader.IsValid &&
+            AssetSystem.RegisterShader(ref assets, BuiltInUiShaders.SheenId, gpu.BuiltinUiSheenShader))
+        {
+            registered++;
+        }
+
+        if (gpu.BuiltinUiRadialFillShader.IsValid &&
+            AssetSystem.RegisterShader(ref assets, BuiltInUiShaders.RadialFillId, gpu.BuiltinUiRadialFillShader))
+        {
+            registered++;
+        }
+
+        if (gpu.BuiltinUiGradientShader.IsValid &&
+            AssetSystem.RegisterShader(ref assets, BuiltInUiShaders.GradientId, gpu.BuiltinUiGradientShader))
+        {
+            registered++;
+        }
+
+        return registered;
+    }
+
+    /// <summary>
+    /// Zero-GC lookup of a compiled built-in UI shader on <paramref name="gpu"/> by canonical
+    /// <see cref="BuiltInUiShaders"/> <see cref="StringId"/>.
+    /// </summary>
+    public static bool TryGetBuiltInUiShader(in GpuContext gpu, StringId name, out ShaderHandle handle)
+    {
+        if (!name.IsValid)
+        {
+            handle = ShaderHandle.Invalid;
+            return false;
+        }
+
+        if (name == BuiltInUiShaders.RoundedPanelId)
+        {
+            handle = gpu.BuiltinUiRoundedPanelShader;
+            return handle.IsValid;
+        }
+
+        if (name == BuiltInUiShaders.SheenId)
+        {
+            handle = gpu.BuiltinUiSheenShader;
+            return handle.IsValid;
+        }
+
+        if (name == BuiltInUiShaders.RadialFillId)
+        {
+            handle = gpu.BuiltinUiRadialFillShader;
+            return handle.IsValid;
+        }
+
+        if (name == BuiltInUiShaders.GradientId)
+        {
+            handle = gpu.BuiltinUiGradientShader;
+            return handle.IsValid;
+        }
+
+        handle = ShaderHandle.Invalid;
+        return false;
     }
 
     private static void CompileShadowVariant(
@@ -525,7 +640,11 @@ public static unsafe class ShaderSystem
                                handle == ctx.BuiltinParticleShader ||
                                handle == ctx.BuiltinPostFxBloomExtractShader ||
                                handle == ctx.BuiltinPostFxBlurShader ||
-                               handle == ctx.BuiltinPostFxCompositeShader))
+                               handle == ctx.BuiltinPostFxCompositeShader ||
+                               handle == ctx.BuiltinUiRoundedPanelShader ||
+                               handle == ctx.BuiltinUiSheenShader ||
+                               handle == ctx.BuiltinUiRadialFillShader ||
+                               handle == ctx.BuiltinUiGradientShader))
         {
             if (ctx.Log != null)
             {

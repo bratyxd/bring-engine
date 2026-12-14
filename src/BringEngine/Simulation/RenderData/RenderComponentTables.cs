@@ -758,6 +758,18 @@ public static unsafe class RenderComponentSystem
         return true;
     }
 
+    public static bool SetSpriteCustomShader(ref RenderComponentTables t, SpriteHandle h, ShaderHandle shader)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->CustomShader = shader;
+        return true;
+    }
+
     public static bool RemoveSprite(ref RenderComponentTables t, SpriteHandle h)
     {
         SpriteData* ptr = TryGetSprite(in t, h);

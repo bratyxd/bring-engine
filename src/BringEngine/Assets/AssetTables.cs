@@ -247,6 +247,7 @@ public unsafe struct AssetRegistry
     public NativeHashMap<uint> FontByName;
     public NativeHashMap<uint> GltfByName;
     public NativeHashMap<int> SpriteRegionByName;
+    public NativeHashMap<ShaderHandle> ShaderByName;
 
     // Optional GPU cleanup hooks set by GpuContext when running with renderer enabled
     public void* GpuContextPtr;
@@ -260,7 +261,8 @@ public unsafe struct AssetRegistry
         int maxMaterials = 1024,
         int maxFonts = 64,
         int maxGltfs = 256,
-        int maxSpriteRegions = 2048)
+        int maxSpriteRegions = 2048,
+        int maxShaders = 64)
     {
         uint* mGens = arena.AllocUninitialized<uint>(maxMeshes, 16);
         uint* tGens = arena.AllocUninitialized<uint>(maxTextures, 16);
@@ -328,6 +330,7 @@ public unsafe struct AssetRegistry
             FontByName = NativeHashMap<uint>.Create(ref arena, maxFonts),
             GltfByName = NativeHashMap<uint>.Create(ref arena, maxGltfs),
             SpriteRegionByName = NativeHashMap<int>.Create(ref arena, maxSpriteRegions),
+            ShaderByName = NativeHashMap<ShaderHandle>.Create(ref arena, maxShaders),
         };
     }
 }
@@ -498,6 +501,70 @@ public static unsafe class AssetSystem
     public static GltfHandle FindGltf(in AssetRegistry reg, StringId name)
         => reg.GltfByName.TryGet(name.Value, out uint raw) ? new GltfHandle(raw) : GltfHandle.Invalid;
 
+    // --- Named Shader Registry Helpers (0 GC) ---
+
+    /// <summary>
+    /// Registers or updates a named <see cref="ShaderHandle"/> in <see cref="AssetRegistry.ShaderByName"/> (0 GC).
+    /// Returns false if <paramref name="name"/> or <paramref name="shader"/> is invalid, or if the table is uninitialized/full.
+    /// </summary>
+    public static bool RegisterShader(ref AssetRegistry reg, StringId name, ShaderHandle shader)
+    {
+        if (!name.IsValid || !shader.IsValid || reg.ShaderByName.States == null || reg.ShaderByName.Capacity <= 0)
+        {
+            return false;
+        }
+
+        if (reg.ShaderByName.TryGetPtr(name.Value) == null && reg.ShaderByName.Count >= reg.ShaderByName.Capacity)
+        {
+            return false;
+        }
+
+        reg.ShaderByName.Set(name.Value, in shader);
+        return true;
+    }
+
+    /// <summary>
+    /// Removes a named shader entry from <see cref="AssetRegistry.ShaderByName"/> (0 GC).
+    /// </summary>
+    public static bool UnregisterShader(ref AssetRegistry reg, StringId name)
+    {
+        if (!name.IsValid || reg.ShaderByName.States == null || reg.ShaderByName.Capacity <= 0)
+        {
+            return false;
+        }
+
+        return reg.ShaderByName.Remove(name.Value);
+    }
+
+    /// <summary>
+    /// Zero-GC lookup of a named shader in <see cref="AssetRegistry.ShaderByName"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryFindShader(in AssetRegistry reg, StringId name, out ShaderHandle shader)
+    {
+        if (!name.IsValid || reg.ShaderByName.States == null || reg.ShaderByName.Capacity <= 0)
+        {
+            shader = ShaderHandle.Invalid;
+            return false;
+        }
+
+        if (reg.ShaderByName.TryGet(name.Value, out ShaderHandle found) && found.IsValid)
+        {
+            shader = found;
+            return true;
+        }
+
+        shader = ShaderHandle.Invalid;
+        return false;
+    }
+
+    /// <summary>
+    /// Zero-GC lookup returning <see cref="ShaderHandle.Invalid"/> when not registered.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ShaderHandle FindShader(in AssetRegistry reg, StringId name)
+        => TryFindShader(in reg, name, out ShaderHandle shader) ? shader : ShaderHandle.Invalid;
+
     // --- Handle-Safe Material & glTF Helpers (zero raw pointers in caller code, 0 GC) ---
 
     public static bool TryReadMaterial(in AssetRegistry reg, MaterialHandle h, out MaterialAssetData copy)
@@ -662,6 +729,10 @@ public static unsafe class AssetSystem
                 reg.Textures[i].GpuSlot = -1;
                 reg.Textures[i].GpuSlotGen = 0;
             }
+        }
+        if (reg.ShaderByName.States != null && reg.ShaderByName.Capacity > 0)
+        {
+            reg.ShaderByName.Clear();
         }
     }
 

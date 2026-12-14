@@ -3,10 +3,12 @@
 // Bring Engine — Unity-Style 2D Sprites in 3D World & 2D Screen HUD (Instanced Quad)
 struct SpriteGpuInstance
 {
-    float4x4 Model;     // World-space or HUD-space oriented/billboarded quad matrix
-    float4 UvRect;      // (u0, v0, uWidth, vHeight)
-    float4 Color;       // rgba tint
-    float4 CustomParams;// x = alphaCutoff, y = hitFlash, z = time/pulse, w = unused
+    float4x4 Model;           // World-space or HUD-space oriented/billboarded quad matrix
+    float4 UvRect;            // (u0, v0, uWidth, vHeight)
+    float4 Color;             // rgba tint
+    float4 CustomParams;      // x = alphaCutoff, y = hitFlash, z = time/pulse, w = unused
+    float4 LocalUvRect;       // (u0, v0, uWidth, vHeight) spanning [0..1] across entire sprite / 9-slice widget
+    float4 LocalSizeAndFlags; // (fullWidth, fullHeight, sliceScale, reserved)
 };
 
 StructuredBuffer<SpriteGpuInstance> Sprites : register(t0, space0);
@@ -29,6 +31,8 @@ struct PSInput
     float2 Uv           : TEXCOORD0;
     float4 Color        : TEXCOORD1;
     float4 CustomParams : TEXCOORD2;
+    float2 LocalUv      : TEXCOORD3;
+    float2 LocalSize    : TEXCOORD4;
 };
 
 static const float2 QuadPositions[4] = {
@@ -58,6 +62,8 @@ PSInput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     o.Uv = sp.UvRect.xy + qUv * sp.UvRect.zw;
     o.Color = sp.Color;
     o.CustomParams = sp.CustomParams;
+    o.LocalUv = sp.LocalUvRect.xy + qUv * sp.LocalUvRect.zw;
+    o.LocalSize = sp.LocalSizeAndFlags.xy;
     return o;
 }
 

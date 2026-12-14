@@ -38,11 +38,15 @@ ParticleSystem.Step(ref particles, in transforms, dt);
 
 > **Visual Restraint**: Keep particle counts, sizes, and lifetimes restrained (`EmitRate` ~`10–25`, routine hit/pickup bursts ~`8–16`, reserving larger bursts for major impacts or explosions) so effects stay crisp and readable without flooding the viewport or obscuring gameplay silhouettes.
 
-## Custom Shaders (`ShaderSystem` — Added in Phase 6-7)
+## Custom Shaders (`ShaderSystem`)
 Bring Engine uses **HLSL** as its unified cross-platform shader language, compiled automatically via **`SDL_shadercross`** into DXIL (D3D12), SPIR-V (Vulkan), or MSL (Metal) matching the active GPU backend:
-- Built-in shaders: `pbr_mesh.hlsl`, `shadow_depth.hlsl`, `shadow_depth_mask.hlsl`, `sprite_3d.hlsl`, `sdf_text.hlsl`, `particle.hlsl`.
+- Built-in shaders: `pbr_mesh.hlsl`, `shadow_depth.hlsl`, `shadow_depth_mask.hlsl`, `sprite_3d.hlsl`, `rig_2d.hlsl`, `sdf_text.hlsl`, `particle.hlsl`, `postfx_bloom_extract.hlsl`, `postfx_blur.hlsl`, `postfx_composite.hlsl`, plus the 4 built-in UI shaders: `ui_rounded_panel.hlsl`, `ui_sheen.hlsl`, `ui_radial_fill.hlsl`, and `ui_gradient.hlsl`.
+- **Zero-GC Named Shader Registry (`AssetRegistry.ShaderByName`)**:
+  - Call `ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world.Assets)` once after `ShaderSystem.CompileBuiltinShaders(ref *gpu)` to register the 4 built-in UI shaders under `BuiltInUiShaders` (`"builtin/ui_rounded_panel"`, `"builtin/ui_sheen"`, `"builtin/ui_radial_fill"`, `"builtin/ui_gradient"`).
+  - Register custom compiled shaders with `AssetSystem.RegisterShader(ref world.Assets, StringId.Hash("my_shader"), handle)`, resolve zero-GC via `AssetSystem.TryFindShader` / `AssetSystem.FindShader` (or `ShaderSystem.TryGetBuiltInUiShader`), and clean up with `AssetSystem.UnregisterShader` + `ShaderSystem.ReleaseShader`.
+- **Custom Sprite/UI Shaders (`ShaderVertexLayout.InstancedQuad`)**: `SpriteGpuInstance` is **144 bytes** (`float4x4 Model`, `float4 UvRect`, `float4 Color`, `float4 CustomParams`, `float4 LocalUvRect`, `float4 LocalSizeAndFlags` where `xy = full widget size`, `z = sliceScale`). `LocalUv = sp.LocalUvRect.xy + qUv * sp.LocalUvRect.zw` interpolates seamlessly across `[0..1]` for both simple sprites and 9-slice sub-quads (see `docs/agents/06-2d-sprites-in-3d-and-batching.md` for `BuiltInUiShaders` `CustomParams` layouts).
 - Games can register custom HLSL shaders via `ShaderSystem.CompileFromFile(...)` / `ShaderSystem.CompileFromSource(...)` (and unload via `ShaderSystem.ReleaseShader(...)`) and attach them to:
   - 3D `MaterialAssetData.CustomShader` + `CustomParams` (`Vec4` animatable with `TweenSystem`!)
-  - 2D `SpriteData.CustomShader` + `CustomParams`
+  - 2D `SpriteData.CustomShader` + `CustomParams` (handle-safe mutation via `RenderComponentSystem.SetSpriteCustomShader` / `SetSpriteCustomParams`)
   - SDF `TextData.CustomShader` + `CustomParams` (forwarded to `GlyphGpuInstance`)
   - `ParticleEmitterData.CustomShader`

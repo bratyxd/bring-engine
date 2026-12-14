@@ -938,7 +938,7 @@ public static unsafe class RenderTests
             // F8 / SHD-10 / SHD-12: Custom 0-sampler InstancedQuad sprite shader reading b0, space3 fragment uniform
             const string CustomQuad0Samp = """
                 #pragma pack_matrix(column_major)
-                struct SpriteGpuInstance { float4x4 Model; float4 UvRect; float4 Color; float4 CustomParams; };
+                struct SpriteGpuInstance { float4x4 Model; float4 UvRect; float4 Color; float4 CustomParams; float4 LocalUvRect; float4 LocalSizeAndFlags; };
                 StructuredBuffer<SpriteGpuInstance> Sprites : register(t0, space0);
                 cbuffer CamVS : register(b0, space1) { float4x4 ViewProj; float4 CameraPosTime; };
                 cbuffer BatchVS : register(b1, space1) { uint BaseInstance; uint3 _Pad; };
@@ -1346,11 +1346,11 @@ public static unsafe class RenderTests
     {
         uint sz3D = (uint)sizeof(Instance3DGpu);       // 128
         uint szJ = (uint)sizeof(Mat4);                 // 64
-        uint szS = (uint)sizeof(SpriteGpuInstance);    // 112
+        uint szS = (uint)sizeof(SpriteGpuInstance);    // 144
         uint szG = (uint)sizeof(GlyphGpuInstance);     // 144
         uint szP = (uint)sizeof(ParticleGpuInstance);  // 80
 
-        // Transfer buffer fits 3 Instance3D (384 B), 2 Mat4 (128 B, off=384), and 1 Sprite (112 B, off=512 -> end=624)
+        // Transfer buffer fits 3 Instance3D (384 B), 2 Mat4 (128 B, off=384), and 1 Sprite (144 B, off=512 -> end=656)
         // with 40 extra bytes (< 1 sprite, < 1 glyph) -> trailing glyphs & particles must clamp to 0!
         uint smallTb = 3u * sz3D + 2u * szJ + 1u * szS + 40u;
         var b = BatchRenderer.ComputeUploadBudget(

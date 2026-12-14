@@ -3259,16 +3259,28 @@ public static unsafe class BatchRenderer
                 Vec3 origin = pos - right * sp.Pivot.X - up * sp.Pivot.Y;
 
                 Vec4 uv = sp.UvRect;
+                Vec4 localUv = new Vec4(0f, 0f, 1f, 1f);
                 if (sp.FlipX != 0)
                 {
                     uv.X += uv.Z;
                     uv.Z = -uv.Z;
+                    localUv.X += localUv.Z;
+                    localUv.Z = -localUv.Z;
                 }
                 if (sp.FlipY != 0)
                 {
                     uv.Y += uv.W;
                     uv.W = -uv.W;
+                    localUv.Y += localUv.W;
+                    localUv.W = -localUv.W;
                 }
+
+                float effectiveSliceScale = float.IsFinite(sp.SliceScale) && sp.SliceScale > 0f ? sp.SliceScale : 1f;
+                Vec4 localSizeAndFlags = new Vec4(
+                    float.IsFinite(sp.Size.X) ? DetMath.Abs(sp.Size.X) : 0f,
+                    float.IsFinite(sp.Size.Y) ? DetMath.Abs(sp.Size.Y) : 0f,
+                    effectiveSliceScale,
+                    0f);
 
                 int texSlot = -1;
                 uint texGen = 0u;
@@ -3349,12 +3361,14 @@ public static unsafe class BatchRenderer
                             UvRect = uv,
                             Color = sp.Color,
                             CustomParams = cp,
+                            LocalUvRect = localUv,
+                            LocalSizeAndFlags = localSizeAndFlags,
                         },
                     });
                 }
                 else
                 {
-                    EmitNineSliceSubQuads(in sp, tex, origin, right, up, fwd, uv, cp, in baseKey, i * 9, depthTest, sh, ref items);
+                    EmitNineSliceSubQuads(in sp, tex, origin, right, up, fwd, uv, localUv, localSizeAndFlags, cp, in baseKey, i * 9, depthTest, sh, ref items);
                 }
             }
 
@@ -3669,6 +3683,8 @@ public static unsafe class BatchRenderer
         Vec3 up,
         Vec3 fwd,
         Vec4 uv,
+        Vec4 localUv,
+        Vec4 localSizeAndFlags,
         Vec4 customParams,
         in SpriteSortKey baseKey,
         int baseOrigIdx,
@@ -3789,6 +3805,14 @@ public static unsafe class BatchRenderer
                     uLen[col] * uv.Z,
                     vLen[row] * uv.W);
 
+                float localV0 = 1f - yCut[row + 1];
+                float localV1 = 1f - yCut[row];
+                Vec4 subLocalUv = new Vec4(
+                    localUv.X + xCut[col] * localUv.Z,
+                    localUv.Y + localV0 * localUv.W,
+                    dx * localUv.Z,
+                    (localV1 - localV0) * localUv.W);
+
                 SpriteSortKey subKey = baseKey;
                 subKey.OriginalIndex = baseOrigIdx + subIdx++;
                 items.Add(new SpriteSortItem
@@ -3804,6 +3828,8 @@ public static unsafe class BatchRenderer
                         UvRect = subUv,
                         Color = sp.Color,
                         CustomParams = customParams,
+                        LocalUvRect = subLocalUv,
+                        LocalSizeAndFlags = localSizeAndFlags,
                     },
                 });
             }

@@ -83,10 +83,12 @@ internal struct ShadowFrameUniformsGpu
 [StructLayout(LayoutKind.Sequential)]
 public struct SpriteGpuInstance
 {
-    public Mat4 Model;
-    public Vec4 UvRect;
-    public ColorF Color;
-    public Vec4 CustomParams; // x = alphaCutoff, y = hitFlash, z = time, w = pad
+    public Mat4 Model;             // offset 0   (64 bytes)
+    public Vec4 UvRect;            // offset 64  (16 bytes)
+    public ColorF Color;           // offset 80  (16 bytes)
+    public Vec4 CustomParams;      // offset 96  (16 bytes): x = alphaCutoff (or shader param), y = hitFlash, z = time, w = param
+    public Vec4 LocalUvRect;       // offset 112 (16 bytes): (u0, v0, uWidth, vHeight) spanning [0..1] across full sprite / 9-slice widget
+    public Vec4 LocalSizeAndFlags; // offset 128 (16 bytes): (fullWidth, fullHeight, sliceScale, reserved) -> total 144 bytes
 }
 
 /// <summary>
