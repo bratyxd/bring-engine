@@ -546,27 +546,53 @@ public static unsafe class EditorUi
             const float Gap = 4f;
             float numW = Math.Clamp(availW * 0.36f, 58f, 80f);
             float sliderW = MathF.Max(48f, availW - numW - Gap);
+            ImGuiIOPtr io = ImGui.GetIO();
+            bool ctrlOrCmd = io.KeyCtrl || (io.ConfigMacOSXBehaviors && io.KeySuper);
+            int focusMode = storage.GetInt(focusKey, 0);
 
             ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
             ImGui.SetNextItemWidth(sliderW);
-            bool sliderChanged = ImGui.SliderFloat("##s", ref value, min, max, string.Empty, flags);
+            bool sliderChanged = ImGui.SliderFloat("##s", ref value, min, max, string.Empty, flags | ImGuiSliderFlags.NoInput);
             bool sliderDeactivated = ImGui.IsItemDeactivatedAfterEdit();
-            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            if (sliderChanged && !float.IsFinite(value))
             {
-                storage.SetBool(focusKey, true);
+                value = prev;
+                sliderChanged = false;
+            }
+
+            bool sliderHovered = ImGui.IsItemHovered();
+            if (sliderHovered && ctrlOrCmd && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            {
+                value = prev;
+                sliderChanged = false;
+                focusMode = 2;
+                storage.SetInt(focusKey, 2);
+            }
+            else if (sliderHovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                focusMode = 1;
+                storage.SetInt(focusKey, 1);
             }
 
             ImGui.PopItemFlag();
 
-            if (storage.GetBool(focusKey, false) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            if (focusMode != 0 && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
             {
-                storage.SetBool(focusKey, false);
+                focusMode = 0;
+                storage.SetInt(focusKey, 0);
+            }
+
+            if (focusMode == 2)
+            {
+                value = prev;
+                sliderChanged = false;
+                sliderDeactivated = false;
             }
 
             ImGui.SameLine(0f, Gap);
-            if (storage.GetBool(focusKey, false) && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            if (focusMode != 0 && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
             {
-                storage.SetBool(focusKey, false);
+                storage.SetInt(focusKey, 0);
                 ImGui.SetKeyboardFocusHere();
             }
 
@@ -580,12 +606,6 @@ public static unsafe class EditorUi
                 max,
                 format,
                 clampZero);
-
-            if (sliderChanged && !float.IsFinite(value))
-            {
-                value = prev;
-                sliderChanged = false;
-            }
 
             changed = sliderChanged || numChanged;
             committed = sliderDeactivated || numDeactivated;
@@ -651,29 +671,50 @@ public static unsafe class EditorUi
         if (availW >= 120f)
         {
             const float Gap = 4f;
+            int prev = value;
             float numW = Math.Clamp(availW * 0.34f, 52f, 72f);
             float sliderW = MathF.Max(48f, availW - numW - Gap);
+            ImGuiIOPtr io = ImGui.GetIO();
+            bool ctrlOrCmd = io.KeyCtrl || (io.ConfigMacOSXBehaviors && io.KeySuper);
+            int focusMode = storage.GetInt(focusKey, 0);
 
             ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
             ImGui.SetNextItemWidth(sliderW);
-            bool sliderChanged = ImGui.SliderInt("##s", ref value, min, max, string.Empty, flags);
+            bool sliderChanged = ImGui.SliderInt("##s", ref value, min, max, string.Empty, flags | ImGuiSliderFlags.NoInput);
             bool sliderDeactivated = ImGui.IsItemDeactivatedAfterEdit();
-            if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            bool sliderHovered = ImGui.IsItemHovered();
+            if (sliderHovered && ctrlOrCmd && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             {
-                storage.SetBool(focusKey, true);
+                value = prev;
+                sliderChanged = false;
+                focusMode = 2;
+                storage.SetInt(focusKey, 2);
+            }
+            else if (sliderHovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                focusMode = 1;
+                storage.SetInt(focusKey, 1);
             }
 
             ImGui.PopItemFlag();
 
-            if (storage.GetBool(focusKey, false) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            if (focusMode != 0 && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
             {
-                storage.SetBool(focusKey, false);
+                focusMode = 0;
+                storage.SetInt(focusKey, 0);
+            }
+
+            if (focusMode == 2)
+            {
+                value = prev;
+                sliderChanged = false;
+                sliderDeactivated = false;
             }
 
             ImGui.SameLine(0f, Gap);
-            if (storage.GetBool(focusKey, false) && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            if (focusMode != 0 && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
             {
-                storage.SetBool(focusKey, false);
+                storage.SetInt(focusKey, 0);
                 ImGui.SetKeyboardFocusHere();
             }
 

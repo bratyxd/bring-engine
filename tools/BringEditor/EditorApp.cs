@@ -14956,7 +14956,7 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"PropertyVec4 Tab keyboard input/clamp mismatch: got {uvRect}.");
             }
 
-            // 2i. PropertySliderFloat: single-click numeric box AND double-click slider track
+            // 2i. PropertySliderFloat: single-click numeric box, double-click slider track, AND Ctrl+Click slider track
             SingleClick(exposureNumCenter);
             TypeText("2.75");
             PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
@@ -14976,6 +14976,32 @@ public sealed unsafe class EditorApp
             if (MathF.Abs(exposure - 1.5f) > 1e-2f)
             {
                 throw new InvalidOperationException($"PropertySliderFloat slider double-click input mismatch: expected 1.5, got {exposure}.");
+            }
+
+            // Ctrl+Click (Cmd+Click on macOS) on slider track redirects to numeric box without opening empty track TempInput
+            SDL.Keycode trackModKey = io.ConfigMacOSXBehaviors ? SDL.Keycode.LGUI : SDL.Keycode.LCtrl;
+            SDL.Scancode trackModScan = io.ConfigMacOSXBehaviors ? SDL.Scancode.LGUI : SDL.Scancode.LCtrl;
+            SDL.Keymod trackModFlag = io.ConfigMacOSXBehaviors ? SDL.Keymod.LGUI : SDL.Keymod.LCtrl;
+            SendSyntheticSdlMouseMove(exposureTrackCenter.X, exposureTrackCenter.Y);
+            StepFrame();
+            SendSyntheticSdlKey(trackModKey, trackModScan, down: true, trackModFlag);
+            StepFrame();
+            SendSyntheticSdlMouseButton(1, down: true);
+            StepFrame();
+            SendSyntheticSdlMouseButton(1, down: false);
+            StepFrame();
+            SendSyntheticSdlKey(trackModKey, trackModScan, down: false, SDL.Keymod.None);
+            StepFrame();
+            if (!io.WantTextInput || MathF.Abs(exposure - 1.5f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"Ctrl+Click on PropertySliderFloat track did not redirect cleanly to numeric box: wantText={io.WantTextInput}, exposure={exposure}.");
+            }
+
+            TypeText("3.25");
+            PressKey(SDL.Keycode.Return, SDL.Scancode.Return);
+            if (MathF.Abs(exposure - 3.25f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"PropertySliderFloat Ctrl+Click keyboard input mismatch: expected 3.25, got {exposure}.");
             }
 
             // 2j. PropertySliderInt: single-click numeric box + clamp

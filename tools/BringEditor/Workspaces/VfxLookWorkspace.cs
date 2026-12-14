@@ -818,12 +818,11 @@ public sealed unsafe class VfxLookWorkspace
 
                 commit |= c5;
 
-                int seed = (int)p.Seed;
-                if (EditorUi.PropertyInt("Seed", ref seed, out bool c6))
+                int seed = (int)Math.Clamp(p.Seed, 1u, (uint)int.MaxValue);
+                if (EditorUi.PropertyDragInt("Seed", ref seed, out bool c6, 1f, 1, int.MaxValue))
                 {
                     p.Seed = (uint)Math.Max(1, seed);
                     changed = true;
-                    commit = true;
                 }
 
                 commit |= c6;
