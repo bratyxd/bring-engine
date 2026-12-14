@@ -69,6 +69,13 @@ public sealed unsafe class UiWorkspace
 
     private static readonly string[] s_alignHNames = { "Left", "Center", "Right" };
     private static readonly string[] s_alignVNames = { "Top", "Middle", "Bottom" };
+    private static readonly string[] s_scaleModeNames =
+    {
+        "ConstantPixelSize",
+        "Expand",
+        "MatchWidthOrHeight",
+        "Shrink",
+    };
 
     public readonly UiDocument Doc = new();
 
@@ -99,6 +106,19 @@ public sealed unsafe class UiWorkspace
     public int CanvasWidth => _canvasWidth;
 
     public int CanvasHeight => _canvasHeight;
+
+    public void ComputeVirtualCanvasSize(out float virtualWidth, out float virtualHeight)
+    {
+        UiSystem.ComputeScaledViewport(
+            Doc.ReferenceWidth,
+            Doc.ReferenceHeight,
+            _canvasWidth,
+            _canvasHeight,
+            Doc.ScaleMode,
+            Doc.ScaleMatch,
+            out virtualWidth,
+            out virtualHeight);
+    }
 
     public bool InteractivePreview
     {
@@ -137,10 +157,11 @@ public sealed unsafe class UiWorkspace
 
         _layoutArena = LinearArena.Create(256 * 1024, StringId.Hash("UiWorkspaceLayout").Value);
 
+        ComputeVirtualCanvasSize(out float virtualW, out float virtualH);
         _uiCamera = CameraSystem.CreateOrthographicUI(
             ref world.Cameras,
-            _canvasWidth,
-            _canvasHeight,
+            virtualW,
+            virtualH,
             _uiScene,
             depthOrder: 100,
             layerMask: 1u << 31);
@@ -294,15 +315,10 @@ public sealed unsafe class UiWorkspace
             PreloadReferencedAssets(ref world, ref alloc, _projectRoot);
         }
 
-        // Keep orthographic UI camera aligned with current canvas preset dimensions
-        CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, _uiCamera);
-        if (cam != null)
-        {
-            cam->OrthoHeight = _canvasHeight;
-            cam->Position = new Vec3(_canvasWidth * 0.5f, _canvasHeight * 0.5f, 10f);
-            cam->LookTarget = new Vec3(_canvasWidth * 0.5f, _canvasHeight * 0.5f, 0f);
-            cam->Enabled = (byte)(_isActive ? 1 : 0);
-        }
+        // Keep orthographic UI camera aligned with scaled virtual canvas dimensions
+        ComputeVirtualCanvasSize(out float virtualW, out float virtualH);
+        CameraSystem.SyncOrthographicUI(ref world.Cameras, _uiCamera, virtualW, virtualH);
+        CameraSystem.SetEnabled(ref world.Cameras, _uiCamera, _isActive);
 
         if (!_isActive)
         {
@@ -394,7 +410,7 @@ public sealed unsafe class UiWorkspace
             ClearPreviewKeys();
         }
 
-        UiSystem.BeginFrame(ref _uiCtx, in _previewInput, _canvasWidth, _canvasHeight, dt, _canvasWidth, _canvasHeight);
+        UiSystem.BeginFrame(ref _uiCtx, in _previewInput, virtualW, virtualH, dt, _canvasWidth, _canvasHeight);
         UiLayoutSystem.Render(ref _uiCtx, in _liveAsset, ref _liveState, in _previewInput, in world.Assets);
         UiSystem.EndFrameAndLayout(ref _uiCtx, in _previewInput);
         UiSystem.SyncToWorld(ref _uiCtx, ref world, _uiScene);
@@ -439,7 +455,9 @@ public sealed unsafe class UiWorkspace
             PreloadReferencedAssetsOptionalScratch(ref world);
         }
 
-        UiSystem.BeginFrame(ref _uiCtx, in input, _canvasWidth, _canvasHeight, dt, _canvasWidth, _canvasHeight);
+        ComputeVirtualCanvasSize(out float virtualW, out float virtualH);
+        CameraSystem.SyncOrthographicUI(ref world.Cameras, _uiCamera, virtualW, virtualH);
+        UiSystem.BeginFrame(ref _uiCtx, in input, virtualW, virtualH, dt, _canvasWidth, _canvasHeight);
         UiLayoutSystem.Render(ref _uiCtx, in _liveAsset, ref _liveState, in input, in world.Assets);
         UiSystem.EndFrameAndLayout(ref _uiCtx, in input);
         UiSystem.SyncToWorld(ref _uiCtx, ref world, _uiScene);
@@ -470,7 +488,9 @@ public sealed unsafe class UiWorkspace
             PreloadReferencedAssets(ref world, ref alloc, _projectRoot);
         }
 
-        UiSystem.BeginFrame(ref _uiCtx, in input, _canvasWidth, _canvasHeight, dt, _canvasWidth, _canvasHeight);
+        ComputeVirtualCanvasSize(out float virtualW, out float virtualH);
+        CameraSystem.SyncOrthographicUI(ref world.Cameras, _uiCamera, virtualW, virtualH);
+        UiSystem.BeginFrame(ref _uiCtx, in input, virtualW, virtualH, dt, _canvasWidth, _canvasHeight);
         UiLayoutSystem.Render(ref _uiCtx, in _liveAsset, ref _liveState, in input, in world.Assets);
         UiSystem.EndFrameAndLayout(ref _uiCtx, in input);
         UiSystem.SyncToWorld(ref _uiCtx, ref world, _uiScene);
@@ -508,12 +528,16 @@ public sealed unsafe class UiWorkspace
             return;
         }
 
+        ComputeVirtualCanvasSize(out float scaledVirtualW, out float scaledVirtualH);
+        float overlayVirtualW = (_uiCtx.NodeCount > 0 && _uiCtx.ViewportWidth > 1f) ? _uiCtx.ViewportWidth : scaledVirtualW;
+        float overlayVirtualH = (_uiCtx.NodeCount > 0 && _uiCtx.ViewportHeight > 1f) ? _uiCtx.ViewportHeight : scaledVirtualH;
+
         // Design-mode click picking
         if (!_interactivePreview && viewportHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             Vector2 mouse = ImGui.GetMousePos();
-            float uiX = ((mouse.X - vpMin.X) / vpSize.X) * _canvasWidth;
-            float uiY = (1f - (mouse.Y - vpMin.Y) / vpSize.Y) * _canvasHeight;
+            float uiX = ((mouse.X - vpMin.X) / vpSize.X) * overlayVirtualW;
+            float uiY = (1f - (mouse.Y - vpMin.Y) / vpSize.Y) * overlayVirtualH;
             _selectedNodeIndex = PickNodeAtCanvasPoint(uiX, uiY);
         }
 
@@ -522,8 +546,8 @@ public sealed unsafe class UiWorkspace
 
         if (_showOverlays && !_interactivePreview)
         {
-            float sx = vpSize.X / Math.Max(1, _canvasWidth);
-            float sy = vpSize.Y / Math.Max(1, _canvasHeight);
+            float sx = vpSize.X / MathF.Max(1f, overlayVirtualW);
+            float sy = vpSize.Y / MathF.Max(1f, overlayVirtualH);
 
             // Subtle guides for all nodes
             for (int i = 1; i < _uiCtx.NodeCount; i++)
@@ -531,8 +555,8 @@ public sealed unsafe class UiWorkspace
                 ref readonly UiNodeData n = ref _uiCtx.Nodes[i];
                 int docIdx = FindDocNodeById(n.Id);
                 bool selected = docIdx >= 0 && docIdx == _selectedNodeIndex;
-                Vector2 rMin = UiRectToScreenMin(in n.ResolvedRect, vpMin, sx, sy);
-                Vector2 rMax = UiRectToScreenMax(in n.ResolvedRect, vpMin, sx, sy);
+                Vector2 rMin = UiRectToScreenMin(in n.ResolvedRect, vpMin, sx, sy, overlayVirtualH);
+                Vector2 rMax = UiRectToScreenMax(in n.ResolvedRect, vpMin, sx, sy, overlayVirtualH);
 
                 if (!selected)
                 {
@@ -554,8 +578,8 @@ public sealed unsafe class UiWorkspace
                 // Clip rect outline (amber) if clipped
                 if (n.HasResolvedClip != 0)
                 {
-                    Vector2 cMin = UiRectToScreenMin(in n.ResolvedClip, vpMin, sx, sy);
-                    Vector2 cMax = UiRectToScreenMax(in n.ResolvedClip, vpMin, sx, sy);
+                    Vector2 cMin = UiRectToScreenMin(in n.ResolvedClip, vpMin, sx, sy, overlayVirtualH);
+                    Vector2 cMax = UiRectToScreenMax(in n.ResolvedClip, vpMin, sx, sy, overlayVirtualH);
                     draw.AddRect(cMin, cMax, EditorTheme.ColorU32(EditorTheme.Warning, 0.88f), 0f, ImDrawFlags.None, 1.5f);
                 }
 
@@ -565,10 +589,10 @@ public sealed unsafe class UiWorkspace
                 {
                     Vector4 parentInner = n.ParentIndex > 0 && n.ParentIndex < _uiCtx.NodeCount
                         ? ComputeParentInnerRect(in _uiCtx.Nodes[n.ParentIndex])
-                        : new Vector4(0f, 0f, _canvasWidth, _canvasHeight);
+                        : new Vector4(0f, 0f, overlayVirtualW, overlayVirtualH);
                     Vec4 parentInnerVec = new(parentInner.X, parentInner.Y, parentInner.Z, parentInner.W);
-                    Vector2 parentMin = UiRectToScreenMin(in parentInnerVec, vpMin, sx, sy);
-                    Vector2 parentMax = UiRectToScreenMax(in parentInnerVec, vpMin, sx, sy);
+                    Vector2 parentMin = UiRectToScreenMin(in parentInnerVec, vpMin, sx, sy, overlayVirtualH);
+                    Vector2 parentMax = UiRectToScreenMax(in parentInnerVec, vpMin, sx, sy, overlayVirtualH);
 
                     DrawAnchorPinOverlay(draw, docNode.Style.Anchor, parentMin, parentMax, rMin, rMax, docNode.Style.AnchorOffset);
                 }
@@ -584,11 +608,18 @@ public sealed unsafe class UiWorkspace
             }
         }
 
+        bool scaledDiffers =
+            MathF.Abs(scaledVirtualW - _canvasWidth) > 0.5f ||
+            MathF.Abs(scaledVirtualH - _canvasHeight) > 0.5f;
+        string resLabel = scaledDiffers
+            ? $"{_canvasWidth}×{_canvasHeight}  ·  Virtual {scaledVirtualW:F0}×{scaledVirtualH:F0} ({Doc.ScaleMode})"
+            : $"{_canvasWidth}×{_canvasHeight}";
+
         // Translucent floating HUD pill (bottom-left of UI canvas, never clipped!)
         EditorUi.DrawViewportHudPill(
             draw,
             new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
-            $"{_canvasWidth}×{_canvasHeight}   ·   {_lastInteractionNote}",
+            $"{resLabel}   ·   {_lastInteractionNote}",
             alignRight: false,
             alignBottom: true,
             accentDot: _interactivePreview ? EditorTheme.Success : EditorTheme.AccentBright);
@@ -612,7 +643,7 @@ public sealed unsafe class UiWorkspace
         {
             ImGui.SameLine(0f, 5f);
             ImGui.SetNextItemWidth(62f);
-            if (ImGui.InputInt("##CW", ref _canvasWidth, 0))
+            if (ImGui.DragInt("##CW", ref _canvasWidth, 2f, 320, 4096, "%d", ImGuiSliderFlags.AlwaysClamp))
             {
                 _canvasWidth = Math.Clamp(_canvasWidth, 320, 4096);
             }
@@ -621,7 +652,7 @@ public sealed unsafe class UiWorkspace
             ImGuiFieldHelpers.TextDisabledUnformatted("×");
             ImGui.SameLine(0f, 4f);
             ImGui.SetNextItemWidth(62f);
-            if (ImGui.InputInt("##CH", ref _canvasHeight, 0))
+            if (ImGui.DragInt("##CH", ref _canvasHeight, 2f, 240, 2160, "%d", ImGuiSliderFlags.AlwaysClamp))
             {
                 _canvasHeight = Math.Clamp(_canvasHeight, 240, 2160);
             }
@@ -896,6 +927,7 @@ public sealed unsafe class UiWorkspace
 
                 if (EditorUi.PropertyFloat("Ref Width", ref Doc.ReferenceWidth, out bool c2, 2f, 320f, 4096f, "%.0f"))
                 {
+                    Doc.ReferenceWidth = DetMath.Clamp(Doc.ReferenceWidth, 320f, 4096f);
                     Doc.IsDirty = true;
                 }
 
@@ -903,10 +935,43 @@ public sealed unsafe class UiWorkspace
 
                 if (EditorUi.PropertyFloat("Ref Height", ref Doc.ReferenceHeight, out bool c3, 2f, 240f, 2160f, "%.0f"))
                 {
+                    Doc.ReferenceHeight = DetMath.Clamp(Doc.ReferenceHeight, 240f, 2160f);
                     Doc.IsDirty = true;
                 }
 
                 docCommit |= c3;
+
+                int scaleModeIdx = (uint)Doc.ScaleMode <= (uint)UiScaleMode.Shrink
+                    ? (int)Doc.ScaleMode
+                    : (int)UiLayoutAsset.DefaultScaleMode;
+                if (EditorUi.PropertyCombo(
+                    "Scale Mode",
+                    ref scaleModeIdx,
+                    s_scaleModeNames,
+                    "How virtual UI coordinates scale relative to Ref Width / Ref Height across window resolutions"))
+                {
+                    Doc.ScaleMode = (UiScaleMode)scaleModeIdx;
+                    Doc.IsDirty = true;
+                    docCommit = true;
+                }
+
+                if (Doc.ScaleMode == UiScaleMode.MatchWidthOrHeight)
+                {
+                    if (EditorUi.PropertySliderFloat(
+                        "Scale Match",
+                        ref Doc.ScaleMatch,
+                        0f,
+                        1f,
+                        out bool c4,
+                        "%.2f",
+                        "0.00 = Match Width, 0.50 = Balanced (Log2), 1.00 = Match Height"))
+                    {
+                        Doc.ScaleMatch = DetMath.Clamp01(Doc.ScaleMatch);
+                        Doc.IsDirty = true;
+                    }
+
+                    docCommit |= c4;
+                }
 
                 if (docCommit)
                 {
@@ -1050,6 +1115,48 @@ public sealed unsafe class UiWorkspace
                         node.AtlasRegionName = FixedString256.From(regionPick.NewValue);
                         changed = true;
                         commit = true;
+                    }
+
+                    if (node.AtlasRegionName.Length > 0)
+                    {
+                        float sliceScale = float.IsFinite(node.Style.SliceScale) && node.Style.SliceScale > 0f
+                            ? node.Style.SliceScale
+                            : 1f;
+                        if (EditorUi.PropertyFloat(
+                            "Slice Scale",
+                            ref sliceScale,
+                            out bool cSliceScale,
+                            0.02f,
+                            0.05f,
+                            8f,
+                            "%.2f",
+                            "9-slice border thickness multiplier (1.0 = 1:1 source px; use e.g. 0.5 for 2x HD sprites, or widgetHeight/imageHeight)"))
+                        {
+                            node.Style.SliceScale = DetMath.Clamp(sliceScale, 0.05f, 8f);
+                            changed = true;
+                        }
+
+                        commit |= cSliceScale;
+
+                        string trimmedRegion = node.AtlasRegionName.ToString().Trim();
+                        StringId nodeId = node.IdText.Length > 0 ? node.IdText.ToStringId() : node.Id;
+                        if (trimmedRegion.Length > 0 &&
+                            world.Assets.SpriteRegionByName.Capacity > 0 &&
+                            AssetSystem.TryFindSpriteRegion(in world.Assets, StringId.Hash(trimmedRegion), out SpriteRegionData loadedReg) &&
+                            loadedReg.Valid != 0 &&
+                            loadedReg.PixelSize.Y > 0.5f &&
+                            TryGetNodeResolvedHeight(nodeId, out float resolvedH) &&
+                            resolvedH > 0.5f)
+                        {
+                            float fitRatio = DetMath.Clamp(resolvedH / loadedReg.PixelSize.Y, 0.05f, 8f);
+                            EditorUi.PropertyRow("Fit Slice", $"Set Slice Scale to widget height / source height ({resolvedH:F0} / {loadedReg.PixelSize.Y:F0} = {fitRatio:F2})");
+                            if (ImGui.SmallButton("Fit H##UiFitSliceScaleH"))
+                            {
+                                node.Style.SliceScale = fitRatio;
+                                changed = true;
+                                commit = true;
+                            }
+                        }
                     }
                 }
 
@@ -1545,6 +1652,24 @@ public sealed unsafe class UiWorkspace
         return false;
     }
 
+    private bool TryGetNodeResolvedHeight(StringId id, out float height)
+    {
+        if (id.IsValid)
+        {
+            for (int i = 1; i < _uiCtx.NodeCount; i++)
+            {
+                if (_uiCtx.Nodes[i].Id == id)
+                {
+                    height = _uiCtx.Nodes[i].ResolvedRect.W;
+                    return true;
+                }
+            }
+        }
+
+        height = 0f;
+        return false;
+    }
+
     internal bool TryGetLiveTextInput(string idText, out string text)
     {
         if (UiLayoutSystem.TryGetTextInput(in _liveState, StringId.Hash(idText), out FixedString256 val))
@@ -1857,17 +1982,17 @@ public sealed unsafe class UiWorkspace
         draw.AddCircleFilled(pinPt, 2.2f, EditorTheme.ColorU32(EditorTheme.TextPrimary), 10);
     }
 
-    private Vector2 UiRectToScreenMin(in Vec4 rect, Vector2 vpMin, float sx, float sy)
+    private static Vector2 UiRectToScreenMin(in Vec4 rect, Vector2 vpMin, float sx, float sy, float virtualHeight)
     {
         return new Vector2(
             vpMin.X + rect.X * sx,
-            vpMin.Y + (_canvasHeight - (rect.Y + rect.W)) * sy);
+            vpMin.Y + (virtualHeight - (rect.Y + rect.W)) * sy);
     }
 
-    private Vector2 UiRectToScreenMax(in Vec4 rect, Vector2 vpMin, float sx, float sy)
+    private static Vector2 UiRectToScreenMax(in Vec4 rect, Vector2 vpMin, float sx, float sy, float virtualHeight)
     {
         return new Vector2(
             vpMin.X + (rect.X + rect.Z) * sx,
-            vpMin.Y + (_canvasHeight - rect.Y) * sy);
+            vpMin.Y + (virtualHeight - rect.Y) * sy);
     }
 }

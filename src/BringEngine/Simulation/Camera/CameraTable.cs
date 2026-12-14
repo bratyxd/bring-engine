@@ -368,6 +368,33 @@ public static unsafe class CameraSystem
     }
 
     /// <summary>
+    /// Updates an existing orthographic UI camera to match a scaled virtual UI canvas
+    /// (<paramref name="virtualWidth"/> × <paramref name="virtualHeight"/>), preserving Z coordinates.
+    /// </summary>
+    public static bool SyncOrthographicUI(
+        ref CameraTable table,
+        CameraHandle handle,
+        float virtualWidth,
+        float virtualHeight)
+    {
+        CameraData* cam = TryGetPtr(in table, handle);
+        if (cam == null)
+        {
+            return false;
+        }
+
+        float safeW = float.IsFinite(virtualWidth) && virtualWidth > 0f ? virtualWidth : 1280f;
+        float safeH = float.IsFinite(virtualHeight) && virtualHeight > 0f ? virtualHeight : 720f;
+        float cx = safeW * 0.5f;
+        float cy = safeH * 0.5f;
+
+        cam->OrthoHeight = safeH;
+        cam->Position = new Vec3(cx, cy, cam->Position.Z);
+        cam->LookTarget = new Vec3(cx, cy, cam->LookTarget.Z);
+        return true;
+    }
+
+    /// <summary>
     /// Updates all active camera controllers, deterministic screen shake, matrices, and frustum planes.
     /// </summary>
     public static void UpdateAll(ref CameraTable table, in TransformTable transforms, float dt, float viewportWidth, float viewportHeight)

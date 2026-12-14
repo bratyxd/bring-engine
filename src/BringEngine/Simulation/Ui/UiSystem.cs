@@ -24,6 +24,119 @@ public static unsafe class UiSystem
     private const float FocusNavDeadzone = 0.45f;
 
     /// <summary>
+    /// Computes the scaled virtual UI canvas dimensions (<paramref name="virtualWidth"/> × <paramref name="virtualHeight"/>)
+    /// for a target window size using the specified <see cref="UiScaleMode"/> (0 GC, deterministic).
+    /// </summary>
+    public static void ComputeScaledViewport(
+        float refWidth,
+        float refHeight,
+        float windowWidth,
+        float windowHeight,
+        UiScaleMode mode,
+        float matchWidthOrHeight,
+        out float virtualWidth,
+        out float virtualHeight)
+    {
+        float safeRefW = float.IsFinite(refWidth) && refWidth > 0f ? refWidth : 1280f;
+        float safeRefH = float.IsFinite(refHeight) && refHeight > 0f ? refHeight : 720f;
+        float safeWinW = float.IsFinite(windowWidth) && windowWidth > 0f ? windowWidth : safeRefW;
+        float safeWinH = float.IsFinite(windowHeight) && windowHeight > 0f ? windowHeight : safeRefH;
+
+        if (mode == UiScaleMode.ConstantPixelSize)
+        {
+            virtualWidth = safeWinW;
+            virtualHeight = safeWinH;
+            return;
+        }
+
+        float scaleX = safeWinW / safeRefW;
+        float scaleY = safeWinH / safeRefH;
+        if (!float.IsFinite(scaleX) || scaleX <= 0f || !float.IsFinite(scaleY) || scaleY <= 0f)
+        {
+            virtualWidth = safeRefW;
+            virtualHeight = safeRefH;
+            return;
+        }
+
+        float scale;
+        switch (mode)
+        {
+            case UiScaleMode.Shrink:
+                scale = DetMath.Max(scaleX, scaleY);
+                break;
+
+            case UiScaleMode.MatchWidthOrHeight:
+            {
+                float match = float.IsFinite(matchWidthOrHeight)
+                    ? DetMath.Clamp01(matchWidthOrHeight)
+                    : UiLayoutAsset.DefaultScaleMatch;
+                if (match <= 0f)
+                {
+                    scale = scaleX;
+                }
+                else if (match >= 1f)
+                {
+                    scale = scaleY;
+                }
+                else
+                {
+                    // Equivalent to 2^(lerp(log2(scaleX), log2(scaleY), match)) via deterministic DetMath (zero libm)
+                    scale = DetMath.Exp(DetMath.Lerp(DetMath.Log(scaleX), DetMath.Log(scaleY), match));
+                }
+
+                break;
+            }
+
+            case UiScaleMode.Expand:
+            default:
+                scale = DetMath.Min(scaleX, scaleY);
+                break;
+        }
+
+        if (!float.IsFinite(scale) || scale <= 0f)
+        {
+            virtualWidth = safeRefW;
+            virtualHeight = safeRefH;
+            return;
+        }
+
+        float vw = safeWinW / scale;
+        float vh = safeWinH / scale;
+        if (!float.IsFinite(vw) || vw <= 0f || !float.IsFinite(vh) || vh <= 0f)
+        {
+            virtualWidth = safeRefW;
+            virtualHeight = safeRefH;
+            return;
+        }
+
+        virtualWidth = vw;
+        virtualHeight = vh;
+    }
+
+    /// <summary>
+    /// Computes the scaled virtual UI canvas dimensions directly from a <see cref="UiLayoutAsset"/>'s reference resolution
+    /// and canvas scaler settings (0 GC, deterministic).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ComputeScaledViewport(
+        in UiLayoutAsset asset,
+        float windowWidth,
+        float windowHeight,
+        out float virtualWidth,
+        out float virtualHeight)
+    {
+        ComputeScaledViewport(
+            asset.ReferenceWidth,
+            asset.ReferenceHeight,
+            windowWidth,
+            windowHeight,
+            asset.ScaleMode,
+            asset.ScaleMatch,
+            out virtualWidth,
+            out virtualHeight);
+    }
+
+    /// <summary>
     /// Starts a new UI frame, converts pointer input to virtual UI Y-up coordinates, runs hit-testing against
     /// last frame's resolved rects/clip rects, and processes mouse wheel / gamepad scroll &amp; focus state.
     /// </summary>
@@ -45,18 +158,18 @@ public static unsafe class UiSystem
         ui.ConsumedKeyboard = 0;
         ui.WantsOsTextInput = 0;
 
-        ui.ViewportWidth = viewportWidth > 1f ? viewportWidth : 1280f;
-        ui.ViewportHeight = viewportHeight > 1f ? viewportHeight : 720f;
-        ui.WindowWidth = windowWidth > 1f ? windowWidth : ui.ViewportWidth;
-        ui.WindowHeight = windowHeight > 1f ? windowHeight : ui.ViewportHeight;
-        ui.DeltaTime = deltaTime >= 0f ? deltaTime : 0f;
+        ui.ViewportWidth = float.IsFinite(viewportWidth) && viewportWidth > 1f ? viewportWidth : 1280f;
+        ui.ViewportHeight = float.IsFinite(viewportHeight) && viewportHeight > 1f ? viewportHeight : 720f;
+        ui.WindowWidth = float.IsFinite(windowWidth) && windowWidth > 1f ? windowWidth : ui.ViewportWidth;
+        ui.WindowHeight = float.IsFinite(windowHeight) && windowHeight > 1f ? windowHeight : ui.ViewportHeight;
+        ui.DeltaTime = float.IsFinite(deltaTime) && deltaTime >= 0f ? deltaTime : 0f;
         ui.CaretBlinkClock += ui.DeltaTime;
 
-        float sx = ui.ViewportWidth / ui.WindowWidth;
-        float sy = ui.ViewportHeight / ui.WindowHeight;
-        ui.MouseUiPos = new Vec2(
-            input.MouseX * sx,
-            ui.ViewportHeight - input.MouseY * sy);
+        float visibleW = ui.ViewportHeight * (ui.WindowWidth / ui.WindowHeight);
+        float xOrigin = (ui.ViewportWidth - visibleW) * 0.5f;
+        float mouseUiX = xOrigin + (input.MouseX / ui.WindowWidth) * visibleW;
+        float mouseUiY = ui.ViewportHeight - (input.MouseY / ui.WindowHeight) * ui.ViewportHeight;
+        ui.MouseUiPos = new Vec2(mouseUiX, mouseUiY);
         ui.MouseWheelY = input.MouseWheelY;
 
         ui.MouseDown = (byte)(input.IsMouseDown(0) ? 1 : 0);
@@ -272,14 +385,17 @@ public static unsafe class UiSystem
 
         ui.Nodes[idx].ImageRegion = region;
         ui.Nodes[idx].ImageTint = tint ?? ColorF.White;
-        if (style.Width.Mode == UiSizingMode.Fit && style.Width.Value <= 0f)
+        if (region.Valid != 0)
         {
-            ui.Nodes[idx].IntrinsicSize.X = region.PixelSize.X;
-        }
+            if (style.Width.Mode == UiSizingMode.Fit)
+            {
+                ui.Nodes[idx].IntrinsicSize.X = region.PixelSize.X;
+            }
 
-        if (style.Height.Mode == UiSizingMode.Fit && style.Height.Value <= 0f)
-        {
-            ui.Nodes[idx].IntrinsicSize.Y = region.PixelSize.Y;
+            if (style.Height.Mode == UiSizingMode.Fit)
+            {
+                ui.Nodes[idx].IntrinsicSize.Y = region.PixelSize.Y;
+            }
         }
 
         return idx;
@@ -737,7 +853,8 @@ public static unsafe class UiSystem
                     in n.ResolvedClip,
                     in n.ImageRegion,
                     n.ImageTint,
-                    order);
+                    order,
+                    n.Style.SliceScale);
             }
             else if (bg.A > 0.002f)
             {
@@ -751,7 +868,8 @@ public static unsafe class UiSystem
                     in n.ResolvedClip,
                     in n.Style.BackgroundRegion,
                     bg,
-                    order);
+                    order,
+                    n.Style.SliceScale);
             }
 
             // Focus highlight bar for keyboard/gamepad navigation clarity
@@ -1665,7 +1783,8 @@ public static unsafe class UiSystem
         in Vec4 clipRect,
         in SpriteRegionData region,
         ColorF color,
-        short overlayOrder)
+        short overlayOrder,
+        float sliceScale = 1f)
     {
         if (poolCursor >= ui.PoolSpriteCapacity)
         {
@@ -1746,7 +1865,7 @@ public static unsafe class UiSystem
             sp->UvRect = region.UvRect;
             sp->SliceBorders = region.SliceBorders;
             sp->SourcePixelSize = region.PixelSize;
-            sp->SliceScale = 1f;
+            sp->SliceScale = (float.IsFinite(sliceScale) && sliceScale > 0f) ? sliceScale : 1f;
             bool sliced = region.SliceBorders.X > 0f || region.SliceBorders.Y > 0f || region.SliceBorders.Z > 0f || region.SliceBorders.W > 0f;
             sp->DrawMode = sliced ? SpriteDrawMode.Sliced : SpriteDrawMode.Simple;
         }
@@ -1755,6 +1874,8 @@ public static unsafe class UiSystem
             sp->Texture = ui.WhiteTexture;
             sp->UvRect = new Vec4(0f, 0f, 1f, 1f);
             sp->SliceBorders = default;
+            sp->SourcePixelSize = default;
+            sp->SliceScale = 1f;
             sp->DrawMode = SpriteDrawMode.Simple;
         }
     }

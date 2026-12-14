@@ -67,6 +67,14 @@ public enum UiNodeKind : byte
     TextInput = 8,
 }
 
+public enum UiScaleMode : byte
+{
+    ConstantPixelSize = 0,  // 1:1 with window pixels (virtual = window)
+    Expand = 1,             // Uniform scale keeping full reference canvas visible without cropping (min axis scale)
+    MatchWidthOrHeight = 2, // Log2-blended scale between width (0) and height (1)
+    Shrink = 3,             // Uniform scale filling window without extra margin (max axis scale)
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public struct UiSize
 {
@@ -111,6 +119,7 @@ public struct UiStyle
 
     // Background visual (optional 9-slice or simple sprite region; falls back to DefaultWhiteTexture when BackgroundColor.A > 0)
     public SpriteRegionData BackgroundRegion;
+    public float SliceScale; // 9-slice border scale multiplier (<= 0 treated as 1.0; e.g. 0.5 for 2x HD art, or widgetH/srcH)
     public ColorF BackgroundColor;
     public ColorF HoverColor;
     public ColorF PressedColor;
@@ -140,6 +149,7 @@ public struct UiStyle
         AlignItems = UiAlign.Start,
         JustifyContent = UiJustify.Start,
         Anchor = UiAnchor.None,
+        SliceScale = 1f,
         BackgroundColor = ColorF.Transparent,
         HoverColor = ColorF.Transparent,
         PressedColor = ColorF.Transparent,

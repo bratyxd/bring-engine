@@ -11,8 +11,9 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
 - **2-Pass Flexbox-Lite Layout Solver (`EndFrameAndLayout`)**:
   - **Pass 1 (bottom-up intrinsic measurement)**: Computes `IntrinsicSize` for `Fit`, `Fixed`, `Grow`, and `Percent` nodes, auto-measuring UTF-8 & rich text via `TextLayoutSystem.MeasureTextUtf8`. On `ScrollArea`, full scrollable `ContentHeight` is stored separately from `IntrinsicSize` so enclosing `Fit` containers size to the viewport height while scroll clamping uses full content height.
   - **Pass 2 (top-down placement)**: Resolves `Column`, `Row`, `Overlay`, and `Grid` containers, `UiAnchor` presets (`TopLeft`..`BottomRight`), `UiEdges` padding, `Gap`/`CrossGap`, `UiAlign` (`Start`, `Center`, `End`, `Stretch`), `UiJustify` (`Start`, `Center`, `End`, `SpaceBetween`), `ScrollY` offsets, z-order, and nested scissor clip rect intersection.
-- **Coordinate System & `ClipRect`**:
-  - Virtual UI coordinates are **Y-up** (`(0, 0)` = bottom-left, `(ViewportWidth, ViewportHeight)` = top-right). `BeginFrame` automatically maps SDL top-left window mouse coordinates (`windowWidth`/`windowHeight`) into virtual UI Y-up coordinates (`viewportWidth`/`viewportHeight`).
+- **Coordinate System, Canvas Scaling & `ClipRect`**:
+  - Virtual UI coordinates are **Y-up** (`(0, 0)` = bottom-left, `(ViewportWidth, ViewportHeight)` = top-right). `BeginFrame` automatically maps SDL top-left window mouse coordinates (`windowWidth`/`windowHeight`) into virtual UI Y-up coordinates matching `CameraSystem.CreateOrthographicUI` + `CameraSystem.UpdateAll` (`visibleW = ViewportHeight * (WindowWidth / WindowHeight)`, `xOrigin = (ViewportWidth - visibleW) * 0.5f`), so pointer hit-testing stays pixel-accurate even when `ViewportWidth / ViewportHeight != WindowWidth / WindowHeight`.
+  - **Minimal Zero-GC Canvas Scaler (`UiScaleMode`, `UiSystem.ComputeScaledViewport`, `CameraSystem.SyncOrthographicUI`)**: Use `UiSystem.ComputeScaledViewport(in layoutAsset, windowWidth, windowHeight, out float virtualW, out float virtualH)` (or the explicit 8-parameter overload) to scale `UiLayoutAsset.ReferenceWidth`/`ReferenceHeight` cleanly across arbitrary aspect ratios (`ConstantPixelSize`, `Expand` *(default)*, `MatchWidthOrHeight` with log2-space `ScaleMatch` in `[0..1]`, or `Shrink`), then call `CameraSystem.SyncOrthographicUI(ref world.Cameras, uiCam, virtualW, virtualH)` and `UiSystem.BeginFrame(..., virtualW, virtualH, dt, windowWidth, windowHeight)`.
   - All rects — `UiNodeData.ResolvedRect`, `UiNodeData.ResolvedClip`, `UiWidgetState.PrevRect`, `UiWidgetState.PrevClipRect`, `SpriteData.ClipRect`, and `TextData.ClipRect` — use **`Vec4(x, y, width, height)`** in virtual UI Y-up pixels.
 - **Zero-Churn Pooled World Sync (`UiSystem.SyncToWorld`)**: Reuses persistent pooled `EntityId` / `SpriteHandle` / `TextHandle` slots in `EngineWorld` — zero entity spawn/despawn churn and 0 GC allocations in the steady-state frame loop. Every emitted UI sprite and text uses `DepthTest = 0` with ascending `OverlayOrder` anchored at `UiContext.BaseOverlayOrder`. If the owning UI scene is unloaded via `EngineWorldSystem.DestroySceneObjects` without calling `ClearWorldPool`, dead pool slots are detected and cleanly respawned on the next `SyncToWorld`.
 - **Hardware GPU Scissor Clipping**: `BatchRenderer` splits sprite and SDF text batches on `HasClipRect`/`ClipRect` boundaries, projects `ClipRect (x, y, width, height)` through the camera `ViewProjMatrix`, intersects with the camera viewport, and issues `SDL_SetGPUScissor`.
@@ -30,6 +31,7 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
 | `UiJustify` | `Start = 0`, `Center = 1`, `End = 2`, `SpaceBetween = 3` |
 | `UiAnchor` | `None = 0`, `TopLeft = 1`, `TopCenter = 2`, `TopRight = 3`, `MiddleLeft = 4`, `Center = 5`, `MiddleRight = 6`, `BottomLeft = 7`, `BottomCenter = 8`, `BottomRight = 9` |
 | `UiNodeKind` | `Container = 0`, `ScrollArea = 1`, `Label = 2`, `Image = 3`, `Button = 4`, `Toggle = 5`, `Slider = 6`, `ProgressBar = 7`, `TextInput = 8` |
+| `UiScaleMode` | `ConstantPixelSize = 0`, `Expand = 1` *(default)*, `MatchWidthOrHeight = 2`, `Shrink = 3` |
 
 ### `UiSize` & `UiEdges`
 - `UiSize.Fit(float minPixels = 0f)` — Shrink-wrap to children/text intrinsic size (at least `minPixels`).
@@ -45,7 +47,7 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
   - `UiStyle.DefaultButton(FontHandle font)` — `180×40`, hover/pressed colors, centered label, `BlockPointer = 1`.
   - `UiStyle.DefaultLabel(FontHandle font, float fontScale = 0.42f, ColorF? color = null)` — Transparent, zero padding, left/top-aligned text (defaults to scale `0.42f` and white).
   - `UiStyle.DefaultProgressBar(float width = 200f, float height = 16f)` — Fixed-size bar with `2px` padding, dark track `BackgroundColor`, and cyan fill `AccentColor`.
-- **9-Slice Atlas Backgrounds**: Assign an atlas `SpriteRegionData` (with `SliceBorders`) to `UiStyle.BackgroundRegion` — `SyncToWorld` automatically emits a single-draw-call `SpriteDrawMode.Sliced` sprite tinted by `BackgroundColor` / `HoverColor` / `PressedColor`.
+- **9-Slice Atlas Backgrounds & `SliceScale`**: Assign an atlas `SpriteRegionData` (with `SliceBorders`) to `UiStyle.BackgroundRegion` (or `UiSystem.Image`) — `SyncToWorld` automatically emits a single-draw-call `SpriteDrawMode.Sliced` sprite tinted by `BackgroundColor` / `HoverColor` / `PressedColor`. Set `UiStyle.SliceScale` (default `1f`, serialized as `"sliceScale"` in `.ui.json`) to scale 9-slice border thickness (e.g., `0.5f` for 2× HD sprites, or `widgetHeight / sourceHeight`).
 - **Flags (`byte`)**: `RichTextEnabled`, `WrapText`, `ClipChildren`, `BlockPointer`, `Disabled`.
 
 ---
@@ -83,12 +85,21 @@ float masterVolume = 0.75f;
 float playerHp01 = 0.65f;
 FixedString256 playerName = FixedString256.From("Player1");
 
-// 1. Begin UI frame (scales window mouse coords -> virtual UI Y-up coords, hit-tests previous frame):
+// 1. Scale virtual UI canvas from reference resolution (0 GC) & sync orthographic UI camera:
+UiSystem.ComputeScaledViewport(
+    in hudLayout, // or (1920f, 1080f, windowWidth, windowHeight, UiScaleMode.Expand, 1f, ...)
+    windowWidth,
+    windowHeight,
+    out float virtualW,
+    out float virtualH);
+CameraSystem.SyncOrthographicUI(ref world.Cameras, uiCamera, virtualW, virtualH);
+
+// 2. Begin UI frame (maps window mouse coords -> virtual UI Y-up coords, hit-tests previous frame):
 UiSystem.BeginFrame(
     ref *ui,
     in input,
-    viewportWidth: 1280f,
-    viewportHeight: 720f,
+    viewportWidth: virtualW,
+    viewportHeight: virtualH,
     deltaTime: dt,
     windowWidth: windowWidth,
     windowHeight: windowHeight);
@@ -197,7 +208,8 @@ else if (ui->WantsOsTextInput == 0 && osTextInputActive)
 
 | Method | Signature & Behavior |
 |---|---|
-| `BeginFrame` | `BeginFrame(ref UiContext ui, in InputState input, float viewportWidth, float viewportHeight, float deltaTime, float windowWidth = 0f, float windowHeight = 0f)` — Resets frame tree, maps pointer coordinates, hit-tests previous frame rects/clips, routes wheel/right-stick scroll to the topmost hit widget's `PrevScrollOwnerId`, and clears focus on outside/non-focusable click. |
+| `ComputeScaledViewport` | `ComputeScaledViewport(float refWidth, float refHeight, float windowWidth, float windowHeight, UiScaleMode mode, float matchWidthOrHeight, out float virtualWidth, out float virtualHeight)` (plus `in UiLayoutAsset` overload) — Deterministic 0-GC Canvas Scaler computing `(virtualWidth, virtualHeight)` for `ConstantPixelSize`, `Expand`, `MatchWidthOrHeight` (log2 blend), or `Shrink`. Pair with `CameraSystem.SyncOrthographicUI`. |
+| `BeginFrame` | `BeginFrame(ref UiContext ui, in InputState input, float viewportWidth, float viewportHeight, float deltaTime, float windowWidth = 0f, float windowHeight = 0f)` — Resets frame tree, maps pointer coordinates matching `CreateOrthographicUI` aspect projection, hit-tests previous frame rects/clips, routes wheel/right-stick scroll to the topmost hit widget's `PrevScrollOwnerId`, and clears focus on outside/non-focusable click. |
 | `BeginContainer` / `EndContainer` | `int BeginContainer(ref UiContext ui, StringId id, in UiStyle style)` / `void EndContainer(ref UiContext ui)` — Opens/closes a `Column`, `Row`, `Overlay`, or `Grid` container. Tracks `ParentOverflowDepth` safely if `MaxNodes` or `MaxParentStack` is exceeded. |
 | `BeginScrollArea` / `EndScrollArea` | `int BeginScrollArea(ref UiContext ui, StringId id, in UiStyle style)` / `void EndScrollArea(ref UiContext ui)` — Vertically scrollable clipped container (`ClipChildren = 1`, `BlockPointer = 1`, mouse wheel + gamepad right stick + auto scroll-into-view). |
 | `Panel` | `int Panel(ref UiContext ui, StringId id, in UiStyle style)` — Decorative box, 9-slice panel, spacer, or pointer-blocking modal backdrop (`BlockPointer = 1`). |

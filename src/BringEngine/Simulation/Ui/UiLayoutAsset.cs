@@ -46,11 +46,15 @@ public struct UiLayoutNodeData
 public unsafe struct UiLayoutAsset
 {
     public const int CurrentSchemaVersion = 1;
+    public const UiScaleMode DefaultScaleMode = UiScaleMode.Expand;
+    public const float DefaultScaleMatch = 1f;
 
     public int SchemaVersion;
     public FixedString64 Name;
     public float ReferenceWidth;
     public float ReferenceHeight;
+    public UiScaleMode ScaleMode;
+    public float ScaleMatch;
     public UiLayoutNodeData* Nodes;
     public int NodeCount;
 }
@@ -231,6 +235,8 @@ public static unsafe class UiLayoutSystem
             FixedString64 layoutName = default;
             float referenceWidth = 1280f;
             float referenceHeight = 720f;
+            UiScaleMode scaleMode = UiLayoutAsset.DefaultScaleMode;
+            float scaleMatch = UiLayoutAsset.DefaultScaleMatch;
             int writeIndex = 0;
 
             {
@@ -285,6 +291,36 @@ public static unsafe class UiLayoutSystem
                             error = "'referenceHeight' must be a finite number.";
                             dstArena.Rollback(mark);
                             return false;
+                        }
+                    }
+                    else if (NameEqualsIgnoreCase(propName, "scaleMode"u8))
+                    {
+                        if (reader.TokenType == JsonTokenType.Null)
+                        {
+                            scaleMode = UiLayoutAsset.DefaultScaleMode;
+                        }
+                        else if (!TryParseScaleMode(ref reader, out scaleMode))
+                        {
+                            error = "'scaleMode' must be a valid UiScaleMode (ConstantPixelSize, Expand, MatchWidthOrHeight, Shrink, or 0..3).";
+                            dstArena.Rollback(mark);
+                            return false;
+                        }
+                    }
+                    else if (NameEqualsIgnoreCase(propName, "scaleMatch"u8))
+                    {
+                        if (reader.TokenType == JsonTokenType.Null)
+                        {
+                            scaleMatch = UiLayoutAsset.DefaultScaleMatch;
+                        }
+                        else if (!TryReadFiniteFloat(ref reader, out scaleMatch))
+                        {
+                            error = "'scaleMatch' must be a finite number in [0..1].";
+                            dstArena.Rollback(mark);
+                            return false;
+                        }
+                        else
+                        {
+                            scaleMatch = DetMath.Clamp01(scaleMatch);
                         }
                     }
                     else if (NameEqualsIgnoreCase(propName, "nodes"u8))
@@ -347,6 +383,8 @@ public static unsafe class UiLayoutSystem
                 Name = layoutName,
                 ReferenceWidth = referenceWidth,
                 ReferenceHeight = referenceHeight,
+                ScaleMode = scaleMode,
+                ScaleMatch = scaleMatch,
                 Nodes = nodes,
                 NodeCount = nodeCount,
             };
@@ -419,6 +457,12 @@ public static unsafe class UiLayoutSystem
             float refH = float.IsFinite(asset.ReferenceHeight) && asset.ReferenceHeight > 0f ? asset.ReferenceHeight : 720f;
             writer.WriteNumber("referenceWidth"u8, refW);
             writer.WriteNumber("referenceHeight"u8, refH);
+            UiScaleMode safeScaleMode = (byte)asset.ScaleMode <= (byte)UiScaleMode.Shrink
+                ? asset.ScaleMode
+                : UiLayoutAsset.DefaultScaleMode;
+            float safeScaleMatch = DetMath.Clamp01(AuthoringJsonHelper.SafeFloat(asset.ScaleMatch, UiLayoutAsset.DefaultScaleMatch));
+            writer.WriteString("scaleMode"u8, FormatScaleMode(safeScaleMode));
+            writer.WriteNumber("scaleMatch"u8, safeScaleMatch);
 
             writer.WriteStartArray("nodes"u8);
             if (asset.Nodes != null && asset.NodeCount > 0)
@@ -1443,6 +1487,18 @@ public static unsafe class UiLayoutSystem
             {
                 if (!TryParseVec2(ref reader, out style.AnchorOffset, out error))
                 {
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "sliceScale"u8))
+            {
+                if (reader.TokenType == JsonTokenType.Null)
+                {
+                    style.SliceScale = 1f;
+                }
+                else if (!TryReadFiniteFloat(ref reader, out style.SliceScale))
+                {
+                    error = "'style.sliceScale' must be a finite number.";
                     return false;
                 }
             }
@@ -2515,6 +2571,46 @@ public static unsafe class UiLayoutSystem
         return false;
     }
 
+    private static bool TryParseScaleMode(ref Utf8JsonReader reader, out UiScaleMode mode)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int raw) && raw >= 0 && raw <= (int)UiScaleMode.Shrink)
+        {
+            mode = (UiScaleMode)raw;
+            return true;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            ReadOnlySpan<byte> v = reader.ValueSpan;
+            if (NameEqualsIgnoreCase(v, "constantpixelsize"u8) || NameEqualsIgnoreCase(v, "constant_pixel_size"u8))
+            {
+                mode = UiScaleMode.ConstantPixelSize;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "expand"u8))
+            {
+                mode = UiScaleMode.Expand;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "matchwidthorheight"u8) || NameEqualsIgnoreCase(v, "match_width_or_height"u8))
+            {
+                mode = UiScaleMode.MatchWidthOrHeight;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "shrink"u8))
+            {
+                mode = UiScaleMode.Shrink;
+                return true;
+            }
+        }
+
+        mode = UiLayoutAsset.DefaultScaleMode;
+        return false;
+    }
+
     private static bool TryParseTextAlignV(ref Utf8JsonReader reader, out TextAlignmentV align)
     {
         if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int raw) && raw >= 0 && raw <= (int)TextAlignmentV.Bottom)
@@ -2566,6 +2662,7 @@ public static unsafe class UiLayoutSystem
         writer.WriteString("justifyContent"u8, FormatJustify(style.JustifyContent));
         writer.WriteString("anchor"u8, FormatAnchor(style.Anchor));
         WriteVec2(writer, "anchorOffset"u8, style.AnchorOffset);
+        writer.WriteNumber("sliceScale"u8, AuthoringJsonHelper.SafeFloat(style.SliceScale > 0f ? style.SliceScale : 1f, 1f));
         WriteColorF(writer, "backgroundColor"u8, style.BackgroundColor);
         WriteColorF(writer, "hoverColor"u8, style.HoverColor);
         WriteColorF(writer, "pressedColor"u8, style.PressedColor);
@@ -2620,6 +2717,15 @@ public static unsafe class UiLayoutSystem
         writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(c.A, 1f));
         writer.WriteEndArray();
     }
+
+    private static ReadOnlySpan<byte> FormatScaleMode(UiScaleMode mode) => mode switch
+    {
+        UiScaleMode.ConstantPixelSize => "ConstantPixelSize"u8,
+        UiScaleMode.Expand => "Expand"u8,
+        UiScaleMode.MatchWidthOrHeight => "MatchWidthOrHeight"u8,
+        UiScaleMode.Shrink => "Shrink"u8,
+        _ => "Expand"u8,
+    };
 
     private static ReadOnlySpan<byte> FormatNodeKind(UiNodeKind kind) => kind switch
     {

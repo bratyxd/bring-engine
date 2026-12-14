@@ -1123,6 +1123,8 @@ public sealed unsafe class UiDocument
     public string Name = "hud_main";
     public float ReferenceWidth = 1280f;
     public float ReferenceHeight = 720f;
+    public UiScaleMode ScaleMode = UiLayoutAsset.DefaultScaleMode;
+    public float ScaleMatch = UiLayoutAsset.DefaultScaleMatch;
     public readonly List<UiLayoutNodeData> Nodes = new();
     public string? FilePath;
     public bool IsDirty;
@@ -1142,6 +1144,8 @@ public sealed unsafe class UiDocument
         Name = "hud_main";
         ReferenceWidth = 1280f;
         ReferenceHeight = 720f;
+        ScaleMode = UiLayoutAsset.DefaultScaleMode;
+        ScaleMatch = UiLayoutAsset.DefaultScaleMatch;
         Nodes.Clear();
 
         // 0: Centered card panel
@@ -1333,8 +1337,10 @@ public sealed unsafe class UiDocument
         {
             SchemaVersion = UiLayoutAsset.CurrentSchemaVersion,
             Name = FixedString64.From(Name),
-            ReferenceWidth = ReferenceWidth > 1f ? ReferenceWidth : 1280f,
-            ReferenceHeight = ReferenceHeight > 1f ? ReferenceHeight : 720f,
+            ReferenceWidth = float.IsFinite(ReferenceWidth) && ReferenceWidth > 1f ? ReferenceWidth : 1280f,
+            ReferenceHeight = float.IsFinite(ReferenceHeight) && ReferenceHeight > 1f ? ReferenceHeight : 720f,
+            ScaleMode = (byte)ScaleMode <= (byte)UiScaleMode.Shrink ? ScaleMode : UiLayoutAsset.DefaultScaleMode,
+            ScaleMatch = float.IsFinite(ScaleMatch) ? DetMath.Clamp01(ScaleMatch) : UiLayoutAsset.DefaultScaleMatch,
             Nodes = nodes,
             NodeCount = Nodes.Count,
         };
@@ -1382,8 +1388,10 @@ public sealed unsafe class UiDocument
             }
 
             Name = loaded.Name.Length > 0 ? loaded.Name.ToString() : "ui_layout";
-            ReferenceWidth = loaded.ReferenceWidth > 1f ? loaded.ReferenceWidth : 1280f;
-            ReferenceHeight = loaded.ReferenceHeight > 1f ? loaded.ReferenceHeight : 720f;
+            ReferenceWidth = float.IsFinite(loaded.ReferenceWidth) && loaded.ReferenceWidth > 1f ? loaded.ReferenceWidth : 1280f;
+            ReferenceHeight = float.IsFinite(loaded.ReferenceHeight) && loaded.ReferenceHeight > 1f ? loaded.ReferenceHeight : 720f;
+            ScaleMode = (byte)loaded.ScaleMode <= (byte)UiScaleMode.Shrink ? loaded.ScaleMode : UiLayoutAsset.DefaultScaleMode;
+            ScaleMatch = float.IsFinite(loaded.ScaleMatch) ? DetMath.Clamp01(loaded.ScaleMatch) : UiLayoutAsset.DefaultScaleMatch;
             Nodes.Clear();
             if (loaded.Nodes != null && loaded.NodeCount > 0)
             {
@@ -1652,7 +1660,8 @@ public static class ImGuiFieldHelpers
     public static bool DragVec3(string label, ref Vec3 v, float speed = 0.05f, float min = 0f, float max = 0f)
     {
         Vector3 n = new Vector3(v.X, v.Y, v.Z);
-        if (ImGui.DragFloat3(label, ref n, speed, min, max))
+        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat3(label, ref n, speed, min, max, "%.3f", flags))
         {
             v = new Vec3(n.X, n.Y, n.Z);
             return true;
@@ -1664,7 +1673,8 @@ public static class ImGuiFieldHelpers
     public static bool DragVec2(string label, ref Vec2 v, float speed = 0.05f, float min = 0f, float max = 0f)
     {
         Vector2 n = new Vector2(v.X, v.Y);
-        if (ImGui.DragFloat2(label, ref n, speed, min, max))
+        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat2(label, ref n, speed, min, max, "%.3f", flags))
         {
             v = new Vec2(n.X, n.Y);
             return true;
@@ -1676,7 +1686,8 @@ public static class ImGuiFieldHelpers
     public static bool DragVec4(string label, ref Vec4 v, float speed = 0.01f, float min = 0f, float max = 0f)
     {
         Vector4 n = new Vector4(v.X, v.Y, v.Z, v.W);
-        if (ImGui.DragFloat4(label, ref n, speed, min, max))
+        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat4(label, ref n, speed, min, max, "%.3f", flags))
         {
             v = new Vec4(n.X, n.Y, n.Z, n.W);
             return true;
