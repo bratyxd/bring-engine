@@ -14660,10 +14660,10 @@ public sealed unsafe class EditorApp
             Vector2 inlineIntCenter = default;
             Vector2 narrowSliderCenter = default;
 
-            void StepFrame()
+            void StepFrame(float dt = 1f / 60f)
             {
                 io.DisplaySize = new Vector2(1280f, 720f);
-                io.DeltaTime = 1f / 60f;
+                io.DeltaTime = dt;
                 ImGui.NewFrame();
 
                 ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
@@ -14772,16 +14772,24 @@ public sealed unsafe class EditorApp
 
             void SingleClick(Vector2 pos)
             {
+                // Advance past Dear ImGui's double-click window so repeated clicks on the same control
+                // always test single-click ConfigDragClickToInputText rather than coalescing into a double-click.
+                StepFrame(0.35f);
                 SendSyntheticSdlMouseMove(pos.X, pos.Y);
                 StepFrame();
                 SendSyntheticSdlMouseButton(1, down: true);
                 StepFrame();
                 SendSyntheticSdlMouseButton(1, down: false);
+                StepFrame();
+                // Allow ConfigDragClickToInputText TempInput activation and Dear ImGui's WantTextInputNextFrame -> io.WantTextInput latch on NewFrame().
+                StepFrame();
                 StepFrame();
             }
 
             void DoubleClick(Vector2 pos)
             {
+                // Ensure the first click starts cleanly outside any prior click's double-click window.
+                StepFrame(0.35f);
                 SendSyntheticSdlMouseMove(pos.X, pos.Y);
                 StepFrame();
                 SendSyntheticSdlMouseButton(1, down: true);
@@ -14791,6 +14799,9 @@ public sealed unsafe class EditorApp
                 SendSyntheticSdlMouseButton(1, down: true);
                 StepFrame();
                 SendSyntheticSdlMouseButton(1, down: false);
+                StepFrame();
+                // Allow SetKeyboardFocusHere() -> TempInput activation and Dear ImGui's WantTextInputNextFrame -> io.WantTextInput latch on NewFrame().
+                StepFrame();
                 StepFrame();
             }
 
@@ -14989,6 +15000,7 @@ public sealed unsafe class EditorApp
             SDL.Keycode trackModKey = io.ConfigMacOSXBehaviors ? SDL.Keycode.LGUI : SDL.Keycode.LCtrl;
             SDL.Scancode trackModScan = io.ConfigMacOSXBehaviors ? SDL.Scancode.LGUI : SDL.Scancode.LCtrl;
             SDL.Keymod trackModFlag = io.ConfigMacOSXBehaviors ? SDL.Keymod.LGUI : SDL.Keymod.LCtrl;
+            StepFrame(0.35f);
             SendSyntheticSdlMouseMove(exposureTrackCenter.X, exposureTrackCenter.Y);
             StepFrame();
             SendSyntheticSdlKey(trackModKey, trackModScan, down: true, trackModFlag);
@@ -14998,6 +15010,7 @@ public sealed unsafe class EditorApp
             SendSyntheticSdlMouseButton(1, down: false);
             StepFrame();
             SendSyntheticSdlKey(trackModKey, trackModScan, down: false, SDL.Keymod.None);
+            StepFrame();
             StepFrame();
             if (!io.WantTextInput || MathF.Abs(exposure - 1.5f) > 1e-2f)
             {
@@ -15062,6 +15075,7 @@ public sealed unsafe class EditorApp
 
             // 2m. Click-and-drag scrubbing STILL works smoothly without entering text-input mode
             float beforeDrag = unboundedFloat;
+            StepFrame(0.35f);
             SendSyntheticSdlMouseMove(unboundedFloatCenter.X, unboundedFloatCenter.Y);
             StepFrame();
             SendSyntheticSdlMouseButton(1, down: true);
@@ -15069,6 +15083,9 @@ public sealed unsafe class EditorApp
             SendSyntheticSdlMouseMove(unboundedFloatCenter.X + 60f, unboundedFloatCenter.Y);
             StepFrame();
             SendSyntheticSdlMouseButton(1, down: false);
+            StepFrame();
+            // Step settle frames matching SingleClick so any accidental TempInput activation would latch io.WantTextInput = true.
+            StepFrame();
             StepFrame();
             if (unboundedFloat <= beforeDrag + 0.5f || io.WantTextInput)
             {
