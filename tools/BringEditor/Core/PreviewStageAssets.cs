@@ -1645,10 +1645,10 @@ public sealed unsafe class PreviewStageAssets
                     var sm = new PackSpriteMeta
                     {
                         RelativePath = item.TryGetProperty("path", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.String
-                            ? (pEl.GetString() ?? string.Empty).Replace('\\', '/')
+                            ? NormalizeRelativeKey(pEl.GetString() ?? string.Empty)
                             : string.Empty,
                         Name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
-                            ? (nEl.GetString() ?? string.Empty)
+                            ? (nEl.GetString() ?? string.Empty).Trim()
                             : string.Empty,
                         OptOutAtlas = item.TryGetProperty("atlas", out JsonElement aEl) &&
                                       (aEl.ValueKind == JsonValueKind.False || (aEl.ValueKind == JsonValueKind.True && !aEl.GetBoolean())),
@@ -1699,10 +1699,10 @@ public sealed unsafe class PreviewStageAssets
                     var fm = new PackFontMeta
                     {
                         RelativePath = item.TryGetProperty("path", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.String
-                            ? (pEl.GetString() ?? string.Empty).Replace('\\', '/')
+                            ? NormalizeRelativeKey(pEl.GetString() ?? string.Empty)
                             : string.Empty,
                         Name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
-                            ? (nEl.GetString() ?? string.Empty)
+                            ? (nEl.GetString() ?? string.Empty).Trim()
                             : string.Empty,
                         PixelSize = item.TryGetProperty("pixel_size", out JsonElement psEl) ? ReadFiniteFloat(psEl, 64f) : 64f,
                         AtlasSize = item.TryGetProperty("atlas_size", out JsonElement asEl) ? ReadInt(asEl, 1024) : 1024,

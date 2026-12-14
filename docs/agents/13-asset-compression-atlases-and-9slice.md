@@ -23,10 +23,15 @@ Bring Engine ships a full **Unity-style asset bundling & compression pipeline** 
    - **Raw source textures MUST NEVER ship in the final game build (`dist/`).** Keep raw `.png`/`.jpg`/`.glb`/`.ttf` source assets in `raw_assets/<bundle>/` (excluded from `dist/`), compile them with `BringPacker` (or `BringEditor`'s **Pack** button) into compressed top-level `bundles/<bundle>.bpack`, ship both `assets/` and `bundles/` in `dist/`, and verify with `BringPacker --verify-no-loose-textures dist` (or `AssetPackBuilder.VerifyNoLooseTextures`).
    - Only repeating 3D wrap textures (e.g., tiled ground/brick albedo) should opt out of atlasing via `"atlas": false, "wrap": true` in `pack.json` — and even those ship GPU-compressed (BC1/BC3 `BRTX`) inside the `.bpack`, never as loose PNGs.
 
-4. **9-Slice 2D UI Sprites (`SpriteDrawMode.Sliced`, `SlicedNoCenter`, `SliceBorders`)**:
-   - Define 9-slice border insets `(Left, Bottom, Right, Top)` in source pixels once in `pack.json` (or `AtlasSourceImage.SliceBorders`).
-   - When scaled to any UI panel/button width & height, the 4 corners remain crisp and unstretched, edges stretch along one axis, and the center stretches on both axes (or is omitted with `SpriteDrawMode.SlicedNoCenter` for hollow frames).
-   - All 9 sub-quads share the exact same world view-space depth (or `OverlayOrder` when `DepthTest == 0`), atlas `TextureHandle`, and pipeline — so **every 9-sliced panel, button, and icon from the same compressed atlas merges into ONE single instanced GPU draw call (`DRAWS = 1`, `SETPASS = 1`)** with **0 GC allocations**.
+4. **9-Slice 2D UI Sprites (`SpriteDrawMode.Sliced`, `SlicedNoCenter`, `SliceBorders`, `SliceScale`)**:
+   - Define 9-slice border insets `(Left, Bottom, Right, Top)` in source pixels once in `pack.json` (or `AtlasSourceImage.SliceBorders`). Relative `"path"` entries in `pack.json` normalize slashes, whitespace, and leading `./` consistently across both `AssetPackBuilder` and `BringEditor`.
+   - When scaled to any UI panel/button/image width & height, `BatchRenderer.ComputeNineSliceLayout` keeps corners crisp and aspect-true across every edge case:
+     - **Uniform aspect-preserving shrink**: when target width `< Left + Right` OR target height `< Bottom + Top`, a single uniform shrink factor `min(sX, sY)` scales all 4 borders together so corners never squash into distorted rectangles, overlap, or invert.
+     - **1-axis (3-slice) bars & buttons**: when only horizontal borders (`Left+Right > 0, Bottom=Top=0`) or only vertical borders (`Bottom+Top > 0, Left=Right=0`) are set, end-cap thickness automatically scales with the un-sliced cross-axis ratio (`dstH / srcH` or `dstW / srcW`) so caps stay proportional at any target height/width.
+     - **Zero-middle-span coverage**: when borders consume an entire source axis (`Bottom+Top >= srcH` or `Left+Right >= srcW`), that axis fills 100% of its target extent with no transparent center hole and scales the orthogonal borders proportionally.
+     - **HD border thickness scaling (`SliceScale`)**: set `SpriteData.SliceScale` (via `RenderComponentSystem.SetSpriteSliceScale` or UI `UiStyle.SliceScale` / `"sliceScale"` in `.ui.json`) to uniformly scale high-resolution border thickness (e.g. `targetHeight / sourceHeight`) even when `targetHeight >= Bottom + Top`.
+     - **Flip parity**: `FlipX` / `FlipY` (and negative `UvRect` spans) swap `Left <-> Right` / `Bottom <-> Top` seamlessly for asymmetric 9-slice sprites.
+   - All 9 sub-quads share the exact same world view-space depth (or `OverlayOrder` when `DepthTest == 0`), atlas `TextureHandle`, and pipeline — so **every 9-sliced panel, button, image, and icon from the same compressed atlas merges into ONE single instanced GPU draw call (`DRAWS = 1`, `SETPASS = 1`)** with **0 GC allocations**.
 
 ---
 

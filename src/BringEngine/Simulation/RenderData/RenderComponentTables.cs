@@ -591,8 +591,10 @@ public static unsafe class RenderComponentSystem
         short overlayOrder = 0,
         byte depthTest = 0)
     {
-        bool hasSlice = region.SliceBorders.X > 0f || region.SliceBorders.Y > 0f
-                     || region.SliceBorders.Z > 0f || region.SliceBorders.W > 0f;
+        bool hasSlice = (float.IsFinite(region.SliceBorders.X) && region.SliceBorders.X > 0f) ||
+                        (float.IsFinite(region.SliceBorders.Y) && region.SliceBorders.Y > 0f) ||
+                        (float.IsFinite(region.SliceBorders.Z) && region.SliceBorders.Z > 0f) ||
+                        (float.IsFinite(region.SliceBorders.W) && region.SliceBorders.W > 0f);
         return new SpriteData
         {
             Entity = entity,
@@ -634,7 +636,7 @@ public static unsafe class RenderComponentSystem
             sp.SliceBorders = overrideBorders.Value;
         }
 
-        sp.SliceScale = sliceScale > 0f ? sliceScale : 1f;
+        sp.SliceScale = float.IsFinite(sliceScale) && sliceScale > 0f ? sliceScale : 1f;
         sp.DrawMode = SpriteDrawMode.Sliced;
         return sp;
     }
@@ -692,6 +694,18 @@ public static unsafe class RenderComponentSystem
         }
 
         sp->Size = size;
+        return true;
+    }
+
+    public static bool SetSpriteSliceScale(ref RenderComponentTables t, SpriteHandle h, float sliceScale)
+    {
+        SpriteData* sp = TryGetSprite(in t, h);
+        if (sp == null)
+        {
+            return false;
+        }
+
+        sp->SliceScale = float.IsFinite(sliceScale) && sliceScale > 0f ? sliceScale : 1f;
         return true;
     }
 

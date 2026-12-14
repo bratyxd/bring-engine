@@ -484,7 +484,8 @@ public static unsafe class AssetPackingAndNineSliceTests
             s2.DrawMode = SpriteDrawMode.SlicedNoCenter;
             RenderComponentSystem.AddSprite(ref world.RenderComponents, in s2);
 
-            // 3. Clamped small panel (10 x 8 < borders 32 x 24) -> 4 proportionally-shrunk corner quads
+            // 3. Clamped small panel (10 x 8 < borders 32 x 24) -> uniform aspect-preserving shrink min(10/32, 8/24) = 0.3125
+            //    yields 5 x 3.75 corners (preserving exact 4:3 aspect) + 0.5px vertical middle -> 6 sub-quads
             EntityId e3 = EntitySystem.Spawn(ref world.Entities);
             TransformSystem.Add(ref world.Transforms, e3, new Vec3(700f, 200f, 0f));
             SpriteData s3 = RenderComponentSystem.DefaultUiSlicedPanel(e3, in *rPanel, new Vec2(10f, 8f), overlayOrder: 12);
@@ -502,7 +503,7 @@ public static unsafe class AssetPackingAndNineSliceTests
             // Warmup & verify geometry + single batch
             alloc.BeginFrame();
             BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out RenderPacket packet);
-            Assert.Equal(9 + 8 + 4 + 1, packet.Sprites.Count, "9 + 8 + 4 + 1 = 22 sub-quads emitted");
+            Assert.Equal(9 + 8 + 6 + 1, packet.Sprites.Count, "9 + 8 + 6 + 1 = 24 sub-quads emitted");
             Assert.Equal(1, packet.SpriteBatches.Count, "All 9-slice panels + icon from same atlas merge into 1 single draw call!");
 
             // Verify panel 1 exact unstretched corners and stretched center!
@@ -518,10 +519,10 @@ public static unsafe class AssetPackingAndNineSliceTests
             Assert.Near(268f, center.Model.C0.X, 0.01f, "Center stretched width == 268px");
             Assert.Near(96f, center.Model.C1.Y, 0.01f, "Center stretched height == 96px");
 
-            // Sub-quad 17 = clamped small panel corner 0: shrunk proportionally to 5 x 4!
+            // Sub-quad 17 = clamped small panel corner 0: shrunk uniformly by min(10/32, 8/24) = 0.3125 -> 5 x 3.75!
             SpriteGpuInstance clampedBl = packet.Sprites[9 + 8];
-            Assert.Near(5f, clampedBl.Model.C0.X, 0.01f, "Clamped panel corner width shrinks gracefully to 5px");
-            Assert.Near(4f, clampedBl.Model.C1.Y, 0.01f, "Clamped panel corner height shrinks gracefully to 4px");
+            Assert.Near(5f, clampedBl.Model.C0.X, 0.01f, "Clamped panel corner width shrinks uniformly to 5px");
+            Assert.Near(3.75f, clampedBl.Model.C1.Y, 0.01f, "Clamped panel corner height shrinks uniformly to 3.75px (exact 4:3 aspect)");
 
             // Zero-GC hot extraction loop check
             long gcBefore = GC.GetAllocatedBytesForCurrentThread();

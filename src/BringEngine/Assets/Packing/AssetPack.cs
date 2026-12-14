@@ -822,8 +822,8 @@ public static unsafe class AssetPackBuilder
 
                 var sm = new SpriteMeta
                 {
-                    RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizeSlash(pEl.GetString() ?? "") : "",
-                    Name = (item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) ? (nEl.GetString() ?? "") : "",
+                    RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizePackRelPath(pEl.GetString() ?? "") : "",
+                    Name = (item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) ? (nEl.GetString() ?? "").Trim() : "",
                     OptOutAtlas = item.TryGetProperty("atlas", out var aEl) && (aEl.ValueKind == JsonValueKind.False || (aEl.ValueKind == JsonValueKind.True && !aEl.GetBoolean())),
                     Nearest = item.TryGetProperty("nearest", out var nrEl) && nrEl.ValueKind == JsonValueKind.True,
                     ClampEdge = !item.TryGetProperty("wrap", out var wEl) || wEl.ValueKind != JsonValueKind.True,
@@ -833,11 +833,17 @@ public static unsafe class AssetPackBuilder
                 };
                 if (item.TryGetProperty("slice", out var slEl) && slEl.ValueKind == JsonValueKind.Array && slEl.GetArrayLength() == 4)
                 {
-                    sm.SliceBorders = new Vec4(slEl[0].GetSingle(), slEl[1].GetSingle(), slEl[2].GetSingle(), slEl[3].GetSingle());
+                    sm.SliceBorders = new Vec4(
+                        ReadNonNegativeFloat(slEl[0]),
+                        ReadNonNegativeFloat(slEl[1]),
+                        ReadNonNegativeFloat(slEl[2]),
+                        ReadNonNegativeFloat(slEl[3]));
                 }
                 if (item.TryGetProperty("pivot", out var pvEl) && pvEl.ValueKind == JsonValueKind.Array && pvEl.GetArrayLength() == 2)
                 {
-                    sm.Pivot = new Vec2(pvEl[0].GetSingle(), pvEl[1].GetSingle());
+                    sm.Pivot = new Vec2(
+                        DetMath.Clamp01(ReadFiniteFloat(pvEl[0], 0.5f)),
+                        DetMath.Clamp01(ReadFiniteFloat(pvEl[1], 0.5f)));
                     sm.HasPivot = true;
                 }
                 sprites[i++] = sm;
@@ -857,8 +863,8 @@ public static unsafe class AssetPackBuilder
 
                 fonts[i++] = new FontMeta
                 {
-                    RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizeSlash(pEl.GetString() ?? "") : "",
-                    Name = (item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) ? (nEl.GetString() ?? "") : "",
+                    RelativePath = (item.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String) ? NormalizePackRelPath(pEl.GetString() ?? "") : "",
+                    Name = (item.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) ? (nEl.GetString() ?? "").Trim() : "",
                     PixelSize = (item.TryGetProperty("pixel_size", out var psEl) && psEl.ValueKind == JsonValueKind.Number) ? psEl.GetSingle() : 64f,
                     AtlasSize = (item.TryGetProperty("atlas_size", out var asEl) && asEl.ValueKind == JsonValueKind.Number) ? asEl.GetInt32() : 1024,
                     SdfPadding = (item.TryGetProperty("sdf_padding", out var sp2El) && sp2El.ValueKind == JsonValueKind.Number) ? sp2El.GetInt32() : 8,
@@ -921,9 +927,39 @@ public static unsafe class AssetPackBuilder
             : new ReadOnlyMemory<byte>(data);
 
     private static string NormalizeRelPath(string root, string full)
-        => NormalizeSlash(Path.GetRelativePath(root, full));
+        => NormalizePackRelPath(Path.GetRelativePath(root, full));
 
-    private static string NormalizeSlash(string p) => p.Replace('\\', '/');
+    private static string NormalizePackRelPath(string p)
+    {
+        if (string.IsNullOrWhiteSpace(p))
+        {
+            return string.Empty;
+        }
+
+        string s = p.Trim().Replace('\\', '/');
+        while (s.StartsWith("./", StringComparison.Ordinal))
+        {
+            s = s.Substring(2);
+        }
+
+        return s;
+    }
+
+    private static float ReadFiniteFloat(JsonElement el, float fallback)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetSingle(out float v) && float.IsFinite(v))
+        {
+            return v;
+        }
+
+        return fallback;
+    }
+
+    private static float ReadNonNegativeFloat(JsonElement el)
+    {
+        float v = ReadFiniteFloat(el, 0f);
+        return v >= 0f ? v : 0f;
+    }
 
     private static string StripExtension(string rel)
     {

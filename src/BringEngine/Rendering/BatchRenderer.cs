@@ -22,6 +22,19 @@ using SDL3;
 namespace BringEngine.Rendering;
 
 /// <summary>
+/// Resolved 9-slice destination border thicknesses (in target units), monotonic normalized quad cut
+/// positions [0, c1, c2, 1], and clamped source UV border fractions (uLeft, vBottom, uRight, vTop).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct NineSliceLayout
+{
+    public Vec4 Borders;
+    public Vec4 XCut;
+    public Vec4 YCut;
+    public Vec4 UvBorders;
+}
+
+/// <summary>
 /// High-performance, cache-friendly SDL3_gpu Multi-Camera Instanced Batch Renderer.
 /// Split cleanly into two pipelined phases for 2-thread execution:
 /// 1. ExtractRenderPacket (Logic Thread / pure CPU, ZERO SDL/GPU calls):
@@ -3306,8 +3319,12 @@ public static unsafe class BatchRenderer
                 }
 
                 bool isSliced = sp.DrawMode != SpriteDrawMode.Simple &&
-                                (sp.SliceBorders.X > 0f || sp.SliceBorders.Y > 0f || sp.SliceBorders.Z > 0f || sp.SliceBorders.W > 0f) &&
-                                sp.Size.X > 1e-4f && sp.Size.Y > 1e-4f;
+                                ((float.IsFinite(sp.SliceBorders.X) && sp.SliceBorders.X > 0f) ||
+                                 (float.IsFinite(sp.SliceBorders.Y) && sp.SliceBorders.Y > 0f) ||
+                                 (float.IsFinite(sp.SliceBorders.Z) && sp.SliceBorders.Z > 0f) ||
+                                 (float.IsFinite(sp.SliceBorders.W) && sp.SliceBorders.W > 0f)) &&
+                                float.IsFinite(sp.Size.X) && sp.Size.X > 1e-4f &&
+                                float.IsFinite(sp.Size.Y) && sp.Size.Y > 1e-4f;
 
                 if (!isSliced)
                 {
@@ -3404,6 +3421,243 @@ public static unsafe class BatchRenderer
     }
 
     /// <summary>
+    /// Computes aspect-preserving 9-slice destination border thicknesses, monotonic quad cuts, and clamped source UV
+    /// border fractions (0 GC, pure math).
+    /// - 1-axis (3-slice) sprites automatically scale border thickness with the un-sliced cross-axis ratio.
+    /// - Zero-middle-span axes (L+R >= srcW or B+T >= srcH) fill 100% of their axis with no transparent center hole
+    ///   and scale the orthogonal axis's borders proportionally when that axis has a stretchable middle.
+    /// - When destination width or height is smaller than the combined borders, a single uniform shrink factor
+    ///   min(sX, sY) is applied to all 4 borders so corner aspect ratio never distorts.
+    /// </summary>
+    public static NineSliceLayout ComputeNineSliceLayout(
+        Vec2 targetSize,
+        Vec2 sourcePixelSize,
+        Vec4 sliceBorders,
+        float sliceScale = 1f,
+        bool flipX = false,
+        bool flipY = false)
+    {
+        const float MinExtent = 1e-5f;
+        const float UvEps = 1e-6f;
+
+        float dstW = float.IsFinite(targetSize.X) && targetSize.X > 0f ? targetSize.X : 0f;
+        float dstH = float.IsFinite(targetSize.Y) && targetSize.Y > 0f ? targetSize.Y : 0f;
+        if (dstW <= MinExtent || dstH <= MinExtent)
+        {
+            return new NineSliceLayout
+            {
+                Borders = Vec4.Zero,
+                XCut = new Vec4(0f, 0f, 1f, 1f),
+                YCut = new Vec4(0f, 0f, 1f, 1f),
+                UvBorders = Vec4.Zero,
+            };
+        }
+
+        float srcW = float.IsFinite(sourcePixelSize.X) && sourcePixelSize.X > MinExtent ? sourcePixelSize.X : dstW;
+        float srcH = float.IsFinite(sourcePixelSize.Y) && sourcePixelSize.Y > MinExtent ? sourcePixelSize.Y : dstH;
+        float scale = float.IsFinite(sliceScale) && sliceScale > 0f ? sliceScale : 1f;
+
+        float rawL = float.IsFinite(sliceBorders.X) && sliceBorders.X > 0f ? sliceBorders.X : 0f;
+        float rawB = float.IsFinite(sliceBorders.Y) && sliceBorders.Y > 0f ? sliceBorders.Y : 0f;
+        float rawR = float.IsFinite(sliceBorders.Z) && sliceBorders.Z > 0f ? sliceBorders.Z : 0f;
+        float rawT = float.IsFinite(sliceBorders.W) && sliceBorders.W > 0f ? sliceBorders.W : 0f;
+
+        if (flipX)
+        {
+            (rawL, rawR) = (rawR, rawL);
+        }
+
+        if (flipY)
+        {
+            (rawB, rawT) = (rawT, rawB);
+        }
+
+        float uL = DetMath.Clamp01(rawL / srcW);
+        float uR = DetMath.Clamp01(rawR / srcW);
+        if (uL + uR > 1f)
+        {
+            float inv = 1f / (uL + uR);
+            uL *= inv;
+            uR *= inv;
+        }
+
+        float vB = DetMath.Clamp01(rawB / srcH);
+        float vT = DetMath.Clamp01(rawT / srcH);
+        if (vB + vT > 1f)
+        {
+            float inv = 1f / (vB + vT);
+            vB *= inv;
+            vT *= inv;
+        }
+
+        if (uL <= UvEps)
+        {
+            uL = 0f;
+        }
+
+        if (uR <= UvEps)
+        {
+            uR = 0f;
+        }
+
+        if (vB <= UvEps)
+        {
+            vB = 0f;
+        }
+
+        if (vT <= UvEps)
+        {
+            vT = 0f;
+        }
+
+        float effSrcL = uL * srcW;
+        float effSrcR = uR * srcW;
+        float effSrcB = vB * srcH;
+        float effSrcT = vT * srcH;
+
+        bool hasHorizBorders = (uL + uR) > UvEps;
+        bool hasVertBorders = (vB + vT) > UvEps;
+        bool hasHorizMid = (1f - uL - uR) > UvEps;
+        bool hasVertMid = (1f - vB - vT) > UvEps;
+
+        double bL = (double)effSrcL * scale;
+        double bR = (double)effSrcR * scale;
+        double bB = (double)effSrcB * scale;
+        double bT = (double)effSrcT * scale;
+
+        if (hasHorizBorders && !hasVertBorders)
+        {
+            // Horizontal 3-slice: entire source height maps to dstH, so preserve end-cap aspect with dstH / srcH.
+            double aspectScale = (double)dstH / srcH;
+            bL *= aspectScale;
+            bR *= aspectScale;
+        }
+        else if (hasVertBorders && !hasHorizBorders)
+        {
+            // Vertical 3-slice: entire source width maps to dstW, so preserve end-cap aspect with dstW / srcW.
+            double aspectScale = (double)dstW / srcW;
+            bB *= aspectScale;
+            bT *= aspectScale;
+        }
+        else if (hasVertBorders && !hasVertMid && hasHorizBorders && hasHorizMid)
+        {
+            // No vertical middle texels (B+T >= srcH): bottom+top borders fill dstH and horizontal borders match ratio.
+            double vertSrcSum = (double)effSrcB + effSrcT;
+            if (vertSrcSum > MinExtent)
+            {
+                double vertRatio = dstH / vertSrcSum;
+                bB = effSrcB * vertRatio;
+                bT = effSrcT * vertRatio;
+                bL *= vertRatio;
+                bR *= vertRatio;
+            }
+        }
+        else if (hasHorizBorders && !hasHorizMid && hasVertBorders && hasVertMid)
+        {
+            // No horizontal middle texels (L+R >= srcW): left+right borders fill dstW and vertical borders match ratio.
+            double horizSrcSum = (double)effSrcL + effSrcR;
+            if (horizSrcSum > MinExtent)
+            {
+                double horizRatio = dstW / horizSrcSum;
+                bL = effSrcL * horizRatio;
+                bR = effSrcR * horizRatio;
+                bB *= horizRatio;
+                bT *= horizRatio;
+            }
+        }
+
+        // Uniform aspect-preserving shrink whenever destination is smaller than combined borders on either axis.
+        double horizBorderSum = bL + bR;
+        double vertBorderSum = bB + bT;
+        double shrinkX = (horizBorderSum > dstW && horizBorderSum > MinExtent) ? (dstW / horizBorderSum) : 1.0;
+        double shrinkY = (vertBorderSum > dstH && vertBorderSum > MinExtent) ? (dstH / vertBorderSum) : 1.0;
+        double shrink = shrinkX < shrinkY ? shrinkX : shrinkY;
+        if (shrink < 1.0)
+        {
+            bL *= shrink;
+            bR *= shrink;
+            bB *= shrink;
+            bT *= shrink;
+        }
+
+        // Close any remaining gap on an axis whose source has zero middle span so coverage stays 100% with no hole.
+        if (hasHorizBorders && !hasHorizMid)
+        {
+            double sum = bL + bR;
+            if (sum > MinExtent)
+            {
+                double fill = dstW / sum;
+                bL *= fill;
+                bR *= fill;
+            }
+        }
+
+        if (hasVertBorders && !hasVertMid)
+        {
+            double sum = bB + bT;
+            if (sum > MinExtent)
+            {
+                double fill = dstH / sum;
+                bB *= fill;
+                bT *= fill;
+            }
+        }
+
+        float fbL = (float)bL;
+        float fbB = (float)bB;
+        float fbR = (float)bR;
+        float fbT = (float)bT;
+
+        return new NineSliceLayout
+        {
+            Borders = new Vec4(fbL, fbB, fbR, fbT),
+            XCut = ComputeMonotonicAxisCuts(fbL, fbR, dstW),
+            YCut = ComputeMonotonicAxisCuts(fbB, fbT, dstH),
+            UvBorders = new Vec4(uL, vB, uR, vT),
+        };
+    }
+
+    private static Vec4 ComputeMonotonicAxisCuts(float borderStart, float borderEnd, float targetExtent)
+    {
+        const float CutEps = 1e-5f;
+
+        float c1 = DetMath.Clamp01(borderStart / targetExtent);
+        float c2 = DetMath.Clamp01(1f - (borderEnd / targetExtent));
+
+        if (c1 <= CutEps)
+        {
+            c1 = 0f;
+        }
+
+        if (1f - c2 <= CutEps)
+        {
+            c2 = 1f;
+        }
+
+        if (c2 - c1 <= CutEps)
+        {
+            if (c1 <= CutEps)
+            {
+                c1 = 0f;
+                c2 = 0f;
+            }
+            else if (1f - c2 <= CutEps)
+            {
+                c1 = 1f;
+                c2 = 1f;
+            }
+            else
+            {
+                float mid = DetMath.Clamp01((c1 + c2) * 0.5f);
+                c1 = mid;
+                c2 = mid;
+            }
+        }
+
+        return new Vec4(0f, c1, c2, 1f);
+    }
+
+    /// <summary>
     /// Expands a 9-sliced SpriteData into up to 9 sub-quads sharing the exact same SpriteSortKey (bucket/depth/overlay order/state)
     /// so all 9-slice panels stay contiguous and batch into ONE single instanced GPU draw call (0 GC allocations).
     /// </summary>
@@ -3422,15 +3676,23 @@ public static unsafe class BatchRenderer
         ShaderHandle sh,
         ref NativeList<SpriteSortItem> items)
     {
-        float srcW = sp.SourcePixelSize.X;
-        float srcH = sp.SourcePixelSize.Y;
+        float srcW = float.IsFinite(sp.SourcePixelSize.X) && sp.SourcePixelSize.X > 0f ? sp.SourcePixelSize.X : 0f;
+        float srcH = float.IsFinite(sp.SourcePixelSize.Y) && sp.SourcePixelSize.Y > 0f ? sp.SourcePixelSize.Y : 0f;
         if (srcW <= 0f || srcH <= 0f)
         {
             if (tex != null && tex->Width > 0 && tex->Height > 0)
             {
-                srcW = tex->Width * DetMath.Abs(uv.Z);
-                srcH = tex->Height * DetMath.Abs(uv.W);
+                if (srcW <= 0f)
+                {
+                    srcW = tex->Width * DetMath.Abs(uv.Z);
+                }
+
+                if (srcH <= 0f)
+                {
+                    srcH = tex->Height * DetMath.Abs(uv.W);
+                }
             }
+
             if (srcW <= 0f)
             {
                 srcW = sp.Size.X;
@@ -3442,56 +3704,31 @@ public static unsafe class BatchRenderer
             }
         }
 
-        float scale = sp.SliceScale > 0f ? sp.SliceScale : 1f;
-        float bL = DetMath.Max(0f, sp.SliceBorders.X) * scale;
-        float bB = DetMath.Max(0f, sp.SliceBorders.Y) * scale;
-        float bR = DetMath.Max(0f, sp.SliceBorders.Z) * scale;
-        float bT = DetMath.Max(0f, sp.SliceBorders.W) * scale;
-
-        // Graceful proportional shrink when target size is smaller than combined borders (matches Unity UI)
-        if (bL + bR > sp.Size.X && (bL + bR) > 1e-5f)
-        {
-            float s = sp.Size.X / (bL + bR);
-            bL *= s;
-            bR *= s;
-        }
-        if (bB + bT > sp.Size.Y && (bB + bT) > 1e-5f)
-        {
-            float s = sp.Size.Y / (bB + bT);
-            bB *= s;
-            bT *= s;
-        }
+        NineSliceLayout layout = ComputeNineSliceLayout(
+            sp.Size,
+            new Vec2(srcW, srcH),
+            sp.SliceBorders,
+            sp.SliceScale,
+            flipX: uv.Z < 0f,
+            flipY: uv.W < 0f);
 
         float* xCut = stackalloc float[4];
-        xCut[0] = 0f;
-        xCut[1] = bL / sp.Size.X;
-        xCut[2] = 1f - (bR / sp.Size.X);
-        xCut[3] = 1f;
+        xCut[0] = layout.XCut.X;
+        xCut[1] = layout.XCut.Y;
+        xCut[2] = layout.XCut.Z;
+        xCut[3] = layout.XCut.W;
 
         float* yCut = stackalloc float[4];
-        yCut[0] = 0f;
-        yCut[1] = bB / sp.Size.Y;
-        yCut[2] = 1f - (bT / sp.Size.Y);
-        yCut[3] = 1f;
+        yCut[0] = layout.YCut.X;
+        yCut[1] = layout.YCut.Y;
+        yCut[2] = layout.YCut.Z;
+        yCut[3] = layout.YCut.W;
 
         // Source UV cuts (top-down PNG v=0 at top, v=1 at bottom; screen +Y goes bottom row=0 -> middle row=1 -> top row=2)
-        float uL = DetMath.Clamp01(DetMath.Max(0f, sp.SliceBorders.X) / srcW);
-        float uR = DetMath.Clamp01(DetMath.Max(0f, sp.SliceBorders.Z) / srcW);
-        if (uL + uR > 1f)
-        {
-            float inv = 1f / (uL + uR);
-            uL *= inv;
-            uR *= inv;
-        }
-
-        float vB = DetMath.Clamp01(DetMath.Max(0f, sp.SliceBorders.Y) / srcH);
-        float vT = DetMath.Clamp01(DetMath.Max(0f, sp.SliceBorders.W) / srcH);
-        if (vB + vT > 1f)
-        {
-            float inv = 1f / (vB + vT);
-            vB *= inv;
-            vT *= inv;
-        }
+        float uL = layout.UvBorders.X;
+        float vB = layout.UvBorders.Y;
+        float uR = layout.UvBorders.Z;
+        float vT = layout.UvBorders.W;
 
         float* uStart = stackalloc float[3];
         float* uLen = stackalloc float[3];
