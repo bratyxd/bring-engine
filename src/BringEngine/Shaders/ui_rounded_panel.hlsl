@@ -102,7 +102,7 @@ float4 PSMain(PSInput input) : SV_Target0
     float3 rgb = baseCol.rgb * gradFactor;
 
     float innerMask = 1.0 - smoothstep(-aa, aa, dist + borderW);
-    float borderBand = (borderW > 0.001) ? saturate(outerMask - innerMask) : 0.0;
+    float borderBand = (borderW > 0.001) ? saturate(1.0 - innerMask) : 0.0;
     float3 rimColor = (rimBoost >= 0.0)
         ? (rgb + (float3(1.0, 1.0, 1.0) - rgb) * saturate(rimBoost) + float3(1.0, 1.0, 1.0) * max(rimBoost - 1.0, 0.0))
         : (rgb * saturate(1.0 + rimBoost));

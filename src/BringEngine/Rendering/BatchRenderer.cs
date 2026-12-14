@@ -3325,7 +3325,7 @@ public static unsafe class BatchRenderer
                 };
 
                 Vec4 cp = sp.CustomParams;
-                if (sp.BlendMode == SpriteBlendMode.AlphaCutout && cp.X <= 0f)
+                if (sp.BlendMode == SpriteBlendMode.AlphaCutout && sh == shaders.Sprite && cp.X <= 0f)
                 {
                     cp.X = 0.5f;
                 }

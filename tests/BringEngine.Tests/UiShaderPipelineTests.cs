@@ -190,6 +190,77 @@ public static unsafe class UiShaderPipelineTests
             }
             long gcAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, gcAfter - gcBefore, "ExtractRenderPacket with LocalUvRect allocates 0 GC bytes");
+
+            // Regression: AlphaCutout defaults CustomParams.X -> 0.5 ONLY on the built-in sprite shader,
+            // preserving CustomParams.X <= 0 (e.g. fill=0, angle<=0, radius=0) on custom/UI shaders.
+            ShaderHandle customUiSh = ShaderHandle.Create(9, 1);
+
+            EntityId cutoutDefaultEnt = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, cutoutDefaultEnt, new Vec3(40f, 520f, 0f));
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = cutoutDefaultEnt,
+                Texture = tex,
+                Size = new Vec2(64f, 64f),
+                Pivot = Vec2.Zero,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                Color = ColorF.White,
+                CustomParams = new Vec4(0f, 0f, 0f, 0f),
+                LayerMask = 1u << 31,
+                OverlayOrder = 40,
+                BlendMode = SpriteBlendMode.AlphaCutout,
+                DrawMode = SpriteDrawMode.Simple,
+                Visible = 1,
+                DepthTest = 0,
+            });
+
+            EntityId cutoutCustomZeroEnt = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, cutoutCustomZeroEnt, new Vec3(120f, 520f, 0f));
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = cutoutCustomZeroEnt,
+                Texture = tex,
+                CustomShader = customUiSh,
+                Size = new Vec2(64f, 64f),
+                Pivot = Vec2.Zero,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                Color = ColorF.White,
+                CustomParams = new Vec4(0f, 0.25f, 0.2f, 1f),
+                LayerMask = 1u << 31,
+                OverlayOrder = 41,
+                BlendMode = SpriteBlendMode.AlphaCutout,
+                DrawMode = SpriteDrawMode.Simple,
+                Visible = 1,
+                DepthTest = 0,
+            });
+
+            EntityId cutoutCustomNegEnt = EntitySystem.Spawn(ref world.Entities);
+            TransformSystem.Add(ref world.Transforms, cutoutCustomNegEnt, new Vec3(200f, 520f, 0f));
+            RenderComponentSystem.AddSprite(ref world.RenderComponents, new SpriteData
+            {
+                Entity = cutoutCustomNegEnt,
+                Texture = tex,
+                CustomShader = customUiSh,
+                Size = new Vec2(64f, 64f),
+                Pivot = Vec2.Zero,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                Color = ColorF.White,
+                CustomParams = new Vec4(-0.75f, 8f, 0.65f, 0f),
+                LayerMask = 1u << 31,
+                OverlayOrder = 42,
+                BlendMode = SpriteBlendMode.AlphaCutout,
+                DrawMode = SpriteDrawMode.Simple,
+                Visible = 1,
+                DepthTest = 0,
+            });
+
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, 1280, 720);
+            alloc.BeginFrame();
+            BatchRenderer.ExtractRenderPacket(in shaders, in world, SceneLighting.Default, ref alloc.Frame, ref alloc.Scratch, out packet);
+            Assert.Equal(51, packet.Sprites.Count, "48 prior + 3 AlphaCutout test sprites extracted");
+            Assert.Near(0.5f, packet.Sprites[48].CustomParams.X, 1e-6f, "Default sprite AlphaCutout gets 0.5 alphaCutoff fallback");
+            Assert.Near(0f, packet.Sprites[49].CustomParams.X, 1e-6f, "Custom shader AlphaCutout preserves CustomParams.X == 0");
+            Assert.Near(-0.75f, packet.Sprites[50].CustomParams.X, 1e-6f, "Custom shader AlphaCutout preserves CustomParams.X < 0");
         }
         finally
         {
