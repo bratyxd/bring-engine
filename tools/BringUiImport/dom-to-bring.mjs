@@ -382,8 +382,10 @@ export function parseCssLinearGradient(bgImage, opacityMultiplier = 1) {
     return null;
   }
 
-  // ui_gradient.hlsl uses 0 radians = top-to-bottom (CSS 180deg).
-  let normDeg = ((angleDeg - 180) % 360 + 360) % 360;
+  // ui_gradient.hlsl uses dir = float2(sin(angle), cos(angle)) in Y-down UV space
+  // (0 = top-to-bottom, +PI/2 = left-to-right), whereas CSS angleDeg is clockwise from `to top`
+  // (180deg = top-to-bottom, 90deg = left-to-right, 135deg = top-left to bottom-right).
+  let normDeg = (((180 - angleDeg) % 360) + 360) % 360;
   if (normDeg > 180) {
     normDeg -= 360;
   }
@@ -764,8 +766,9 @@ export function inferNodeKind(node) {
   if (node?.isSvg || node?.isImg || tag === 'svg' || tag === 'img' || tag === 'canvas') {
     return 'Image';
   }
+  const hasChildren = Array.isArray(node?.children) && node.children.length > 0;
   if (tag === 'button' || role === 'button') {
-    return 'Button';
+    return hasChildren ? 'Container' : 'Button';
   }
   if (tag === 'input') {
     if (inputType === 'checkbox') {
@@ -794,7 +797,6 @@ export function inferNodeKind(node) {
   if (cs.overflowY === 'auto' || cs.overflowY === 'scroll') {
     return 'ScrollArea';
   }
-  const hasChildren = Array.isArray(node?.children) && node.children.length > 0;
   if (!hasChildren && node?.text && String(node.text).trim().length > 0) {
     return 'Label';
   }
@@ -1032,6 +1034,9 @@ export function resolveNodeRenderStrategy(node, kind, renderMode = 'auto') {
     let needsBake = false;
     if (explicitRender === 'bake') {
       needsBake = true;
+    } else if (data.atlasRegion) {
+      // Preserve hand-authored atlasRegion without baking a duplicate PNG
+      needsBake = false;
     } else if (explicitRender === 'shader' || explicitRender === 'solid') {
       needsBake = false;
     } else if (isProcedural) {
@@ -1093,6 +1098,18 @@ export function resolveNodeRenderStrategy(node, kind, renderMode = 'auto') {
       shaderParams: explicitParams,
       blendMode: explicitBlend,
       baseColor: bg,
+    };
+  }
+
+  // Case 3b: Hand-authored `data-ui-atlas-region` (unless explicitly forcing bake/shader/solid)
+  if (data.atlasRegion && explicitRender !== 'shader') {
+    return {
+      mode: 'region',
+      needsBake: false,
+      shader: '',
+      shaderParams: explicitParams,
+      blendMode: explicitBlend,
+      baseColor: [1, 1, 1, roundN(clamp01(opacity))],
     };
   }
 
@@ -1509,6 +1526,14 @@ export function compileDomToBring(snapshot, options = {}) {
 
     checkUnsupportedCssWarnings(domNode, nodeId, warnings);
 
+    const domTag = (domNode.tag || '').toLowerCase();
+    const domRole = (domNode.role || '').toLowerCase();
+    if (!data.kind && (domTag === 'button' || domRole === 'button') && Array.isArray(domNode.children) && domNode.children.length > 0) {
+      warnings.push(
+        `Node '${nodeId}': <button> with nested child elements (e.g. <svg>/<img>) mapped to 'Container' to preserve children; Bring Engine 'Button' widgets are text-only leaves.`
+      );
+    }
+
     const isRoot = parentIndex === -1;
     const isRootFullViewport =
       isRoot &&
@@ -1636,23 +1661,15 @@ export function compileDomToBring(snapshot, options = {}) {
       // Baked PNG already contains exact colors & opacity -> untinted white so Bring doesn't double-multiply!
       backgroundColor = [1, 1, 1, 1];
     } else if (data.atlasRegion) {
+      // Hand-authored atlas region: bind directly without mutating pack.json or forcing baked sliceScale!
       atlasRegion = normalizePackRelPath(data.atlasRegion);
-      const pixelW = Math.max(1, Math.round((Number(rect.width) || 1) * bakeScale));
-      const pixelH = Math.max(1, Math.round((Number(rect.height) || 1) * bakeScale));
-      const borders = computeNineSliceBorders(domNode, {
-        bakeScale,
-        pixelWidth: pixelW,
-        pixelHeight: pixelH,
-        kind,
-      });
-      sliceScale = roundN(1 / bakeScale, 4);
-      registerPackSprite(`${atlasRegion}.png`, atlasRegion, borders);
+      sliceScale = 1;
       backgroundColor = [1, 1, 1, roundN(clamp01(opacity))];
     }
 
     if (strategy.shader) {
       shaderNodeCount++;
-    } else if (!strategy.needsBake && backgroundColor[3] > 0.002) {
+    } else if (!strategy.needsBake && !atlasRegion && backgroundColor[3] > 0.002) {
       solidNodeCount++;
     }
 
@@ -1920,6 +1937,21 @@ export function mergePackManifest(existingManifest, generatedSprites = [], optio
     base.sprites = [];
   }
 
+  function isUnsafePackPath(rawVal, normVal) {
+    if (!normVal) {
+      return true;
+    }
+    const rawStr = String(rawVal || '').trim();
+    if (/^[/\\]/.test(rawStr) || /^[a-zA-Z]:/.test(rawStr) || rawStr.includes('\0')) {
+      return true;
+    }
+    if (/^[a-zA-Z]:/.test(normVal) || normVal.includes('\0')) {
+      return true;
+    }
+    const segs = normVal.split('/');
+    return segs.includes('..') || segs.includes('');
+  }
+
   // Deduplicate incoming generated sprites by normalized path (case-insensitive)
   const dedupGenerated = [];
   const seenPaths = new Set();
@@ -1928,8 +1960,13 @@ export function mergePackManifest(existingManifest, generatedSprites = [], optio
       continue;
     }
     const normPath = normalizePackRelPath(sp.path);
-    if (!normPath || normPath.includes('..')) {
+    if (isUnsafePackPath(sp.path, normPath)) {
       throw new Error(`Unsafe sprite path rejected for pack.json: '${sp.path}'.`);
+    }
+    const rawName = sp.name ? String(sp.name) : normPath.replace(/\.[^.]+$/, '');
+    const normName = normalizePackRelPath(rawName);
+    if (isUnsafePackPath(rawName, normName)) {
+      throw new Error(`Unsafe sprite name rejected for pack.json: '${sp.name}'.`);
     }
     const key = normPath.toLowerCase();
     if (seenPaths.has(key)) {
@@ -1938,7 +1975,7 @@ export function mergePackManifest(existingManifest, generatedSprites = [], optio
     seenPaths.add(key);
     const cleaned = {
       path: normPath,
-      name: sp.name ? normalizePackRelPath(sp.name) : normPath.replace(/\.[^.]+$/, ''),
+      name: normName,
     };
     if (Array.isArray(sp.slice) && sp.slice.length === 4 && sp.slice.some((v) => v > 0)) {
       cleaned.slice = sp.slice.map((v) => Math.max(0, Math.round(Number(v) || 0)));

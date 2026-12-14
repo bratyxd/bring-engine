@@ -111,7 +111,17 @@ export function parseCliArgs(argv) {
     } else if (a === '--raw-assets') {
       args.rawAssets = needValue(i++, a);
     } else if (a === '--bundle') {
-      args.bundle = needValue(i++, a);
+      args.bundle = needValue(i++, a).trim();
+      if (
+        !args.bundle ||
+        args.bundle === '.' ||
+        args.bundle.includes('..') ||
+        /[\\/:\0]/.test(args.bundle)
+      ) {
+        throw new Error(
+          `Invalid --bundle '${args.bundle}'. Expected a single folder name without '..', '/', '\\', or ':'.`
+        );
+      }
     } else if (a === '--name') {
       args.name = needValue(i++, a);
     } else if (a === '--preview-out') {

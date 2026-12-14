@@ -530,10 +530,10 @@ test('Shader-mode auto-mapping (ui_rounded_panel, ui_gradient) & explicit data-u
   assert.ok(byId.auto_rounded.style.shaderParams[2] > 0); // brighter border -> positive rim boost
   assert.equal(byId.auto_rounded.style.blendMode, 'AlphaBlend');
 
-  // Auto gradient -> builtin/ui_gradient, 90deg CSS => -90deg (-PI/2) relative to 180deg top-to-bottom
+  // Auto gradient -> builtin/ui_gradient, 90deg CSS (left-to-right) => +90deg (+PI/2) matching ui_gradient.hlsl dir=(sin,cos)
   assert.equal(byId.auto_gradient.shader, BUILTIN_UI_SHADERS.Gradient);
   assert.equal(byId.auto_gradient.atlasRegion, '');
-  assert.ok(Math.abs(byId.auto_gradient.style.shaderParams[0] - -Math.PI / 2) < 1e-3);
+  assert.ok(Math.abs(byId.auto_gradient.style.shaderParams[0] - Math.PI / 2) < 1e-3);
   assert.equal(byId.auto_gradient.style.shaderParams[1], 10);
   assert.ok(Math.abs(byId.auto_gradient.style.shaderParams[2] - 0.5) < 1e-2);
 
@@ -893,4 +893,153 @@ test('Percentage border-radius (50% circle), live bakedAssets deduplication, and
   );
   assert.equal(cliRes.compiled.uiJson.referenceWidth, 1280);
   assert.equal(cliRes.compiled.uiJson.referenceHeight, 720);
+});
+
+test('Regression: gradient angle parity with ui_gradient.hlsl, hand-authored atlasRegion, compound <button>, and path safety', () => {
+  // 1. Gradient angle parity with ui_gradient.hlsl dir = float2(sin(angle), cos(angle))
+  const g180 = parseCssLinearGradient('linear-gradient(180deg, #fff, #000)');
+  const g90 = parseCssLinearGradient('linear-gradient(90deg, #fff, #000)');
+  const g135 = parseCssLinearGradient('linear-gradient(135deg, #fff, #000)');
+  const g270 = parseCssLinearGradient('linear-gradient(270deg, #fff, #000)');
+  const g0 = parseCssLinearGradient('linear-gradient(0deg, #fff, #000)');
+  assert.ok(Math.abs(g180.bringAngleRad - 0) < 1e-4);
+  assert.ok(Math.abs(g90.bringAngleRad - Math.PI / 2) < 1e-3);
+  assert.ok(Math.abs(g135.bringAngleRad - Math.PI / 4) < 1e-3);
+  assert.ok(Math.abs(g270.bringAngleRad - -Math.PI / 2) < 1e-3);
+  assert.ok(Math.abs(g0.bringAngleRad - Math.PI) < 1e-3);
+
+  // 2. Hand-authored data-ui-atlas-region preserves pack.json, sliceScale=1, and works with data-ui-shader without baking
+  const handAuthoredRoot = makeNode({
+    extractIndex: 0,
+    rect: { x: 0, y: 0, width: 600, height: 400 },
+    data: { id: 'hand_root' },
+    computed: { display: 'flex', flexDirection: 'column', rowGap: '12px' },
+    children: [
+      makeNode({
+        extractIndex: 1,
+        rect: { x: 0, y: 0, width: 320, height: 120 },
+        data: { id: 'hand_panel', atlasRegion: 'ui/hand_panel' },
+        authored: { width: '320px', height: '120px' },
+        computed: {
+          backgroundColor: 'rgb(20, 30, 50)',
+          borderTopLeftRadius: '12px',
+          borderTopRightRadius: '12px',
+          borderBottomRightRadius: '12px',
+          borderBottomLeftRadius: '12px',
+        },
+      }),
+      makeNode({
+        extractIndex: 2,
+        tag: 'button',
+        text: 'SHINE',
+        rect: { x: 0, y: 132, width: 240, height: 50 },
+        data: {
+          id: 'hand_sheen_btn',
+          atlasRegion: 'ui/hand_btn',
+          shader: 'builtin/ui_sheen',
+        },
+        authored: { width: '240px', height: '50px' },
+        computed: {
+          backgroundImage: 'linear-gradient(180deg, #0ea5e9, #0369a1)',
+          borderTopLeftRadius: '10px',
+          borderTopRightRadius: '10px',
+          borderBottomRightRadius: '10px',
+          borderBottomLeftRadius: '10px',
+        },
+      }),
+    ],
+  });
+
+  const handTargets = planBakeTargets(
+    { schemaVersion: 1, name: 'Hand', viewport: { width: 600, height: 400 }, root: handAuthoredRoot },
+    { renderMode: 'auto', bakeScale: 2 }
+  );
+  assert.equal(handTargets.length, 0);
+
+  const handRes = compileDomToBring(
+    { schemaVersion: 1, name: 'Hand', viewport: { width: 600, height: 400 }, root: handAuthoredRoot },
+    { renderMode: 'auto', bakeScale: 2 }
+  );
+  assert.deepEqual(handRes.errors, []);
+  assert.equal(handRes.packSprites.length, 0);
+  assert.equal(handRes.stats.bakedNodeCount, 0);
+  assert.equal(handRes.stats.solidNodeCount, 0);
+  assert.equal(handRes.uiJson.nodes[1].atlasRegion, 'ui/hand_panel');
+  assert.equal(handRes.uiJson.nodes[1].style.sliceScale, 1);
+  assert.equal(handRes.uiJson.nodes[2].atlasRegion, 'ui/hand_btn');
+  assert.equal(handRes.uiJson.nodes[2].shader, BUILTIN_UI_SHADERS.Sheen);
+  assert.equal(handRes.uiJson.nodes[2].style.sliceScale, 1);
+
+  // Merging empty packSprites keeps existing hand-authored 9-slice intact
+  const existingPack = {
+    compression: 'brotli',
+    sprites: [{ path: 'ui/hand_panel.png', name: 'ui/hand_panel', slice: [16, 16, 16, 16] }],
+  };
+  const merged = mergePackManifest(existingPack, handRes.packSprites);
+  assert.deepEqual(merged.sprites[0].slice, [16, 16, 16, 16]);
+
+  // 3. Compound <button> containing <svg> + <span> maps to Container (preserving children + warning)
+  const compoundRoot = makeNode({
+    extractIndex: 0,
+    rect: { x: 0, y: 0, width: 400, height: 100 },
+    data: { id: 'btn_wrap' },
+    computed: { display: 'flex', flexDirection: 'row' },
+    children: [
+      makeNode({
+        extractIndex: 1,
+        tag: 'button',
+        text: '',
+        rect: { x: 0, y: 0, width: 200, height: 48 },
+        data: { id: 'icon_btn' },
+        authored: { width: '200px', height: '48px' },
+        computed: { display: 'flex', flexDirection: 'row', alignItems: 'center', columnGap: '8px' },
+        children: [
+          makeNode({
+            extractIndex: 2,
+            tag: 'svg',
+            isSvg: true,
+            rect: { x: 8, y: 12, width: 24, height: 24 },
+            data: { id: 'btn_ico' },
+          }),
+          makeNode({
+            extractIndex: 3,
+            tag: 'span',
+            text: 'INVENTORY',
+            rect: { x: 40, y: 14, width: 120, height: 20 },
+            data: { id: 'btn_txt' },
+          }),
+        ],
+      }),
+    ],
+  });
+  const compoundRes = compileDomToBring(
+    { schemaVersion: 1, name: 'Compound', viewport: { width: 400, height: 100 }, root: compoundRoot },
+    { bakeScale: 2 }
+  );
+  assert.deepEqual(compoundRes.errors, []);
+  const byId = Object.fromEntries(compoundRes.uiJson.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.icon_btn.kind, 'Container');
+  assert.equal(byId.btn_ico.kind, 'Image');
+  assert.equal(byId.btn_ico.parentIndex, 1);
+  assert.equal(byId.btn_txt.kind, 'Label');
+  assert.equal(byId.btn_txt.text, 'INVENTORY');
+  assert.equal(byId.btn_txt.parentIndex, 1);
+  assert.ok(compoundRes.warnings.some((w) => w.includes('icon_btn') && w.includes('Container')));
+
+  // 4. Path safety: reject drive paths, absolute paths, `..` segments, null bytes, bad names, bad --bundle; allow `a..b.png`
+  const safeMerge = mergePackManifest(null, [{ path: 'ui/a..b.png', name: 'ui/a..b' }]);
+  assert.equal(safeMerge.sprites[0].path, 'ui/a..b.png');
+  assert.throws(() => mergePackManifest(null, [{ path: 'C:/evil.png', name: 'evil' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: 'C:\\evil.png', name: 'evil' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: '/etc/passwd.png', name: 'evil' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: 'ui/../escape.png', name: 'escape' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: 'ui/ok.png', name: '../bad_name' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: 'ui/ok.png', name: 'C:/bad_name' }]));
+  assert.throws(() => mergePackManifest(null, [{ path: 'ui/bad\0.png', name: 'bad' }]));
+
+  assert.throws(() => parseCliArgs(['--dom-json', 'x.json', '--bundle', '../evil']));
+  assert.throws(() => parseCliArgs(['--dom-json', 'x.json', '--bundle', 'a/b']));
+  assert.throws(() => parseCliArgs(['--dom-json', 'x.json', '--bundle', 'a\\b']));
+  assert.throws(() => parseCliArgs(['--dom-json', 'x.json', '--bundle', 'C:ui']));
+  assert.doesNotThrow(() => parseCliArgs(['--dom-json', 'x.json', '--bundle', 'ui_common']));
 });
