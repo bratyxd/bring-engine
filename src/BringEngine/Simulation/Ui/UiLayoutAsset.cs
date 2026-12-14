@@ -1501,6 +1501,10 @@ public static unsafe class UiLayoutSystem
                     error = "'style.sliceScale' must be a finite number.";
                     return false;
                 }
+                else if (style.SliceScale <= 0f)
+                {
+                    style.SliceScale = 1f;
+                }
             }
             else if (NameEqualsIgnoreCase(prop, "backgroundColor"u8))
             {

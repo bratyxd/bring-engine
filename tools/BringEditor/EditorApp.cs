@@ -8343,6 +8343,9 @@ public sealed unsafe class EditorApp
                 // 15b. Keyboard Numeric Input Regression Tests (ConfigDragClickToInputText, ImGuiSdl3Input key/text routing, EditorUi numeric widgets, SpriteSliceEditor)
                 RunNumericKeyboardInputSelfTest(tempDir);
 
+                // 15c. Integrated UiWorkspace Canvas Scaler & SliceScale Regression Tests (round-trip, Undo/Redo, ComputeVirtualCanvasSize + StepHeadlessLayout camera/viewport sync)
+                RunUiCanvasScalerAndSliceScaleSelfTest(tempDir);
+
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
                 {
@@ -15138,6 +15141,34 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"SpriteSliceEditor preview zero-middle-span fill mismatch: dl={zDl}, dr={zDr}, dt={zDt}, db={zDb}.");
             }
 
+            // Non-finite borders (NaN / +Infinity / -Infinity) must sanitize cleanly without propagating NaN
+            SpriteSliceEditor.ComputeStretchedNineSlicePreviewLayout(
+                dstW: 260f, dstH: 52f, srcW: 256, srcH: 128,
+                bLeft: float.NaN, bBottom: float.PositiveInfinity, bRight: 32f, bTop: float.NegativeInfinity,
+                out float nfDl, out float nfDr, out float nfDt, out float nfDb,
+                out float nfUL, out float nfUR, out float nfVT, out float nfVB);
+            if (!float.IsFinite(nfDl) || !float.IsFinite(nfDr) || !float.IsFinite(nfDt) || !float.IsFinite(nfDb) ||
+                !float.IsFinite(nfUL) || !float.IsFinite(nfUR) || !float.IsFinite(nfVT) || !float.IsFinite(nfVB) ||
+                nfDl != 0f || MathF.Abs(nfDr - 13f) > 0.01f || nfDt != 0f || nfDb != 0f ||
+                nfUL != 0f || MathF.Abs(nfUR - 0.125f) > 1e-4f || nfVT != 0f || nfVB != 0f)
+            {
+                throw new InvalidOperationException(
+                    $"SpriteSliceEditor preview NaN/Infinity border sanitization mismatch: dl={nfDl}, dr={nfDr}, dt={nfDt}, db={nfDb}, uL={nfUL}, uR={nfUR}, vT={nfVT}, vB={nfVB}.");
+            }
+
+            SpriteSliceEditor.ComputeStretchedNineSlicePreviewLayout(
+                dstW: float.NaN, dstH: float.PositiveInfinity, srcW: 0, srcH: -16,
+                bLeft: float.NaN, bBottom: float.NaN, bRight: float.PositiveInfinity, bTop: float.NegativeInfinity,
+                out float allNfDl, out float allNfDr, out float allNfDt, out float allNfDb,
+                out float allNfUL, out float allNfUR, out float allNfVT, out float allNfVB);
+            if (!float.IsFinite(allNfDl) || !float.IsFinite(allNfDr) || !float.IsFinite(allNfDt) || !float.IsFinite(allNfDb) ||
+                !float.IsFinite(allNfUL) || !float.IsFinite(allNfUR) || !float.IsFinite(allNfVT) || !float.IsFinite(allNfVB) ||
+                allNfDl != 0f || allNfDr != 0f || allNfDt != 0f || allNfDb != 0f)
+            {
+                throw new InvalidOperationException(
+                    $"SpriteSliceEditor preview all-non-finite guard failed: dl={allNfDl}, dr={allNfDr}, dt={allNfDt}, db={allNfDb}.");
+            }
+
             Console.WriteLine("[BringEditor --headless] Numeric keyboard input self-test PASSED.");
         }
         finally
@@ -15151,6 +15182,213 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunNumericKeyboardInputSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunUiCanvasScalerAndSliceScaleSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string scalerDir = Path.Combine(tempRoot, "ui_canvas_scaler_test");
+        Directory.CreateDirectory(scalerDir);
+        string uiPath = Path.Combine(scalerDir, "scaler_hud.ui.json");
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 2 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var scalerWs = new UiWorkspace();
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 256, maxParticles: 64);
+            stageAssets.Initialize(ref world, ref alloc);
+            scalerWs.Initialize(ref world, ref alloc, stageAssets);
+            scalerWs.SetActive(ref world, true);
+
+            // Register a 9-slice region on the preview white texture to verify SliceScale propagation
+            const string SliceRegionName = "scaler_test_9slice";
+            SpriteRegionData slicedRegion = new SpriteRegionData
+            {
+                Name = StringId.Hash(SliceRegionName),
+                AtlasTexture = stageAssets.WhiteTexture,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(128f, 64f),
+                SliceBorders = new Vec4(24f, 24f, 24f, 24f),
+                Valid = 1,
+            };
+            AssetSystem.RegisterSpriteRegion(ref world.Assets, slicedRegion);
+
+            // 1. Seed UiDocument baseline state (Expand, ScaleMatch=1.0, SliceScale=1.0)
+            UiDocument doc = scalerWs.Doc;
+            doc.Name = "scaler_hud";
+            doc.ReferenceWidth = 1920f;
+            doc.ReferenceHeight = 1080f;
+            doc.ScaleMode = UiScaleMode.Expand;
+            doc.ScaleMatch = 1f;
+            doc.Nodes.Clear();
+
+            UiLayoutNodeData rootPanel = new UiLayoutNodeData
+            {
+                IdText = FixedString64.From("scaler_root"),
+                Id = StringId.Hash("scaler_root"),
+                Name = FixedString64.From("ScalerRoot"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Container,
+                AtlasRegionName = FixedString256.From(SliceRegionName),
+                Style = UiStyle.DefaultPanel(ColorF.White),
+                Visible = 1,
+            };
+            rootPanel.Style.Anchor = UiAnchor.Center;
+            rootPanel.Style.Width = UiSize.Fixed(360f);
+            rootPanel.Style.Height = UiSize.Fixed(120f);
+            rootPanel.Style.SliceScale = 1f;
+            doc.Nodes.Add(rootPanel);
+            doc.Undo.Reset(doc.SerializeToUtf8(indented: false));
+            doc.IsDirty = false;
+
+            // 2. Mutate ScaleMode, ScaleMatch, and node Style.SliceScale, commit Undo, and verify file round-trip
+            doc.ScaleMode = UiScaleMode.MatchWidthOrHeight;
+            doc.ScaleMatch = 0.35f;
+            UiLayoutNodeData editedNode = doc.Nodes[0];
+            editedNode.Style.SliceScale = 0.45f;
+            doc.Nodes[0] = editedNode;
+            doc.CommitUndo();
+
+            if (!doc.SaveAs(uiPath, out string saveErr))
+            {
+                throw new InvalidOperationException($"UiDocument.SaveAs failed for Canvas Scaler test: {saveErr}");
+            }
+
+            var reloadedDoc = new UiDocument();
+            if (!reloadedDoc.TryLoadFromFile(uiPath, out string loadErr))
+            {
+                throw new InvalidOperationException($"UiDocument.TryLoadFromFile failed for Canvas Scaler test: {loadErr}");
+            }
+
+            if (MathF.Abs(reloadedDoc.ReferenceWidth - 1920f) > 1e-3f ||
+                MathF.Abs(reloadedDoc.ReferenceHeight - 1080f) > 1e-3f ||
+                reloadedDoc.ScaleMode != UiScaleMode.MatchWidthOrHeight ||
+                MathF.Abs(reloadedDoc.ScaleMatch - 0.35f) > 1e-4f ||
+                reloadedDoc.Nodes.Count != 1 ||
+                MathF.Abs(reloadedDoc.Nodes[0].Style.SliceScale - 0.45f) > 1e-4f)
+            {
+                throw new InvalidOperationException(
+                    $"UiDocument Canvas Scaler/SliceScale round-trip mismatch: ref={reloadedDoc.ReferenceWidth}x{reloadedDoc.ReferenceHeight}, mode={reloadedDoc.ScaleMode}, match={reloadedDoc.ScaleMatch}, sliceScale={(reloadedDoc.Nodes.Count > 0 ? reloadedDoc.Nodes[0].Style.SliceScale : -1f)}.");
+            }
+
+            // 3. Verify Undo/Redo restores ScaleMode, ScaleMatch, and SliceScale
+            if (!scalerWs.TryUndo() ||
+                doc.ScaleMode != UiScaleMode.Expand ||
+                MathF.Abs(doc.ScaleMatch - 1f) > 1e-4f ||
+                MathF.Abs(doc.Nodes[0].Style.SliceScale - 1f) > 1e-4f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.TryUndo did not restore ScaleMode/ScaleMatch/SliceScale: mode={doc.ScaleMode}, match={doc.ScaleMatch}, sliceScale={doc.Nodes[0].Style.SliceScale}.");
+            }
+
+            if (!scalerWs.TryRedo() ||
+                doc.ScaleMode != UiScaleMode.MatchWidthOrHeight ||
+                MathF.Abs(doc.ScaleMatch - 0.35f) > 1e-4f ||
+                MathF.Abs(doc.Nodes[0].Style.SliceScale - 0.45f) > 1e-4f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.TryRedo did not restore ScaleMode/ScaleMatch/SliceScale: mode={doc.ScaleMode}, match={doc.ScaleMatch}, sliceScale={doc.Nodes[0].Style.SliceScale}.");
+            }
+
+            // 4. Verify ComputeVirtualCanvasSize + StepHeadlessLayout syncs _uiCamera, _uiCtx viewport, and SpriteData.SliceScale
+            // Case A: 1920x1080 ref on 1280x800 Steam Deck canvas in Expand -> 1920x1200 virtual canvas
+            doc.ScaleMode = UiScaleMode.Expand;
+            doc.ScaleMatch = 1f;
+            scalerWs.SetCanvasSizeForTest(1280, 800);
+            scalerWs.ComputeVirtualCanvasSize(out float expandW, out float expandH);
+            if (MathF.Abs(expandW - 1920f) > 1e-2f || MathF.Abs(expandH - 1200f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"UiWorkspace.ComputeVirtualCanvasSize Expand (1920x1080 on 1280x800) mismatch: got {expandW}x{expandH}.");
+            }
+
+            scalerWs.MarkLayoutDirty();
+            InputState emptyInput = default;
+            scalerWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+
+            if (MathF.Abs(scalerWs.LiveViewportWidthForTest - 1920f) > 1e-2f ||
+                MathF.Abs(scalerWs.LiveViewportHeightForTest - 1200f) > 1e-2f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.StepHeadlessLayout did not sync _uiCtx viewport (Expand): got {scalerWs.LiveViewportWidthForTest}x{scalerWs.LiveViewportHeightForTest}.");
+            }
+
+            if (!CameraSystem.TryReadCamera(in world.Cameras, scalerWs.UiCameraForTest, out CameraData expandCam) ||
+                MathF.Abs(expandCam.OrthoHeight - 1200f) > 1e-2f ||
+                MathF.Abs(expandCam.Position.X - 960f) > 1e-2f ||
+                MathF.Abs(expandCam.Position.Y - 600f) > 1e-2f ||
+                MathF.Abs(expandCam.LookTarget.X - 960f) > 1e-2f ||
+                MathF.Abs(expandCam.LookTarget.Y - 600f) > 1e-2f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.StepHeadlessLayout did not sync _uiCamera (Expand): orthoH={expandCam.OrthoHeight}, pos={expandCam.Position}, target={expandCam.LookTarget}.");
+            }
+
+            if (world.RenderComponents.SpriteCount < 1 ||
+                world.RenderComponents.Sprites[0].DrawMode != SpriteDrawMode.Sliced ||
+                MathF.Abs(world.RenderComponents.Sprites[0].SliceScale - 0.45f) > 1e-4f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.StepHeadlessLayout did not propagate Sliced/SliceScale=0.45 to sprite: count={world.RenderComponents.SpriteCount}, mode={(world.RenderComponents.SpriteCount > 0 ? world.RenderComponents.Sprites[0].DrawMode : SpriteDrawMode.Simple)}, sliceScale={(world.RenderComponents.SpriteCount > 0 ? world.RenderComponents.Sprites[0].SliceScale : -1f)}.");
+            }
+
+            // Case B: MatchWidthOrHeight (match=1.0) on 1280x800 -> 1728x1080 virtual canvas
+            doc.ScaleMode = UiScaleMode.MatchWidthOrHeight;
+            doc.ScaleMatch = 1f;
+            scalerWs.ComputeVirtualCanvasSize(out float matchW, out float matchH);
+            if (MathF.Abs(matchW - 1728f) > 1e-2f || MathF.Abs(matchH - 1080f) > 1e-2f)
+            {
+                throw new InvalidOperationException($"UiWorkspace.ComputeVirtualCanvasSize Match=1 (1920x1080 on 1280x800) mismatch: got {matchW}x{matchH}.");
+            }
+
+            scalerWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            bool gotMatchCam = CameraSystem.TryReadCamera(in world.Cameras, scalerWs.UiCameraForTest, out CameraData matchCam);
+            if (MathF.Abs(scalerWs.LiveViewportWidthForTest - 1728f) > 1e-2f ||
+                MathF.Abs(scalerWs.LiveViewportHeightForTest - 1080f) > 1e-2f ||
+                !gotMatchCam ||
+                MathF.Abs(matchCam.OrthoHeight - 1080f) > 1e-2f ||
+                MathF.Abs(matchCam.Position.X - 864f) > 1e-2f ||
+                MathF.Abs(matchCam.Position.Y - 540f) > 1e-2f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.StepHeadlessLayout did not update _uiCtx/_uiCamera for Match=1: vp={scalerWs.LiveViewportWidthForTest}x{scalerWs.LiveViewportHeightForTest}, orthoH={matchCam.OrthoHeight}, pos={matchCam.Position}.");
+            }
+
+            // Case C: ConstantPixelSize on 1280x800 -> 1280x800 virtual canvas
+            doc.ScaleMode = UiScaleMode.ConstantPixelSize;
+            scalerWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            bool gotPixelCam = CameraSystem.TryReadCamera(in world.Cameras, scalerWs.UiCameraForTest, out CameraData pixelCam);
+            if (MathF.Abs(scalerWs.LiveViewportWidthForTest - 1280f) > 1e-2f ||
+                MathF.Abs(scalerWs.LiveViewportHeightForTest - 800f) > 1e-2f ||
+                !gotPixelCam ||
+                MathF.Abs(pixelCam.OrthoHeight - 800f) > 1e-2f ||
+                MathF.Abs(pixelCam.Position.X - 640f) > 1e-2f ||
+                MathF.Abs(pixelCam.Position.Y - 400f) > 1e-2f)
+            {
+                throw new InvalidOperationException(
+                    $"UiWorkspace.StepHeadlessLayout did not update _uiCtx/_uiCamera for ConstantPixelSize: vp={scalerWs.LiveViewportWidthForTest}x{scalerWs.LiveViewportHeightForTest}, orthoH={pixelCam.OrthoHeight}, pos={pixelCam.Position}.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] UI Canvas Scaler & SliceScale self-test PASSED.");
+        }
+        finally
+        {
+            scalerWs.Dispose();
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunUiCanvasScalerAndSliceScaleSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

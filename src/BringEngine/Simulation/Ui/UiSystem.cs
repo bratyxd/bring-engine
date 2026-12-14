@@ -1866,7 +1866,11 @@ public static unsafe class UiSystem
             sp->SliceBorders = region.SliceBorders;
             sp->SourcePixelSize = region.PixelSize;
             sp->SliceScale = (float.IsFinite(sliceScale) && sliceScale > 0f) ? sliceScale : 1f;
-            bool sliced = region.SliceBorders.X > 0f || region.SliceBorders.Y > 0f || region.SliceBorders.Z > 0f || region.SliceBorders.W > 0f;
+            bool sliced =
+                (float.IsFinite(region.SliceBorders.X) && region.SliceBorders.X > 0f) ||
+                (float.IsFinite(region.SliceBorders.Y) && region.SliceBorders.Y > 0f) ||
+                (float.IsFinite(region.SliceBorders.Z) && region.SliceBorders.Z > 0f) ||
+                (float.IsFinite(region.SliceBorders.W) && region.SliceBorders.W > 0f);
             sp->DrawMode = sliced ? SpriteDrawMode.Sliced : SpriteDrawMode.Simple;
         }
         else

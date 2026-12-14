@@ -216,6 +216,19 @@ public sealed unsafe class UiWorkspace
         _selectedNodeIndex = index;
     }
 
+    internal void SetCanvasSizeForTest(int width, int height)
+    {
+        _canvasWidth = Math.Clamp(width, 320, 4096);
+        _canvasHeight = Math.Clamp(height, 240, 2160);
+        _resolutionPresetIndex = s_presetLabels.Length - 1;
+    }
+
+    internal CameraHandle UiCameraForTest => _uiCamera;
+
+    internal float LiveViewportWidthForTest => _uiCtx.ViewportWidth;
+
+    internal float LiveViewportHeightForTest => _uiCtx.ViewportHeight;
+
     internal bool IsLayoutDirty => _layoutDirty;
 
     internal bool IsAssetsDirty => _assetsPreloadDirty;

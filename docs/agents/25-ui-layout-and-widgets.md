@@ -104,7 +104,7 @@ UiSystem.BeginFrame(
     windowWidth: windowWidth,
     windowHeight: windowHeight);
 
-// 2. Build containers & interactive widgets immediately:
+// 3. Build containers & interactive widgets immediately:
 UiStyle rootStyle = UiStyle.DefaultPanel();
 rootStyle.Direction = UiLayoutDirection.Column;
 rootStyle.Anchor = UiAnchor.Center;
@@ -176,13 +176,13 @@ for (int i = 0; i < 8; i++)
 UiSystem.EndScrollArea(ref *ui);
 UiSystem.EndContainer(ref *ui);
 
-// 3. Solve 2-pass layout, update WidgetStates, and process spatial keyboard/gamepad focus:
+// 4. Solve 2-pass layout, update WidgetStates, and process spatial keyboard/gamepad focus:
 UiSystem.EndFrameAndLayout(ref *ui, in input);
 
-// 4. Synchronize resolved sprites & SDF text into EngineWorld's reusable pool (0 GC, 0 churn):
+// 5. Synchronize resolved sprites & SDF text into EngineWorld's reusable pool (0 GC, 0 churn):
 UiSystem.SyncToWorld(ref *ui, ref world, uiScene);
 
-// 5. Input consumption guards (prevent UI clicks/keys from triggering gameplay):
+// 6. Input consumption guards (prevent UI clicks/keys from triggering gameplay):
 bool blockGameplayMouse = ui->ConsumedMouse != 0;
 bool blockGameplayKeys = ui->ConsumedKeyboard != 0;
 ```

@@ -1660,9 +1660,17 @@ public static class ImGuiFieldHelpers
     public static bool DragVec3(string label, ref Vec3 v, float speed = 0.05f, float min = 0f, float max = 0f)
     {
         Vector3 n = new Vector3(v.X, v.Y, v.Z);
-        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
-        if (ImGui.DragFloat3(label, ref n, speed, min, max, "%.3f", flags))
+        bool hasRange = float.IsFinite(min) && float.IsFinite(max) && min < max;
+        float safeMin = hasRange ? min : 0f;
+        float safeMax = hasRange ? max : 0f;
+        ImGuiSliderFlags flags = hasRange ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat3(label, ref n, speed, safeMin, safeMax, "%.3f", flags))
         {
+            if (!float.IsFinite(n.X) || !float.IsFinite(n.Y) || !float.IsFinite(n.Z))
+            {
+                return false;
+            }
+
             v = new Vec3(n.X, n.Y, n.Z);
             return true;
         }
@@ -1673,9 +1681,17 @@ public static class ImGuiFieldHelpers
     public static bool DragVec2(string label, ref Vec2 v, float speed = 0.05f, float min = 0f, float max = 0f)
     {
         Vector2 n = new Vector2(v.X, v.Y);
-        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
-        if (ImGui.DragFloat2(label, ref n, speed, min, max, "%.3f", flags))
+        bool hasRange = float.IsFinite(min) && float.IsFinite(max) && min < max;
+        float safeMin = hasRange ? min : 0f;
+        float safeMax = hasRange ? max : 0f;
+        ImGuiSliderFlags flags = hasRange ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat2(label, ref n, speed, safeMin, safeMax, "%.3f", flags))
         {
+            if (!float.IsFinite(n.X) || !float.IsFinite(n.Y))
+            {
+                return false;
+            }
+
             v = new Vec2(n.X, n.Y);
             return true;
         }
@@ -1686,9 +1702,17 @@ public static class ImGuiFieldHelpers
     public static bool DragVec4(string label, ref Vec4 v, float speed = 0.01f, float min = 0f, float max = 0f)
     {
         Vector4 n = new Vector4(v.X, v.Y, v.Z, v.W);
-        ImGuiSliderFlags flags = min < max ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
-        if (ImGui.DragFloat4(label, ref n, speed, min, max, "%.3f", flags))
+        bool hasRange = float.IsFinite(min) && float.IsFinite(max) && min < max;
+        float safeMin = hasRange ? min : 0f;
+        float safeMax = hasRange ? max : 0f;
+        ImGuiSliderFlags flags = hasRange ? ImGuiSliderFlags.ClampOnInput : ImGuiSliderFlags.None;
+        if (ImGui.DragFloat4(label, ref n, speed, safeMin, safeMax, "%.3f", flags))
         {
+            if (!float.IsFinite(n.X) || !float.IsFinite(n.Y) || !float.IsFinite(n.Z) || !float.IsFinite(n.W))
+            {
+                return false;
+            }
+
             v = new Vec4(n.X, n.Y, n.Z, n.W);
             return true;
         }

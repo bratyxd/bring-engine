@@ -604,6 +604,68 @@ public static unsafe class UiCanvasScalerTests
             Assert.Near(0f, reused->SourcePixelSize.Y, 1e-4f, "Reused solid slot SourcePixelSize.Y reset to 0");
             Assert.Near(1f, reused->SliceScale, 1e-4f, "Reused solid slot SliceScale reset to 1.0");
 
+            // 4. Non-positive sliceScale normalizes to 1f on load; invalid sliceScale fails with arena rollback
+            ReadOnlySpan<byte> nonPosSliceJson = """
+            {
+              "schemaVersion": 1,
+              "name": "non_positive_slice",
+              "nodes": [
+                {
+                  "id": "zero_slice",
+                  "kind": "Container",
+                  "parentIndex": -1,
+                  "style": { "sliceScale": 0 }
+                },
+                {
+                  "id": "neg_slice",
+                  "kind": "Container",
+                  "parentIndex": -1,
+                  "style": { "sliceScale": -2.5 }
+                },
+                {
+                  "id": "null_slice",
+                  "kind": "Container",
+                  "parentIndex": -1,
+                  "style": { "sliceScale": null }
+                }
+              ]
+            }
+            """u8;
+            Assert.True(UiLayoutSystem.TryLoadFromBytes(nonPosSliceJson, ref layoutArena, out UiLayoutAsset nonPosLoaded, out string nonPosErr), $"Non-positive sliceScale JSON loaded ({nonPosErr})");
+            Assert.Near(1f, nonPosLoaded.Nodes[0].Style.SliceScale, 1e-4f, "sliceScale 0 normalizes to 1f");
+            Assert.Near(1f, nonPosLoaded.Nodes[1].Style.SliceScale, 1e-4f, "sliceScale -2.5 normalizes to 1f");
+            Assert.Near(1f, nonPosLoaded.Nodes[2].Style.SliceScale, 1e-4f, "sliceScale null normalizes to 1f");
+
+            nuint usedBeforeBadSlice = layoutArena.Offset;
+            ReadOnlySpan<byte> badSliceJson = """{"schemaVersion":1,"nodes":[{"id":"bad","kind":"Container","style":{"sliceScale":"bad"}}]}"""u8;
+            Assert.True(!UiLayoutSystem.TryLoadFromBytes(badSliceJson, ref layoutArena, out _, out string badSliceErr), "Invalid sliceScale string rejected");
+            Assert.True(!string.IsNullOrEmpty(badSliceErr), "Invalid sliceScale string populates error");
+            Assert.Equal((ulong)usedBeforeBadSlice, (ulong)layoutArena.Offset, "Invalid sliceScale string rolls back arena");
+
+            // 5. Non-finite SliceBorders (e.g. PositiveInfinity) emit SpriteDrawMode.Simple in UiSystem.EmitPooledSprite
+            SpriteRegionData nonFiniteBorderRegion = new SpriteRegionData
+            {
+                Name = StringId.Hash("inf_border_panel"),
+                AtlasTexture = white,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(128f, 64f),
+                SliceBorders = new Vec4(float.PositiveInfinity, float.NaN, float.NegativeInfinity, 0f),
+                Valid = 1,
+            };
+            UiStyle infStyle = UiStyle.DefaultPanel(ColorF.White);
+            infStyle.Width = UiSize.Fixed(200f);
+            infStyle.Height = UiSize.Fixed(60f);
+            infStyle.BackgroundRegion = nonFiniteBorderRegion;
+
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiSystem.Panel(ref ui, StringId.Hash("inf_border_node"), in infStyle);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+
+            SpriteData* infSprite = RenderComponentSystem.TryGetSprite(in world.RenderComponents, ui.PoolSpriteHandles[0]);
+            Assert.True(infSprite != null, "Non-finite border sprite pool slot 0 valid");
+            Assert.Equal((byte)SpriteDrawMode.Simple, (byte)infSprite->DrawMode, "PositiveInfinity SliceBorders emits SpriteDrawMode.Simple");
+
             UiSystem.ClearWorldPool(ref ui, ref world);
             AssetSystem.UnloadByBundle(ref world.Assets, bundle);
         }

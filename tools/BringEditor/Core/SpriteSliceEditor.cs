@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using BringEditor.ImGuiBackend;
 using BringEditor.UI;
 using BringEngine.Core.Math;
+using BringEngine.Rendering;
 using Hexa.NET.ImGui;
 
 namespace BringEditor.Core;
@@ -837,106 +838,24 @@ public sealed class SpriteSliceEditor
         out float vT,
         out float vB)
     {
-        float safeDstW = MathF.Max(1f, dstW);
-        float safeDstH = MathF.Max(1f, dstH);
+        float safeDstW = float.IsFinite(dstW) && dstW > 1f ? dstW : 1f;
+        float safeDstH = float.IsFinite(dstH) && dstH > 1f ? dstH : 1f;
         float safeSrcW = MathF.Max(1f, srcW);
         float safeSrcH = MathF.Max(1f, srcH);
 
-        uL = Math.Clamp(MathF.Max(0f, bLeft) / safeSrcW, 0f, 1f);
-        uR = Math.Clamp(MathF.Max(0f, bRight) / safeSrcW, 0f, 1f);
-        if (uL + uR > 1f)
-        {
-            float inv = 1f / (uL + uR);
-            uL *= inv;
-            uR *= inv;
-        }
+        NineSliceLayout layout = BatchRenderer.ComputeNineSliceLayout(
+            new Vec2(safeDstW, safeDstH),
+            new Vec2(safeSrcW, safeSrcH),
+            new Vec4(bLeft, bBottom, bRight, bTop));
 
-        vT = Math.Clamp(MathF.Max(0f, bTop) / safeSrcH, 0f, 1f);
-        vB = Math.Clamp(MathF.Max(0f, bBottom) / safeSrcH, 0f, 1f);
-        if (vT + vB > 1f)
-        {
-            float inv = 1f / (vT + vB);
-            vT *= inv;
-            vB *= inv;
-        }
-
-        float effL = uL * safeSrcW;
-        float effR = uR * safeSrcW;
-        float effT = vT * safeSrcH;
-        float effB = vB * safeSrcH;
-        float uMid = MathF.Max(0f, 1f - uL - uR);
-        float vMid = MathF.Max(0f, 1f - vT - vB);
-
-        dl = effL;
-        dr = effR;
-        dt = effT;
-        db = effB;
-
-        // Match BringEngine BatchRenderer.EmitNineSliceSubQuads:
-        // 1-axis (3-slice) cross-axis aspect scaling and zero-middle-span axis scaling
-        if ((effL > 1e-5f || effR > 1e-5f) && effT <= 1e-5f && effB <= 1e-5f)
-        {
-            float hScale = safeDstH / safeSrcH;
-            dl *= hScale;
-            dr *= hScale;
-        }
-        else if ((effT > 1e-5f || effB > 1e-5f) && effL <= 1e-5f && effR <= 1e-5f)
-        {
-            float wScale = safeDstW / safeSrcW;
-            dt *= wScale;
-            db *= wScale;
-        }
-        else if (vMid <= 1e-6f && uMid > 1e-6f && (effT + effB) > 1e-5f)
-        {
-            float hScale = safeDstH / (effT + effB);
-            dl *= hScale;
-            dr *= hScale;
-            dt *= hScale;
-            db *= hScale;
-        }
-        else if (uMid <= 1e-6f && vMid > 1e-6f && (effL + effR) > 1e-5f)
-        {
-            float wScale = safeDstW / (effL + effR);
-            dl *= wScale;
-            dr *= wScale;
-            dt *= wScale;
-            db *= wScale;
-        }
-
-        // Uniform aspect-preserving corner shrink when target is smaller than borders on either axis
-        float shrink = 1f;
-        if (dl + dr > safeDstW && dl + dr > 1e-5f)
-        {
-            shrink = MathF.Min(shrink, safeDstW / (dl + dr));
-        }
-
-        if (dt + db > safeDstH && dt + db > 1e-5f)
-        {
-            shrink = MathF.Min(shrink, safeDstH / (dt + db));
-        }
-
-        if (shrink < 1f)
-        {
-            dl *= shrink;
-            dr *= shrink;
-            dt *= shrink;
-            db *= shrink;
-        }
-
-        // Close any zero-middle-span gap so borders always span the full destination box
-        if (uMid <= 1e-6f && (dl + dr) > 1e-5f && (dl + dr) < safeDstW)
-        {
-            float fillX = safeDstW / (dl + dr);
-            dl *= fillX;
-            dr *= fillX;
-        }
-
-        if (vMid <= 1e-6f && (dt + db) > 1e-5f && (dt + db) < safeDstH)
-        {
-            float fillY = safeDstH / (dt + db);
-            dt *= fillY;
-            db *= fillY;
-        }
+        dl = layout.Borders.X;
+        db = layout.Borders.Y;
+        dr = layout.Borders.Z;
+        dt = layout.Borders.W;
+        uL = layout.UvBorders.X;
+        vB = layout.UvBorders.Y;
+        uR = layout.UvBorders.Z;
+        vT = layout.UvBorders.W;
     }
 
     private static void DrawStretchedNineSlicePreview(
@@ -955,7 +874,10 @@ public sealed class SpriteSliceEditor
         float dstW = MathF.Max(1f, dstMax.X - dstMin.X);
         float dstH = MathF.Max(1f, dstMax.Y - dstMin.Y);
 
-        if (bLeft <= 0f && bBottom <= 0f && bRight <= 0f && bTop <= 0f)
+        if (!(float.IsFinite(bLeft) && bLeft > 0f) &&
+            !(float.IsFinite(bBottom) && bBottom > 0f) &&
+            !(float.IsFinite(bRight) && bRight > 0f) &&
+            !(float.IsFinite(bTop) && bTop > 0f))
         {
             draw.AddImage(texRef, dstMin, dstMax);
             return;
