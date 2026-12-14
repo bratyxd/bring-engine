@@ -31,13 +31,16 @@ public static class Program
         TweenAnimParticleTests.RunAll();
         AssetBundleSceneGltfTests.RunAll();
         AssetPackingAndNineSliceTests.RunAll(headlessOnly);
+        NineSliceUiScalingTests.RunAll(headlessOnly);
         Rig2DTests.RunAll(headlessOnly);
         BringRig2DTests.RunAll();
         UnicodeRichTextTests.RunAll(headlessOnly);
         UiSystemTests.RunAll(headlessOnly);
+        UiCanvasScalerTests.RunAll();
         SafeHandlesAndContentTests.RunAll();
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         AuthoringDataTests.RunAll(headlessOnly);
+        EditorNumericInputTests.RunAll();
         RenderTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
 
