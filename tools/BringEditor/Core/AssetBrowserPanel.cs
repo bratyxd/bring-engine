@@ -1188,6 +1188,13 @@ public sealed class AssetBrowserPanel
                         pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
                     }
                 }
+                else if (item.Category == AssetCategory.Shaders)
+                {
+                    if (ImGui.SmallButton("UI"))
+                    {
+                        pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+                    }
+                }
                 else
                 {
                     ImGuiFieldHelpers.TextDisabledUnformatted("-");
@@ -1326,8 +1333,13 @@ public sealed class AssetBrowserPanel
         }
         else if (item.Category == AssetCategory.Shaders)
         {
+            if (ImGui.MenuItem(EditorIcons.LayoutTemplate + " Assign Shader to Selected UI Node"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
+            }
+
             ImGuiFieldHelpers.TextDisabledUnformatted($"Shader key: {item.CanonicalKey}");
-            ImGuiFieldHelpers.TextDisabledUnformatted("Select in VFX or Post-FX Inspector");
+            ImGuiFieldHelpers.TextDisabledUnformatted("Also selectable in VFX, Post-FX & UI Inspectors");
         }
         else
         {

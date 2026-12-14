@@ -854,7 +854,10 @@ public static unsafe class UiSystem
                     in n.ImageRegion,
                     n.ImageTint,
                     order,
-                    n.Style.SliceScale);
+                    n.Style.SliceScale,
+                    n.Style.CustomShader,
+                    n.Style.ShaderParams,
+                    n.Style.BlendMode);
             }
             else if (bg.A > 0.002f)
             {
@@ -869,7 +872,10 @@ public static unsafe class UiSystem
                     in n.Style.BackgroundRegion,
                     bg,
                     order,
-                    n.Style.SliceScale);
+                    n.Style.SliceScale,
+                    n.Style.CustomShader,
+                    n.Style.ShaderParams,
+                    n.Style.BlendMode);
             }
 
             // Focus highlight bar for keyboard/gamepad navigation clarity
@@ -1000,13 +1006,16 @@ public static unsafe class UiSystem
             }
         }
 
-        // Hide unused pooled renderables cleanly (0 destroy churn)
+        // Hide unused pooled renderables cleanly (0 destroy churn) and clear shader state
         for (int s = spriteUsed; s < ui.PoolSpriteAllocated; s++)
         {
             SpriteData* sp = RenderComponentSystem.TryGetSprite(in world.RenderComponents, ui.PoolSpriteHandles[s]);
             if (sp != null)
             {
                 sp->Visible = 0;
+                sp->CustomShader = ShaderHandle.Invalid;
+                sp->CustomParams = default;
+                sp->BlendMode = SpriteBlendMode.AlphaBlend;
             }
         }
 
@@ -1016,6 +1025,8 @@ public static unsafe class UiSystem
             if (td != null)
             {
                 td->Visible = 0;
+                td->CustomShader = ShaderHandle.Invalid;
+                td->CustomParams = default;
             }
         }
     }
@@ -1784,7 +1795,10 @@ public static unsafe class UiSystem
         in SpriteRegionData region,
         ColorF color,
         short overlayOrder,
-        float sliceScale = 1f)
+        float sliceScale = 1f,
+        ShaderHandle customShader = default,
+        Vec4 shaderParams = default,
+        SpriteBlendMode blendMode = SpriteBlendMode.AlphaBlend)
     {
         if (poolCursor >= ui.PoolSpriteCapacity)
         {
@@ -1858,6 +1872,15 @@ public static unsafe class UiSystem
         sp->HasClipRect = hasClip;
         sp->ClipRect = clipRect;
         sp->Visible = 1;
+
+        SpriteBlendMode safeBlend = (byte)blendMode <= (byte)SpriteBlendMode.Additive
+            ? blendMode
+            : SpriteBlendMode.AlphaBlend;
+        sp->CustomShader = customShader;
+        sp->CustomParams = customShader.IsValid || safeBlend == SpriteBlendMode.AlphaCutout
+            ? shaderParams
+            : default;
+        sp->BlendMode = safeBlend;
 
         if (region.Valid != 0)
         {
@@ -1969,6 +1992,8 @@ public static unsafe class UiSystem
         td->OverlayOrder = overlayOrder;
         td->HasClipRect = hasClip;
         td->ClipRect = clipRect;
+        td->CustomShader = style.TextCustomShader;
+        td->CustomParams = style.TextCustomShader.IsValid ? style.ShaderParams : default;
         td->Visible = 1;
     }
 

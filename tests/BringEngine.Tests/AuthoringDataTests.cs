@@ -2396,7 +2396,7 @@ public static unsafe class AuthoringDataTests
     {
         NativeMemoryTracker.ResetStatsForTest();
         var alloc = EngineAllocators.Create(12 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
-        var layoutArena = LinearArena.Create(2 * 1024 * 1024);
+        var layoutArena = LinearArena.Create(4 * 1024 * 1024);
         var bundleArena = LinearArena.Create(1 * 1024 * 1024);
         var world = EngineWorld.Create(ref alloc.Persistent, 2048, 64);
         BundleId bundleId = BundleId.Create(11, 1);

@@ -37,6 +37,9 @@ public static class Program
         UnicodeRichTextTests.RunAll(headlessOnly);
         UiSystemTests.RunAll(headlessOnly);
         UiCanvasScalerTests.RunAll();
+        UiShaderPipelineTests.RunAll(headlessOnly);
+        UiLayoutShaderTests.RunAll();
+        HtmlUiImportTests.RunAll();
         SafeHandlesAndContentTests.RunAll();
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         AuthoringDataTests.RunAll(headlessOnly);

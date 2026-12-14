@@ -32,6 +32,8 @@ public struct UiLayoutNodeData
     public FixedString256 Text;
     public FixedString256 AtlasRegionName;
     public FixedString256 FontName;
+    public FixedString256 ShaderName;
+    public FixedString256 TextShaderName;
     public float MinValue;
     public float MaxValue;
     public float DefaultFloat;
@@ -480,6 +482,16 @@ public static unsafe class UiLayoutSystem
                     AuthoringJsonHelper.WriteFixedString256(writer, "text"u8, in n->Text);
                     AuthoringJsonHelper.WriteFixedString256(writer, "atlasRegion"u8, in n->AtlasRegionName);
                     AuthoringJsonHelper.WriteFixedString256(writer, "font"u8, in n->FontName);
+                    if (n->ShaderName.Length > 0)
+                    {
+                        AuthoringJsonHelper.WriteFixedString256(writer, "shader"u8, in n->ShaderName);
+                    }
+
+                    if (n->TextShaderName.Length > 0)
+                    {
+                        AuthoringJsonHelper.WriteFixedString256(writer, "textShader"u8, in n->TextShaderName);
+                    }
+
                     writer.WriteNumber("min"u8, AuthoringJsonHelper.SafeFloat(n->MinValue));
                     writer.WriteNumber("max"u8, AuthoringJsonHelper.SafeFloat(n->MaxValue, 1f));
                     writer.WriteNumber("defaultFloat"u8, AuthoringJsonHelper.SafeFloat(n->DefaultFloat));
@@ -923,6 +935,27 @@ public static unsafe class UiLayoutSystem
             }
         }
 
+        // Zero-GC custom shader resolution from AssetRegistry
+        int shaderLen = Math.Clamp(node->ShaderName.Length, 0, FixedString256.MaxBytes);
+        if (shaderLen > 0 && assets.ShaderByName.Capacity > 0)
+        {
+            StringId shaderKey = StringId.HashUtf8(new ReadOnlySpan<byte>(node->ShaderName.Data, shaderLen));
+            if (AssetSystem.TryFindShader(in assets, shaderKey, out ShaderHandle foundShader))
+            {
+                localStyle.CustomShader = foundShader;
+            }
+        }
+
+        int textShaderLen = Math.Clamp(node->TextShaderName.Length, 0, FixedString256.MaxBytes);
+        if (textShaderLen > 0 && assets.ShaderByName.Capacity > 0)
+        {
+            StringId textShaderKey = StringId.HashUtf8(new ReadOnlySpan<byte>(node->TextShaderName.Data, textShaderLen));
+            if (AssetSystem.TryFindShader(in assets, textShaderKey, out ShaderHandle foundTextShader))
+            {
+                localStyle.TextCustomShader = foundTextShader;
+            }
+        }
+
         UiLayoutWidgetRuntime* rt = (state.Widgets != null && nodeIndex < state.WidgetCount)
             ? state.Widgets + nodeIndex
             : null;
@@ -1301,6 +1334,30 @@ public static unsafe class UiLayoutSystem
                     return false;
                 }
             }
+            else if (NameEqualsIgnoreCase(prop, "shader"u8) || NameEqualsIgnoreCase(prop, "shaderName"u8))
+            {
+                if (reader.TokenType == JsonTokenType.String)
+                {
+                    node->ShaderName = ReadFixedString256(ref reader);
+                }
+                else if (reader.TokenType != JsonTokenType.Null)
+                {
+                    error = $"Node {myIdx} 'shader' must be a string.";
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "textShader"u8) || NameEqualsIgnoreCase(prop, "textShaderName"u8))
+            {
+                if (reader.TokenType == JsonTokenType.String)
+                {
+                    node->TextShaderName = ReadFixedString256(ref reader);
+                }
+                else if (reader.TokenType != JsonTokenType.Null)
+                {
+                    error = $"Node {myIdx} 'textShader' must be a string.";
+                    return false;
+                }
+            }
             else if (NameEqualsIgnoreCase(prop, "min"u8) || NameEqualsIgnoreCase(prop, "minValue"u8))
             {
                 if (!TryReadFiniteFloat(ref reader, out float minV))
@@ -1624,6 +1681,21 @@ public static unsafe class UiLayoutSystem
                 if (!TryReadByteBool(ref reader, out style.Disabled))
                 {
                     error = "'style.disabled' must be a boolean or 0/1.";
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "shaderParams"u8))
+            {
+                if (!TryParseVec4(ref reader, out style.ShaderParams, out error))
+                {
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "blendMode"u8))
+            {
+                if (!TryParseBlendMode(ref reader, out style.BlendMode))
+                {
+                    error = "Invalid 'style.blendMode' value (expected AlphaBlend, AlphaCutout, or Additive).";
                     return false;
                 }
             }
@@ -1976,6 +2048,74 @@ public static unsafe class UiLayoutSystem
         }
 
         error = "Unterminated Vec2 object.";
+        return false;
+    }
+
+    private static bool TryParseVec4(ref Utf8JsonReader reader, out Vec4 vec, out string error)
+    {
+        error = string.Empty;
+        vec = Vec4.Zero;
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            error = "'style.shaderParams' must be a 4-element array of finite numbers.";
+            return false;
+        }
+
+        float* vals = stackalloc float[4];
+        int count = 0;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (count >= 4 || !TryReadFiniteFloat(ref reader, out vals[count]))
+            {
+                error = "'style.shaderParams' must contain exactly 4 finite numbers.";
+                return false;
+            }
+
+            count++;
+        }
+
+        if (count != 4)
+        {
+            error = "'style.shaderParams' must contain exactly 4 finite numbers.";
+            return false;
+        }
+
+        vec = new Vec4(vals[0], vals[1], vals[2], vals[3]);
+        return true;
+    }
+
+    private static bool TryParseBlendMode(ref Utf8JsonReader reader, out SpriteBlendMode mode)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int raw) && raw >= 0 && raw <= (int)SpriteBlendMode.Additive)
+        {
+            mode = (SpriteBlendMode)raw;
+            return true;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            ReadOnlySpan<byte> v = reader.ValueSpan;
+            if (NameEqualsIgnoreCase(v, "alphablend"u8) || NameEqualsIgnoreCase(v, "alpha_blend"u8))
+            {
+                mode = SpriteBlendMode.AlphaBlend;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "alphacutout"u8) || NameEqualsIgnoreCase(v, "alpha_cutout"u8))
+            {
+                mode = SpriteBlendMode.AlphaCutout;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "additive"u8))
+            {
+                mode = SpriteBlendMode.Additive;
+                return true;
+            }
+        }
+
+        mode = SpriteBlendMode.AlphaBlend;
         return false;
     }
 
@@ -2683,6 +2823,11 @@ public static unsafe class UiLayoutSystem
         writer.WriteBoolean("clipChildren"u8, style.ClipChildren != 0);
         writer.WriteBoolean("blockPointer"u8, style.BlockPointer != 0);
         writer.WriteBoolean("disabled"u8, style.Disabled != 0);
+        WriteVec4(writer, "shaderParams"u8, style.ShaderParams);
+        SpriteBlendMode safeBlend = (byte)style.BlendMode <= (byte)SpriteBlendMode.Additive
+            ? style.BlendMode
+            : SpriteBlendMode.AlphaBlend;
+        writer.WriteString("blendMode"u8, FormatBlendMode(safeBlend));
         writer.WriteEndObject();
     }
 
@@ -2709,6 +2854,16 @@ public static unsafe class UiLayoutSystem
         writer.WriteStartArray(propertyName);
         writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.X));
         writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.Y));
+        writer.WriteEndArray();
+    }
+
+    private static void WriteVec4(Utf8JsonWriter writer, ReadOnlySpan<byte> propertyName, Vec4 v)
+    {
+        writer.WriteStartArray(propertyName);
+        writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.X));
+        writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.Y));
+        writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.Z));
+        writer.WriteNumberValue(AuthoringJsonHelper.SafeFloat(v.W));
         writer.WriteEndArray();
     }
 
@@ -2810,6 +2965,14 @@ public static unsafe class UiLayoutSystem
         TextAlignmentV.Middle => "Middle"u8,
         TextAlignmentV.Bottom => "Bottom"u8,
         _ => "Middle"u8,
+    };
+
+    private static ReadOnlySpan<byte> FormatBlendMode(SpriteBlendMode mode) => mode switch
+    {
+        SpriteBlendMode.AlphaBlend => "AlphaBlend"u8,
+        SpriteBlendMode.AlphaCutout => "AlphaCutout"u8,
+        SpriteBlendMode.Additive => "Additive"u8,
+        _ => "AlphaBlend"u8,
     };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

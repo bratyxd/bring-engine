@@ -8,6 +8,7 @@ using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
+using BringEngine.Rendering.Shaders;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Input;
 using BringEngine.Simulation.RenderData;
@@ -77,6 +78,41 @@ public sealed unsafe class UiWorkspace
         "Shrink",
     };
 
+    private static readonly string[] s_blendModeNames =
+    {
+        "AlphaBlend",
+        "AlphaCutout",
+        "Additive",
+    };
+
+    private static readonly AssetPickerOption[] s_builtInUiShaderOptions =
+    {
+        new AssetPickerOption(
+            value: BuiltInUiShaders.RoundedPanel,
+            displayLabel: BuiltInUiShaders.RoundedPanel,
+            icon: EditorIcons.FileCode,
+            badge: "Built-in",
+            tooltip: "Analytical SDF rounded panel\nParams: X=radius (px), Y=borderWidth (px), Z=borderRimBoost, W=vertGradient"),
+        new AssetPickerOption(
+            value: BuiltInUiShaders.Sheen,
+            displayLabel: BuiltInUiShaders.Sheen,
+            icon: EditorIcons.FileCode,
+            badge: "Built-in",
+            tooltip: "Animated glossy foil sheen (9-slice continuous)\nParams: X=speed, Y=bandWidth, Z=intensity, W=slope"),
+        new AssetPickerOption(
+            value: BuiltInUiShaders.RadialFill,
+            displayLabel: BuiltInUiShaders.RadialFill,
+            icon: EditorIcons.FileCode,
+            badge: "Built-in",
+            tooltip: "360-degree radial cooldown/gauge mask\nParams: X=fill01, Y=startTurns, Z=innerRadius, W=dir (>=0 CW)"),
+        new AssetPickerOption(
+            value: BuiltInUiShaders.Gradient,
+            displayLabel: BuiltInUiShaders.Gradient,
+            icon: EditorIcons.FileCode,
+            badge: "Built-in",
+            tooltip: "Angled 2-stop rounded gradient\nParams: X=angleRad (0=top->bottom), Y=radius (px), Z=endBrightness, W=vignette"),
+    };
+
     public readonly UiDocument Doc = new();
 
     private SceneId _uiScene;
@@ -102,6 +138,9 @@ public sealed unsafe class UiWorkspace
 
     private int _selectedNodeIndex = -1;
     private string _lastInteractionNote = "Design mode (click widgets to select)";
+    private AssetPickerOption[] _cachedUiShaderOptions = s_builtInUiShaderOptions;
+    private AssetBrowserPanel? _cachedUiShaderBrowser;
+    private int _cachedUiShaderBrowserRevision = -1;
 
     public int CanvasWidth => _canvasWidth;
 
@@ -238,26 +277,41 @@ public sealed unsafe class UiWorkspace
         _assetsPreloadDirty = true;
     }
 
-    public void PreloadReferencedAssets(ref EngineWorld world, ref EngineAllocators alloc, string? projectRootOverride = null)
+    public void PreloadReferencedAssets(
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        string? projectRootOverride = null,
+        EditorConsoleLog? console = null)
     {
         string effectiveRoot = !string.IsNullOrWhiteSpace(projectRootOverride) ? projectRootOverride : _projectRoot;
-        if (_stageAssets == null || string.IsNullOrWhiteSpace(effectiveRoot))
+        if (_stageAssets == null)
         {
             _assetsPreloadDirty = false;
             return;
         }
 
+        bool hasRoot = !string.IsNullOrWhiteSpace(effectiveRoot);
         for (int i = 0; i < Doc.Nodes.Count; i++)
         {
             UiLayoutNodeData node = Doc.Nodes[i];
-            if (node.AtlasRegionName.Length > 0)
+            if (hasRoot && node.AtlasRegionName.Length > 0)
             {
                 _stageAssets.TryEnsureProjectSpriteRegionLoaded(effectiveRoot, node.AtlasRegionName.ToString(), ref world, ref alloc);
             }
 
-            if (node.FontName.Length > 0)
+            if (hasRoot && node.FontName.Length > 0)
             {
                 _stageAssets.TryEnsureProjectFontLoaded(effectiveRoot, node.FontName.ToString(), ref world, ref alloc);
+            }
+
+            if (node.ShaderName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectUiShaderLoaded(effectiveRoot, node.ShaderName.ToString(), ref world, console);
+            }
+
+            if (node.TextShaderName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectUiShaderLoaded(effectiveRoot, node.TextShaderName.ToString(), ref world, console);
             }
         }
 
@@ -266,23 +320,34 @@ public sealed unsafe class UiWorkspace
 
     private void PreloadReferencedAssetsOptionalScratch(ref EngineWorld world)
     {
-        if (_stageAssets == null || string.IsNullOrWhiteSpace(_projectRoot))
+        if (_stageAssets == null)
         {
             _assetsPreloadDirty = false;
             return;
         }
 
+        bool hasRoot = !string.IsNullOrWhiteSpace(_projectRoot);
         for (int i = 0; i < Doc.Nodes.Count; i++)
         {
             UiLayoutNodeData node = Doc.Nodes[i];
-            if (node.AtlasRegionName.Length > 0)
+            if (hasRoot && node.AtlasRegionName.Length > 0)
             {
                 _stageAssets.TryEnsureProjectSpriteRegionLoadedOptionalScratch(_projectRoot, node.AtlasRegionName.ToString(), ref world);
             }
 
-            if (node.FontName.Length > 0)
+            if (hasRoot && node.FontName.Length > 0)
             {
                 _stageAssets.TryEnsureProjectFontLoadedOptionalScratch(_projectRoot, node.FontName.ToString(), ref world);
+            }
+
+            if (node.ShaderName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectUiShaderLoaded(_projectRoot, node.ShaderName.ToString(), ref world);
+            }
+
+            if (node.TextShaderName.Length > 0)
+            {
+                _stageAssets.TryEnsureProjectUiShaderLoaded(_projectRoot, node.TextShaderName.ToString(), ref world);
             }
         }
 
@@ -303,7 +368,8 @@ public sealed unsafe class UiWorkspace
         Vector2 vpSize,
         bool viewportHovered,
         float dt,
-        string? projectRoot = null)
+        string? projectRoot = null,
+        EditorConsoleLog? console = null)
     {
         if (!_initialized)
         {
@@ -325,7 +391,7 @@ public sealed unsafe class UiWorkspace
 
         if (_assetsPreloadDirty)
         {
-            PreloadReferencedAssets(ref world, ref alloc, _projectRoot);
+            PreloadReferencedAssets(ref world, ref alloc, _projectRoot, console);
         }
 
         // Keep orthographic UI camera aligned with scaled virtual canvas dimensions
@@ -825,6 +891,52 @@ public sealed unsafe class UiWorkspace
         return true;
     }
 
+    public bool SetNodeShaderName(int nodeIndex, string? value)
+    {
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        string current = node.ShaderName.Length > 0 ? node.ShaderName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        node.ShaderName = FixedString256.From(normalized);
+        Doc.Nodes[nodeIndex] = node;
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        _assetsPreloadDirty = true;
+        return true;
+    }
+
+    public bool SetNodeTextShaderName(int nodeIndex, string? value)
+    {
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        string normalized = string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        string current = node.TextShaderName.Length > 0 ? node.TextShaderName.ToString() : string.Empty;
+        if (string.Equals(current, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        node.TextShaderName = FixedString256.From(normalized);
+        Doc.Nodes[nodeIndex] = node;
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        _assetsPreloadDirty = true;
+        return true;
+    }
+
     public bool AssignAssetFromBrowser(ProjectAssetItem item, EditorConsoleLog log)
     {
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
@@ -908,7 +1020,28 @@ public sealed unsafe class UiWorkspace
             return true;
         }
 
-        log.Warn($"Asset '{item.FileName}' ({item.Category}) cannot be assigned to a UI widget. Pick an atlased sprite region or .ttf font.");
+        if (item.Category == AssetCategory.Shaders)
+        {
+            string shaderKey = !string.IsNullOrWhiteSpace(item.CanonicalKey) ? item.CanonicalKey.Trim() : item.RelativePath;
+            if (string.IsNullOrEmpty(shaderKey))
+            {
+                log.Warn($"Shader asset '{item.FileName}' has no valid key.");
+                return false;
+            }
+
+            if (SetNodeShaderName(_selectedNodeIndex, shaderKey))
+            {
+                log.Info($"Assigned UI shader '{shaderKey}' to '{nodeLabel}'.");
+            }
+            else
+            {
+                log.Info($"UI widget '{nodeLabel}' already uses shader '{shaderKey}'.");
+            }
+
+            return true;
+        }
+
+        log.Warn($"Asset '{item.FileName}' ({item.Category}) cannot be assigned to a UI widget. Pick an atlased sprite region, .ttf font, or .hlsl shader.");
         return false;
     }
 
@@ -1217,6 +1350,92 @@ public sealed unsafe class UiWorkspace
                         commit = true;
                     }
                 }
+
+                EditorUi.EndPropertyGrid();
+            }
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("UiShaders", EditorIcons.FileCode, "Shaders & Blending", defaultOpen: true))
+        {
+            if (EditorUi.BeginPropertyGrid("UiShadersGrid"))
+            {
+                string curShader = node.ShaderName.Length > 0 ? node.ShaderName.ToString() : string.Empty;
+                IReadOnlyList<AssetPickerOption> uiShaderOptions = GetUiShaderPickerOptions(assetBrowser);
+                AssetPickerValueStatus shaderStatus = ResolveUiShaderStatus(in world, curShader, uiShaderOptions, assetBrowser, out int shaderMatchIdx, out string? shaderCustomBadge);
+                AssetPickerResult shaderPick = EditorUi.AssetPickerCombo(
+                    "UiNodeShaderPicker",
+                    "Shader",
+                    curShader,
+                    uiShaderOptions,
+                    emptyDisplayLabel: "(None / Default UI Sprite)",
+                    emptyListHint: "No custom .hlsl shaders found in assets/shaders/",
+                    rowTooltip: "Built-in UI shader or project assets/shaders/*.hlsl shader applied to this widget's sprite/background",
+                    missingTooltip: $"Shader '{curShader.Trim()}' was not found in built-in UI shaders, project .hlsl shaders, or loaded runtime shaders.\nValue is preserved; pick a shader or (None / Default UI Sprite) to clear.",
+                    customIcon: EditorIcons.FileCode,
+                    customBadge: shaderCustomBadge,
+                    statusOverride: shaderStatus,
+                    matchedIndexOverride: shaderMatchIdx,
+                    caseSensitiveMatch: true);
+                if (shaderPick.Changed)
+                {
+                    node.ShaderName = FixedString256.From(shaderPick.NewValue);
+                    changed = true;
+                    commit = true;
+                    curShader = shaderPick.NewValue;
+                }
+
+                if (KindUsesFont(node.Kind))
+                {
+                    string curTextShader = node.TextShaderName.Length > 0 ? node.TextShaderName.ToString() : string.Empty;
+                    IReadOnlyList<AssetPickerOption>? textShaderOptions = assetBrowser?.ShaderPickerOptions;
+                    AssetPickerValueStatus textShaderStatus = ResolveTextShaderStatus(in world, curTextShader, textShaderOptions, assetBrowser, out int textShaderMatchIdx, out string? textShaderCustomBadge);
+                    AssetPickerResult textShaderPick = EditorUi.AssetPickerCombo(
+                        "UiNodeTextShaderPicker",
+                        "Text Shader",
+                        curTextShader,
+                        textShaderOptions,
+                        emptyDisplayLabel: "(None / Default SDF Text)",
+                        emptyListHint: "No .hlsl shaders found in assets/shaders/",
+                        rowTooltip: "Optional custom HLSL shader applied to this widget's SDF text",
+                        missingTooltip: $"Text shader '{curTextShader.Trim()}' was not found in project .hlsl shaders or loaded runtime shaders.\nValue is preserved; pick a project shader or (None / Default SDF Text) to clear.",
+                        customIcon: EditorIcons.FileCode,
+                        customBadge: textShaderCustomBadge,
+                        statusOverride: textShaderStatus,
+                        matchedIndexOverride: textShaderMatchIdx,
+                        caseSensitiveMatch: true);
+                    if (textShaderPick.Changed)
+                    {
+                        node.TextShaderName = FixedString256.From(textShaderPick.NewValue);
+                        changed = true;
+                        commit = true;
+                    }
+                }
+
+                int blendIdx = (uint)node.Style.BlendMode <= (uint)SpriteBlendMode.Additive
+                    ? (int)node.Style.BlendMode
+                    : (int)SpriteBlendMode.AlphaBlend;
+                if (EditorUi.PropertyCombo(
+                    "Blend Mode",
+                    ref blendIdx,
+                    s_blendModeNames,
+                    "Sprite/UI GPU blend mode (AlphaBlend = standard, AlphaCutout = masked, Additive = glowing overlays/gauges)"))
+                {
+                    node.Style.BlendMode = (SpriteBlendMode)blendIdx;
+                    changed = true;
+                    commit = true;
+                }
+
+                changed |= EditorUi.PropertyVec4(
+                    "Shader Params",
+                    ref node.Style.ShaderParams,
+                    out bool cShaderParams,
+                    speed: 0.02f,
+                    resetValue: Vec4.Zero,
+                    format: "%.3f",
+                    tooltip: GetShaderParamsTooltip(curShader));
+                commit |= cShaderParams;
 
                 EditorUi.EndPropertyGrid();
             }
@@ -1542,6 +1761,201 @@ public sealed unsafe class UiWorkspace
         }
 
         return AssetPickerValueStatus.MissingOrInvalid;
+    }
+
+    private IReadOnlyList<AssetPickerOption> GetUiShaderPickerOptions(AssetBrowserPanel? assetBrowser)
+    {
+        if (assetBrowser == null)
+        {
+            return s_builtInUiShaderOptions;
+        }
+
+        if (ReferenceEquals(_cachedUiShaderBrowser, assetBrowser) &&
+            _cachedUiShaderBrowserRevision == assetBrowser.Revision)
+        {
+            return _cachedUiShaderOptions;
+        }
+
+        IReadOnlyList<AssetPickerOption> projectOptions = assetBrowser.ShaderPickerOptions;
+        int extra = 0;
+        for (int i = 0; i < projectOptions.Count; i++)
+        {
+            if (!PreviewStageAssets.IsBuiltInUiShaderKey(projectOptions[i].Value))
+            {
+                extra++;
+            }
+        }
+
+        if (extra == 0)
+        {
+            _cachedUiShaderOptions = s_builtInUiShaderOptions;
+        }
+        else
+        {
+            var combined = new AssetPickerOption[s_builtInUiShaderOptions.Length + extra];
+            Array.Copy(s_builtInUiShaderOptions, combined, s_builtInUiShaderOptions.Length);
+            int write = s_builtInUiShaderOptions.Length;
+            for (int i = 0; i < projectOptions.Count; i++)
+            {
+                if (!PreviewStageAssets.IsBuiltInUiShaderKey(projectOptions[i].Value))
+                {
+                    combined[write++] = projectOptions[i];
+                }
+            }
+
+            _cachedUiShaderOptions = combined;
+        }
+
+        _cachedUiShaderBrowser = assetBrowser;
+        _cachedUiShaderBrowserRevision = assetBrowser.Revision;
+        return _cachedUiShaderOptions;
+    }
+
+    private static AssetPickerValueStatus ResolveUiShaderStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        AssetBrowserPanel? assetBrowser,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (PreviewStageAssets.IsBuiltInUiShaderKey(trimmed))
+        {
+            customBadge = "Built-in";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        if (IsIndexedProjectShaderPath(assetBrowser, trimmed))
+        {
+            customBadge = "Project";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        if (world.Assets.ShaderByName.Capacity > 0 &&
+            AssetSystem.TryFindShader(in world.Assets, StringId.Hash(trimmed), out _))
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
+    }
+
+    private static AssetPickerValueStatus ResolveTextShaderStatus(
+        in EngineWorld world,
+        string? rawValue,
+        IReadOnlyList<AssetPickerOption>? options,
+        AssetBrowserPanel? assetBrowser,
+        out int matchedIndex,
+        out string? customBadge)
+    {
+        matchedIndex = -1;
+        customBadge = null;
+        string trimmed = string.IsNullOrWhiteSpace(rawValue) ? string.Empty : rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return AssetPickerValueStatus.None;
+        }
+
+        if (options != null)
+        {
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].Value, trimmed, StringComparison.Ordinal))
+                {
+                    matchedIndex = i;
+                    return AssetPickerValueStatus.MatchedOption;
+                }
+            }
+        }
+
+        if (IsIndexedProjectShaderPath(assetBrowser, trimmed))
+        {
+            customBadge = "Project";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        if (world.Assets.ShaderByName.Capacity > 0 &&
+            AssetSystem.TryFindShader(in world.Assets, StringId.Hash(trimmed), out _))
+        {
+            customBadge = "Loaded";
+            return AssetPickerValueStatus.ResolvedCustom;
+        }
+
+        return AssetPickerValueStatus.MissingOrInvalid;
+    }
+
+    private static bool IsIndexedProjectShaderPath(AssetBrowserPanel? assetBrowser, string shaderKey)
+    {
+        if (assetBrowser == null || string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        string normalized = shaderKey.Replace('\\', '/').Trim();
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized.Substring(2);
+        }
+
+        IReadOnlyList<ProjectAssetItem> shaders = assetBrowser.ShaderAssets;
+        StringComparison pathCmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        for (int i = 0; i < shaders.Count; i++)
+        {
+            if (string.Equals(shaders[i].CanonicalKey, normalized, StringComparison.Ordinal) ||
+                string.Equals(shaders[i].RelativePath, normalized, pathCmp))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string GetShaderParamsTooltip(string? shaderKey)
+    {
+        string trimmed = string.IsNullOrWhiteSpace(shaderKey) ? string.Empty : shaderKey.Trim();
+        if (string.Equals(trimmed, BuiltInUiShaders.RoundedPanel, StringComparison.Ordinal))
+        {
+            return "builtin/ui_rounded_panel:\nX = corner radius (px)\nY = border width (px)\nZ = border rim boost (>0 brighter, <0 darker)\nW = vertical gradient strength";
+        }
+
+        if (string.Equals(trimmed, BuiltInUiShaders.Sheen, StringComparison.Ordinal))
+        {
+            return "builtin/ui_sheen:\nX = sweep speed (<=0 defaults to 0.6)\nY = band width (<=0 defaults to 0.18)\nZ = intensity (<=0 defaults to 0.45)\nW = diagonal slope";
+        }
+
+        if (string.Equals(trimmed, BuiltInUiShaders.RadialFill, StringComparison.Ordinal))
+        {
+            return "builtin/ui_radial_fill:\nX = fill fraction [0..1]\nY = start angle offset (turns, 0 = 12 o'clock)\nZ = inner ring radius [0..0.5] (0 = pie, >0 = donut)\nW = direction (>=0 clockwise, <0 counter-clockwise)";
+        }
+
+        if (string.Equals(trimmed, BuiltInUiShaders.Gradient, StringComparison.Ordinal))
+        {
+            return "builtin/ui_gradient:\nX = angle in radians (0 = top-to-bottom)\nY = corner radius (px)\nZ = end-stop brightness factor (<=0 defaults to 0.65)\nW = radial highlight / vignette strength";
+        }
+
+        return "Custom float4 [X, Y, Z, W] parameters forwarded to SpriteData.CustomParams (and TextData.CustomParams when Text Shader is set)";
     }
 
     public void Dispose()

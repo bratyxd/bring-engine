@@ -139,6 +139,12 @@ public struct UiStyle
     public byte BlockPointer;
     public byte Disabled;
 
+    // Optional custom shader & blend overrides (Invalid / AlphaBlend = default built-in sprite / SDF text shader)
+    public ShaderHandle CustomShader;
+    public ShaderHandle TextCustomShader;
+    public Vec4 ShaderParams;
+    public SpriteBlendMode BlendMode;
+
     public static UiStyle DefaultContainer() => new UiStyle
     {
         Direction = UiLayoutDirection.Column,
@@ -162,6 +168,10 @@ public struct UiStyle
         TextAlignH = TextAlignmentH.Left,
         TextAlignV = TextAlignmentV.Middle,
         BlockPointer = 0,
+        CustomShader = ShaderHandle.Invalid,
+        TextCustomShader = ShaderHandle.Invalid,
+        ShaderParams = Vec4.Zero,
+        BlendMode = SpriteBlendMode.AlphaBlend,
     };
 
     public static UiStyle DefaultPanel(ColorF? bg = null)

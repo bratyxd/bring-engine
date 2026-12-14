@@ -246,8 +246,9 @@ public sealed unsafe class EditorApp
                 mode: WindowMode.Windowed);
 
             gpuPtr = alloc.Persistent.Alloc<GpuContext>(1, 64);
-            GpuSystem.Init(gpuPtr, win.Window, ref alloc.Persistent, ref world.Assets, debugMode: false);
+            GpuSystem.Init(gpuPtr, win.Window, ref alloc.Persistent, ref world.Assets, debugMode: false, maxShaders: 128);
             ShaderSystem.CompileBuiltinShaders(ref *gpuPtr);
+            _stageAssets.AttachGpu(gpuPtr, ref world);
 
             imguiCtx = ImGui.CreateContext();
             ImGui.SetCurrentContext(imguiCtx);
@@ -417,6 +418,7 @@ public sealed unsafe class EditorApp
 
             if (gpuPtr != null)
             {
+                _stageAssets.DetachGpu(ref world);
                 GpuSystem.Dispose(ref *gpuPtr, ref world.Assets);
             }
 
@@ -526,7 +528,7 @@ public sealed unsafe class EditorApp
         }
         else
         {
-            _uiWorkspace.StepAndSync(ref world, ref alloc, in world.Input, _lastViewportMin, _lastViewportSize, _lastViewportHovered, dt, projectRoot);
+            _uiWorkspace.StepAndSync(ref world, ref alloc, in world.Input, _lastViewportMin, _lastViewportSize, _lastViewportHovered, dt, projectRoot, _console);
             _uiWorkspace.GetActiveLightingAndPostFx(out lighting, out postFx);
         }
 
@@ -4258,6 +4260,12 @@ public sealed unsafe class EditorApp
 
             if (!string.IsNullOrEmpty(full))
             {
+                if (full.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase) &&
+                    _stageAssets.InvalidateProjectShaderIfAffected(full, ref world))
+                {
+                    _uiWorkspace.MarkAssetsDirty();
+                }
+
                 HandleHotReloadFileChanged(full, projectRoot, in world);
             }
         }
@@ -8345,6 +8353,9 @@ public sealed unsafe class EditorApp
 
                 // 15c. Integrated UiWorkspace Canvas Scaler & SliceScale Regression Tests (round-trip, Undo/Redo, ComputeVirtualCanvasSize + StepHeadlessLayout camera/viewport sync)
                 RunUiCanvasScalerAndSliceScaleSelfTest(tempDir);
+
+                // 15d. UI Shader Authoring, Browser Assignment & Real HTML-Imported main_menu.ui.json Self-Test
+                RunUiShaderAndHtmlImportSelfTest(tempDir);
 
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
@@ -15410,6 +15421,246 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunUiCanvasScalerAndSliceScaleSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static string? TryFindRepoRelativeFile(string relativePath)
+    {
+        string[] seeds = { AppContext.BaseDirectory, Directory.GetCurrentDirectory() };
+        for (int s = 0; s < seeds.Length; s++)
+        {
+            string? dir = seeds[s];
+            for (int depth = 0; depth < 10 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string candidate = Path.Combine(dir, relativePath);
+                if (File.Exists(candidate))
+                {
+                    return Path.GetFullPath(candidate);
+                }
+
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+        }
+
+        return null;
+    }
+
+    private static void RunUiShaderAndHtmlImportSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string shaderTestDir = Path.Combine(tempRoot, "ui_shader_self_test");
+        Directory.CreateDirectory(shaderTestDir);
+        string uiPath = Path.Combine(shaderTestDir, "shader_hud.ui.json");
+
+        // Verify built-in UI shader key helpers
+        if (PreviewStageAssets.BuiltInUiShaderKeys.Length != 4 ||
+            !PreviewStageAssets.IsBuiltInUiShaderKey(BuiltInUiShaders.RoundedPanel) ||
+            !PreviewStageAssets.IsBuiltInUiShaderKey(BuiltInUiShaders.Sheen) ||
+            !PreviewStageAssets.IsBuiltInUiShaderKey(BuiltInUiShaders.RadialFill) ||
+            !PreviewStageAssets.IsBuiltInUiShaderKey(BuiltInUiShaders.Gradient) ||
+            PreviewStageAssets.IsBuiltInUiShaderKey("assets/shaders/custom.hlsl"))
+        {
+            throw new InvalidOperationException("PreviewStageAssets built-in UI shader helpers failed validation.");
+        }
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 2 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var uiWs = new UiWorkspace();
+        var console = new EditorConsoleLog();
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 64);
+            stageAssets.Initialize(ref world, ref alloc);
+            uiWs.Initialize(ref world, ref alloc, stageAssets, shaderTestDir);
+            uiWs.SetActive(ref world, true);
+
+            // Headless no-GPU TryEnsureProjectUiShaderLoaded must safely no-op without throwing
+            if (stageAssets.TryEnsureProjectUiShaderLoaded(shaderTestDir, BuiltInUiShaders.RoundedPanel, ref world, console))
+            {
+                throw new InvalidOperationException("Headless no-GPU mode unexpectedly reported built-in shader registered without prior registration.");
+            }
+
+            // Register mock valid ShaderHandles for all 4 built-in UI shaders in AssetRegistry
+            ShaderHandle hRounded = ShaderHandle.Create(11u, 1u);
+            ShaderHandle hSheen = ShaderHandle.Create(12u, 1u);
+            ShaderHandle hRadial = ShaderHandle.Create(13u, 1u);
+            ShaderHandle hGradient = ShaderHandle.Create(14u, 1u);
+            ShaderHandle hTextFx = ShaderHandle.Create(15u, 1u);
+            AssetSystem.RegisterShader(ref world.Assets, BuiltInUiShaders.RoundedPanelId, hRounded);
+            AssetSystem.RegisterShader(ref world.Assets, BuiltInUiShaders.SheenId, hSheen);
+            AssetSystem.RegisterShader(ref world.Assets, BuiltInUiShaders.RadialFillId, hRadial);
+            AssetSystem.RegisterShader(ref world.Assets, BuiltInUiShaders.GradientId, hGradient);
+            AssetSystem.RegisterShader(ref world.Assets, StringId.Hash("gold_text"), hTextFx);
+
+            // 1. UiDocument shader fields save/load round-trip + Undo/Redo
+            UiDocument doc = uiWs.Doc;
+            doc.Name = "shader_hud";
+            doc.ReferenceWidth = 1920f;
+            doc.ReferenceHeight = 1080f;
+            doc.ScaleMode = UiScaleMode.Expand;
+            doc.Nodes.Clear();
+
+            UiLayoutNodeData btn = new UiLayoutNodeData
+            {
+                IdText = FixedString64.From("hero_btn"),
+                Id = StringId.Hash("hero_btn"),
+                Name = FixedString64.From("HeroButton"),
+                ParentIndex = -1,
+                Kind = UiNodeKind.Button,
+                Text = FixedString256.From("PLAY"),
+                Style = UiStyle.DefaultButton(default),
+                Visible = 1,
+            };
+            btn.Style.Anchor = UiAnchor.Center;
+            btn.Style.Width = UiSize.Fixed(260f);
+            btn.Style.Height = UiSize.Fixed(64f);
+            doc.Nodes.Add(btn);
+            doc.Undo.Reset(doc.SerializeToUtf8(indented: false));
+            doc.IsDirty = false;
+
+            UiLayoutNodeData mutated = doc.Nodes[0];
+            mutated.ShaderName = FixedString256.From(BuiltInUiShaders.Sheen);
+            mutated.TextShaderName = FixedString256.From("gold_text");
+            mutated.Style.ShaderParams = new Vec4(0.65f, 0.2f, 0.5f, 0.35f);
+            mutated.Style.BlendMode = SpriteBlendMode.Additive;
+            doc.Nodes[0] = mutated;
+            doc.CommitUndo();
+
+            if (!doc.SaveAs(uiPath, out string saveErr))
+            {
+                throw new InvalidOperationException($"UiDocument.SaveAs failed for UI shader test: {saveErr}");
+            }
+
+            var reloaded = new UiDocument();
+            if (!reloaded.TryLoadFromFile(uiPath, out string loadErr))
+            {
+                throw new InvalidOperationException($"UiDocument.TryLoadFromFile failed for UI shader test: {loadErr}");
+            }
+
+            if (reloaded.Nodes.Count != 1 ||
+                reloaded.Nodes[0].ShaderName.ToString() != BuiltInUiShaders.Sheen ||
+                reloaded.Nodes[0].TextShaderName.ToString() != "gold_text" ||
+                reloaded.Nodes[0].Style.BlendMode != SpriteBlendMode.Additive ||
+                MathF.Abs(reloaded.Nodes[0].Style.ShaderParams.X - 0.65f) > 1e-4f ||
+                MathF.Abs(reloaded.Nodes[0].Style.ShaderParams.Y - 0.2f) > 1e-4f ||
+                MathF.Abs(reloaded.Nodes[0].Style.ShaderParams.Z - 0.5f) > 1e-4f ||
+                MathF.Abs(reloaded.Nodes[0].Style.ShaderParams.W - 0.35f) > 1e-4f)
+            {
+                throw new InvalidOperationException("UiDocument shader fields round-trip mismatch.");
+            }
+
+            // Undo must restore empty shader fields & AlphaBlend; Redo must restore them
+            if (!uiWs.TryUndo() ||
+                doc.Nodes[0].ShaderName.Length != 0 ||
+                doc.Nodes[0].TextShaderName.Length != 0 ||
+                doc.Nodes[0].Style.BlendMode != SpriteBlendMode.AlphaBlend ||
+                MathF.Abs(doc.Nodes[0].Style.ShaderParams.X) > 1e-5f)
+            {
+                throw new InvalidOperationException("UiWorkspace.TryUndo did not restore UI shader fields.");
+            }
+
+            if (!uiWs.TryRedo() ||
+                doc.Nodes[0].ShaderName.ToString() != BuiltInUiShaders.Sheen ||
+                doc.Nodes[0].TextShaderName.ToString() != "gold_text" ||
+                doc.Nodes[0].Style.BlendMode != SpriteBlendMode.Additive ||
+                MathF.Abs(doc.Nodes[0].Style.ShaderParams.Z - 0.5f) > 1e-4f)
+            {
+                throw new InvalidOperationException("UiWorkspace.TryRedo did not restore UI shader fields.");
+            }
+
+            // Verify AssetBrowserPanel .hlsl shader assignment to selected UI node
+            uiWs.SelectNodeForTest(0);
+            var shaderItem = new ProjectAssetItem(
+                Path.Combine(shaderTestDir, "assets", "shaders", "holo_ui.hlsl"),
+                "assets/shaders/holo_ui.hlsl",
+                "holo_ui.hlsl",
+                AssetCategory.Shaders,
+                128L,
+                canonicalKey: "holo_ui");
+            if (!uiWs.AssignAssetFromBrowser(shaderItem, console) ||
+                doc.Nodes[0].ShaderName.ToString() != "holo_ui")
+            {
+                throw new InvalidOperationException("UiWorkspace.AssignAssetFromBrowser failed to assign .hlsl shader.");
+            }
+
+            // 2. Load real tools/BringUiImport/examples/main_menu.ui.json when present relative to repo root
+            string? mainMenuPath = TryFindRepoRelativeFile(Path.Combine("tools", "BringUiImport", "examples", "main_menu.ui.json"));
+            if (!string.IsNullOrEmpty(mainMenuPath))
+            {
+                if (!doc.TryLoadFromFile(mainMenuPath, out string mmErr))
+                {
+                    throw new InvalidOperationException($"Failed loading real example '{mainMenuPath}': {mmErr}");
+                }
+
+                if (doc.Nodes.Count < 10 ||
+                    MathF.Abs(doc.ReferenceWidth - 1920f) > 1e-2f ||
+                    MathF.Abs(doc.ReferenceHeight - 1080f) > 1e-2f ||
+                    doc.ScaleMode != UiScaleMode.Expand)
+                {
+                    throw new InvalidOperationException($"Unexpected main_menu.ui.json header/nodes: count={doc.Nodes.Count}, ref={doc.ReferenceWidth}x{doc.ReferenceHeight}, mode={doc.ScaleMode}.");
+                }
+
+                uiWs.SetCanvasSizeForTest(1920, 1080);
+                uiWs.MarkLayoutDirty();
+                InputState emptyInput = default;
+                uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+
+                bool sawRounded = false;
+                bool sawSheen = false;
+                bool sawRadialAdditive = false;
+                bool sawGradient = false;
+                for (int s = 0; s < world.RenderComponents.SpriteCount; s++)
+                {
+                    SpriteData sp = world.RenderComponents.Sprites[s];
+                    if (sp.Visible == 0)
+                    {
+                        continue;
+                    }
+
+                    if (sp.CustomShader == hRounded)
+                    {
+                        sawRounded = true;
+                    }
+                    else if (sp.CustomShader == hSheen)
+                    {
+                        sawSheen = true;
+                    }
+                    else if (sp.CustomShader == hRadial && sp.BlendMode == SpriteBlendMode.Additive)
+                    {
+                        sawRadialAdditive = true;
+                    }
+                    else if (sp.CustomShader == hGradient)
+                    {
+                        sawGradient = true;
+                    }
+                }
+
+                if (!sawRounded || !sawSheen || !sawRadialAdditive || !sawGradient)
+                {
+                    throw new InvalidOperationException(
+                        $"main_menu.ui.json StepHeadlessLayout missing built-in UI shader sprites (rounded={sawRounded}, sheen={sawSheen}, radialAdditive={sawRadialAdditive}, gradient={sawGradient}).");
+                }
+            }
+
+            Console.WriteLine($"[BringEditor --headless] UI Shader & HTML Import self-test PASSED (main_menu={(mainMenuPath != null ? "verified" : "skipped")}).");
+        }
+        finally
+        {
+            uiWs.Dispose();
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunUiShaderAndHtmlImportSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

@@ -11,9 +11,12 @@ using BringEngine.Assets.Textures;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
+using BringEngine.Rendering.Gpu;
+using BringEngine.Rendering.Shaders;
 using BringEngine.Simulation.Animation;
 using BringEngine.Simulation.Rig2D;
 using BringEngine.Simulation.World;
+using SDL3;
 using StbImageSharp;
 
 namespace BringEditor.Core;
@@ -175,6 +178,27 @@ public sealed unsafe class PreviewStageAssets
                string.Equals(key, DefaultFontName, StringComparison.Ordinal);
     }
 
+    public static readonly string[] BuiltInUiShaderKeys =
+    {
+        BuiltInUiShaders.RoundedPanel,
+        BuiltInUiShaders.Sheen,
+        BuiltInUiShaders.RadialFill,
+        BuiltInUiShaders.Gradient,
+    };
+
+    public static bool IsBuiltInUiShaderKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return false;
+        }
+
+        return string.Equals(key, BuiltInUiShaders.RoundedPanel, StringComparison.Ordinal) ||
+               string.Equals(key, BuiltInUiShaders.Sheen, StringComparison.Ordinal) ||
+               string.Equals(key, BuiltInUiShaders.RadialFill, StringComparison.Ordinal) ||
+               string.Equals(key, BuiltInUiShaders.Gradient, StringComparison.Ordinal);
+    }
+
     private const nuint DefaultProjectArenaBytes = 8u * 1024u * 1024u;
     private const int MaxIndexScanDepth = 10;
     private const int MaxIndexedFilesPerBundle = 8192;
@@ -242,6 +266,20 @@ public sealed unsafe class PreviewStageAssets
         }
     }
 
+    private readonly struct RegisteredProjectShaderRecord
+    {
+        public readonly StringId KeyHash;
+        public readonly ShaderHandle Handle;
+        public readonly string CanonicalFile;
+
+        public RegisteredProjectShaderRecord(StringId keyHash, ShaderHandle handle, string canonicalFile)
+        {
+            KeyHash = keyHash;
+            Handle = handle;
+            CanonicalFile = canonicalFile;
+        }
+    }
+
     public BundleId PreviewBundle;
     public BundleId ProjectBundle;
     public TextureHandle WhiteTexture;
@@ -263,6 +301,12 @@ public sealed unsafe class PreviewStageAssets
     private readonly List<RegisteredRegionRecord> _registeredProjectRegions = new(32);
     private readonly HashSet<string> _loadedBpackPaths = new(s_pathComparer);
     private readonly Dictionary<string, LoadedFileStamp> _loadedFileStamps = new(s_pathComparer);
+
+    private GpuContext* _gpu;
+    private readonly Dictionary<string, ShaderHandle> _compiledProjectShadersByFile = new(s_pathComparer);
+    private readonly List<RegisteredProjectShaderRecord> _registeredProjectShaders = new(16);
+    private readonly HashSet<string> _failedShaderKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _failedShaderFiles = new(s_pathComparer);
 
     private LinearArena[] _projectArenas = Array.Empty<LinearArena>();
     private int _projectArenaCount;
@@ -350,6 +394,284 @@ public sealed unsafe class PreviewStageAssets
     public void ClearFailedCache()
     {
         _failedAssetKeys.Clear();
+        _failedShaderKeys.Clear();
+        _failedShaderFiles.Clear();
+    }
+
+    /// <summary>
+    /// Attaches an active <see cref="GpuContext"/> and registers Bring Engine's built-in UI shaders into
+    /// <paramref name="world"/>'s <see cref="AssetRegistry"/> (safe no-op in headless no-GPU mode).
+    /// </summary>
+    public void AttachGpu(GpuContext* gpu, ref EngineWorld world)
+    {
+        if (_gpu != null && _gpu != gpu)
+        {
+            ReleaseProjectShaders(ref world);
+        }
+
+        _gpu = gpu;
+        if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
+        {
+            _ = ShaderSystem.RegisterBuiltInUiShaders(in *_gpu, ref world.Assets);
+        }
+    }
+
+    /// <summary>
+    /// Releases all editor-compiled custom project shaders and detaches the active <see cref="GpuContext"/>.
+    /// Call before <see cref="GpuSystem.Dispose"/>.
+    /// </summary>
+    public void DetachGpu(ref EngineWorld world)
+    {
+        ReleaseProjectShaders(ref world);
+        _gpu = null;
+    }
+
+    /// <summary>
+    /// Releases all custom compiled project UI shaders from the GPU and unregisters their keys from <paramref name="world"/>.
+    /// Built-in UI shaders remain registered.
+    /// </summary>
+    public void ReleaseProjectShaders(ref EngineWorld world)
+    {
+        if (world.Assets.ShaderByName.States != null && world.Assets.ShaderByName.Capacity > 0)
+        {
+            for (int i = 0; i < _registeredProjectShaders.Count; i++)
+            {
+                AssetSystem.UnregisterShader(ref world.Assets, _registeredProjectShaders[i].KeyHash);
+            }
+        }
+
+        if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
+        {
+            foreach (ShaderHandle handle in _compiledProjectShadersByFile.Values)
+            {
+                if (handle.IsValid)
+                {
+                    ShaderSystem.ReleaseShader(ref *_gpu, handle);
+                }
+            }
+        }
+
+        _compiledProjectShadersByFile.Clear();
+        _registeredProjectShaders.Clear();
+        _failedShaderKeys.Clear();
+        _failedShaderFiles.Clear();
+    }
+
+    /// <summary>
+    /// Invalidates a single edited <c>.hlsl</c> project shader (or retries previously failed shader lookups)
+    /// without disturbing unrelated project media assets.
+    /// </summary>
+    public bool InvalidateProjectShaderIfAffected(string? fullPath, ref EngineWorld world)
+    {
+        if (!TryCanonicalizePath(fullPath, out string canonical) ||
+            !canonical.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool affected = false;
+        if (_compiledProjectShadersByFile.TryGetValue(canonical, out ShaderHandle existingHandle))
+        {
+            for (int i = _registeredProjectShaders.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_registeredProjectShaders[i].CanonicalFile, canonical, s_pathComparison))
+                {
+                    if (world.Assets.ShaderByName.States != null && world.Assets.ShaderByName.Capacity > 0)
+                    {
+                        AssetSystem.UnregisterShader(ref world.Assets, _registeredProjectShaders[i].KeyHash);
+                    }
+
+                    _registeredProjectShaders.RemoveAt(i);
+                }
+            }
+
+            if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero && existingHandle.IsValid)
+            {
+                ShaderSystem.ReleaseShader(ref *_gpu, existingHandle);
+            }
+
+            _compiledProjectShadersByFile.Remove(canonical);
+            affected = true;
+        }
+
+        if (_failedShaderFiles.Remove(canonical))
+        {
+            _failedShaderKeys.Clear();
+            affected = true;
+        }
+        else if (_failedShaderKeys.Count > 0)
+        {
+            _failedShaderKeys.Clear();
+            affected = true;
+        }
+
+        return affected;
+    }
+
+    /// <summary>
+    /// Ensures a built-in UI shader or project <c>assets/shaders/*.hlsl</c> UI shader is compiled with
+    /// <see cref="ShaderVertexLayout.InstancedQuad"/> and registered in <paramref name="world"/>'s
+    /// <see cref="AssetRegistry"/>. Safely skips GPU compilation in headless mode and caches failures so
+    /// errors log once instead of spamming or crashing.
+    /// </summary>
+    public bool TryEnsureProjectUiShaderLoaded(
+        string projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console = null)
+    {
+        if (string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        string trimmed = shaderKey.Trim();
+        StringId id = StringId.Hash(trimmed);
+        if (AssetSystem.TryFindShader(in world.Assets, id, out _))
+        {
+            return true;
+        }
+
+        if (IsBuiltInUiShaderKey(trimmed))
+        {
+            if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
+            {
+                _ = ShaderSystem.RegisterBuiltInUiShaders(in *_gpu, ref world.Assets);
+                return AssetSystem.TryFindShader(in world.Assets, id, out _);
+            }
+
+            return false;
+        }
+
+        if (_failedShaderKeys.Contains(trimmed))
+        {
+            return false;
+        }
+
+        if (_gpu == null || _gpu->Initialized == 0 || _gpu->Device == nint.Zero)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectRoot))
+        {
+            EnsureIndexForRoot(projectRoot, ref world);
+        }
+
+        if (!TryResolveProjectShaderFilePath(projectRoot, trimmed, out string fullPath) ||
+            !TryCanonicalizePath(fullPath, out string canonicalFile))
+        {
+            _failedShaderKeys.Add(trimmed);
+            console?.Warn($"[Shader] UI shader '{trimmed}' not found under project assets/shaders/; using default UI shader.");
+            return false;
+        }
+
+        if (_failedShaderFiles.Contains(canonicalFile))
+        {
+            _failedShaderKeys.Add(trimmed);
+            return false;
+        }
+
+        if (_compiledProjectShadersByFile.TryGetValue(canonicalFile, out ShaderHandle existingHandle) && existingHandle.IsValid)
+        {
+            if (!AssetSystem.RegisterShader(ref world.Assets, id, existingHandle))
+            {
+                _failedShaderKeys.Add(trimmed);
+                console?.Error($"[Shader] Failed to register UI shader alias '{trimmed}' (AssetRegistry shader table full).");
+                return false;
+            }
+
+            _registeredProjectShaders.Add(new RegisteredProjectShaderRecord(id, existingHandle, canonicalFile));
+            if (string.IsNullOrEmpty(_loadedAssetsProjectRoot) && !string.IsNullOrWhiteSpace(projectRoot))
+            {
+                _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
+            }
+
+            return true;
+        }
+
+        try
+        {
+            ShaderHandle compiled = ShaderSystem.CompileFromFile(
+                ref *_gpu,
+                canonicalFile,
+                trimmed,
+                ShaderVertexLayout.InstancedQuad,
+                SDL.GPUCullMode.None);
+            if (!compiled.IsValid)
+            {
+                _failedShaderFiles.Add(canonicalFile);
+                _failedShaderKeys.Add(trimmed);
+                console?.Error($"[Shader] Failed compiling UI shader '{trimmed}' ('{canonicalFile}'): invalid shader handle.");
+                return false;
+            }
+
+            if (!AssetSystem.RegisterShader(ref world.Assets, id, compiled))
+            {
+                ShaderSystem.ReleaseShader(ref *_gpu, compiled);
+                _failedShaderKeys.Add(trimmed);
+                console?.Error($"[Shader] Failed registering UI shader '{trimmed}' (AssetRegistry shader table full).");
+                return false;
+            }
+
+            _compiledProjectShadersByFile[canonicalFile] = compiled;
+            _registeredProjectShaders.Add(new RegisteredProjectShaderRecord(id, compiled, canonicalFile));
+            if (string.IsNullOrEmpty(_loadedAssetsProjectRoot) && !string.IsNullOrWhiteSpace(projectRoot))
+            {
+                _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
+            }
+
+            console?.Info($"[Shader] Compiled UI shader '{trimmed}' from '{canonicalFile}'.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _failedShaderFiles.Add(canonicalFile);
+            _failedShaderKeys.Add(trimmed);
+            console?.Error($"[Shader] Failed compiling UI shader '{trimmed}' ('{canonicalFile}'): {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryResolveProjectShaderFilePath(string projectRoot, string shaderKey, out string fullPath)
+    {
+        fullPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(projectRoot) || string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        string normalized = shaderKey.Trim().Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized.Substring(2);
+        }
+
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        bool hasHlslExt = normalized.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase);
+        string withExt = hasHlslExt ? normalized : normalized + ".hlsl";
+
+        string? resolved = ResolveAssetFilePath(projectRoot, withExt, allowExternalAbsolute: false);
+        if (resolved == null && !normalized.StartsWith("assets/", StringComparison.OrdinalIgnoreCase))
+        {
+            resolved = ResolveAssetFilePath(projectRoot, "assets/shaders/" + withExt, allowExternalAbsolute: false);
+            if (resolved == null)
+            {
+                resolved = ResolveAssetFilePath(projectRoot, "assets/" + withExt, allowExternalAbsolute: false);
+            }
+        }
+
+        if (resolved != null && resolved.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
+        {
+            fullPath = resolved;
+            return true;
+        }
+
+        return false;
     }
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc)
@@ -588,6 +910,7 @@ public sealed unsafe class PreviewStageAssets
             ProjectBundle = BundleId.Create(2u, HandlePacking.NextGeneration(ProjectBundle.Generation));
         }
 
+        ReleaseProjectShaders(ref world);
         DisposeProjectArenasOnly();
         _loadedAssetKeys.Clear();
         _failedAssetKeys.Clear();
@@ -627,6 +950,7 @@ public sealed unsafe class PreviewStageAssets
         _projectIndex.Clear();
         _indexedProjectRoot = string.Empty;
         _loadedAssetsProjectRoot = string.Empty;
+        _gpu = null;
     }
 
     /// <summary>
@@ -1761,7 +2085,9 @@ public sealed unsafe class PreviewStageAssets
                _loadedBpackPaths.Count > 0 ||
                _loadedRegionTexturesByFile.Count > 0 ||
                _registeredProjectRegions.Count > 0 ||
-               _loadedFileStamps.Count > 0;
+               _loadedFileStamps.Count > 0 ||
+               _compiledProjectShadersByFile.Count > 0 ||
+               _registeredProjectShaders.Count > 0;
     }
 
     private bool HasUnloadedFallbackBpacks()
