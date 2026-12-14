@@ -15081,6 +15081,37 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"SpriteSliceEditor Pivot Y keyboard input mismatch: expected 0.25, got {sliceEditor.CurrentPivot.Y}.");
             }
 
+            // 2o. SpriteSliceEditor 9-slice preview parity (uniform aspect-preserving shrink, 3-slice cross-axis scaling, zero-middle fill)
+            SpriteSliceEditor.ComputeStretchedNineSlicePreviewLayout(
+                dstW: 260f, dstH: 52f, srcW: 512, srcH: 256,
+                bLeft: 64f, bBottom: 64f, bRight: 64f, bTop: 64f,
+                out float pDl, out float pDr, out float pDt, out float pDb,
+                out _, out _, out _, out _);
+            if (MathF.Abs(pDl - 26f) > 0.01f || MathF.Abs(pDr - 26f) > 0.01f || MathF.Abs(pDt - 26f) > 0.01f || MathF.Abs(pDb - 26f) > 0.01f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor preview uniform shrink mismatch: dl={pDl}, dr={pDr}, dt={pDt}, db={pDb}.");
+            }
+
+            SpriteSliceEditor.ComputeStretchedNineSlicePreviewLayout(
+                dstW: 260f, dstH: 52f, srcW: 512, srcH: 256,
+                bLeft: 64f, bBottom: 0f, bRight: 64f, bTop: 0f,
+                out float hDl, out float hDr, out float hDt, out float hDb,
+                out _, out _, out _, out _);
+            if (MathF.Abs(hDl - 13f) > 0.01f || MathF.Abs(hDr - 13f) > 0.01f || hDt != 0f || hDb != 0f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor preview horizontal 3-slice cross-axis scaling mismatch: dl={hDl}, dr={hDr}, dt={hDt}, db={hDb}.");
+            }
+
+            SpriteSliceEditor.ComputeStretchedNineSlicePreviewLayout(
+                dstW: 260f, dstH: 52f, srcW: 256, srcH: 256,
+                bLeft: 32f, bBottom: 128f, bRight: 32f, bTop: 128f,
+                out float zDl, out float zDr, out float zDt, out float zDb,
+                out _, out _, out _, out _);
+            if (MathF.Abs(zDl - 6.5f) > 0.01f || MathF.Abs(zDr - 6.5f) > 0.01f || MathF.Abs((zDt + zDb) - 52f) > 0.01f)
+            {
+                throw new InvalidOperationException($"SpriteSliceEditor preview zero-middle-span fill mismatch: dl={zDl}, dr={zDr}, dt={zDt}, db={zDb}.");
+            }
+
             Console.WriteLine("[BringEditor --headless] Numeric keyboard input self-test PASSED.");
         }
         finally

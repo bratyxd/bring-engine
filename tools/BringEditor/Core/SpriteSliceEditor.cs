@@ -819,6 +819,126 @@ public sealed class SpriteSliceEditor
         draw.AddRectFilled(mid - knobHalf, mid + knobHalf, col, 2f);
     }
 
+    internal static void ComputeStretchedNineSlicePreviewLayout(
+        float dstW,
+        float dstH,
+        int srcW,
+        int srcH,
+        float bLeft,
+        float bBottom,
+        float bRight,
+        float bTop,
+        out float dl,
+        out float dr,
+        out float dt,
+        out float db,
+        out float uL,
+        out float uR,
+        out float vT,
+        out float vB)
+    {
+        float safeDstW = MathF.Max(1f, dstW);
+        float safeDstH = MathF.Max(1f, dstH);
+        float safeSrcW = MathF.Max(1f, srcW);
+        float safeSrcH = MathF.Max(1f, srcH);
+
+        uL = Math.Clamp(MathF.Max(0f, bLeft) / safeSrcW, 0f, 1f);
+        uR = Math.Clamp(MathF.Max(0f, bRight) / safeSrcW, 0f, 1f);
+        if (uL + uR > 1f)
+        {
+            float inv = 1f / (uL + uR);
+            uL *= inv;
+            uR *= inv;
+        }
+
+        vT = Math.Clamp(MathF.Max(0f, bTop) / safeSrcH, 0f, 1f);
+        vB = Math.Clamp(MathF.Max(0f, bBottom) / safeSrcH, 0f, 1f);
+        if (vT + vB > 1f)
+        {
+            float inv = 1f / (vT + vB);
+            vT *= inv;
+            vB *= inv;
+        }
+
+        float effL = uL * safeSrcW;
+        float effR = uR * safeSrcW;
+        float effT = vT * safeSrcH;
+        float effB = vB * safeSrcH;
+        float uMid = MathF.Max(0f, 1f - uL - uR);
+        float vMid = MathF.Max(0f, 1f - vT - vB);
+
+        dl = effL;
+        dr = effR;
+        dt = effT;
+        db = effB;
+
+        // Match BringEngine BatchRenderer.EmitNineSliceSubQuads:
+        // 1-axis (3-slice) cross-axis aspect scaling and zero-middle-span axis scaling
+        if ((effL > 1e-5f || effR > 1e-5f) && effT <= 1e-5f && effB <= 1e-5f)
+        {
+            float hScale = safeDstH / safeSrcH;
+            dl *= hScale;
+            dr *= hScale;
+        }
+        else if ((effT > 1e-5f || effB > 1e-5f) && effL <= 1e-5f && effR <= 1e-5f)
+        {
+            float wScale = safeDstW / safeSrcW;
+            dt *= wScale;
+            db *= wScale;
+        }
+        else if (vMid <= 1e-6f && uMid > 1e-6f && (effT + effB) > 1e-5f)
+        {
+            float hScale = safeDstH / (effT + effB);
+            dl *= hScale;
+            dr *= hScale;
+            dt *= hScale;
+            db *= hScale;
+        }
+        else if (uMid <= 1e-6f && vMid > 1e-6f && (effL + effR) > 1e-5f)
+        {
+            float wScale = safeDstW / (effL + effR);
+            dl *= wScale;
+            dr *= wScale;
+            dt *= wScale;
+            db *= wScale;
+        }
+
+        // Uniform aspect-preserving corner shrink when target is smaller than borders on either axis
+        float shrink = 1f;
+        if (dl + dr > safeDstW && dl + dr > 1e-5f)
+        {
+            shrink = MathF.Min(shrink, safeDstW / (dl + dr));
+        }
+
+        if (dt + db > safeDstH && dt + db > 1e-5f)
+        {
+            shrink = MathF.Min(shrink, safeDstH / (dt + db));
+        }
+
+        if (shrink < 1f)
+        {
+            dl *= shrink;
+            dr *= shrink;
+            dt *= shrink;
+            db *= shrink;
+        }
+
+        // Close any zero-middle-span gap so borders always span the full destination box
+        if (uMid <= 1e-6f && (dl + dr) > 1e-5f && (dl + dr) < safeDstW)
+        {
+            float fillX = safeDstW / (dl + dr);
+            dl *= fillX;
+            dr *= fillX;
+        }
+
+        if (vMid <= 1e-6f && (dt + db) > 1e-5f && (dt + db) < safeDstH)
+        {
+            float fillY = safeDstH / (dt + db);
+            dt *= fillY;
+            db *= fillY;
+        }
+    }
+
     private static void DrawStretchedNineSlicePreview(
         ImDrawListPtr draw,
         ulong textureId,
@@ -841,46 +961,31 @@ public sealed class SpriteSliceEditor
             return;
         }
 
-        // Proportional corner shrink matching BringEngine BatchRenderer.EmitNineSliceSubQuads
-        float dl = MathF.Max(0f, bLeft);
-        float dr = MathF.Max(0f, bRight);
-        float dt = MathF.Max(0f, bTop);
-        float db = MathF.Max(0f, bBottom);
+        ComputeStretchedNineSlicePreviewLayout(
+            dstW,
+            dstH,
+            srcW,
+            srcH,
+            bLeft,
+            bBottom,
+            bRight,
+            bTop,
+            out float dl,
+            out float dr,
+            out float dt,
+            out float db,
+            out float uL,
+            out float uR,
+            out float vT,
+            out float vB);
 
-        if (dl + dr > dstW && dl + dr > 1e-5f)
-        {
-            float s = dstW / (dl + dr);
-            dl *= s;
-            dr *= s;
-        }
+        float x1 = dstMin.X + dl;
+        float x2 = MathF.Max(x1, dstMax.X - dr);
+        float y1 = dstMin.Y + dt;
+        float y2 = MathF.Max(y1, dstMax.Y - db);
 
-        if (dt + db > dstH && dt + db > 1e-5f)
-        {
-            float s = dstH / (dt + db);
-            dt *= s;
-            db *= s;
-        }
-
-        float uL = Math.Clamp(bLeft / Math.Max(1, srcW), 0f, 1f);
-        float uR = Math.Clamp(bRight / Math.Max(1, srcW), 0f, 1f);
-        if (uL + uR > 1f)
-        {
-            float inv = 1f / (uL + uR);
-            uL *= inv;
-            uR *= inv;
-        }
-
-        float vT = Math.Clamp(bTop / Math.Max(1, srcH), 0f, 1f);
-        float vB = Math.Clamp(bBottom / Math.Max(1, srcH), 0f, 1f);
-        if (vT + vB > 1f)
-        {
-            float inv = 1f / (vT + vB);
-            vT *= inv;
-            vB *= inv;
-        }
-
-        Span<float> xs = stackalloc float[4] { dstMin.X, dstMin.X + dl, dstMax.X - dr, dstMax.X };
-        Span<float> ys = stackalloc float[4] { dstMin.Y, dstMin.Y + dt, dstMax.Y - db, dstMax.Y };
+        Span<float> xs = stackalloc float[4] { dstMin.X, x1, x2, dstMax.X };
+        Span<float> ys = stackalloc float[4] { dstMin.Y, y1, y2, dstMax.Y };
         Span<float> us = stackalloc float[4] { 0f, uL, 1f - uR, 1f };
         Span<float> vs = stackalloc float[4] { 0f, vT, 1f - vB, 1f };
 
