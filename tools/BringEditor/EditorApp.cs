@@ -10256,9 +10256,12 @@ public sealed unsafe class EditorApp
             WriteSolidTestPng(Path.Combine(p12RawReal, "atlased_flags.png"), 16, 16, 50, 100, 200, 255);
             // .brig file must be excluded from RigsByKey (AssetPack packs .brig as RawBlob)
             File.WriteAllBytes(Path.Combine(p12RawReal, "raw_blob.brig"), new byte[] { 0x42, 0x52, 0x49, 0x47, 0x01, 0x00, 0x00, 0x00 });
-            // Font with ./ prefix or extensionless path in pack.json must NOT match (parity with AssetPack.cs)
+            // Font path matching parity with AssetPack.cs:
+            // - extensionless path ("fonts/strict") must NOT match TryFindFontMeta
+            // - trimmed / backslash / leading "./" path (" ./fonts\\norm_font.ttf ") MUST normalize and match
             Directory.CreateDirectory(Path.Combine(p12RawReal, "fonts"));
             File.Copy(fontTtfPath, Path.Combine(p12RawReal, "fonts", "strict.ttf"), overwrite: true);
+            File.Copy(fontTtfPath, Path.Combine(p12RawReal, "fonts", "norm_font.ttf"), overwrite: true);
             File.WriteAllText(
                 Path.Combine(p12RawReal, "pack.json"),
                 """
@@ -10269,7 +10272,7 @@ public sealed unsafe class EditorApp
                   ],
                   "fonts": [
                     { "path": "fonts/strict", "name": "wrong_no_ext" },
-                    { "path": "./fonts/strict.ttf", "name": "wrong_dot_slash" }
+                    { "path": " ./fonts\\norm_font.ttf ", "name": "norm_dot_slash_font" }
                   ]
                 }
                 """);
@@ -10293,7 +10296,8 @@ public sealed unsafe class EditorApp
 
             if (!stageAssets.ProjectIndex.FontsByKey.ContainsKey("fonts/strict") ||
                 stageAssets.ProjectIndex.FontsByKey.ContainsKey("wrong_no_ext") ||
-                stageAssets.ProjectIndex.FontsByKey.ContainsKey("wrong_dot_slash"))
+                !stageAssets.ProjectIndex.FontsByKey.ContainsKey("norm_dot_slash_font") ||
+                stageAssets.ProjectIndex.FontsByKey.ContainsKey("fonts/norm_font"))
             {
                 throw new InvalidOperationException("P1-2 regression: TryFindFontMeta / pack.json path matching diverged from AssetPack.cs.");
             }

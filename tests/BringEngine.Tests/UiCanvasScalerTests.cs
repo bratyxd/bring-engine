@@ -272,7 +272,7 @@ public static unsafe class UiCanvasScalerTests
     private static void TestCameraSyncOrthographicUiAndProjectionParity()
     {
         NativeMemoryTracker.ResetStatsForTest();
-        EngineAllocators alloc = EngineAllocators.Create(2 * 1024 * 1024, 256 * 1024, 256 * 1024, 64 * 1024);
+        EngineAllocators alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
 
         try
         {
