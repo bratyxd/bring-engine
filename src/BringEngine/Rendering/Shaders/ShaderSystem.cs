@@ -231,8 +231,8 @@ public static unsafe class ShaderSystem
         nint vs = nint.Zero, ps = nint.Zero, pipeBack = nint.Zero, pipeCullNone = nint.Zero;
         try
         {
-            vs = CompileStage(ctx.Device, hlslSource, "VSMain", ShaderCross.ShaderStage.Vertex, debugName, out _, ctx.Log);
-            ps = CompileStage(ctx.Device, hlslSource, "PSMain", ShaderCross.ShaderStage.Fragment, debugName, out _, ctx.Log);
+            vs = CompileStage(ctx.Device, hlslSource, "VSMain", ShaderCross.ShaderStage.Vertex, debugName, ShaderVertexLayout.Mesh3D, out _, ctx.Log);
+            ps = CompileStage(ctx.Device, hlslSource, "PSMain", ShaderCross.ShaderStage.Fragment, debugName, ShaderVertexLayout.Mesh3D, out _, ctx.Log);
 
             var depthState = new SDL.GPUDepthStencilState
             {
@@ -432,8 +432,8 @@ public static unsafe class ShaderSystem
 
         try
         {
-            vs = CompileStage(ctx.Device, hlslSource, vsEntry, ShaderCross.ShaderStage.Vertex, shaderName, out _, ctx.Log);
-            ps = CompileStage(ctx.Device, hlslSource, psEntry, ShaderCross.ShaderStage.Fragment, shaderName, out uint psSamplers, ctx.Log);
+            vs = CompileStage(ctx.Device, hlslSource, vsEntry, ShaderCross.ShaderStage.Vertex, shaderName, layout, out _, ctx.Log);
+            ps = CompileStage(ctx.Device, hlslSource, psEntry, ShaderCross.ShaderStage.Fragment, shaderName, layout, out uint psSamplers, ctx.Log);
 
             if (layout == ShaderVertexLayout.FullscreenPostFx)
             {
@@ -783,7 +783,15 @@ public static unsafe class ShaderSystem
         return ctx.Shaders + handle.Index;
     }
 
-    private static nint CompileStage(nint device, string hlslSource, string entryPoint, ShaderCross.ShaderStage stage, string debugName, out uint numSamplers, LogState* log)
+    private static nint CompileStage(
+        nint device,
+        string hlslSource,
+        string entryPoint,
+        ShaderCross.ShaderStage stage,
+        string debugName,
+        ShaderVertexLayout layout,
+        out uint numSamplers,
+        LogState* log)
     {
         numSamplers = 0;
         nint spirvPtr = ShaderCross.CompileSPIRVFromHLSL(hlslSource, entryPoint, stage, out nuint spirvSize);
@@ -816,6 +824,7 @@ public static unsafe class ShaderSystem
             {
                 var meta = *(ShaderCross.GraphicsShaderMetadata*)metaPtr;
                 var resInfo = meta.ResourceInfo;
+                ValidateStageMetadata(debugName, entryPoint, stage, layout, in meta, log);
                 numSamplers = resInfo.NumSamplers;
                 nint shader = ShaderCross.CompileGraphicsShaderFromSPIRV(
                     device, spirvPtr, spirvSize, entryPoint, stage, in resInfo, 0);
@@ -841,6 +850,60 @@ public static unsafe class ShaderSystem
         finally
         {
             SDL.Free(spirvPtr);
+        }
+    }
+
+    private static void ValidateStageMetadata(
+        string debugName,
+        string entryPoint,
+        ShaderCross.ShaderStage stage,
+        ShaderVertexLayout layout,
+        in ShaderCross.GraphicsShaderMetadata meta,
+        LogState* log)
+    {
+        if (layout != ShaderVertexLayout.InstancedQuad)
+        {
+            return;
+        }
+
+        ShaderCross.GraphicsShaderResourceInfo resInfo = meta.ResourceInfo;
+        if (stage == ShaderCross.ShaderStage.Vertex)
+        {
+            if (meta.NumInputs != 0u ||
+                resInfo.NumStorageBuffers > 1u ||
+                resInfo.NumUniformBuffers > 2u ||
+                resInfo.NumSamplers != 0u ||
+                resInfo.NumStorageTextures != 0u)
+            {
+                string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad vertex bindings " +
+                             $"(inputs={meta.NumInputs} [max 0], storageBuffers={resInfo.NumStorageBuffers} [max 1], " +
+                             $"uniformBuffers={resInfo.NumUniformBuffers} [max 2], samplers={resInfo.NumSamplers} [max 0], " +
+                             $"storageTextures={resInfo.NumStorageTextures} [max 0]).";
+                if (log != null)
+                {
+                    LogSystem.Error(log, $"{msg}");
+                }
+
+                throw new InvalidOperationException(msg);
+            }
+        }
+        else if (stage == ShaderCross.ShaderStage.Fragment)
+        {
+            if (resInfo.NumSamplers > 1u ||
+                resInfo.NumStorageBuffers != 0u ||
+                resInfo.NumStorageTextures != 0u ||
+                resInfo.NumUniformBuffers > 1u)
+            {
+                string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad fragment bindings " +
+                             $"(samplers={resInfo.NumSamplers} [max 1], storageBuffers={resInfo.NumStorageBuffers} [max 0], " +
+                             $"storageTextures={resInfo.NumStorageTextures} [max 0], uniformBuffers={resInfo.NumUniformBuffers} [max 1]).";
+                if (log != null)
+                {
+                    LogSystem.Error(log, $"{msg}");
+                }
+
+                throw new InvalidOperationException(msg);
+            }
         }
     }
 

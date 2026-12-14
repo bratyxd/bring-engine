@@ -1380,10 +1380,11 @@ public sealed unsafe class UiWorkspace
                     caseSensitiveMatch: true);
                 if (shaderPick.Changed)
                 {
-                    node.ShaderName = FixedString256.From(shaderPick.NewValue);
+                    string normalizedShader = string.IsNullOrWhiteSpace(shaderPick.NewValue) ? string.Empty : shaderPick.NewValue.Trim();
+                    node.ShaderName = FixedString256.From(normalizedShader);
                     changed = true;
                     commit = true;
-                    curShader = shaderPick.NewValue;
+                    curShader = normalizedShader;
                 }
 
                 if (KindUsesFont(node.Kind))
@@ -1407,7 +1408,8 @@ public sealed unsafe class UiWorkspace
                         caseSensitiveMatch: true);
                     if (textShaderPick.Changed)
                     {
-                        node.TextShaderName = FixedString256.From(textShaderPick.NewValue);
+                        string normalizedTextShader = string.IsNullOrWhiteSpace(textShaderPick.NewValue) ? string.Empty : textShaderPick.NewValue.Trim();
+                        node.TextShaderName = FixedString256.From(normalizedTextShader);
                         changed = true;
                         commit = true;
                     }

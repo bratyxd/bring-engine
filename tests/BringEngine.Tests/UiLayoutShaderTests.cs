@@ -23,6 +23,7 @@ public static unsafe class UiLayoutShaderTests
         Console.WriteLine("\n=== UI Layout Shader Wiring & Pool Isolation Tests ===");
         Assert.Run("UiLayoutShader_JsonRoundTripLegacyAndInvalidRollback", &TestJsonRoundTripLegacyAndInvalidRollback);
         Assert.Run("UiLayoutShader_RenderResolutionPoolIsolationAndZeroGc", &TestRenderResolutionPoolIsolationAndZeroGc);
+        Assert.Run("UiLayoutShader_WhitespaceTrimmedShaderLookup_ZeroGc", &TestWhitespaceTrimmedShaderLookupZeroGc);
     }
 
     private static void TestJsonRoundTripLegacyAndInvalidRollback()
@@ -574,5 +575,133 @@ public static unsafe class UiLayoutShaderTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "UiLayoutShader render/pool isolation test zero native leaks");
+    }
+
+    private static void TestWhitespaceTrimmedShaderLookupZeroGc()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        EngineAllocators alloc = EngineAllocators.Create(8 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 256 * 1024);
+        LinearArena bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        LinearArena layoutArena = LinearArena.Create(256 * 1024);
+        BundleId bundleId = BundleId.Create(92u, 1u);
+
+        try
+        {
+            EngineWorld world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 256, maxParticles: 32);
+            SceneId uiScene = SceneId.Create(22u, 1u);
+            CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, uiScene, depthOrder: 100, layerMask: 1u << 31);
+
+            TextureHandle whiteTex = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("trim_ui_white"));
+            FontHandle uiFont = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("trim_ui_font"), 32f, 512, 6);
+
+            ShaderHandle hRounded = ShaderHandle.Create(15u, 1u);
+            ShaderHandle hTextGold = ShaderHandle.Create(16u, 1u);
+            Assert.True(AssetSystem.RegisterShader(ref world.Assets, BuiltInUiShaders.RoundedPanelId, hRounded), "Register rounded panel shader");
+            Assert.True(AssetSystem.RegisterShader(ref world.Assets, StringId.Hash("custom/gold_text"), hTextGold), "Register custom/gold_text shader");
+
+            UiContext ui = UiContext.Create(ref alloc.Persistent, whiteTex, uiFont, maxNodes: 64, maxWidgets: 64);
+
+            ReadOnlySpan<byte> paddedJson = """
+            {
+              "schemaVersion": 1,
+              "name": "trimmed_shaders",
+              "referenceWidth": 1280,
+              "referenceHeight": 720,
+              "nodes": [
+                {
+                  "id": "padded_root",
+                  "kind": "Container",
+                  "shader": "  builtin/ui_rounded_panel\t ",
+                  "style": {
+                    "width": { "mode": "Fixed", "value": 400 },
+                    "height": { "mode": "Fixed", "value": 240 },
+                    "backgroundColor": [0.2, 0.3, 0.4, 1.0],
+                    "shaderParams": [12, 0, 0, 0]
+                  },
+                  "children": [
+                    {
+                      "id": "padded_btn",
+                      "kind": "Button",
+                      "text": "GO",
+                      "shader": "\r\n builtin/ui_rounded_panel  ",
+                      "textShader": "\t custom/gold_text \n",
+                      "style": {
+                        "width": { "mode": "Fixed", "value": 180 },
+                        "height": { "mode": "Fixed", "value": 48 },
+                        "shaderParams": [8, 1, 0.2, 0]
+                      }
+                    },
+                    {
+                      "id": "whitespace_only",
+                      "kind": "Container",
+                      "shader": "   \t\r\n  ",
+                      "style": {
+                        "width": { "mode": "Fixed", "value": 100 },
+                        "height": { "mode": "Fixed", "value": 40 },
+                        "backgroundColor": [0.5, 0.5, 0.5, 1.0]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+            """u8;
+
+            Assert.True(UiLayoutSystem.TryLoadFromBytes(paddedJson, ref layoutArena, out UiLayoutAsset asset, out string err), $"Padded shader .ui.json loads ({err})");
+            UiLayoutState state = UiLayoutSystem.CreateState(ref alloc.Persistent, in asset);
+
+            InputState input = default;
+            input.BeginFrame();
+
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in asset, ref state, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+
+            Assert.Equal(3, ui.PoolSpriteAllocated, "3 sprites emitted (padded_root, padded_btn, whitespace_only)");
+            Assert.Equal(1, ui.PoolTextAllocated, "1 text slot emitted (padded_btn)");
+
+            SpriteData* spRoot = RenderComponentSystem.TryGetSprite(in world.RenderComponents, ui.PoolSpriteHandles[0]);
+            SpriteData* spBtn = RenderComponentSystem.TryGetSprite(in world.RenderComponents, ui.PoolSpriteHandles[1]);
+            SpriteData* spWs = RenderComponentSystem.TryGetSprite(in world.RenderComponents, ui.PoolSpriteHandles[2]);
+            TextData* tdBtn = RenderComponentSystem.TryGetText(in world.RenderComponents, ui.PoolTextHandles[0]);
+
+            Assert.True(spRoot != null && spRoot->CustomShader == hRounded, "Padded '  builtin/ui_rounded_panel\\t ' resolved to hRounded");
+            Assert.True(spBtn != null && spBtn->CustomShader == hRounded, "Padded button shader resolved to hRounded");
+            Assert.True(spWs != null && !spWs->CustomShader.IsValid, "Whitespace-only shader resolves to Invalid");
+            Assert.True(tdBtn != null && tdBtn->CustomShader == hTextGold, "Padded '\\t custom/gold_text \\n' resolved to hTextGold");
+
+            // Warm-up + 0-GC steady-state verification
+            for (int w = 0; w < 2; w++)
+            {
+                UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+                UiLayoutSystem.Render(ref ui, in asset, ref state, in input, in world.Assets);
+                UiSystem.EndFrameAndLayout(ref ui, in input);
+                UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            }
+
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int f = 0; f < 30; f++)
+            {
+                UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+                UiLayoutSystem.Render(ref ui, in asset, ref state, in input, in world.Assets);
+                UiSystem.EndFrameAndLayout(ref ui, in input);
+                UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, gcAfter - gcBefore, "Trimmed shader lookup allocates 0 GC bytes over 30 frames");
+
+            UiSystem.ClearWorldPool(ref ui, ref world);
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+        }
+        finally
+        {
+            layoutArena.Dispose();
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "UiLayoutShader trimmed lookup test zero native leaks");
     }
 }

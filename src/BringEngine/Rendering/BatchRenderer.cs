@@ -1410,7 +1410,7 @@ public static unsafe class BatchRenderer
                 }
 
                 ShaderHandle sh = b.Shader.IsValid ? b.Shader : gpu.BuiltinSpriteShader;
-                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinSpriteShader);
+                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinSpriteShader, maxFragmentSamplers: 1);
                 if (sSlot == null)
                 {
                     continue;
@@ -1606,7 +1606,7 @@ public static unsafe class BatchRenderer
                 }
 
                 ShaderHandle sh = b.Shader.IsValid ? b.Shader : gpu.BuiltinParticleShader;
-                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinParticleShader);
+                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinParticleShader, maxFragmentSamplers: 1);
                 if (sSlot == null)
                 {
                     continue;
@@ -1702,7 +1702,7 @@ public static unsafe class BatchRenderer
                 }
 
                 ShaderHandle sh = b.Shader.IsValid ? b.Shader : gpu.BuiltinSdfTextShader;
-                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinSdfTextShader);
+                GpuShaderSlot* sSlot = ResolveShaderSlot(ref gpu, sh, ShaderVertexLayout.InstancedQuad, gpu.BuiltinSdfTextShader, maxFragmentSamplers: 1);
                 if (sSlot == null)
                 {
                     continue;
@@ -1973,13 +1973,15 @@ public static unsafe class BatchRenderer
         ref GpuContext gpu,
         ShaderHandle handle,
         ShaderVertexLayout expectedLayout,
-        ShaderHandle fallbackHandle)
+        ShaderHandle fallbackHandle,
+        byte maxFragmentSamplers = byte.MaxValue)
     {
         GpuShaderSlot* sSlot = ShaderSystem.TryGetShader(in gpu, handle);
         if (sSlot == null)
         {
             return ShaderSystem.TryGetShader(in gpu, fallbackHandle);
         }
+
         if (sSlot->Layout != expectedLayout)
         {
             if (sSlot->WarnedLayoutMismatch == 0)
@@ -1990,8 +1992,24 @@ public static unsafe class BatchRenderer
                     LogSystem.Warn(gpu.Log, $"Shader {handle} layout mismatch ({sSlot->Layout} != {expectedLayout}); falling back to built-in shader");
                 }
             }
+
             return ShaderSystem.TryGetShader(in gpu, fallbackHandle);
         }
+
+        if (sSlot->FragmentSamplerCount > maxFragmentSamplers)
+        {
+            if (sSlot->WarnedLayoutMismatch == 0)
+            {
+                sSlot->WarnedLayoutMismatch = 1;
+                if (gpu.Log != null)
+                {
+                    LogSystem.Warn(gpu.Log, $"Shader {handle} ({expectedLayout}) requires {sSlot->FragmentSamplerCount} fragment samplers (> max {maxFragmentSamplers}); falling back to built-in shader");
+                }
+            }
+
+            return ShaderSystem.TryGetShader(in gpu, fallbackHandle);
+        }
+
         return sSlot;
     }
 

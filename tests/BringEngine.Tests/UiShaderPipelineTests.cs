@@ -29,6 +29,7 @@ public static unsafe class UiShaderPipelineTests
         if (!headlessOnly)
         {
             Assert.Run("Gpu_BuiltInUiShaders_CompileRegisterProtectAndRender", &TestGpuBuiltInUiShadersCompileRegisterAndRender);
+            Assert.Run("Gpu_InstancedQuad_RejectsMismatchedBindingsCleanly", &TestGpuInstancedQuadRejectsMismatchedBindingsCleanly);
         }
     }
 
@@ -783,5 +784,178 @@ public static unsafe class UiShaderPipelineTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GPU built-in UI shaders test");
+    }
+
+    private static void TestGpuInstancedQuadRejectsMismatchedBindingsCleanly()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
+
+        PlatformWindow window = PlatformSystem.InitWindow("BringEngine InstancedQuad Validation Test", 160, 120, hidden: true);
+        GpuContext* gpu = alloc.Persistent.Alloc<GpuContext>(1, 64);
+        GpuSystem.Init(gpu, window.Window, ref alloc.Persistent, ref world.Assets, debugMode: true);
+
+        static int CountAliveShaderSlots(in GpuContext ctx)
+        {
+            int alive = 0;
+            for (int i = 0; i < ctx.MaxShaders; i++)
+            {
+                if (ctx.Shaders[i].Alive != 0)
+                {
+                    alive++;
+                }
+            }
+
+            return alive;
+        }
+
+        try
+        {
+            int slotsBefore = CountAliveShaderSlots(in *gpu);
+
+            // 1. Mesh3D-style shader with vertex attribute inputs + 2 VS storage buffers must be rejected for InstancedQuad
+            const string Mesh3DStyleHlsl = """
+                #pragma pack_matrix(column_major)
+
+                struct VSInput
+                {
+                    float3 Position : TEXCOORD0;
+                    float2 Uv       : TEXCOORD1;
+                    uint   InstId   : SV_InstanceID;
+                };
+
+                StructuredBuffer<float4> Buf0 : register(t0, space0);
+                StructuredBuffer<float4> Buf1 : register(t1, space0);
+
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(VSInput input)
+                {
+                    PSInput o;
+                    float4 b = Buf0[input.InstId] + Buf1[input.InstId];
+                    o.ClipPos = float4(input.Position + b.xyz, 1.0);
+                    o.Uv = input.Uv;
+                    return o;
+                }
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return float4(input.Uv, 0.0, 1.0);
+                }
+                """;
+
+            bool threwMesh3D = false;
+            try
+            {
+                _ = ShaderSystem.CompileFromSource(
+                    ref *gpu,
+                    Mesh3DStyleHlsl,
+                    "bad_mesh3d_as_instanced_quad",
+                    ShaderVertexLayout.InstancedQuad,
+                    SDL.GPUCullMode.None);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threwMesh3D = ex.Message.Contains("InstancedQuad", StringComparison.Ordinal);
+            }
+
+            Assert.True(threwMesh3D, "Mesh3D shader with vertex inputs & 2 VS storage buffers throws InvalidOperationException for InstancedQuad");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Zero GPU shader slots leaked after rejected Mesh3D VS compile");
+
+            // 2. Valid InstancedQuad VS + 2-sampler fragment shader must be rejected (and cleanly release the already-created VS)
+            const string TwoSamplerPsHlsl = """
+                #pragma pack_matrix(column_major)
+
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+                {
+                    PSInput o;
+                    o.ClipPos = float4(0.0, 0.0, 0.0, 1.0);
+                    o.Uv = float2(0.5, 0.5);
+                    return o;
+                }
+
+                SamplerState Samp0 : register(s0, space2);
+                Texture2D Tex0     : register(t0, space2);
+                SamplerState Samp1 : register(s1, space2);
+                Texture2D Tex1     : register(t1, space2);
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return Tex0.Sample(Samp0, input.Uv) + Tex1.Sample(Samp1, input.Uv);
+                }
+                """;
+
+            bool threwTwoSampler = false;
+            try
+            {
+                _ = ShaderSystem.CompileFromSource(
+                    ref *gpu,
+                    TwoSamplerPsHlsl,
+                    "bad_2sampler_instanced_quad",
+                    ShaderVertexLayout.InstancedQuad,
+                    SDL.GPUCullMode.None);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threwTwoSampler = ex.Message.Contains("InstancedQuad", StringComparison.Ordinal);
+            }
+
+            Assert.True(threwTwoSampler, "2-sampler fragment shader throws InvalidOperationException for InstancedQuad");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Zero GPU shader slots leaked after rejected 2-sampler PS compile");
+
+            // 3. Valid 0-sampler procedural InstancedQuad shader compiles and releases cleanly afterwards
+            const string ValidProceduralUiHlsl = """
+                #pragma pack_matrix(column_major)
+
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+                {
+                    PSInput o;
+                    o.ClipPos = float4(0.0, 0.0, 0.0, 1.0);
+                    o.Uv = float2(0.5, 0.5);
+                    return o;
+                }
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return float4(input.Uv, 1.0, 1.0);
+                }
+                """;
+
+            ShaderHandle validHandle = ShaderSystem.CompileFromSource(
+                ref *gpu,
+                ValidProceduralUiHlsl,
+                "valid_procedural_instanced_quad",
+                ShaderVertexLayout.InstancedQuad,
+                SDL.GPUCullMode.None);
+            Assert.True(validHandle.IsValid, "Valid procedural InstancedQuad shader compiles cleanly after rejections");
+            Assert.Equal(slotsBefore + 1, CountAliveShaderSlots(in *gpu), "Valid shader occupies exactly 1 slot");
+            Assert.True(ShaderSystem.ReleaseShader(ref *gpu, validHandle), "Valid shader releases cleanly");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Releasing valid shader returns slot count to baseline");
+        }
+        finally
+        {
+            GpuSystem.Dispose(ref *gpu, ref world.Assets);
+            PlatformSystem.Shutdown(ref window);
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GPU InstancedQuad validation test");
     }
 }

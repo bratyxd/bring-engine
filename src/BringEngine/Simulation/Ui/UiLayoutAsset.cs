@@ -939,20 +939,28 @@ public static unsafe class UiLayoutSystem
         int shaderLen = Math.Clamp(node->ShaderName.Length, 0, FixedString256.MaxBytes);
         if (shaderLen > 0 && assets.ShaderByName.Capacity > 0)
         {
-            StringId shaderKey = StringId.HashUtf8(new ReadOnlySpan<byte>(node->ShaderName.Data, shaderLen));
-            if (AssetSystem.TryFindShader(in assets, shaderKey, out ShaderHandle foundShader))
+            ReadOnlySpan<byte> shaderSpan = TrimAsciiWhitespace(new ReadOnlySpan<byte>(node->ShaderName.Data, shaderLen));
+            if (shaderSpan.Length > 0)
             {
-                localStyle.CustomShader = foundShader;
+                StringId shaderKey = StringId.HashUtf8(shaderSpan);
+                if (AssetSystem.TryFindShader(in assets, shaderKey, out ShaderHandle foundShader))
+                {
+                    localStyle.CustomShader = foundShader;
+                }
             }
         }
 
         int textShaderLen = Math.Clamp(node->TextShaderName.Length, 0, FixedString256.MaxBytes);
         if (textShaderLen > 0 && assets.ShaderByName.Capacity > 0)
         {
-            StringId textShaderKey = StringId.HashUtf8(new ReadOnlySpan<byte>(node->TextShaderName.Data, textShaderLen));
-            if (AssetSystem.TryFindShader(in assets, textShaderKey, out ShaderHandle foundTextShader))
+            ReadOnlySpan<byte> textShaderSpan = TrimAsciiWhitespace(new ReadOnlySpan<byte>(node->TextShaderName.Data, textShaderLen));
+            if (textShaderSpan.Length > 0)
             {
-                localStyle.TextCustomShader = foundTextShader;
+                StringId textShaderKey = StringId.HashUtf8(textShaderSpan);
+                if (AssetSystem.TryFindShader(in assets, textShaderKey, out ShaderHandle foundTextShader))
+                {
+                    localStyle.TextCustomShader = foundTextShader;
+                }
             }
         }
 
@@ -1086,6 +1094,30 @@ public static unsafe class UiLayoutSystem
         ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(src->Data, len);
         Utf8.ToUtf16(utf8, charScratch, out _, out int charsWritten, replaceInvalidSequences: true, isFinalBlock: true);
         return charScratch.Slice(0, charsWritten);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> bytes)
+    {
+        int start = 0;
+        int end = bytes.Length;
+        while (start < end && IsAsciiWhitespace(bytes[start]))
+        {
+            start++;
+        }
+
+        while (end > start && IsAsciiWhitespace(bytes[end - 1]))
+        {
+            end--;
+        }
+
+        return bytes.Slice(start, end - start);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAsciiWhitespace(byte b)
+    {
+        return b == (byte)' ' || (b >= (byte)'\t' && b <= (byte)'\r');
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

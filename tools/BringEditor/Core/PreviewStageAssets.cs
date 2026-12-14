@@ -325,6 +325,8 @@ public sealed unsafe class PreviewStageAssets
 
     internal bool HasFailedAssets => _failedAssetKeys.Count > 0;
 
+    internal bool HasFailedShaders => _failedShaderKeys.Count > 0 || _failedShaderFiles.Count > 0;
+
     internal bool ContainsLoadedFile(string fullPath)
     {
         return _loadedFileStamps.Count > 0 &&
@@ -543,6 +545,11 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return false;
+        }
+
         if (_failedShaderKeys.Contains(trimmed))
         {
             return false;
@@ -553,10 +560,7 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(projectRoot))
-        {
-            EnsureIndexForRoot(projectRoot, ref world);
-        }
+        EnsureIndexForRoot(projectRoot, ref world);
 
         if (!TryResolveProjectShaderFilePath(projectRoot, trimmed, out string fullPath) ||
             !TryCanonicalizePath(fullPath, out string canonicalFile))
@@ -739,6 +743,8 @@ public sealed unsafe class PreviewStageAssets
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
+        _failedShaderKeys.Clear();
+        _failedShaderFiles.Clear();
     }
 
     /// <summary>
@@ -776,6 +782,8 @@ public sealed unsafe class PreviewStageAssets
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
+        _failedShaderKeys.Clear();
+        _failedShaderFiles.Clear();
 
         if (requiresReload)
         {
@@ -845,6 +853,8 @@ public sealed unsafe class PreviewStageAssets
             _indexedProjectRoot = normalizedRoot;
             _indexRevision++;
             _failedAssetKeys.Clear();
+            _failedShaderKeys.Clear();
+            _failedShaderFiles.Clear();
             workspacesNeedRefresh = structuralChange || changedFailedFile;
             return;
         }
@@ -870,6 +880,8 @@ public sealed unsafe class PreviewStageAssets
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
+        _failedShaderKeys.Clear();
+        _failedShaderFiles.Clear();
 
         if (requiresReload)
         {

@@ -146,6 +146,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
+      - name: Run BringUiImport Tests (Node.js)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test tools/BringUiImport/test/dom-to-bring.test.mjs
       - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
         shell: pwsh
         run: |
@@ -207,6 +212,8 @@ jobs:
         run: |
           xvfb-run -a dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
+      - name: Run BringUiImport Tests (Node.js)
+        run: node --test tools/BringUiImport/test/dom-to-bring.test.mjs
       - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
         run: |
           dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64
@@ -256,6 +263,8 @@ jobs:
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (Headless)
         run: dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
+      - name: Run BringUiImport Tests (Node.js)
+        run: node --test tools/BringUiImport/test/dom-to-bring.test.mjs
       - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
         run: |
           dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64
@@ -306,9 +315,11 @@ jobs:
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringPacker/ "${ROOT}/tools/BringPacker/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringRig2D/ "${ROOT}/tools/BringRig2D/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor/ "${ROOT}/tools/BringEditor/"
+          rsync -a --exclude='node_modules/' tools/BringUiImport/ "${ROOT}/tools/BringUiImport/"
           (cd dist && zip -qr "${SDK_NAME}.zip" "${SDK_NAME}")
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/AGENTS.md"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/src/BringEngine/BringEngine.csproj"
+          unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/tools/BringUiImport/bring-ui-import.mjs"
           ls -lh "dist/${SDK_NAME}.zip"
       - name: Bump tag and publish docs-only GitHub Release
         run: |

@@ -15486,6 +15486,62 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Headless no-GPU mode unexpectedly reported built-in shader registered without prior registration.");
             }
 
+            // Regression (P2-1): empty/whitespace projectRoot must NOT poison failed-shader cache or log spurious warnings,
+            // and non-reload RefreshProjectIndex / RefreshProjectIndexForHotReload paths must clear failed shader entries.
+            GpuContext fakeGpu = new GpuContext { Initialized = 1, Device = (nint)1 };
+            stageAssets.AttachGpu(&fakeGpu, ref world);
+            try
+            {
+                int warnsBeforeEmptyRoot = console.WarnCount;
+                if (stageAssets.TryEnsureProjectUiShaderLoaded(string.Empty, "missing_ui_shader", ref world, console) ||
+                    stageAssets.TryEnsureProjectUiShaderLoaded("   ", "missing_ui_shader", ref world, console) ||
+                    stageAssets.HasFailedShaders ||
+                    console.WarnCount != warnsBeforeEmptyRoot)
+                {
+                    throw new InvalidOperationException("Empty/whitespace projectRoot unexpectedly poisoned failed-shader cache or logged a warning.");
+                }
+
+                // Missing shader under a real projectRoot caches failure and warns once
+                int warnsBeforeMissing = console.WarnCount;
+                if (stageAssets.TryEnsureProjectUiShaderLoaded(shaderTestDir, "missing_ui_shader", ref world, console) ||
+                    !stageAssets.HasFailedShaders ||
+                    console.WarnCount != warnsBeforeMissing + 1)
+                {
+                    throw new InvalidOperationException("Missing project UI shader did not cache failure or warn once.");
+                }
+
+                // Second attempt while cached must not re-warn
+                if (stageAssets.TryEnsureProjectUiShaderLoaded(shaderTestDir, "missing_ui_shader", ref world, console) ||
+                    console.WarnCount != warnsBeforeMissing + 1)
+                {
+                    throw new InvalidOperationException("Cached missing project UI shader unexpectedly re-warned.");
+                }
+
+                // RefreshProjectIndex(string) must clear failed shader entries
+                stageAssets.RefreshProjectIndex(shaderTestDir);
+                if (stageAssets.HasFailedShaders)
+                {
+                    throw new InvalidOperationException("RefreshProjectIndex(string) did not clear failed shader entries.");
+                }
+
+                // Re-populate failed shader entry and confirm RefreshProjectIndexForHotReload clears it too
+                _ = stageAssets.TryEnsureProjectUiShaderLoaded(shaderTestDir, "missing_ui_shader", ref world, console);
+                if (!stageAssets.HasFailedShaders)
+                {
+                    throw new InvalidOperationException("Expected failed shader cache to re-populate after RefreshProjectIndex.");
+                }
+
+                stageAssets.RefreshProjectIndexForHotReload(shaderTestDir, null, ref world, out _, out _, out _);
+                if (stageAssets.HasFailedShaders)
+                {
+                    throw new InvalidOperationException("RefreshProjectIndexForHotReload did not clear failed shader entries.");
+                }
+            }
+            finally
+            {
+                stageAssets.DetachGpu(ref world);
+            }
+
             // Register mock valid ShaderHandles for all 4 built-in UI shaders in AssetRegistry
             ShaderHandle hRounded = ShaderHandle.Create(11u, 1u);
             ShaderHandle hSheen = ShaderHandle.Create(12u, 1u);
