@@ -1,0 +1,2842 @@
+{
+  "schemaVersion": 1,
+  "name": "Aetherfall Main Menu",
+  "referenceWidth": 1920,
+  "referenceHeight": 1080,
+  "scaleMode": "Expand",
+  "scaleMatch": 1,
+  "nodes": [
+    {
+      "id": "main_menu_root",
+      "name": "Aetherfall Main Menu",
+      "parentIndex": -1,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Overlay",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "status_badge",
+      "name": "Server Status Badge",
+      "parentIndex": 0,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Row",
+        "width": {
+          "mode": "Fixed",
+          "value": 260
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 44
+        },
+        "padding": {
+          "left": 17,
+          "bottom": 9,
+          "right": 17,
+          "top": 9
+        },
+        "gap": 10,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Start",
+        "anchor": "TopRight",
+        "anchorOffset": [
+          -40,
+          -32
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.0588,
+          0.0902,
+          0.1647,
+          0.88
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.25,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          10,
+          1,
+          0.35,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "status_dot",
+      "name": "Online Indicator",
+      "parentIndex": 1,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 10
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 10
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.2039,
+          0.8275,
+          0.6,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false,
+        "shaderParams": [
+          5,
+          0,
+          0,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "status_label",
+      "name": "Status Text",
+      "parentIndex": 1,
+      "kind": "Label",
+      "visible": true,
+      "text": "REGION: US-EAST  |  18ms",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.25,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "nav_card",
+      "name": "Navigation Card",
+      "parentIndex": 0,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "ui/nav_card_768e57e5",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 460
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 412
+        },
+        "padding": {
+          "left": 34,
+          "bottom": 34,
+          "right": 34,
+          "top": 34
+        },
+        "gap": 16,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "MiddleLeft",
+        "anchorOffset": [
+          96,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false
+      }
+    },
+    {
+      "id": "brand_row",
+      "name": "Brand Header",
+      "parentIndex": 4,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Row",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 18,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "emblem_icon",
+      "name": "Aetherfall Emblem",
+      "parentIndex": 5,
+      "kind": "Image",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "ui/emblem_icon_ff5baf98",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 72
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 72
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "brand_titles",
+      "name": "Title Stack",
+      "parentIndex": 5,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Grow",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 4,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "title_label",
+      "name": "Game Title",
+      "parentIndex": 7,
+      "kind": "Label",
+      "visible": true,
+      "text": "AETHERFALL",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9725,
+          0.9804,
+          0.9882,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.875,
+        "lineSpacing": 1.0952,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "subtitle_label",
+      "name": "Subtitle",
+      "parentIndex": 7,
+      "kind": "Label",
+      "visible": true,
+      "text": "ORBITAL VANGUARD EDITION",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.2196,
+          0.7412,
+          0.9725,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.25,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "btn_play",
+      "name": "Play Campaign Button",
+      "parentIndex": 4,
+      "kind": "Button",
+      "visible": true,
+      "text": "PLAY CAMPAIGN",
+      "atlasRegion": "ui/btn_play_12995ebb",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_sheen",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 58
+        },
+        "padding": {
+          "left": 26,
+          "bottom": 14,
+          "right": 26,
+          "top": 14
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Center",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0.8784,
+          0.949,
+          0.9961,
+          1
+        ],
+        "pressedColor": [
+          0.7294,
+          0.902,
+          0.9922,
+          1
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9725,
+          0.9804,
+          0.9882,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.4583,
+        "lineSpacing": 1.15,
+        "textAlignH": "Center",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          0.6,
+          0.18,
+          0.45,
+          0.35
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "btn_loadout",
+      "name": "Loadout Button",
+      "parentIndex": 4,
+      "kind": "Button",
+      "visible": true,
+      "text": "LOADOUT",
+      "atlasRegion": "ui/btn_loadout_a3929d2e",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 50
+        },
+        "padding": {
+          "left": 21,
+          "bottom": 11,
+          "right": 21,
+          "top": 11
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Center",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0.94,
+          0.97,
+          1,
+          1
+        ],
+        "pressedColor": [
+          0.8,
+          0.84,
+          0.9,
+          1
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.8863,
+          0.9098,
+          0.9412,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3958,
+        "lineSpacing": 1.15,
+        "textAlignH": "Center",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false
+      }
+    },
+    {
+      "id": "btn_settings",
+      "name": "Settings Button",
+      "parentIndex": 4,
+      "kind": "Button",
+      "visible": true,
+      "text": "SETTINGS",
+      "atlasRegion": "ui/btn_loadout_a3929d2e",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 50
+        },
+        "padding": {
+          "left": 21,
+          "bottom": 11,
+          "right": 21,
+          "top": 11
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Center",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0.94,
+          0.97,
+          1,
+          1
+        ],
+        "pressedColor": [
+          0.8,
+          0.84,
+          0.9,
+          1
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.8863,
+          0.9098,
+          0.9412,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3958,
+        "lineSpacing": 1.15,
+        "textAlignH": "Center",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false
+      }
+    },
+    {
+      "id": "btn_quit",
+      "name": "Quit Button",
+      "parentIndex": 4,
+      "kind": "Button",
+      "visible": true,
+      "text": "QUIT TO DESKTOP",
+      "atlasRegion": "ui/btn_loadout_a3929d2e",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 50
+        },
+        "padding": {
+          "left": 21,
+          "bottom": 11,
+          "right": 21,
+          "top": 11
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Center",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0.94,
+          0.97,
+          1,
+          1
+        ],
+        "pressedColor": [
+          0.8,
+          0.84,
+          0.9,
+          1
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.8863,
+          0.9098,
+          0.9412,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3958,
+        "lineSpacing": 1.15,
+        "textAlignH": "Center",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false
+      }
+    },
+    {
+      "id": "settings_card",
+      "name": "Quick Settings Card",
+      "parentIndex": 0,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_gradient",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 480
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 540
+        },
+        "padding": {
+          "left": 28,
+          "bottom": 28,
+          "right": 28,
+          "top": 28
+        },
+        "gap": 14,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "MiddleRight",
+        "anchorOffset": [
+          -96,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.0863,
+          0.1294,
+          0.2196,
+          0.92
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          0,
+          16,
+          0.5179,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "tactical_header",
+      "name": "Tactical Header",
+      "parentIndex": 14,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Row",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "SpaceBetween",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "tactical_title",
+      "name": "Tactical Title",
+      "parentIndex": 15,
+      "kind": "Label",
+      "visible": true,
+      "text": "PILOT READINESS",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9725,
+          0.9804,
+          0.9882,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.5,
+        "lineSpacing": 1.1667,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "ult_cooldown",
+      "name": "Reactor Charge Meter",
+      "parentIndex": 15,
+      "kind": "Container",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_radial_fill",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fixed",
+          "value": 56
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 56
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.2196,
+          0.7412,
+          0.9725,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9725,
+          0.9804,
+          0.9882,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false,
+        "shaderParams": [
+          0.72,
+          0,
+          0.3,
+          1
+        ],
+        "blendMode": "Additive"
+      }
+    },
+    {
+      "id": "chk_vsync",
+      "name": "VSync Toggle",
+      "parentIndex": 14,
+      "kind": "Toggle",
+      "visible": true,
+      "text": "Enable VSync",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": true,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 42
+        },
+        "padding": {
+          "left": 12,
+          "bottom": 8,
+          "right": 12,
+          "top": 8
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Center",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.1176,
+          0.1608,
+          0.2314,
+          0.75
+        ],
+        "hoverColor": [
+          0.2376,
+          0.2808,
+          0.3514,
+          0.75
+        ],
+        "pressedColor": [
+          0,
+          0.0208,
+          0.0914,
+          0.75
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.2196,
+          0.7412,
+          0.9725,
+          1
+        ],
+        "textColor": [
+          0.8863,
+          0.9098,
+          0.9412,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.375,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          8,
+          0,
+          0,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "lbl_master_vol",
+      "name": "Master Volume Label",
+      "parentIndex": 14,
+      "kind": "Label",
+      "visible": true,
+      "text": "MASTER VOLUME",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.5804,
+          0.6392,
+          0.7216,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.2,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "sld_master_vol",
+      "name": "Master Volume Slider",
+      "parentIndex": 14,
+      "kind": "Slider",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0.75,
+      "defaultBool": false,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 24
+        },
+        "padding": {
+          "left": 3,
+          "bottom": 3,
+          "right": 3,
+          "top": 3
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.0588,
+          0.0902,
+          0.1647,
+          0.92
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.2196,
+          0.7412,
+          0.9725,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          6,
+          0,
+          0,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "lbl_xp",
+      "name": "Rank Progress Label",
+      "parentIndex": 14,
+      "kind": "Label",
+      "visible": true,
+      "text": "SEASON RANK PROGRESS (68%)",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.5804,
+          0.6392,
+          0.7216,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.2,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "bar_xp",
+      "name": "XP Progress Bar",
+      "parentIndex": 14,
+      "kind": "ProgressBar",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "ui/bar_xp_ee8e6159",
+      "font": "",
+      "min": 0,
+      "max": 100,
+      "defaultFloat": 68,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 20
+        },
+        "padding": {
+          "left": 4,
+          "bottom": 4,
+          "right": 4,
+          "top": 4
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 0.5,
+        "backgroundColor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.1333,
+          0.8275,
+          0.9333,
+          1
+        ],
+        "textColor": [
+          0.9451,
+          0.9608,
+          0.9765,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "lbl_callsign",
+      "name": "Callsign Label",
+      "parentIndex": 14,
+      "kind": "Label",
+      "visible": true,
+      "text": "PILOT CALLSIGN",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.5804,
+          0.6392,
+          0.7216,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.2,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "txt_callsign",
+      "name": "Callsign Input",
+      "parentIndex": 14,
+      "kind": "TextInput",
+      "visible": true,
+      "text": "VANGUARD-01",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 44
+        },
+        "padding": {
+          "left": 15,
+          "bottom": 9,
+          "right": 15,
+          "top": 9
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.0588,
+          0.0902,
+          0.1647,
+          0.95
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.9725,
+          0.9804,
+          0.9882,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.375,
+        "lineSpacing": 1.15,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          8,
+          1,
+          0.5388,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "briefing_scroll",
+      "name": "Mission Log ScrollArea",
+      "parentIndex": 14,
+      "kind": "ScrollArea",
+      "visible": true,
+      "text": "",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "shader": "builtin/ui_rounded_panel",
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Percent",
+          "value": 1
+        },
+        "height": {
+          "mode": "Fixed",
+          "value": 132
+        },
+        "padding": {
+          "left": 12,
+          "bottom": 10,
+          "right": 12,
+          "top": 10
+        },
+        "gap": 8,
+        "crossGap": 0,
+        "alignItems": "Start",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0.0353,
+          0.051,
+          0.0941,
+          0.85
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.3333,
+        "textAlignH": "Left",
+        "textAlignV": "Middle",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": true,
+        "blockPointer": true,
+        "disabled": false,
+        "shaderParams": [
+          8,
+          0,
+          0,
+          0
+        ],
+        "blendMode": "AlphaBlend"
+      }
+    },
+    {
+      "id": "log_1",
+      "name": "Log Entry 1",
+      "parentIndex": 25,
+      "kind": "Label",
+      "visible": true,
+      "text": "01. Orbital Beacon Alpha synchronized.",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.3333,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "log_2",
+      "name": "Log Entry 2",
+      "parentIndex": 25,
+      "kind": "Label",
+      "visible": true,
+      "text": "02. Shield capacitors nominal at 98%.",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.3333,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "log_3",
+      "name": "Log Entry 3",
+      "parentIndex": 25,
+      "kind": "Label",
+      "visible": true,
+      "text": "03. Squad drop pod ready in hangar bay 4.",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "None",
+        "anchorOffset": [
+          0,
+          0
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.7961,
+          0.8353,
+          0.8824,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3125,
+        "lineSpacing": 1.3333,
+        "textAlignH": "Left",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    },
+    {
+      "id": "footer_hint",
+      "name": "Controls Footer",
+      "parentIndex": 0,
+      "kind": "Label",
+      "visible": true,
+      "text": "ENTER / A Select  |  UP/DOWN Navigate  |  F1 Profiler  |  F11 Fullscreen",
+      "atlasRegion": "",
+      "font": "",
+      "min": 0,
+      "max": 1,
+      "defaultFloat": 0,
+      "defaultBool": false,
+      "style": {
+        "direction": "Column",
+        "width": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "height": {
+          "mode": "Fit",
+          "value": 0
+        },
+        "padding": {
+          "left": 0,
+          "bottom": 0,
+          "right": 0,
+          "top": 0
+        },
+        "gap": 0,
+        "crossGap": 0,
+        "alignItems": "Stretch",
+        "justifyContent": "Start",
+        "anchor": "BottomCenter",
+        "anchorOffset": [
+          0,
+          28
+        ],
+        "sliceScale": 1,
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "hoverColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "pressedColor": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "focusedBorderColor": [
+          0.35,
+          0.85,
+          1,
+          1
+        ],
+        "accentColor": [
+          0.25,
+          0.72,
+          0.98,
+          1
+        ],
+        "textColor": [
+          0.5804,
+          0.6392,
+          0.7216,
+          1
+        ],
+        "disabledColor": [
+          0.45,
+          0.48,
+          0.54,
+          0.75
+        ],
+        "fontScale": 0.3333,
+        "lineSpacing": 1.25,
+        "textAlignH": "Center",
+        "textAlignV": "Top",
+        "richTextEnabled": false,
+        "wrapText": false,
+        "clipChildren": false,
+        "blockPointer": false,
+        "disabled": false
+      }
+    }
+  ]
+}

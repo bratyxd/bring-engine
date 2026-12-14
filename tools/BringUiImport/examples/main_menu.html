@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
+  <title>Aetherfall Main Menu</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #060a14;
+      font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+      color: #f1f5f9;
+    }
+
+    .ui-root {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      background: transparent;
+    }
+
+    /* Top-right server badge (shader-backed rounded panel, zero texture bytes) */
+    .status-badge {
+      position: absolute;
+      top: 32px;
+      right: 40px;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      width: 260px;
+      height: 44px;
+      padding: 8px 16px;
+      background-color: rgba(15, 23, 42, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      border-radius: 10px;
+    }
+
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 5px;
+      background-color: #34d399;
+    }
+
+    .status-text {
+      font-size: 16px;
+      line-height: 20px;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+
+    /* Left main navigation panel (auto-baked 2x HiDPI 9-slice card) */
+    .nav-card {
+      position: absolute;
+      left: 96px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 16px;
+      width: 460px;
+      padding: 32px;
+      background: linear-gradient(180deg, rgba(17, 24, 39, 0.94) 0%, rgba(10, 15, 28, 0.96) 100%);
+      border: 2px solid rgba(56, 189, 248, 0.45);
+      border-radius: 18px;
+      box-shadow: 0 18px 42px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 0 rgba(148, 163, 184, 0.25);
+    }
+
+    .brand-row {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 18px;
+    }
+
+    .brand-titles {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex-grow: 1;
+    }
+
+    .game-title {
+      font-size: 42px;
+      line-height: 46px;
+      font-weight: 700;
+      color: #f8fafc;
+      white-space: nowrap;
+    }
+
+    .game-subtitle {
+      font-size: 16px;
+      line-height: 20px;
+      color: #38bdf8;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      width: 100%;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 24px;
+      font-size: 22px;
+      font-weight: 700;
+      color: #f8fafc;
+      text-align: center;
+      background: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
+      border: 2px solid #7dd3fc;
+      border-radius: 12px;
+      box-shadow: 0 6px 18px 0 rgba(14, 165, 233, 0.35);
+      cursor: pointer;
+    }
+
+    .btn-secondary {
+      width: 100%;
+      height: 50px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 20px;
+      font-size: 19px;
+      font-weight: 600;
+      color: #e2e8f0;
+      text-align: center;
+      background: linear-gradient(180deg, rgba(30, 41, 59, 0.92) 0%, rgba(15, 23, 42, 0.95) 100%);
+      border: 1px solid rgba(100, 116, 139, 0.55);
+      border-radius: 10px;
+      cursor: pointer;
+    }
+
+    /* Right quick-settings & tactical preview card (shader gradient panel) */
+    .settings-card {
+      position: absolute;
+      right: 96px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 14px;
+      width: 480px;
+      padding: 28px;
+      background: linear-gradient(180deg, rgba(22, 33, 56, 0.92) 0%, rgba(11, 17, 31, 0.96) 100%);
+      border-radius: 16px;
+    }
+
+    .section-header {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .section-title {
+      font-size: 24px;
+      line-height: 28px;
+      color: #f8fafc;
+      white-space: nowrap;
+    }
+
+    .radial-meter {
+      width: 56px;
+      height: 56px;
+      background-color: #38bdf8;
+    }
+
+    .toggle-row {
+      width: 100%;
+      height: 42px;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      padding: 8px 12px;
+      font-size: 18px;
+      color: #e2e8f0;
+      background-color: rgba(30, 41, 59, 0.75);
+      border-radius: 8px;
+    }
+
+    .field-label {
+      font-size: 15px;
+      line-height: 18px;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+
+    .slider-track {
+      width: 100%;
+      height: 24px;
+      padding: 3px;
+      background-color: rgba(15, 23, 42, 0.92);
+      border-radius: 6px;
+    }
+
+    .xp-bar {
+      width: 100%;
+      height: 20px;
+      padding: 3px;
+      background-color: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 6px;
+    }
+
+    .xp-fill {
+      width: 68%;
+      height: 100%;
+      background-color: #22d3ee;
+      border-radius: 4px;
+    }
+
+    .callsign-input {
+      width: 100%;
+      height: 44px;
+      padding: 8px 14px;
+      font-size: 18px;
+      color: #f8fafc;
+      background-color: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(100, 116, 139, 0.7);
+      border-radius: 8px;
+    }
+
+    .briefing-scroll {
+      width: 100%;
+      height: 132px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      background-color: rgba(9, 13, 24, 0.85);
+      border-radius: 8px;
+    }
+
+    .log-entry {
+      font-size: 15px;
+      line-height: 20px;
+      color: #cbd5e1;
+    }
+
+    /* Bottom-center footer hint */
+    .footer-hint {
+      position: absolute;
+      bottom: 28px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 16px;
+      line-height: 20px;
+      color: #94a3b8;
+      text-align: center;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div
+    class="ui-root"
+    data-ui-root
+    data-ui-id="main_menu_root"
+    data-ui-name="Aetherfall Main Menu"
+    data-ui-direction="Overlay"
+    data-ui-scale-mode="Expand"
+    data-ui-scale-match="1"
+  >
+    <!-- Top-right shader-backed status pill -->
+    <div
+      class="status-badge"
+      data-ui-id="status_badge"
+      data-ui-name="Server Status Badge"
+      data-ui-anchor="TopRight"
+      data-ui-shader="builtin/ui_rounded_panel"
+      data-ui-shader-params="10,1,0.35,0"
+    >
+      <div
+        class="status-dot"
+        data-ui-id="status_dot"
+        data-ui-name="Online Indicator"
+        data-ui-render="shader"
+      ></div>
+      <span class="status-text" data-ui-id="status_label" data-ui-name="Status Text">REGION: US-EAST  |  18ms</span>
+    </div>
+
+    <!-- Left main navigation card (auto-baked 2x HiDPI 9-slice + sheen primary button) -->
+    <section
+      class="nav-card"
+      data-ui-id="nav_card"
+      data-ui-name="Navigation Card"
+      data-ui-anchor="MiddleLeft"
+    >
+      <div class="brand-row" data-ui-id="brand_row" data-ui-name="Brand Header">
+        <svg
+          class="emblem"
+          data-ui-id="emblem_icon"
+          data-ui-name="Aetherfall Emblem"
+          width="72"
+          height="72"
+          viewBox="0 0 72 72"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+        >
+          <polygon points="36,4 66,36 36,68 6,36" fill="#0ea5e9" fill-opacity="0.22" stroke="#38bdf8" stroke-width="3" />
+          <polygon points="36,16 54,36 36,56 18,36" fill="#38bdf8" fill-opacity="0.85" />
+          <circle cx="36" cy="36" r="7" fill="#f8fafc" />
+        </svg>
+        <div class="brand-titles" data-ui-id="brand_titles" data-ui-name="Title Stack">
+          <h1 class="game-title" data-ui-id="title_label" data-ui-name="Game Title">AETHERFALL</h1>
+          <p class="game-subtitle" data-ui-id="subtitle_label" data-ui-name="Subtitle">ORBITAL VANGUARD EDITION</p>
+        </div>
+      </div>
+
+      <button
+        class="btn-primary"
+        data-ui-id="btn_play"
+        data-ui-name="Play Campaign Button"
+        data-ui-shader="builtin/ui_sheen"
+        data-ui-shader-params="0.6,0.18,0.45,0.35"
+        data-ui-hover-color="#e0f2fe"
+        data-ui-pressed-color="#bae6fd"
+      >
+        PLAY CAMPAIGN
+      </button>
+
+      <!-- Two identical secondary buttons: automatically deduplicated to ONE shared 9-slice atlas PNG! -->
+      <button class="btn-secondary" data-ui-id="btn_loadout" data-ui-name="Loadout Button">LOADOUT</button>
+      <button class="btn-secondary" data-ui-id="btn_settings" data-ui-name="Settings Button">SETTINGS</button>
+      <button class="btn-secondary" data-ui-id="btn_quit" data-ui-name="Quit Button">QUIT TO DESKTOP</button>
+    </section>
+
+    <!-- Right tactical quick-settings card (shader-backed angled gradient, zero PNG needed!) -->
+    <aside
+      class="settings-card"
+      data-ui-id="settings_card"
+      data-ui-name="Quick Settings Card"
+      data-ui-anchor="MiddleRight"
+      data-ui-render="shader"
+    >
+      <div class="section-header" data-ui-id="tactical_header" data-ui-name="Tactical Header">
+        <span class="section-title" data-ui-id="tactical_title" data-ui-name="Tactical Title">PILOT READINESS</span>
+        <div
+          class="radial-meter"
+          data-ui-id="ult_cooldown"
+          data-ui-name="Reactor Charge Meter"
+          data-ui-shader="builtin/ui_radial_fill"
+          data-ui-shader-params="0.72,0,0.3,1"
+          data-ui-blend="Additive"
+        ></div>
+      </div>
+
+      <label
+        class="toggle-row"
+        data-ui-id="chk_vsync"
+        data-ui-name="VSync Toggle"
+        data-ui-kind="Toggle"
+        data-ui-render="shader"
+        data-ui-checked="true"
+        data-ui-accent-color="#38bdf8"
+      >
+        <input type="checkbox" checked />
+        <span>Enable VSync</span>
+      </label>
+
+      <span class="field-label" data-ui-id="lbl_master_vol" data-ui-name="Master Volume Label">MASTER VOLUME</span>
+      <input
+        type="range"
+        class="slider-track"
+        data-ui-id="sld_master_vol"
+        data-ui-name="Master Volume Slider"
+        data-ui-render="shader"
+        min="0"
+        max="1"
+        step="0.01"
+        value="0.75"
+        data-ui-accent-color="#38bdf8"
+      />
+
+      <span class="field-label" data-ui-id="lbl_xp" data-ui-name="Rank Progress Label">SEASON RANK PROGRESS (68%)</span>
+      <div
+        class="xp-bar"
+        data-ui-id="bar_xp"
+        data-ui-name="XP Progress Bar"
+        data-ui-kind="ProgressBar"
+        data-ui-min="0"
+        data-ui-max="100"
+        data-ui-value="68"
+      >
+        <div class="xp-fill" data-ui-fill></div>
+      </div>
+
+      <span class="field-label" data-ui-id="lbl_callsign" data-ui-name="Callsign Label">PILOT CALLSIGN</span>
+      <input
+        type="text"
+        class="callsign-input"
+        data-ui-id="txt_callsign"
+        data-ui-name="Callsign Input"
+        data-ui-render="shader"
+        value="VANGUARD-01"
+      />
+
+      <div
+        class="briefing-scroll"
+        data-ui-id="briefing_scroll"
+        data-ui-name="Mission Log ScrollArea"
+        data-ui-render="shader"
+      >
+        <p class="log-entry" data-ui-id="log_1" data-ui-name="Log Entry 1">01. Orbital Beacon Alpha synchronized.</p>
+        <p class="log-entry" data-ui-id="log_2" data-ui-name="Log Entry 2">02. Shield capacitors nominal at 98%.</p>
+        <p class="log-entry" data-ui-id="log_3" data-ui-name="Log Entry 3">03. Squad drop pod ready in hangar bay 4.</p>
+      </div>
+    </aside>
+
+    <!-- Bottom-center prompt -->
+    <div
+      class="footer-hint"
+      data-ui-id="footer_hint"
+      data-ui-name="Controls Footer"
+      data-ui-anchor="BottomCenter"
+    >
+      ENTER / A Select  |  UP/DOWN Navigate  |  F1 Profiler  |  F11 Fullscreen
+    </div>
+  </div>
+</body>
+</html>

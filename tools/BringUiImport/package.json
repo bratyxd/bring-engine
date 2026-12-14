@@ -1,0 +1,28 @@
+{
+  "name": "bring-ui-import",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HTML/CSS Flexbox to Bring Engine .ui.json + 9-slice pack.json importer with 2x HiDPI chrome baking and UI shader support.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "bring-ui-import": "./bring-ui-import.mjs"
+  },
+  "scripts": {
+    "import": "node ./bring-ui-import.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  },
+  "optionalDependencies": {
+    "playwright": "^1.50.0"
+  }
+}
