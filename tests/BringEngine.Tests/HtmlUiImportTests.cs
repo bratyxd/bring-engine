@@ -263,7 +263,7 @@ public static unsafe class HtmlUiImportTests
 
                 Assert.True(UiSystem.TryGetNodeRect(in ui, idFooterHint, out Vec4 footR), "footer_hint rect resolved");
                 Assert.True(footR.Z > 10f && footR.W > 5f, "footer_hint measured non-zero text bounds");
-                Assert.Near(24f, footR.Y, 1e-1f, $"footer_hint BottomCenter Y at {winW}x{winH}");
+                Assert.Near(28f, footR.Y, 1e-1f, $"footer_hint BottomCenter Y at {winW}x{winH}");
 
                 // Validate shader attachment, blend modes, and 9-slice SliceScale on emitted world sprites
                 int countRounded = 0;

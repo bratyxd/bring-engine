@@ -628,6 +628,7 @@ public static unsafe class UiLayoutShaderTests
                       "style": {
                         "width": { "mode": "Fixed", "value": 180 },
                         "height": { "mode": "Fixed", "value": 48 },
+                        "backgroundColor": [0.2, 0.3, 0.4, 1.0],
                         "shaderParams": [8, 1, 0.2, 0]
                       }
                     },
