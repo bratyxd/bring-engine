@@ -40,6 +40,7 @@ public static unsafe class AuthoringDataTests
         Assert.Run("VfxAndLookRegressions", &TestVfxAndLookRegressions);
         Assert.Run("LevelDataRoundTripInstantiationAndQueries", &TestLevelDataRoundTripInstantiationAndQueries);
         Assert.Run("LevelData_OmitsSortingFields_AndLoadsLegacySortingJsonGracefully", &TestLevelDataLegacySortingCompatibility);
+        Assert.Run("LevelData_ShowcaseArenaEmptyParentGrouping", &TestShowcaseArenaEmptyParentGrouping);
         Assert.Run("LevelDataRegressions", &TestLevelDataRegressions);
         Assert.Run("UiLayoutRoundTripInteractionAndZeroGc", &TestUiLayoutRoundTripInteractionAndZeroGc);
         Assert.Run("UiLayoutRegressions", &TestUiLayoutRegressions);
@@ -3983,5 +3984,473 @@ public static unsafe class AuthoringDataTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Legacy level sorting compatibility test zero native leaks");
+    }
+
+    private static string FindShowcaseArenaLevelPath(out string showcaseDir)
+    {
+        string rel = Path.Combine("src", "ShowcaseGame", "assets", "scenes", "arena.blevel.json");
+        string[] seeds = { AppContext.BaseDirectory, Directory.GetCurrentDirectory() };
+        for (int s = 0; s < seeds.Length; s++)
+        {
+            string? dir = seeds[s];
+            for (int depth = 0; depth < 10 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string candidate = Path.Combine(dir, rel);
+                if (File.Exists(candidate))
+                {
+                    showcaseDir = Path.GetFullPath(Path.Combine(dir, "src", "ShowcaseGame"));
+                    return Path.GetFullPath(candidate);
+                }
+
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+        }
+
+        throw new FileNotFoundException($"Could not locate '{rel}' walking up from '{AppContext.BaseDirectory}' or '{Directory.GetCurrentDirectory()}'.");
+    }
+
+    private static void TestShowcaseArenaEmptyParentGrouping()
+    {
+        const int ExpectedObjectCount = 19;
+
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(6 * 1024 * 1024, 512 * 1024, 1 * 1024 * 1024, 256 * 1024);
+        var levelArena = LinearArena.Create(1 * 1024 * 1024);
+        var bundleArena = LinearArena.Create(4 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 512, 128);
+        BundleId bundleId = BundleId.Create(78, 1);
+
+        try
+        {
+            string arenaPath = FindShowcaseArenaLevelPath(out string showcaseDir);
+            Assert.True(
+                LevelDataSystem.TryLoadFromFile(arenaPath, ref levelArena, out LevelAssetData level, out string loadErr),
+                $"ShowcaseGame arena.blevel.json loaded cleanly ({loadErr})");
+
+            Assert.Equal(LevelDataSystem.CurrentSchemaVersion, level.SchemaVersion, "arena.blevel.json SchemaVersion");
+            Assert.Equal("Bring Arena", level.Name.ToString(), "arena.blevel.json Name");
+            Assert.Equal("assets/looks/arena.look.json", level.LookPresetPath.ToString(), "arena.blevel.json LookPresetPath");
+            Assert.Equal(ExpectedObjectCount, level.ObjectCount, "arena.blevel.json has 5 Empty group parents + 14 scene objects");
+            Assert.Equal(1, level.ColliderCount, "arena.blevel.json preserves top-level collider count");
+            Assert.Equal(10, level.MarkerCount, "arena.blevel.json preserves top-level marker count");
+
+            Assert.Equal(5, LevelDataSystem.CountObjectsByKind(in level, LevelObjectKind.Empty), "5 Empty parent containers");
+            Assert.Equal(9, LevelDataSystem.CountObjectsByKind(in level, LevelObjectKind.GltfModel), "9 GltfModel objects (8 pillars + energy_core)");
+            Assert.Equal(1, LevelDataSystem.CountObjectsByKind(in level, LevelObjectKind.ParticleEmitter), "1 ParticleEmitter object");
+            Assert.Equal(3, LevelDataSystem.CountObjectsByKind(in level, LevelObjectKind.PointLight), "3 PointLight objects");
+            Assert.Equal(1, LevelDataSystem.CountObjectsByKind(in level, LevelObjectKind.Camera), "1 Camera object");
+
+            // Verify every root object is an identity-transform Empty parent, every non-Empty object is
+            // parented under an earlier root Empty container, and there are zero cycles or invalid indices.
+            int envIdx = -1;
+            int propsIdx = -1;
+            int vfxIdx = -1;
+            int lightingIdx = -1;
+            int camerasIdx = -1;
+
+            int pillar0Idx = -1;
+            int pillar7Idx = -1;
+            int coreIdx = -1;
+            int sparksIdx = -1;
+            int cameraIdx = -1;
+
+            int envChildren = 0;
+            int propsChildren = 0;
+            int vfxChildren = 0;
+            int lightingChildren = 0;
+            int camerasChildren = 0;
+
+            for (int i = 0; i < level.ObjectCount; i++)
+            {
+                ref readonly LevelObjectData obj = ref level.Objects[i];
+                Assert.True(
+                    obj.ParentIndex >= -1 && obj.ParentIndex < level.ObjectCount && obj.ParentIndex != i,
+                    $"Object[{i}] '{obj.Name}' has valid non-self ParentIndex ({obj.ParentIndex})");
+
+                // Walk parent chain to prove acyclicity and depth <= 1
+                int cur = obj.ParentIndex;
+                int depth = 0;
+                while (cur >= 0)
+                {
+                    Assert.True(cur < level.ObjectCount, $"Object[{i}] ancestor index {cur} in range");
+                    Assert.True(cur != i, $"Object[{i}] has no parent cycle");
+                    depth++;
+                    Assert.True(depth <= level.ObjectCount, $"Object[{i}] parent chain terminates");
+                    cur = level.Objects[cur].ParentIndex;
+                }
+
+                if (obj.ParentIndex == -1)
+                {
+                    Assert.Equal((byte)LevelObjectKind.Empty, (byte)obj.Kind, $"Root object[{i}] '{obj.Name}' is an Empty group container");
+                    AssertVec3Near(Vec3.Zero, obj.Position, 1e-6f, $"Root Empty '{obj.Name}' has identity Position");
+                    AssertVec3Near(Vec3.Zero, obj.RotationEulerDeg, 1e-6f, $"Root Empty '{obj.Name}' has identity RotationEulerDeg");
+                    AssertVec3Near(Vec3.One, obj.Scale, 1e-6f, $"Root Empty '{obj.Name}' has identity Scale");
+
+                    string rootName = obj.Name.ToString();
+                    if (rootName == "Environment")
+                    {
+                        envIdx = i;
+                    }
+                    else if (rootName == "Props")
+                    {
+                        propsIdx = i;
+                    }
+                    else if (rootName == "VFX")
+                    {
+                        vfxIdx = i;
+                    }
+                    else if (rootName == "Lighting")
+                    {
+                        lightingIdx = i;
+                    }
+                    else if (rootName == "Cameras")
+                    {
+                        camerasIdx = i;
+                    }
+                }
+                else
+                {
+                    Assert.True(obj.Kind != LevelObjectKind.Empty, $"Child object[{i}] '{obj.Name}' is a concrete scene object");
+                    Assert.True(obj.ParentIndex < i, $"Parent of '{obj.Name}' appears before child in objects array");
+                    Assert.Equal(1, depth, $"Child object[{i}] '{obj.Name}' is at shallow depth 1");
+                    ref readonly LevelObjectData parentObj = ref level.Objects[obj.ParentIndex];
+                    Assert.Equal((byte)LevelObjectKind.Empty, (byte)parentObj.Kind, $"Parent of '{obj.Name}' is Empty");
+                    Assert.Equal(-1, parentObj.ParentIndex, $"Parent of '{obj.Name}' is a root container");
+
+                    if (obj.ParentIndex == envIdx)
+                    {
+                        Assert.Equal((byte)LevelObjectKind.GltfModel, (byte)obj.Kind, $"Environment child '{obj.Name}' is GltfModel");
+                        Assert.Equal("models/arena_pillar", obj.AssetName.ToString(), $"Environment child '{obj.Name}' uses models/arena_pillar");
+                        string envChildName = obj.Name.ToString();
+                        if (envChildName == "pillar_0")
+                        {
+                            pillar0Idx = i;
+                        }
+                        else if (envChildName == "pillar_7")
+                        {
+                            pillar7Idx = i;
+                        }
+
+                        envChildren++;
+                    }
+                    else if (obj.ParentIndex == propsIdx)
+                    {
+                        Assert.Equal((byte)LevelObjectKind.GltfModel, (byte)obj.Kind, $"Props child '{obj.Name}' is GltfModel");
+                        Assert.Equal("energy_core", obj.Name.ToString(), "Props contains energy_core");
+                        coreIdx = i;
+                        propsChildren++;
+                    }
+                    else if (obj.ParentIndex == vfxIdx)
+                    {
+                        Assert.Equal((byte)LevelObjectKind.ParticleEmitter, (byte)obj.Kind, $"VFX child '{obj.Name}' is ParticleEmitter");
+                        Assert.Equal("core_sparks", obj.Name.ToString(), "VFX contains core_sparks");
+                        sparksIdx = i;
+                        vfxChildren++;
+                    }
+                    else if (obj.ParentIndex == lightingIdx)
+                    {
+                        Assert.Equal((byte)LevelObjectKind.PointLight, (byte)obj.Kind, $"Lighting child '{obj.Name}' is PointLight");
+                        lightingChildren++;
+                    }
+                    else if (obj.ParentIndex == camerasIdx)
+                    {
+                        Assert.Equal((byte)LevelObjectKind.Camera, (byte)obj.Kind, $"Cameras child '{obj.Name}' is Camera");
+                        Assert.Equal("arena_camera", obj.Name.ToString(), "Cameras contains arena_camera");
+                        cameraIdx = i;
+                        camerasChildren++;
+                    }
+                }
+            }
+
+            Assert.True(envIdx >= 0 && propsIdx >= 0 && vfxIdx >= 0 && lightingIdx >= 0 && camerasIdx >= 0, "All 5 canonical Empty groups exist");
+            Assert.True(
+                pillar0Idx >= 0 && pillar7Idx >= 0 && coreIdx >= 0 && sparksIdx >= 0 && cameraIdx >= 0,
+                "All key spot-check object indices discovered dynamically");
+            Assert.Equal(8, envChildren, "Environment groups all 8 pillars");
+            Assert.Equal(1, propsChildren, "Props groups energy_core");
+            Assert.Equal(1, vfxChildren, "VFX groups core_sparks");
+            Assert.Equal(3, lightingChildren, "Lighting groups all 3 point lights");
+            Assert.Equal(1, camerasChildren, "Cameras groups arena_camera");
+
+            // Round-trip serialization preserves grouped hierarchy identically
+            byte[] serialized = LevelDataSystem.SerializeToUtf8(in level, indented: true);
+            Assert.True(
+                LevelDataSystem.TryLoadFromBytes(serialized, ref levelArena, out LevelAssetData roundTripped, out string rtErr),
+                $"Round-tripped arena.blevel.json loaded cleanly ({rtErr})");
+            AssertLevelsEqual(in level, in roundTripped, "arena.blevel.json round-trip");
+
+            // Register lightweight procedural GLBs matching ShowcaseGame's asset keys so InstantiateVisuals exercises full GltfModel parenting
+            var pillarSpec = GlbBuilder.CreateBoxSpec(new Vec3(1.5f, 4.2f, 1.5f), new ColorF(0.24f, 0.29f, 0.40f, 1f), new Vec3(0.03f, 0.08f, 0.14f), metallic: 0.45f, roughness: 0.38f);
+            byte[] pillarGlb = GlbBuilder.BuildGlb(in pillarSpec, includeDemoAnimation: false);
+            GltfHandle pillarGltf = GltfLoader.LoadFromMemory(
+                pillarGlb,
+                null,
+                ref bundleArena,
+                ref alloc.Scratch,
+                ref world.Assets,
+                ref world.Animations,
+                bundleId,
+                StringId.Hash("models/arena_pillar"));
+            Assert.True(pillarGltf.IsValid, "Registered procedural models/arena_pillar");
+
+            var coreSpec = GlbBuilder.CreateCrystalSpec(1.35f, 3.2f, new ColorF(0.15f, 0.85f, 1.0f, 0.85f), new Vec3(0.1f, 0.5f, 0.8f), skinned: false);
+            byte[] coreGlb = GlbBuilder.BuildGlb(in coreSpec, includeDemoAnimation: false);
+            GltfHandle coreGltf = GltfLoader.LoadFromMemory(
+                coreGlb,
+                null,
+                ref bundleArena,
+                ref alloc.Scratch,
+                ref world.Assets,
+                ref world.Animations,
+                bundleId,
+                StringId.Hash("models/energy_core"));
+            Assert.True(coreGltf.IsValid, "Registered procedural models/energy_core");
+
+            // Instantiate into EngineWorld and verify every child preserves its exact world transform
+            SceneId sc = SceneId.Create(78, 1);
+            SceneLighting lighting = SceneLighting.Default;
+            EntityId* objEntities = stackalloc EntityId[ExpectedObjectCount];
+
+            LevelInstanceSummary summary = LevelDataSystem.InstantiateVisuals(
+                ref world,
+                in roundTripped,
+                sc,
+                ref lighting,
+                ref alloc.Scratch,
+                objEntities,
+                ExpectedObjectCount,
+                baseDir: showcaseDir);
+
+            Assert.True(summary.SpawnedEntities >= ExpectedObjectCount, $"Expected >= {ExpectedObjectCount} entities spawned (got {summary.SpawnedEntities})");
+            Assert.True(summary.SpawnedMeshes >= 9, $"Expected >= 9 meshes spawned across pillars + core (got {summary.SpawnedMeshes})");
+            Assert.Equal(1, summary.SpawnedEmitters, "1 particle emitter instantiated (core_sparks)");
+            Assert.Equal(3, summary.AppliedPointLights, "3 point lights applied to SceneLighting");
+            Assert.Equal(1, summary.SpawnedCameras, "1 camera instantiated (arena_camera)");
+
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+            for (int i = 0; i < roundTripped.ObjectCount; i++)
+            {
+                Assert.True(objEntities[i].IsValid, $"Spawned entity[{i}] is valid");
+                ref readonly LevelObjectData obj = ref roundTripped.Objects[i];
+                int denseIdx = TransformSystem.GetDenseIndex(in world.Transforms, objEntities[i]);
+                Assert.True(denseIdx >= 0, $"Obj[{i}] '{obj.Name}' has valid TransformTable dense index");
+                EntityId expectedParent = obj.ParentIndex >= 0 ? objEntities[obj.ParentIndex] : EntityId.Invalid;
+                byte expectedDepth = (byte)(obj.ParentIndex >= 0 ? 1 : 0);
+                Assert.Equal(expectedParent, world.Transforms.Parent[denseIdx], $"Obj[{i}] '{obj.Name}' TransformTable.Parent wired");
+                Assert.Equal(expectedDepth, world.Transforms.Depth[denseIdx], $"Obj[{i}] '{obj.Name}' TransformTable.Depth == {expectedDepth}");
+
+                Mat4 expectedWorld = Mat4.CreateTRS(obj.Position, LevelDataSystem.EulerDegToQuat(obj.RotationEulerDeg), obj.Scale);
+                Mat4 actualWorld = TransformSystem.GetWorldMatrix(in world.Transforms, objEntities[i]);
+                Vec3 actualPos = TransformSystem.GetWorldPosition(in world.Transforms, objEntities[i]);
+
+                AssertVec3Near(obj.Position, actualPos, 1e-4f, $"Obj[{i}] '{obj.Name}' world position preserved under identity Empty parent");
+                AssertVec4Near(expectedWorld.C0, actualWorld.C0, 1e-4f, $"Obj[{i}] '{obj.Name}' WorldMatrix.C0");
+                AssertVec4Near(expectedWorld.C1, actualWorld.C1, 1e-4f, $"Obj[{i}] '{obj.Name}' WorldMatrix.C1");
+                AssertVec4Near(expectedWorld.C2, actualWorld.C2, 1e-4f, $"Obj[{i}] '{obj.Name}' WorldMatrix.C2");
+                AssertVec4Near(expectedWorld.C3, actualWorld.C3, 1e-4f, $"Obj[{i}] '{obj.Name}' WorldMatrix.C3");
+            }
+
+            // Verify spawned glTF MeshRenderers have propagated transforms (depth >= 2) and that
+            // translating an Empty parent shifts child pillars and their glTF mesh entities together.
+            int meshCount = world.RenderComponents.MeshRendererCount;
+            Assert.True(meshCount >= 9, $"Expected >= 9 spawned MeshRenderers (got {meshCount})");
+            ArenaMarker meshScratchMark = alloc.Scratch.SaveMarker();
+            try
+            {
+                Vec3* meshPosBefore = alloc.Scratch.Alloc<Vec3>(meshCount, 16);
+                byte* meshUnderEnv = alloc.Scratch.Alloc<byte>(meshCount, 16);
+                int envMeshCount = 0;
+                int propsMeshCount = 0;
+
+                for (int m = 0; m < meshCount; m++)
+                {
+                    EntityId meshEnt = world.RenderComponents.MeshRenderers[m].Entity;
+                    int md = TransformSystem.GetDenseIndex(in world.Transforms, meshEnt);
+                    Assert.True(md >= 0, $"MeshRenderer[{m}] has valid TransformTable dense index");
+                    Assert.True(
+                        world.Transforms.Depth[md] >= 2,
+                        $"MeshRenderer[{m}] has propagated transform depth >= 2 (got {world.Transforms.Depth[md]})");
+                    Vec3 mPos = world.Transforms.WorldPosition[md];
+                    Assert.True(
+                        float.IsFinite(mPos.X) && float.IsFinite(mPos.Y) && float.IsFinite(mPos.Z),
+                        $"MeshRenderer[{m}] has finite propagated WorldPosition");
+                    meshPosBefore[m] = mPos;
+
+                    EntityId rootAnc = meshEnt;
+                    int walkSteps = 0;
+                    while (walkSteps < 16)
+                    {
+                        int ad = TransformSystem.GetDenseIndex(in world.Transforms, rootAnc);
+                        Assert.True(ad >= 0, $"MeshRenderer[{m}] ancestor chain has valid dense index");
+                        EntityId nextParent = world.Transforms.Parent[ad];
+                        if (!nextParent.IsValid)
+                        {
+                            break;
+                        }
+
+                        rootAnc = nextParent;
+                        walkSteps++;
+                    }
+
+                    if (rootAnc == objEntities[envIdx])
+                    {
+                        meshUnderEnv[m] = 1;
+                        envMeshCount++;
+                    }
+                    else if (rootAnc == objEntities[propsIdx])
+                    {
+                        meshUnderEnv[m] = 0;
+                        propsMeshCount++;
+                    }
+                    else
+                    {
+                        Assert.True(false, $"MeshRenderer[{m}] root ancestor is neither Environment nor Props");
+                    }
+                }
+
+                Assert.True(envMeshCount >= 8, $"Expected >= 8 glTF meshes under Environment (got {envMeshCount})");
+                Assert.True(propsMeshCount >= 1, $"Expected >= 1 glTF mesh under Props (got {propsMeshCount})");
+
+                Vec3 envShift = new Vec3(12.5f, -3.25f, 7.75f);
+                TransformSystem.SetLocalPosition(ref world.Transforms, objEntities[envIdx], envShift);
+                TransformSystem.PropagateHierarchy(ref world.Transforms);
+
+                AssertVec3Near(
+                    roundTripped.Objects[pillar0Idx].Position + envShift,
+                    TransformSystem.GetWorldPosition(in world.Transforms, objEntities[pillar0Idx]),
+                    1e-4f,
+                    "Translating Environment shifts child pillar_0");
+                AssertVec3Near(
+                    roundTripped.Objects[pillar7Idx].Position + envShift,
+                    TransformSystem.GetWorldPosition(in world.Transforms, objEntities[pillar7Idx]),
+                    1e-4f,
+                    "Translating Environment shifts child pillar_7");
+                AssertVec3Near(
+                    roundTripped.Objects[coreIdx].Position,
+                    TransformSystem.GetWorldPosition(in world.Transforms, objEntities[coreIdx]),
+                    1e-4f,
+                    "Translating Environment does not shift Props/energy_core");
+
+                for (int m = 0; m < meshCount; m++)
+                {
+                    EntityId meshEnt = world.RenderComponents.MeshRenderers[m].Entity;
+                    Vec3 expectedMeshPos = meshUnderEnv[m] != 0 ? meshPosBefore[m] + envShift : meshPosBefore[m];
+                    AssertVec3Near(
+                        expectedMeshPos,
+                        TransformSystem.GetWorldPosition(in world.Transforms, meshEnt),
+                        1e-4f,
+                        $"MeshRenderer[{m}] propagated transform after Environment shift");
+                }
+
+                TransformSystem.SetLocalPosition(ref world.Transforms, objEntities[envIdx], Vec3.Zero);
+                TransformSystem.PropagateHierarchy(ref world.Transforms);
+                AssertVec3Near(
+                    roundTripped.Objects[pillar0Idx].Position,
+                    TransformSystem.GetWorldPosition(in world.Transforms, objEntities[pillar0Idx]),
+                    1e-4f,
+                    "Restoring Environment restores child pillar_0");
+                AssertVec3Near(
+                    meshPosBefore[0],
+                    TransformSystem.GetWorldPosition(in world.Transforms, world.RenderComponents.MeshRenderers[0].Entity),
+                    1e-4f,
+                    "Restoring Environment restores MeshRenderer[0]");
+            }
+            finally
+            {
+                alloc.Scratch.Rollback(meshScratchMark);
+            }
+
+            // Spot-check key object world positions, point lights, emitter preset, and camera against canonical arena.blevel.json layout
+            AssertVec3Near(new Vec3(10.543965f, 2.1f, 4.3341475f), TransformSystem.GetWorldPosition(in world.Transforms, objEntities[pillar0Idx]), 1e-4f, "pillar_0 world position");
+            AssertVec3Near(new Vec3(10.520415f, 2.1f, -4.3910007f), TransformSystem.GetWorldPosition(in world.Transforms, objEntities[pillar7Idx]), 1e-4f, "pillar_7 world position");
+            AssertVec3Near(new Vec3(0f, 0.25f, -5f), TransformSystem.GetWorldPosition(in world.Transforms, objEntities[coreIdx]), 1e-4f, "energy_core world position");
+            AssertVec3Near(new Vec3(0f, 0.5f, -5f), TransformSystem.GetWorldPosition(in world.Transforms, objEntities[sparksIdx]), 1e-4f, "core_sparks world position");
+
+            bool foundCoreSparks = false;
+            for (int i = 0; i < world.Particles.EmitterCapacity; i++)
+            {
+                if (world.Particles.EmitterAlive[i] != 0 && world.Particles.Emitters[i].OwnerScene == sc)
+                {
+                    ref readonly ParticleEmitterData em = ref world.Particles.Emitters[i];
+                    foundCoreSparks = true;
+                    Assert.Equal(objEntities[sparksIdx], em.FollowEntity, "core_sparks FollowEntity linked to expected entity");
+                    AssertVec3Near(new Vec3(0f, 0.5f, -5f), em.Position, 1e-4f, "core_sparks emitter world position");
+                    Assert.Near(0f, em.EmitRate, 1e-5f, "core_sparks loaded hit_spark.vfx.json EmitRate == 0");
+                    Assert.Equal(16, em.PendingBurst, "core_sparks loaded hit_spark.vfx.json InitialBurst == 16");
+                    break;
+                }
+            }
+
+            Assert.True(foundCoreSparks, "Found instantiated core_sparks emitter in ParticleTable");
+
+            AssertVec4Near(new Vec4(0f, 2.5f, -5f, 14f), lighting.PointLightPos0, 1e-4f, "light_core world pos + radius");
+            AssertVec4Near(new Vec4(0.15f, 0.95f, 1f, 3f), lighting.PointLightColor0, 1e-4f, "light_core color + intensity");
+            AssertVec4Near(new Vec4(-7f, 2.5f, 4f, 10f), lighting.PointLightPos1, 1e-4f, "light_west world pos + radius");
+            AssertVec4Near(new Vec4(1f, 0.2f, 0.85f, 1.5f), lighting.PointLightColor1, 1e-4f, "light_west color + intensity");
+            AssertVec4Near(new Vec4(7f, 2.5f, 4f, 10f), lighting.PointLightPos2, 1e-4f, "light_east world pos + radius");
+            AssertVec4Near(new Vec4(1f, 0.82f, 0.2f, 1.5f), lighting.PointLightColor2, 1e-4f, "light_east color + intensity");
+
+            bool foundArenaCam = false;
+            for (int i = 0; i < world.Cameras.Capacity; i++)
+            {
+                if (world.Cameras.Alive[i] != 0 && world.Cameras.Slots[i].OwnerScene == sc)
+                {
+                    ref readonly CameraData cam = ref world.Cameras.Slots[i];
+                    foundArenaCam = true;
+                    Assert.Equal(objEntities[cameraIdx], cam.Entity, "arena_camera linked to expected entity");
+                    AssertVec3Near(new Vec3(0f, 11.5f, 13.5f), cam.Position, 1e-4f, "arena_camera world position");
+                    Vec3 expectedLookTarget = cam.Position + LevelDataSystem.EulerDegToQuat(new Vec3(-40f, 0f, 0f)).Rotate(Vec3.Forward);
+                    AssertVec3Near(expectedLookTarget, cam.LookTarget, 1e-4f, "arena_camera LookTarget preserves -40 deg pitch");
+                    AssertColorNear(new ColorF(0.04f, 0.06f, 0.11f, 1f), cam.ClearColor, 1e-4f, "arena_camera ClearColor");
+                    Assert.Equal(0x3FFF_FFFFu, cam.LayerMask, "arena_camera LayerMask");
+                    Assert.Near(52f, cam.FovYDeg, 1e-4f, "arena_camera FOV");
+                    Assert.Near(0.1f, cam.NearPlane, 1e-4f, "arena_camera NearPlane");
+                    Assert.Near(150f, cam.FarPlane, 1e-4f, "arena_camera FarPlane");
+                    break;
+                }
+            }
+
+            Assert.True(foundArenaCam, "Found instantiated arena_camera in CameraTable");
+
+            // Verify 0-GC query loop on loaded arena.blevel.json (warm up methods once before measuring)
+            StringId coreAnchorId = StringId.Hash("core_anchor");
+            StringId enemySpawnKind = StringId.Hash("EnemySpawn");
+            Span<LevelObjectData> lightBuf = stackalloc LevelObjectData[4];
+            Assert.Equal(5, LevelDataSystem.CountObjectsByKind(in roundTripped, LevelObjectKind.Empty), "Warmup CountObjectsByKind");
+            Assert.Equal(3, LevelDataSystem.CopyObjectsByKind(in roundTripped, LevelObjectKind.PointLight, lightBuf), "Warmup CopyObjectsByKind");
+            Assert.True(LevelDataSystem.TryFindMarker(in roundTripped, coreAnchorId, out LevelMarkerData warmCoreMk), "Warmup TryFindMarker core_anchor");
+            AssertVec3Near(new Vec3(0f, 0.25f, -5f), warmCoreMk.Position, 1e-4f, "core_anchor marker position untouched");
+            Assert.Equal(5, LevelDataSystem.CountMarkersByKind(in roundTripped, enemySpawnKind), "Warmup CountMarkersByKind EnemySpawn");
+
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 16; iter++)
+            {
+                int emptyCnt = LevelDataSystem.CountObjectsByKind(in roundTripped, LevelObjectKind.Empty);
+                int copiedLights = LevelDataSystem.CopyObjectsByKind(in roundTripped, LevelObjectKind.PointLight, lightBuf);
+                bool hasCore = LevelDataSystem.TryFindMarker(in roundTripped, coreAnchorId, out LevelMarkerData coreMk);
+                int enemySpawns = LevelDataSystem.CountMarkersByKind(in roundTripped, enemySpawnKind);
+                Assert.True(
+                    emptyCnt == 5 && copiedLights == 3 && hasCore && enemySpawns == 5 && coreMk.Position.Z < 0f,
+                    "0-GC arena.blevel.json query iteration valid");
+            }
+
+            long gcDelta = GC.GetAllocatedBytesForCurrentThread() - gcBefore;
+            Assert.Equal(0L, gcDelta, "arena.blevel.json queries allocate 0 GC bytes");
+
+            EngineWorldSystem.DestroySceneObjects(ref world, sc, ref alloc.Scratch);
+            Assert.Equal(0, world.Entities.AliveCount, "DestroySceneObjects destroyed all arena entities");
+            Assert.Equal(0, world.RenderComponents.MeshRendererCount, "DestroySceneObjects destroyed all arena meshes");
+            Assert.Equal(0, world.Particles.ActiveEmitters, "DestroySceneObjects destroyed arena emitter");
+            Assert.Equal(0, world.Cameras.ActiveCount, "DestroySceneObjects destroyed arena camera");
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            levelArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "ShowcaseGame arena.blevel.json grouping test zero native leaks");
     }
 }

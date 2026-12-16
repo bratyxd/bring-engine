@@ -4,8 +4,61 @@
   "lookPresetPath": "assets/looks/arena.look.json",
   "objects": [
     {
-      "name": "pillar_0",
+      "name": "Environment",
       "parentIndex": -1,
+      "kind": "Empty",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "pillar_0",
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         10.543965,
@@ -58,7 +111,7 @@
     },
     {
       "name": "pillar_1",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         4.391005,
@@ -111,7 +164,7 @@
     },
     {
       "name": "pillar_2",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         -4.334149,
@@ -164,7 +217,7 @@
     },
     {
       "name": "pillar_3",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         -10.520415,
@@ -217,7 +270,7 @@
     },
     {
       "name": "pillar_4",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         -10.5439625,
@@ -270,7 +323,7 @@
     },
     {
       "name": "pillar_5",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         -4.391002,
@@ -323,7 +376,7 @@
     },
     {
       "name": "pillar_6",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         4.3341465,
@@ -376,7 +429,7 @@
     },
     {
       "name": "pillar_7",
-      "parentIndex": -1,
+      "parentIndex": 0,
       "kind": "GltfModel",
       "position": [
         10.520415,
@@ -428,8 +481,61 @@
       "textAlignV": "Middle"
     },
     {
-      "name": "energy_core",
+      "name": "Props",
       "parentIndex": -1,
+      "kind": "Empty",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "energy_core",
+      "parentIndex": 9,
       "kind": "GltfModel",
       "position": [
         0,
@@ -481,8 +587,61 @@
       "textAlignV": "Middle"
     },
     {
-      "name": "core_sparks",
+      "name": "VFX",
       "parentIndex": -1,
+      "kind": "Empty",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "core_sparks",
+      "parentIndex": 11,
       "kind": "ParticleEmitter",
       "position": [
         0,
@@ -534,8 +693,61 @@
       "textAlignV": "Middle"
     },
     {
-      "name": "light_core",
+      "name": "Lighting",
       "parentIndex": -1,
+      "kind": "Empty",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "light_core",
+      "parentIndex": 13,
       "kind": "PointLight",
       "position": [
         0,
@@ -588,7 +800,7 @@
     },
     {
       "name": "light_west",
-      "parentIndex": -1,
+      "parentIndex": 13,
       "kind": "PointLight",
       "position": [
         -7,
@@ -641,7 +853,7 @@
     },
     {
       "name": "light_east",
-      "parentIndex": -1,
+      "parentIndex": 13,
       "kind": "PointLight",
       "position": [
         7,
@@ -693,8 +905,61 @@
       "textAlignV": "Middle"
     },
     {
-      "name": "arena_camera",
+      "name": "Cameras",
       "parentIndex": -1,
+      "kind": "Empty",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotationEulerDeg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ],
+      "assetName": "",
+      "secondaryAssetName": "",
+      "textContent": "",
+      "color": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "layerMask": 1,
+      "visible": true,
+      "castShadow": true,
+      "spriteSize": [
+        1,
+        1
+      ],
+      "spritePivot": [
+        0.5,
+        0.5
+      ],
+      "spriteBillboard": "None",
+      "spriteBlend": "AlphaBlend",
+      "spriteDrawMode": "Simple",
+      "lightRadius": 8,
+      "lightIntensity": 1.5,
+      "cameraProjection": "Perspective",
+      "cameraFovOrOrtho": 60,
+      "cameraNear": 0.1,
+      "cameraFar": 500,
+      "cameraDepthOrder": 0,
+      "textScale": 0.02,
+      "textAlignH": "Center",
+      "textAlignV": "Middle"
+    },
+    {
+      "name": "arena_camera",
+      "parentIndex": 17,
       "kind": "Camera",
       "position": [
         0,
