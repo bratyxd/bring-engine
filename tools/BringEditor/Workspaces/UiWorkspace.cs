@@ -19,6 +19,27 @@ using Hexa.NET.ImGui;
 namespace BringEditor.Workspaces;
 
 /// <summary>
+/// Read-only UI Hierarchy search descriptor exposed for Command Palette (<c>Ctrl+K</c>).
+/// </summary>
+public readonly struct UiHierarchySearchItem
+{
+    public readonly int Index;
+    public readonly string Id;
+    public readonly string Name;
+    public readonly UiNodeKind Kind;
+    public readonly string Icon;
+
+    public UiHierarchySearchItem(int index, string id, string name, UiNodeKind kind, string icon)
+    {
+        Index = index;
+        Id = id;
+        Name = name;
+        Kind = kind;
+        Icon = icon;
+    }
+}
+
+/// <summary>
 /// Workspace 3 — Visual UI Layout Designer rendering Bring Engine's live <see cref="UiSystem"/> +
 /// <see cref="UiLayoutSystem"/> into an orthographic UI camera viewport with resolution presets,
 /// interactive preview mode, selection/clip/anchor overlays, and complete <see cref="UiStyle"/> editing.
@@ -137,6 +158,12 @@ public sealed unsafe class UiWorkspace
     private bool _previewMouseDragging;
 
     private int _selectedNodeIndex = -1;
+    private UiViewportTool _activeTool = UiViewportTool.SelectMove;
+    private float _viewportZoomPercent = 100f;
+    private string _hierarchySearch = string.Empty;
+    private int _hierarchyRowCounter;
+    private bool _inspectorLocked;
+    private int _lockedNodeIndex = -1;
     private string _lastInteractionNote = "Design mode (click widgets to select)";
     private AssetPickerOption[] _cachedUiShaderOptions = s_builtInUiShaderOptions;
     private AssetBrowserPanel? _cachedUiShaderBrowser;
@@ -168,6 +195,92 @@ public sealed unsafe class UiWorkspace
     public bool WantsOsTextInput => _isActive && _interactivePreview && _uiCtx.WantsOsTextInput != 0;
 
     public int SelectedNodeIndex => _selectedNodeIndex;
+
+    public UiViewportTool ActiveTool => _activeTool;
+
+    public bool IsInspectorLocked
+    {
+        get => _inspectorLocked;
+        set => SetInspectorLocked(value);
+    }
+
+    public void SetInspectorLocked(bool locked)
+    {
+        if (locked && (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count)
+        {
+            _inspectorLocked = true;
+            _lockedNodeIndex = _selectedNodeIndex;
+        }
+        else
+        {
+            UnlockInspector();
+        }
+    }
+
+    public void UnlockInspector()
+    {
+        _inspectorLocked = false;
+        _lockedNodeIndex = -1;
+    }
+
+    public void CollectHierarchySearchItems(List<UiHierarchySearchItem> results)
+    {
+        if (results == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            UiLayoutNodeData node = Doc.Nodes[i];
+            string id = node.IdText.Length > 0 ? node.IdText.ToString() : $"node_{i}";
+            string name = node.Name.Length > 0 ? node.Name.ToString() : id;
+            results.Add(new UiHierarchySearchItem(i, id, name, node.Kind, GetUiKindIcon(node.Kind)));
+        }
+    }
+
+    public bool TrySelectByHistoryEntry(in EditorSelectionHistoryEntry entry)
+    {
+        if ((uint)entry.Index >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        _selectedNodeIndex = entry.Index;
+        return true;
+    }
+
+    public bool TryGetCurrentSelectionEntry(out EditorSelectionHistoryEntry entry)
+    {
+        if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            entry = default;
+            return false;
+        }
+
+        UiLayoutNodeData node = Doc.Nodes[_selectedNodeIndex];
+        string name = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
+        entry = new EditorSelectionHistoryEntry(
+            key: $"ui:{_selectedNodeIndex}:{node.IdText}",
+            label: $"{name} ({node.Kind})",
+            workspace: 2,
+            kind: (int)node.Kind,
+            index: _selectedNodeIndex,
+            subIndex: 0);
+        return true;
+    }
+
+    public string GetCurrentSelectionSummary()
+    {
+        if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return "No Widget Selected";
+        }
+
+        UiLayoutNodeData node = Doc.Nodes[_selectedNodeIndex];
+        string name = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
+        return $"{name} ({node.Kind})";
+    }
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot = "")
     {
@@ -406,10 +519,12 @@ public sealed unsafe class UiWorkspace
 
         // Build input state for UI layout preview (only feeds real pointer/keyboard when InteractivePreview is ON)
         _previewInput.BeginFrame();
+        bool overlayBlockingPreview = EditorViewportOverlays.IsPointOverOverlay(ImGui.GetMousePos()) || EditorViewportOverlays.IsAnyOverlayActive;
+        bool effectivePreviewHovered = viewportHovered && !overlayBlockingPreview;
         if (_interactivePreview && vpSize.X > 1f && vpSize.Y > 1f)
         {
             bool lmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Left);
-            if (viewportHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+            if (effectivePreviewHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             {
                 _previewMouseDragging = true;
             }
@@ -418,7 +533,7 @@ public sealed unsafe class UiWorkspace
                 _previewMouseDragging = false;
             }
 
-            if (viewportHovered || _previewMouseDragging)
+            if (effectivePreviewHovered || _previewMouseDragging)
             {
                 Vector2 mouse = ImGui.GetMousePos();
                 float nx = (mouse.X - vpMin.X) / vpSize.X;
@@ -432,7 +547,7 @@ public sealed unsafe class UiWorkspace
                 _previewInput.MouseY = -10000f;
             }
 
-            if ((viewportHovered || _previewMouseDragging) && lmbDown)
+            if ((effectivePreviewHovered || _previewMouseDragging) && lmbDown)
             {
                 _previewInput.MouseButtonsDown |= 1u;
             }
@@ -441,7 +556,7 @@ public sealed unsafe class UiWorkspace
                 _previewInput.MouseButtonsDown &= ~1u;
             }
 
-            if (viewportHovered)
+            if (effectivePreviewHovered)
             {
                 _previewInput.MouseWheelY = ImGui.GetIO().MouseWheel;
             }
@@ -611,8 +726,86 @@ public sealed unsafe class UiWorkspace
         float overlayVirtualW = (_uiCtx.NodeCount > 0 && _uiCtx.ViewportWidth > 1f) ? _uiCtx.ViewportWidth : scaledVirtualW;
         float overlayVirtualH = (_uiCtx.NodeCount > 0 && _uiCtx.ViewportHeight > 1f) ? _uiCtx.ViewportHeight : scaledVirtualH;
 
+        bool scaledDiffers =
+            MathF.Abs(scaledVirtualW - _canvasWidth) > 0.5f ||
+            MathF.Abs(scaledVirtualH - _canvasHeight) > 0.5f;
+        string resLabel = scaledDiffers
+            ? $"{_canvasWidth}×{_canvasHeight} · Virtual {scaledVirtualW:F0}×{scaledVirtualH:F0} ({Doc.ScaleMode})"
+            : $"{_canvasWidth}×{_canvasHeight}";
+
+        // Draw floating Unity 7 viewport overlays before click picking so overlays block canvas selection.
+        UiOverlayState ovState = new()
+        {
+            Tool = _activeTool,
+            ResolutionPresetIndex = _resolutionPresetIndex,
+            CanvasWidth = _canvasWidth,
+            CanvasHeight = _canvasHeight,
+            InteractivePreview = _interactivePreview,
+            ShowOverlays = _showOverlays,
+            ZoomPercent = _viewportZoomPercent,
+            StatsText = $"{resLabel} · {_lastInteractionNote}",
+            StatsAccentDot = _interactivePreview ? EditorTheme.Success : EditorTheme.AccentBright,
+        };
+
+        UiOverlayResult ovResult = EditorViewportOverlays.DrawUiOverlays(
+            vpMin,
+            vpSize,
+            ref EditorPreferencesSystem.Current.Overlays,
+            ref ovState);
+
+        if (ovResult.ToolChanged)
+        {
+            _activeTool = ovState.Tool;
+            _lastInteractionNote = _activeTool == UiViewportTool.ResizeAnchors
+                ? "Anchor & bounds mode (inspect margins & pins)"
+                : "Design mode (click widgets to select)";
+        }
+
+        if (ovResult.ResolutionChanged)
+        {
+            _resolutionPresetIndex = ovState.ResolutionPresetIndex;
+            _canvasWidth = Math.Clamp(ovState.CanvasWidth, 320, 4096);
+            _canvasHeight = Math.Clamp(ovState.CanvasHeight, 240, 2160);
+        }
+
+        if (ovResult.InteractivePreviewChanged)
+        {
+            _interactivePreview = ovState.InteractivePreview;
+            _lastInteractionNote = _interactivePreview
+                ? "Interactive Preview ON (click/drag widgets live)"
+                : "Design mode (click widgets to select)";
+        }
+
+        if (ovResult.ShowOverlaysChanged)
+        {
+            _showOverlays = ovState.ShowOverlays;
+        }
+
+        if (ovResult.FitZoomClicked)
+        {
+            _viewportZoomPercent = 100f;
+            _lastInteractionNote = "Canvas fit to viewport (100%)";
+        }
+        else if (ovResult.ResetZoomClicked)
+        {
+            _viewportZoomPercent = 100f;
+            _resolutionPresetIndex = 0;
+            _canvasWidth = s_presetWidths[0];
+            _canvasHeight = s_presetHeights[0];
+            _lastInteractionNote = "Reset canvas to 1280×720 (100%)";
+        }
+
+        if (ovResult.PreferencesChanged && EditorPreferencesSystem.PersistToDisk)
+        {
+            EditorPreferencesSystem.Save();
+        }
+
+        bool effectiveHovered = viewportHovered &&
+            !EditorViewportOverlays.IsOverlayHovered &&
+            !EditorViewportOverlays.IsAnyOverlayActive;
+
         // Design-mode click picking
-        if (!_interactivePreview && viewportHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        if (!_interactivePreview && effectiveHovered && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             Vector2 mouse = ImGui.GetMousePos();
             float uiX = ((mouse.X - vpMin.X) / vpSize.X) * overlayVirtualW;
@@ -639,7 +832,7 @@ public sealed unsafe class UiWorkspace
 
                 if (!selected)
                 {
-                    draw.AddRect(rMin, rMax, ImGuiFieldHelpers.PackRgba(120, 150, 190, 50), 0f, ImDrawFlags.None, 1f);
+                    draw.AddRect(rMin, rMax, ImGuiFieldHelpers.PackRgba(120, 150, 190, _activeTool == UiViewportTool.ResizeAnchors ? (byte)95 : (byte)50), 0f, ImDrawFlags.None, 1f);
                     continue;
                 }
 
@@ -648,11 +841,11 @@ public sealed unsafe class UiWorkspace
                 draw.AddRect(rMin, rMax, selCol, 0f, ImDrawFlags.None, 2.0f);
 
                 // Crisp corner handles
-                const float HandleHalf = 3.5f;
-                draw.AddRectFilled(rMin - new Vector2(HandleHalf, HandleHalf), rMin + new Vector2(HandleHalf, HandleHalf), selCol, 1.5f);
-                draw.AddRectFilled(rMax - new Vector2(HandleHalf, HandleHalf), rMax + new Vector2(HandleHalf, HandleHalf), selCol, 1.5f);
-                draw.AddRectFilled(new Vector2(rMax.X - HandleHalf, rMin.Y - HandleHalf), new Vector2(rMax.X + HandleHalf, rMin.Y + HandleHalf), selCol, 1.5f);
-                draw.AddRectFilled(new Vector2(rMin.X - HandleHalf, rMax.Y - HandleHalf), new Vector2(rMin.X + HandleHalf, rMax.Y + HandleHalf), selCol, 1.5f);
+                float handleHalf = _activeTool == UiViewportTool.ResizeAnchors ? 4.5f : 3.5f;
+                draw.AddRectFilled(rMin - new Vector2(handleHalf, handleHalf), rMin + new Vector2(handleHalf, handleHalf), selCol, 1.5f);
+                draw.AddRectFilled(rMax - new Vector2(handleHalf, handleHalf), rMax + new Vector2(handleHalf, handleHalf), selCol, 1.5f);
+                draw.AddRectFilled(new Vector2(rMax.X - handleHalf, rMin.Y - handleHalf), new Vector2(rMax.X + handleHalf, rMin.Y + handleHalf), selCol, 1.5f);
+                draw.AddRectFilled(new Vector2(rMin.X - handleHalf, rMax.Y - handleHalf), new Vector2(rMin.X + handleHalf, rMax.Y + handleHalf), selCol, 1.5f);
 
                 // Clip rect outline (amber) if clipped
                 if (n.HasResolvedClip != 0)
@@ -680,123 +873,139 @@ public sealed unsafe class UiWorkspace
                 bool sm = EditorUi.PushFontSize(12.0f);
                 Vector2 textSize = ImGui.CalcTextSize(badge);
                 Vector2 badgePos = new Vector2(rMin.X, Math.Max(vpMin.Y + 4f, rMin.Y - textSize.Y - 8f));
-                draw.AddRectFilled(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(new Vector4(0.06f, 0.09f, 0.14f, 0.92f)), 4f);
-                draw.AddRect(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(EditorTheme.AccentPrimary, 0.7f), 4f, ImDrawFlags.None, 1f);
-                draw.AddText(badgePos, selCol, badge);
+                draw.AddRectFilled(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(EditorTheme.BgOverlay, 0.92f), 4f);
+                draw.AddRect(badgePos - new Vector2(6f, 2f), badgePos + textSize + new Vector2(6f, 3f), EditorTheme.ColorU32(EditorTheme.FocusBorder, 0.78f), 4f, ImDrawFlags.None, 1f);
+                draw.AddText(badgePos, EditorTheme.ColorU32(EditorTheme.TextPrimary), badge);
                 EditorUi.PopFont(sm);
             }
         }
-
-        bool scaledDiffers =
-            MathF.Abs(scaledVirtualW - _canvasWidth) > 0.5f ||
-            MathF.Abs(scaledVirtualH - _canvasHeight) > 0.5f;
-        string resLabel = scaledDiffers
-            ? $"{_canvasWidth}×{_canvasHeight}  ·  Virtual {scaledVirtualW:F0}×{scaledVirtualH:F0} ({Doc.ScaleMode})"
-            : $"{_canvasWidth}×{_canvasHeight}";
-
-        // Translucent floating HUD pill (bottom-left of UI canvas, never clipped!)
-        EditorUi.DrawViewportHudPill(
-            draw,
-            new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
-            $"{resLabel}   ·   {_lastInteractionNote}",
-            alignRight: false,
-            alignBottom: true,
-            accentDot: _interactivePreview ? EditorTheme.Success : EditorTheme.AccentBright);
 
         draw.PopClipRect();
     }
 
     public void DrawViewportToolbar()
     {
-        ImGui.SetNextItemWidth(175f);
-        if (ImGui.Combo("##UiResPreset", ref _resolutionPresetIndex, s_presetLabels, s_presetLabels.Length))
+        // Backward-compatible minimal context strip while Wave 3 removes ##ViewportHeaderBar from EditorApp.
+        // All interactive viewport controls live inside EditorViewportOverlays over the viewport canvas.
+        ImGui.AlignTextToFramePadding();
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+        string modeText = _interactivePreview ? "Interactive Preview" : "Design Mode";
+        ImGui.TextUnformatted($"{EditorIcons.LayoutTemplate}  {Doc.DisplayName}  ·  {_canvasWidth}×{_canvasHeight}  ·  {modeText}");
+        ImGui.PopStyleColor();
+
+        string ovBtnLabel = $"Overlays {EditorIcons.ChevronDown}";
+        float ovBtnW = ImGui.CalcTextSize(EditorIcons.SlidersHorizontal + " " + ovBtnLabel).X + 20f;
+        float rightX = ImGui.GetWindowWidth() - ovBtnW - 8f;
+        if (rightX > ImGui.GetCursorPosX() + 12f)
         {
-            if (_resolutionPresetIndex < 4)
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+            if (EditorUi.ToolbarButton("UiHeaderOvMenu", EditorIcons.SlidersHorizontal, ovBtnLabel, "Configure floating viewport overlays (`)", height: 22f))
             {
-                _canvasWidth = s_presetWidths[_resolutionPresetIndex];
-                _canvasHeight = s_presetHeights[_resolutionPresetIndex];
+                EditorViewportOverlays.OpenOverlaysMenu();
             }
         }
-
-        if (_resolutionPresetIndex == 4)
-        {
-            ImGui.SameLine(0f, 5f);
-            ImGui.SetNextItemWidth(62f);
-            if (ImGui.DragInt("##CW", ref _canvasWidth, 2f, 320, 4096, "%d", ImGuiSliderFlags.AlwaysClamp))
-            {
-                _canvasWidth = Math.Clamp(_canvasWidth, 320, 4096);
-            }
-
-            ImGui.SameLine(0f, 4f);
-            ImGuiFieldHelpers.TextDisabledUnformatted("×");
-            ImGui.SameLine(0f, 4f);
-            ImGui.SetNextItemWidth(62f);
-            if (ImGui.DragInt("##CH", ref _canvasHeight, 2f, 240, 2160, "%d", ImGuiSliderFlags.AlwaysClamp))
-            {
-                _canvasHeight = Math.Clamp(_canvasHeight, 240, 2160);
-            }
-        }
-
-        ImGui.SameLine(0f, 6f);
-        EditorUi.VerticalSeparator(16f, 2f);
-        ImGui.SameLine(0f, 6f);
-
-        if (EditorUi.IconTogglePill(
-            "UiInteractive",
-            EditorIcons.MousePointerClick,
-            "Interactive Preview",
-            ref _interactivePreview,
-            "Test buttons, sliders, toggles, and text inputs live inside the canvas",
-            activeBg: EditorTheme.SuccessFill,
-            height: 24f))
-        {
-            _lastInteractionNote = _interactivePreview ? "Interactive Preview ON (click/drag widgets live)" : "Design mode (click widgets to select)";
-        }
-
-        ImGui.SameLine(0f, 5f);
-        EditorUi.IconTogglePill("UiOverlays", EditorIcons.Frame, "Overlays", ref _showOverlays, "Show selection bounds and clip guides in design mode", height: 24f);
     }
 
     public void DrawHierarchyPanel(EditorConsoleLog log)
     {
-        if (!ImGui.Begin(EditorPanels.Hierarchy))
+        bool dummyOpen = true;
+        DrawHierarchyPanelCore(log, useClosable: false, ref dummyOpen, ImGuiWindowFlags.None);
+    }
+
+    public void DrawHierarchyPanel(
+        EditorConsoleLog log,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return;
+        }
+
+        DrawHierarchyPanelCore(log, useClosable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private void DrawHierarchyPanelCore(
+        EditorConsoleLog log,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
+    {
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Hierarchy, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Hierarchy, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return;
         }
 
-        if (EditorUi.ToolbarButton("UiAddWidget", EditorIcons.Plus, "Widget", "Add new UI widget", fill: EditorTheme.AccentSoftBg, hover: EditorTheme.AccentSoftHover, active: EditorTheme.AccentPrimary, height: 24f))
+        CountUiSearchMatches(out int matchedCount, out int totalCount);
+        bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
+        bool hasSel = (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count;
+        float hdrH = MathF.Round(24f * EditorTheme.ActiveScale);
+
+        // Clean single-row Unity 7 UI Hierarchy header: [+] [Search + match badge] [⋮ Actions]
+        if (EditorUi.ToolbarButton("UiAddWidget", EditorIcons.Plus, null, "Add new UI widget", height: hdrH))
         {
             ImGui.OpenPopup("AddUiWidgetPopup");
         }
 
         ImGui.SameLine(0f, 4f);
-        bool hasSel = (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count;
-        if (EditorUi.ToolbarButton("UiDup", EditorIcons.Copy, null, "Duplicate selected widget (Ctrl+D)", enabled: hasSel, height: 24f))
-        {
-            DuplicateSelected(log);
-        }
+        string matchText = hasSearch ? $"{matchedCount}/{totalCount}" : $"{totalCount}";
+        bool smBadge = EditorUi.PushMono(11.0f);
+        float badgeW = ImGui.CalcTextSize(matchText).X + 12f;
+        EditorUi.PopFont(smBadge);
+
+        float rightBtnsW = hdrH + badgeW + 14f;
+        float searchW = MathF.Max(68f, ImGui.GetContentRegionAvail().X - rightBtnsW);
+        EditorUi.SearchInput("UiHierSearch", "Search widgets...", ref _hierarchySearch, searchW, 64u);
 
         ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("UiDel", EditorIcons.Trash, null, "Delete selected widget (Del)", enabled: hasSel, height: 24f))
-        {
-            DeleteSelected(log);
-        }
+        Vector4 badgeBg = hasSearch
+            ? (matchedCount > 0 ? EditorTheme.SelectionBg : EditorTheme.DangerFill)
+            : EditorTheme.BgSubPanel;
+        Vector4 badgeTxt = hasSearch ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary;
+        bool smMatch = EditorUi.PushMono(11.0f);
+        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f);
+        EditorUi.PopFont(smMatch);
+        EditorUi.Tooltip(hasSearch ? $"{matchedCount} of {totalCount} widgets match filter" : $"{totalCount} total UI widgets");
 
         ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("UiMoveUp", EditorIcons.ArrowUp, null, "Move widget up among siblings", enabled: hasSel, height: 24f))
+        if (EditorUi.ToolbarButton("UiHierMore", EditorIcons.MoreVertical, null, "Widget actions (Duplicate, Reorder, Delete)", height: hdrH))
         {
-            _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, -1);
-            Doc.CommitUndo();
-            _layoutDirty = true;
+            ImGui.OpenPopup("UiHierarchyActionsPopup");
         }
 
-        ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("UiMoveDn", EditorIcons.ArrowDown, null, "Move widget down among siblings", enabled: hasSel, height: 24f))
+        if (ImGui.BeginPopup("UiHierarchyActionsPopup"))
         {
-            _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, 1);
-            Doc.CommitUndo();
-            _layoutDirty = true;
+            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate Selected", "Ctrl+D", false, hasSel))
+            {
+                DuplicateSelected(log);
+            }
+
+            if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Sibling Up", string.Empty, false, hasSel))
+            {
+                _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, -1);
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Sibling Down", string.Empty, false, hasSel))
+            {
+                _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, 1);
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            ImGui.Separator();
+            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete Selected", "Del", false, hasSel))
+            {
+                DeleteSelected(log);
+            }
+
+            ImGui.EndPopup();
         }
 
         if (ImGui.BeginPopup("AddUiWidgetPopup"))
@@ -819,11 +1028,12 @@ public sealed unsafe class UiWorkspace
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 6f));
         if (ImGui.BeginChild("UiHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
+            _hierarchyRowCounter = 0;
             for (int i = 0; i < Doc.Nodes.Count; i++)
             {
                 if (Doc.Nodes[i].ParentIndex < 0)
                 {
-                    DrawUiTreeNode(i, 0);
+                    DrawUiTreeNode(i, 0, log);
                 }
             }
         }
@@ -1053,10 +1263,86 @@ public sealed unsafe class UiWorkspace
 
     public void DrawInspectorPanel(in EngineWorld world, AssetBrowserPanel? assetBrowser = null)
     {
-        if (!ImGui.Begin(EditorPanels.Inspector))
+        bool dummyOpen = true;
+        DrawInspectorPanelCore(in world, assetBrowser, useClosable: false, ref dummyOpen, ImGuiWindowFlags.None);
+    }
+
+    public void DrawInspectorPanel(
+        in EngineWorld world,
+        ref bool isOpen,
+        AssetBrowserPanel? assetBrowser = null,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return;
+        }
+
+        DrawInspectorPanelCore(in world, assetBrowser, useClosable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private void DrawInspectorPanelCore(
+        in EngineWorld world,
+        AssetBrowserPanel? assetBrowser,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
+    {
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Inspector, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Inspector, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return;
+        }
+
+        int inspectedIndex;
+        if (_inspectorLocked && (uint)_lockedNodeIndex < (uint)Doc.Nodes.Count)
+        {
+            inspectedIndex = _lockedNodeIndex;
+        }
+        else
+        {
+            if (_inspectorLocked)
+            {
+                UnlockInspector();
+            }
+
+            inspectedIndex = _selectedNodeIndex;
+        }
+
+        bool hasTarget = (uint)inspectedIndex < (uint)Doc.Nodes.Count;
+
+        // Top UI document breadcrumb + right-aligned Inspector Lock padlock
+        float lockBtnSize = MathF.Max(20f, ImGui.GetFrameHeight());
+        ImGui.AlignTextToFramePadding();
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.AccentBright);
+        ImGui.TextUnformatted(EditorIcons.LayoutTemplate);
+        ImGui.PopStyleColor();
+        ImGui.SameLine(0f, 6f);
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+        ImGui.TextUnformatted($"{Doc.DisplayName}{(Doc.IsDirty ? "*" : string.Empty)}");
+        ImGui.PopStyleColor();
+
+        float lockRightX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - lockBtnSize;
+        if (lockRightX > ImGui.GetCursorPosX() + 6f)
+        {
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(lockRightX);
+        }
+        else
+        {
+            ImGui.SameLine(0f, 6f);
+        }
+
+        bool lockState = _inspectorLocked;
+        string lockTooltip = lockState
+            ? "Inspector Locked — pinned to current widget (click to unlock)"
+            : (hasTarget ? "Lock Inspector to current widget" : "Select a widget to lock Inspector");
+        if (EditorUi.PanelHeaderLockButton("UiInspLock", ref lockState, lockTooltip))
+        {
+            SetInspectorLocked(lockState);
         }
 
         if (EditorUi.BeginSection("UiDocSection", EditorIcons.LayoutTemplate, "UI Layout Document", defaultOpen: false))
@@ -1131,15 +1417,17 @@ public sealed unsafe class UiWorkspace
             EditorUi.EndSection();
         }
 
-        if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
+        if (!hasTarget)
         {
-            ImGui.Spacing();
-            ImGuiFieldHelpers.TextDisabledUnformatted("Select a UI widget in the Hierarchy or Viewport to inspect its properties.");
+            EditorUi.DrawWrappedEmptyState(
+                EditorIcons.LayoutTemplate,
+                "No Widget Selected",
+                "Select a UI widget in the Hierarchy or click inside the Viewport to inspect its layout and style.");
             ImGui.End();
             return;
         }
 
-        UiLayoutNodeData node = Doc.Nodes[_selectedNodeIndex];
+        UiLayoutNodeData node = Doc.Nodes[inspectedIndex];
         bool changed = false;
         bool commit = false;
 
@@ -1151,9 +1439,9 @@ public sealed unsafe class UiWorkspace
             widgetTitle,
             node.Kind.ToString(),
             kindCol,
-            $"Widget #{_selectedNodeIndex}  ·  id: {node.IdText}");
+            $"Widget #{inspectedIndex}  ·  id: {node.IdText}");
 
-        if (EditorUi.BeginPropertyGrid("UiBasicGrid"))
+        if (EditorUi.BeginPropertyGrid("UiBasicGrid", 98f))
         {
             if (EditorUi.PropertyText("Id", ref node.IdText, out bool cId))
             {
@@ -1189,7 +1477,7 @@ public sealed unsafe class UiWorkspace
 
                 for (int p = 0; p < Doc.Nodes.Count; p++)
                 {
-                    if (p == _selectedNodeIndex || Doc.WouldCreateCycle(_selectedNodeIndex, p))
+                    if (p == inspectedIndex || Doc.WouldCreateCycle(inspectedIndex, p))
                     {
                         continue;
                     }
@@ -1227,7 +1515,7 @@ public sealed unsafe class UiWorkspace
 
         if (EditorUi.BeginSection("UiContent", EditorIcons.Type, "Content & Widget Values", defaultOpen: true))
         {
-            if (EditorUi.BeginPropertyGrid("UiContentGrid"))
+            if (EditorUi.BeginPropertyGrid("UiContentGrid", 98f))
             {
                 if (KindUsesFont(node.Kind))
                 {
@@ -1245,7 +1533,7 @@ public sealed unsafe class UiWorkspace
                         "Atlas Region",
                         curRegion,
                         regionOptions,
-                        emptyDisplayLabel: node.Kind == UiNodeKind.Image ? "(None / Solid Rect)" : "(None / Solid Fill)",
+                        emptyDisplayLabel: node.Kind == UiNodeKind.Image ? "None (Solid Rect)" : "None (Solid Fill)",
                         emptyListHint: "No atlased sprite regions found in raw_assets/",
                         rowTooltip: node.Kind == UiNodeKind.Image
                             ? "Atlased sprite region rendered by this Image widget (supports 9-slice)"
@@ -1316,10 +1604,10 @@ public sealed unsafe class UiWorkspace
                         "Font Name",
                         curFont,
                         fontOptions,
-                        emptyDisplayLabel: "(None / Default Font)",
+                        emptyDisplayLabel: "Default Font",
                         emptyListHint: "No .ttf fonts found in raw_assets/",
                         rowTooltip: "SDF font canonical key (empty = default UI font)",
-                        missingTooltip: $"Font '{curFont.Trim()}' was not found in indexed .ttf fonts or loaded runtime fonts.\nValue is preserved; pick a .ttf font or (None / Default Font) to clear.",
+                        missingTooltip: $"Font '{curFont.Trim()}' was not found in indexed .ttf fonts or loaded runtime fonts.\nValue is preserved; pick a .ttf font or Default Font to clear.",
                         customIcon: EditorIcons.Type,
                         customBadge: fontCustomBadge,
                         statusOverride: fontStatus,
@@ -1357,9 +1645,25 @@ public sealed unsafe class UiWorkspace
             EditorUi.EndSection();
         }
 
-        if (EditorUi.BeginSection("UiShaders", EditorIcons.FileCode, "Shaders & Blending", defaultOpen: true))
+        bool shadersOpen = EditorUi.BeginSectionWithAction(
+            "UiShaders",
+            "Shaders & Blending",
+            EditorIcons.FileCode,
+            EditorIcons.RotateCcw,
+            "Reset shader parameters and blend mode to default",
+            out bool resetShaders,
+            defaultOpen: true);
+        if (resetShaders)
         {
-            if (EditorUi.BeginPropertyGrid("UiShadersGrid"))
+            node.Style.BlendMode = SpriteBlendMode.AlphaBlend;
+            node.Style.ShaderParams = Vec4.Zero;
+            changed = true;
+            commit = true;
+        }
+
+        if (shadersOpen)
+        {
+            if (EditorUi.BeginPropertyGrid("UiShadersGrid", 98f))
             {
                 string curShader = node.ShaderName.Length > 0 ? node.ShaderName.ToString() : string.Empty;
                 IReadOnlyList<AssetPickerOption> uiShaderOptions = GetUiShaderPickerOptions(assetBrowser);
@@ -1369,10 +1673,13 @@ public sealed unsafe class UiWorkspace
                     "Shader",
                     curShader,
                     uiShaderOptions,
-                    emptyDisplayLabel: "(None / Default UI Sprite)",
+                    emptyDisplayLabel: "Default UI Sprite",
                     emptyListHint: "No custom .hlsl shaders found in assets/shaders/",
                     rowTooltip: "Built-in UI shader or project assets/shaders/*.hlsl shader applied to this widget's sprite/background",
-                    missingTooltip: $"Shader '{curShader.Trim()}' was not found in built-in UI shaders, project .hlsl shaders, or loaded runtime shaders.\nValue is preserved; pick a shader or (None / Default UI Sprite) to clear.",
+                    valueTooltip: string.IsNullOrEmpty(curShader)
+                        ? "None — using default built-in UI Sprite shader."
+                        : $"UI Shader: '{curShader}'",
+                    missingTooltip: $"Shader '{curShader.Trim()}' was not found in built-in UI shaders, project .hlsl shaders, or loaded runtime shaders.\nValue is preserved; pick a shader or Default UI Sprite to clear.",
                     customIcon: EditorIcons.FileCode,
                     customBadge: shaderCustomBadge,
                     statusOverride: shaderStatus,
@@ -1387,6 +1694,8 @@ public sealed unsafe class UiWorkspace
                     curShader = normalizedShader;
                 }
 
+                DrawUiModifiedAccent(node.ShaderName.Length > 0);
+
                 if (KindUsesFont(node.Kind))
                 {
                     string curTextShader = node.TextShaderName.Length > 0 ? node.TextShaderName.ToString() : string.Empty;
@@ -1397,10 +1706,13 @@ public sealed unsafe class UiWorkspace
                         "Text Shader",
                         curTextShader,
                         textShaderOptions,
-                        emptyDisplayLabel: "(None / Default SDF Text)",
+                        emptyDisplayLabel: "Default SDF Text",
                         emptyListHint: "No .hlsl shaders found in assets/shaders/",
                         rowTooltip: "Optional custom HLSL shader applied to this widget's SDF text",
-                        missingTooltip: $"Text shader '{curTextShader.Trim()}' was not found in project .hlsl shaders or loaded runtime shaders.\nValue is preserved; pick a project shader or (None / Default SDF Text) to clear.",
+                        valueTooltip: string.IsNullOrEmpty(curTextShader)
+                            ? "None — using default built-in SDF Text shader."
+                            : $"Text Shader: '{curTextShader}'",
+                        missingTooltip: $"Text shader '{curTextShader.Trim()}' was not found in project .hlsl shaders or loaded runtime shaders.\nValue is preserved; pick a project shader or Default SDF Text to clear.",
                         customIcon: EditorIcons.FileCode,
                         customBadge: textShaderCustomBadge,
                         statusOverride: textShaderStatus,
@@ -1413,6 +1725,8 @@ public sealed unsafe class UiWorkspace
                         changed = true;
                         commit = true;
                     }
+
+                    DrawUiModifiedAccent(node.TextShaderName.Length > 0);
                 }
 
                 int blendIdx = (uint)node.Style.BlendMode <= (uint)SpriteBlendMode.Additive
@@ -1429,6 +1743,8 @@ public sealed unsafe class UiWorkspace
                     commit = true;
                 }
 
+                DrawUiModifiedAccent(node.Style.BlendMode != SpriteBlendMode.AlphaBlend);
+
                 changed |= EditorUi.PropertyVec4(
                     "Shader Params",
                     ref node.Style.ShaderParams,
@@ -1438,6 +1754,11 @@ public sealed unsafe class UiWorkspace
                     format: "%.3f",
                     tooltip: GetShaderParamsTooltip(curShader));
                 commit |= cShaderParams;
+                DrawUiModifiedAccent(
+                    MathF.Abs(node.Style.ShaderParams.X) > 1e-4f ||
+                    MathF.Abs(node.Style.ShaderParams.Y) > 1e-4f ||
+                    MathF.Abs(node.Style.ShaderParams.Z) > 1e-4f ||
+                    MathF.Abs(node.Style.ShaderParams.W) > 1e-4f);
 
                 EditorUi.EndPropertyGrid();
             }
@@ -1602,7 +1923,7 @@ public sealed unsafe class UiWorkspace
 
         if (changed)
         {
-            Doc.Nodes[_selectedNodeIndex] = node;
+            Doc.Nodes[inspectedIndex] = node;
             Doc.IsDirty = true;
             _layoutDirty = true;
             _assetsPreloadDirty = true;
@@ -2130,7 +2451,73 @@ public sealed unsafe class UiWorkspace
         _previewInput.SetKey(KeyCode.RightShift, false);
     }
 
-    private void DrawUiTreeNode(int index, int depth)
+    private bool MatchesUiSearch(string name, string idText)
+    {
+        if (string.IsNullOrWhiteSpace(_hierarchySearch))
+        {
+            return true;
+        }
+
+        return name.Contains(_hierarchySearch, StringComparison.OrdinalIgnoreCase) ||
+               idText.Contains(_hierarchySearch, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool HasMatchingUiDescendant(int parentIndex, int depth)
+    {
+        if (depth > 24 || string.IsNullOrWhiteSpace(_hierarchySearch))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            if (Doc.Nodes[i].ParentIndex != parentIndex)
+            {
+                continue;
+            }
+
+            UiLayoutNodeData child = Doc.Nodes[i];
+            string name = child.Name.Length > 0 ? child.Name.ToString() : string.Empty;
+            string id = child.IdText.Length > 0 ? child.IdText.ToString() : string.Empty;
+            if (MatchesUiSearch(name, id) || HasMatchingUiDescendant(i, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CountUiSearchMatches(out int matched, out int total)
+    {
+        matched = 0;
+        total = Doc.Nodes.Count;
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            UiLayoutNodeData node = Doc.Nodes[i];
+            string name = node.Name.Length > 0 ? node.Name.ToString() : string.Empty;
+            string id = node.IdText.Length > 0 ? node.IdText.ToString() : string.Empty;
+            if (MatchesUiSearch(name, id))
+            {
+                matched++;
+            }
+        }
+    }
+
+    private static void DrawUiModifiedAccent(bool modified)
+    {
+        if (!modified)
+        {
+            return;
+        }
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float leftX = ImGui.GetWindowPos().X + MathF.Max(2f, ImGui.GetStyle().WindowPadding.X - 5f);
+        EditorUi.DrawModifiedAccentBar(new Vector2(leftX, itemMin.Y), new Vector2(leftX + 2f, itemMax.Y));
+    }
+
+    private void DrawUiTreeNode(int index, int depth, EditorConsoleLog log)
     {
         if ((uint)index >= (uint)Doc.Nodes.Count || depth > 24)
         {
@@ -2138,7 +2525,17 @@ public sealed unsafe class UiWorkspace
         }
 
         UiLayoutNodeData node = Doc.Nodes[index];
+        string label = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
+        string idText = node.IdText.Length > 0 ? node.IdText.ToString() : string.Empty;
+        if (!MatchesUiSearch(label, idText) && !HasMatchingUiDescendant(index, depth))
+        {
+            return;
+        }
+
         ImGui.PushID(index);
+        float rowH = ImGui.GetFrameHeight();
+        EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+
         if (depth > 0)
         {
             ImGui.Indent(14f);
@@ -2161,14 +2558,13 @@ public sealed unsafe class UiWorkspace
         ImGui.PopStyleColor();
 
         ImGui.SameLine(0f, 6f);
-        string label = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
         bool selected = _selectedNodeIndex == index;
         if (!vis)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
         }
 
-        if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(label, "##unode"), selected, ImGuiSelectableFlags.None, new Vector2(0f, ImGui.GetFrameHeight())))
+        if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(label, "##unode"), selected, ImGuiSelectableFlags.None, new Vector2(0f, rowH)))
         {
             _selectedNodeIndex = index;
         }
@@ -2178,13 +2574,53 @@ public sealed unsafe class UiWorkspace
             ImGui.PopStyleColor();
         }
 
+        if (ImGui.BeginPopupContextItem("UiNodeRowCtx"))
+        {
+            _selectedNodeIndex = index;
+            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+            {
+                DuplicateSelected(log);
+            }
+
+            if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Up"))
+            {
+                _selectedNodeIndex = Doc.MoveNodeSibling(index, -1);
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Down"))
+            {
+                _selectedNodeIndex = Doc.MoveNodeSibling(index, 1);
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Widget" : EditorIcons.Eye + "  Show Widget"))
+            {
+                UiLayoutNodeData cur = Doc.Nodes[index];
+                cur.Visible = (byte)(cur.Visible != 0 ? 0 : 1);
+                Doc.Nodes[index] = cur;
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            ImGui.Separator();
+            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+            {
+                DeleteSelected(log);
+            }
+
+            ImGui.EndPopup();
+        }
+
         EditorUi.Tooltip($"{node.Kind} · id: {node.IdText}");
 
         for (int i = 0; i < Doc.Nodes.Count; i++)
         {
             if (Doc.Nodes[i].ParentIndex == index)
             {
-                DrawUiTreeNode(i, depth + 1);
+                DrawUiTreeNode(i, depth + 1, log);
             }
         }
 

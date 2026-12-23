@@ -54,9 +54,13 @@ public sealed unsafe class VfxLookWorkspace
     private bool _showProps = true;
     private bool _showGrid = true;
     private bool _showEmitterShape = true;
+    private VfxBackdropPreset _backdrop = VfxBackdropPreset.StudioDark;
     private bool _stageBuilt;
     private bool _isActive;
     private bool _assetsDirty;
+    private bool _pendingSyncEmitter;
+    private bool _pendingRespawnEmitter;
+    private int _pendingBurstCount;
     private int _activeInspectorTab; // 0 = VFX, 1 = Lighting, 2 = Post-FX
     private int _pendingInspectorTab = -1;
 
@@ -70,6 +74,94 @@ public sealed unsafe class VfxLookWorkspace
 
     public bool IsLookTabActive => _activeInspectorTab != 0;
 
+    public VfxBackdropPreset Backdrop
+    {
+        get => _backdrop;
+        set => _backdrop = value;
+    }
+
+    public string GetCurrentSelectionSummary()
+    {
+        return _activeInspectorTab switch
+        {
+            1 => $"Lighting ({LookDoc.DisplayName})",
+            2 => $"Post-FX ({LookDoc.DisplayName})",
+            _ => $"VFX ({VfxDoc.DisplayName})",
+        };
+    }
+
+    public bool TryGetCurrentSelectionEntry(out EditorSelectionHistoryEntry entry)
+    {
+        entry = new EditorSelectionHistoryEntry(
+            key: $"vfx:{_activeInspectorTab}",
+            label: GetCurrentSelectionSummary(),
+            workspace: 0,
+            kind: _activeInspectorTab,
+            index: _activeInspectorTab,
+            subIndex: 0);
+        return true;
+    }
+
+    public bool TrySelectByHistoryEntry(in EditorSelectionHistoryEntry entry)
+    {
+        if ((uint)entry.Kind > 2u)
+        {
+            return false;
+        }
+
+        _activeInspectorTab = entry.Kind;
+        _pendingInspectorTab = entry.Kind;
+        return true;
+    }
+
+    public void ResetOrbitCamera()
+    {
+        _orbitYaw = 0.62f;
+        _orbitPitch = 0.42f;
+        _orbitDistance = 7.2f;
+        _orbitTarget = new Vec3(0f, 1.1f, 0f);
+    }
+
+    public void ApplyCameraOrientationSnap(CameraOrientationSnap snap)
+    {
+        switch (snap)
+        {
+            case CameraOrientationSnap.PosX:
+                _orbitYaw = DetMath.HalfPi;
+                _orbitPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.NegX:
+                _orbitYaw = -DetMath.HalfPi;
+                _orbitPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.PosY:
+                _orbitYaw = 0f;
+                _orbitPitch = 1.44f;
+                break;
+
+            case CameraOrientationSnap.NegY:
+                _orbitYaw = 0f;
+                _orbitPitch = -1.34f;
+                break;
+
+            case CameraOrientationSnap.PosZ:
+                _orbitYaw = 0f;
+                _orbitPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.NegZ:
+                _orbitYaw = DetMath.Pi;
+                _orbitPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.Reset:
+                ResetOrbitCamera();
+                break;
+        }
+    }
+
     public void MarkAssetsDirty()
     {
         _assetsDirty = true;
@@ -77,13 +169,29 @@ public sealed unsafe class VfxLookWorkspace
 
     public void EnsureAssetsSynced(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
     {
-        if (!_assetsDirty)
+        if (_pendingRespawnEmitter)
         {
-            return;
+            _pendingRespawnEmitter = false;
+            _pendingSyncEmitter = false;
+            _assetsDirty = false;
+            SpawnActiveEmitter(ref world, projectRoot, ref alloc, stageAssets);
+        }
+        else if (_assetsDirty || _pendingSyncEmitter)
+        {
+            _assetsDirty = false;
+            _pendingSyncEmitter = false;
+            SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
         }
 
-        _assetsDirty = false;
-        SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+        if (_pendingBurstCount > 0)
+        {
+            int burst = _pendingBurstCount;
+            _pendingBurstCount = 0;
+            if (_emitter.IsValid)
+            {
+                ParticleSystem.Burst(ref world.Particles, _emitter, burst);
+            }
+        }
     }
 
     public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
@@ -314,12 +422,21 @@ public sealed unsafe class VfxLookWorkspace
     public void StepCamera(ref EngineWorld world)
     {
         CameraSystem.SetPositionAndTarget(ref world.Cameras, _camera, ComputeCameraPosition(), _orbitTarget);
+        CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, _camera);
+        if (cam != null)
+        {
+            cam->ClearColor = EditorViewportOverlays.GetVfxBackdropClearColor(_backdrop);
+        }
+
         SyncPropVisibility(ref world);
     }
 
     public void HandleViewportCameraInput(bool viewportHovered)
     {
-        if (!viewportHovered)
+        bool effectiveHovered = viewportHovered &&
+            !EditorViewportOverlays.IsPointOverOverlay(ImGui.GetMousePos()) &&
+            !EditorViewportOverlays.IsAnyOverlayActive;
+        if (!effectiveHovered)
         {
             return;
         }
@@ -350,19 +467,64 @@ public sealed unsafe class VfxLookWorkspace
 
         if (ImGui.IsKeyPressed(ImGuiKey.F) && !io.WantTextInput)
         {
-            _orbitYaw = 0.62f;
-            _orbitPitch = 0.42f;
-            _orbitDistance = 7.2f;
-            _orbitTarget = new Vec3(0f, 1.1f, 0f);
+            ResetOrbitCamera();
         }
     }
 
     public void DrawViewportOverlay(in EngineWorld world, Vector2 vpMin, Vector2 vpSize)
     {
+        VfxOverlayResult ovResult = DrawViewportOverlayCore(in world, vpMin, vpSize);
+
+        if (ovResult.PlayPauseToggled)
+        {
+            _pendingSyncEmitter = true;
+        }
+
+        if (ovResult.BurstClicked)
+        {
+            _pendingBurstCount += 24;
+        }
+
+        if (ovResult.ResetSimClicked)
+        {
+            _pendingRespawnEmitter = true;
+        }
+    }
+
+    public void DrawViewportOverlay(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        EditorConsoleLog log,
+        Vector2 vpMin,
+        Vector2 vpSize)
+    {
+        _ = log;
+        VfxOverlayResult ovResult = DrawViewportOverlayCore(in world, vpMin, vpSize);
+
+        if (ovResult.PlayPauseToggled)
+        {
+            SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
+        }
+
+        if (ovResult.BurstClicked && _emitter.IsValid)
+        {
+            ParticleSystem.Burst(ref world.Particles, _emitter, 24);
+        }
+
+        if (ovResult.ResetSimClicked)
+        {
+            SpawnActiveEmitter(ref world, projectRoot, ref alloc, stageAssets);
+        }
+    }
+
+    private VfxOverlayResult DrawViewportOverlayCore(in EngineWorld world, Vector2 vpMin, Vector2 vpSize)
+    {
         CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, _camera);
         if (cam == null)
         {
-            return;
+            return default;
         }
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
@@ -384,69 +546,143 @@ public sealed unsafe class VfxLookWorkspace
         DrawPointLightGizmo(draw, in cam->ViewProjMatrix, vpMin, vpSize, LookDoc.Preset.Lighting.PointLightPos2, LookDoc.Preset.Lighting.PointLightColor2, "L2");
         DrawPointLightGizmo(draw, in cam->ViewProjMatrix, vpMin, vpSize, LookDoc.Preset.Lighting.PointLightPos3, LookDoc.Preset.Lighting.PointLightColor3, "L3");
 
-        ViewportGizmos.DrawAxisTriad(draw, in cam->ViewMatrix, vpMin, vpSize);
-
-        // Clean translucent floating HUD pills (never clip off the toolbar!)
-        EditorUi.DrawViewportHudPill(
-            draw,
-            new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
-            $"{EditorIcons.Sparkles}  {world.Particles.ParticleCount} particles   ·   RMB / Alt+LMB Orbit  ·  MMB Pan  ·  Wheel Zoom  ·  F Reset",
-            alignRight: false,
-            alignBottom: true,
-            accentDot: _playing ? EditorTheme.Success : EditorTheme.Warning);
-
         draw.PopClipRect();
+
+        string simState = _playing ? "Playing" : "Paused";
+        VfxOverlayState ovState = new()
+        {
+            IsPlaying = _playing,
+            ShowGrid = _showGrid,
+            ShowEmitterShape = _showEmitterShape,
+            ShowFloor = _showFloor,
+            ShowProps = _showProps,
+            Backdrop = _backdrop,
+            LiveParticleCount = world.Particles.ParticleCount,
+            StatsText = $"{EditorIcons.Sparkles}  {world.Particles.ParticleCount} particles · {simState} · RMB/Alt+LMB Orbit · F Reset",
+            StatsAccentDot = _playing ? EditorTheme.Success : EditorTheme.Warning,
+            ViewMatrix = cam->ViewMatrix,
+        };
+
+        VfxOverlayResult ovResult = EditorViewportOverlays.DrawVfxOverlays(
+            vpMin,
+            vpSize,
+            ref EditorPreferencesSystem.Current.Overlays,
+            ref ovState);
+
+        if (ovResult.PlayPauseToggled)
+        {
+            _playing = ovState.IsPlaying;
+        }
+
+        if (ovResult.GridChanged)
+        {
+            _showGrid = ovState.ShowGrid;
+        }
+
+        if (ovResult.EmitterShapeChanged)
+        {
+            _showEmitterShape = ovState.ShowEmitterShape;
+        }
+
+        if (ovResult.FloorChanged)
+        {
+            _showFloor = ovState.ShowFloor;
+        }
+
+        if (ovResult.PropsChanged)
+        {
+            _showProps = ovState.ShowProps;
+        }
+
+        if (ovResult.BackdropChanged)
+        {
+            _backdrop = ovState.Backdrop;
+        }
+
+        if (ovResult.ResetCameraClicked)
+        {
+            ResetOrbitCamera();
+        }
+
+        if (ovResult.OrientationSnap != CameraOrientationSnap.None)
+        {
+            ApplyCameraOrientationSnap(ovResult.OrientationSnap);
+        }
+
+        if (ovResult.PreferencesChanged && EditorPreferencesSystem.PersistToDisk)
+        {
+            EditorPreferencesSystem.Save();
+        }
+
+        return ovResult;
     }
 
     public void DrawViewportToolbar(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets, EditorConsoleLog log)
     {
-        if (EditorUi.ToolbarButton(
-            "VfxPlayPause",
-            _playing ? EditorIcons.Pause : EditorIcons.Play,
-            _playing ? "Pause" : "Play",
-            _playing ? "Pause particle simulation" : "Resume particle simulation",
-            fill: _playing ? EditorTheme.BgButton : EditorTheme.SuccessFill,
-            hover: _playing ? EditorTheme.BgButtonHover : EditorTheme.SuccessHover,
-            active: _playing ? EditorTheme.BgButtonActive : EditorTheme.SuccessActive,
-            height: 24f))
-        {
-            _playing = !_playing;
-            SyncEmitterLive(ref world, projectRoot, ref alloc, stageAssets);
-        }
+        _ = projectRoot;
+        _ = alloc;
+        _ = stageAssets;
+        _ = log;
 
-        ImGui.SameLine(0f, 5f);
-        if (EditorUi.ToolbarButton("VfxBurst", EditorIcons.Flame, "Burst +24", "Emit an immediate burst of 24 particles", height: 24f))
+        // Backward-compatible minimal context strip while Wave 3 removes ##ViewportHeaderBar from EditorApp.
+        // All interactive VFX simulation and display controls live inside EditorViewportOverlays over the viewport canvas.
+        ImGui.AlignTextToFramePadding();
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+        string status = _playing ? "Playing" : "Paused";
+        ImGui.TextUnformatted($"{EditorIcons.Sparkles}  VFX & Look Stage  ·  {status}  ·  {world.Particles.ParticleCount} particles");
+        ImGui.PopStyleColor();
+
+        string ovBtnLabel = $"Overlays {EditorIcons.ChevronDown}";
+        float ovBtnW = ImGui.CalcTextSize(EditorIcons.SlidersHorizontal + " " + ovBtnLabel).X + 20f;
+        float rightX = ImGui.GetWindowWidth() - ovBtnW - 8f;
+        if (rightX > ImGui.GetCursorPosX() + 12f)
         {
-            if (_emitter.IsValid)
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+            if (EditorUi.ToolbarButton("VfxHeaderOvMenu", EditorIcons.SlidersHorizontal, ovBtnLabel, "Configure floating viewport overlays (`)", height: 22f))
             {
-                ParticleSystem.Burst(ref world.Particles, _emitter, 24);
+                EditorViewportOverlays.OpenOverlaysMenu();
             }
         }
-
-        ImGui.SameLine(0f, 5f);
-        if (EditorUi.ToolbarButton("VfxReset", EditorIcons.Restart, "Reset", "Respawn emitter from current preset", height: 24f))
-        {
-            SpawnActiveEmitter(ref world, projectRoot, ref alloc, stageAssets);
-        }
-
-        ImGui.SameLine(0f, 6f);
-        EditorUi.VerticalSeparator(16f, 2f);
-        ImGui.SameLine(0f, 6f);
-
-        EditorUi.IconTogglePill("VfxGrid", EditorIcons.Grid, "Grid", ref _showGrid, "Toggle reference ground grid", height: 24f);
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("VfxShape", EditorIcons.Shapes, "Shape", ref _showEmitterShape, "Toggle emitter shape wireframe", height: 24f);
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("VfxFloor", EditorIcons.Layers, "Floor", ref _showFloor, "Toggle preview stage floor", height: 24f);
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("VfxProps", EditorIcons.Cuboid, "Props", ref _showProps, "Toggle lighting reference props", height: 24f);
-
-        _ = log;
     }
 
     public void DrawHierarchyPanel(ref EngineWorld world, string projectRoot, ref EngineAllocators alloc, PreviewStageAssets stageAssets, EditorConsoleLog log)
     {
-        if (!ImGui.Begin(EditorPanels.Hierarchy))
+        bool dummyOpen = true;
+        DrawHierarchyPanelCore(ref world, projectRoot, ref alloc, stageAssets, log, useClosable: false, ref dummyOpen, ImGuiWindowFlags.None);
+    }
+
+    public void DrawHierarchyPanel(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        EditorConsoleLog log,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return;
+        }
+
+        DrawHierarchyPanelCore(ref world, projectRoot, ref alloc, stageAssets, log, useClosable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private void DrawHierarchyPanelCore(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        EditorConsoleLog log,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
+    {
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Hierarchy, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Hierarchy, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return;
@@ -525,46 +761,188 @@ public sealed unsafe class VfxLookWorkspace
         PreviewStageAssets stageAssets,
         AssetBrowserPanel? assetBrowser = null)
     {
-        if (!ImGui.Begin(EditorPanels.Inspector))
+        bool dummyOpen = true;
+        DrawInspectorPanelCore(ref world, projectRoot, ref alloc, stageAssets, assetBrowser, useClosable: false, ref dummyOpen, ImGuiWindowFlags.None);
+    }
+
+    public void DrawInspectorPanel(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        ref bool isOpen,
+        AssetBrowserPanel? assetBrowser = null,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return;
+        }
+
+        DrawInspectorPanelCore(ref world, projectRoot, ref alloc, stageAssets, assetBrowser, useClosable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private void DrawInspectorPanelCore(
+        ref EngineWorld world,
+        string projectRoot,
+        ref EngineAllocators alloc,
+        PreviewStageAssets stageAssets,
+        AssetBrowserPanel? assetBrowser,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
+    {
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Inspector, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Inspector, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return;
         }
 
-        if (ImGui.BeginTabBar("VfxLookInspectorTabs"))
+        if (_pendingInspectorTab >= 0 && _pendingInspectorTab <= 2)
         {
-            ImGuiTabItemFlags vfxFlags = _pendingInspectorTab == 0 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem(EditorIcons.Sparkles + " VFX###VfxTab", vfxFlags))
-            {
-                _activeInspectorTab = 0;
-                ImGui.Dummy(new Vector2(0f, 3f));
-                DrawVfxInspector(ref world, projectRoot, ref alloc, stageAssets, assetBrowser);
-                ImGui.EndTabItem();
-            }
-
-            ImGuiTabItemFlags lightFlags = _pendingInspectorTab == 1 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem(EditorIcons.Sun + " Lighting###LightTab", lightFlags))
-            {
-                _activeInspectorTab = 1;
-                ImGui.Dummy(new Vector2(0f, 3f));
-                DrawLightingInspector();
-                ImGui.EndTabItem();
-            }
-
-            ImGuiTabItemFlags postFlags = _pendingInspectorTab == 2 ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
-            if (ImGui.BeginTabItem(EditorIcons.WandSparkles + " Post-FX###PostFxTab", postFlags))
-            {
-                _activeInspectorTab = 2;
-                ImGui.Dummy(new Vector2(0f, 3f));
-                DrawPostFxInspector(assetBrowser);
-                ImGui.EndTabItem();
-            }
-
+            _activeInspectorTab = _pendingInspectorTab;
             _pendingInspectorTab = -1;
-            ImGui.EndTabBar();
         }
 
+        // Crisp Unity 7 segmented sub-tab bar (VFX | Lighting | Post-FX) with unmistakable active accent overline & fill
+        DrawInspectorSubTabBar();
+        ImGui.Dummy(new Vector2(0f, 4f));
+
+        // Crisp frame border contrast so unchecked checkboxes and sliders read clearly on dark & light themes
+        Vector4 crispControlBorder = EditorTheme.IsLightTheme
+            ? EditorTheme.BorderSubtle
+            : new Vector4(EditorTheme.BorderLight.X, EditorTheme.BorderLight.Y, EditorTheme.BorderLight.Z, 0.78f);
+        ImGui.PushStyleColor(ImGuiCol.Border, crispControlBorder);
+
+        if (_activeInspectorTab == 0)
+        {
+            DrawVfxInspector(ref world, projectRoot, ref alloc, stageAssets, assetBrowser);
+        }
+        else if (_activeInspectorTab == 1)
+        {
+            DrawLightingInspector();
+        }
+        else
+        {
+            DrawPostFxInspector(assetBrowser);
+        }
+
+        ImGui.PopStyleColor();
         ImGui.End();
+    }
+
+    private void DrawInspectorSubTabBar()
+    {
+        float availW = MathF.Max(120f, ImGui.GetContentRegionAvail().X);
+        float tabH = MathF.Round(28f * EditorTheme.ActiveScale);
+        float tabW = MathF.Floor(availW / 3f);
+        float rounding = MathF.Max(3f, ImGui.GetStyle().FrameRounding);
+
+        Vector2 barMin = ImGui.GetCursorScreenPos();
+        Vector2 barMax = new(barMin.X + availW, barMin.Y + tabH);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+
+        // Recessed segmented pill trough behind tabs
+        draw.AddRectFilled(barMin, barMax, EditorTheme.ColorU32(EditorTheme.BgSubPanel), rounding);
+        draw.AddRect(barMin, barMax, EditorTheme.ColorU32(EditorTheme.BorderSubtle), rounding, ImDrawFlags.None, 1f);
+
+        DrawSubTabItem(draw, 0, EditorIcons.Sparkles, "VFX", barMin.X, barMin.Y, tabW, tabH, rounding, ImDrawFlags.RoundCornersLeft);
+        DrawSubTabItem(draw, 1, EditorIcons.Sun, "Lighting", barMin.X + tabW, barMin.Y, tabW, tabH, rounding, ImDrawFlags.RoundCornersNone);
+        DrawSubTabItem(draw, 2, EditorIcons.WandSparkles, "Post-FX", barMin.X + tabW * 2f, barMin.Y, availW - tabW * 2f, tabH, rounding, ImDrawFlags.RoundCornersRight);
+
+        ImGui.SetCursorScreenPos(new Vector2(barMin.X, barMax.Y));
+        ImGui.Dummy(Vector2.Zero);
+    }
+
+    private void DrawSubTabItem(
+        ImDrawListPtr draw,
+        int tabIndex,
+        string icon,
+        string label,
+        float x,
+        float y,
+        float width,
+        float height,
+        float rounding,
+        ImDrawFlags roundFlags)
+    {
+        Vector2 min = new(x, y);
+        Vector2 max = new(x + width, y + height);
+        bool active = _activeInspectorTab == tabIndex;
+
+        ImGui.SetCursorScreenPos(min);
+        ImGui.PushID(tabIndex);
+        bool clicked = ImGui.InvisibleButton("##VfxSubTab", new Vector2(width, height));
+        bool hovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+
+        if (clicked)
+        {
+            _activeInspectorTab = tabIndex;
+        }
+
+        if (active)
+        {
+            Vector4 activeBg = EditorTheme.IsLightTheme
+                ? EditorTheme.SelectionBg
+                : EditorTheme.SelectionBg;
+            draw.AddRectFilled(
+                new Vector2(min.X + 1f, min.Y + 1f),
+                new Vector2(max.X - 1f, max.Y - 1f),
+                EditorTheme.ColorU32(activeBg),
+                MathF.Max(2f, rounding - 1f),
+                roundFlags);
+
+            // Signature Unity 7 2.5px bright top accent overline
+            draw.AddRectFilled(
+                new Vector2(min.X + 2f, min.Y + 1f),
+                new Vector2(max.X - 2f, min.Y + 3.5f),
+                EditorTheme.ColorU32(EditorTheme.AccentBright),
+                1.0f);
+
+            draw.AddRect(
+                new Vector2(min.X + 0.5f, min.Y + 0.5f),
+                new Vector2(max.X - 0.5f, max.Y - 0.5f),
+                EditorTheme.ColorU32(EditorTheme.FocusBorder),
+                rounding,
+                roundFlags,
+                1.0f);
+        }
+        else if (hovered)
+        {
+            draw.AddRectFilled(
+                new Vector2(min.X + 1f, min.Y + 1f),
+                new Vector2(max.X - 1f, max.Y - 1f),
+                EditorTheme.ColorU32(EditorTheme.TabHovered),
+                MathF.Max(2f, rounding - 1f),
+                roundFlags);
+        }
+
+        if (tabIndex > 0 && !active && _activeInspectorTab != tabIndex - 1)
+        {
+            draw.AddLine(
+                new Vector2(min.X, min.Y + 5f),
+                new Vector2(min.X, max.Y - 5f),
+                EditorTheme.ColorU32(EditorTheme.BorderSubtle),
+                1.0f);
+        }
+
+        string display = $"{icon} {label}";
+        bool bold = active && EditorUi.PushSemiBold();
+        Vector2 txtSz = ImGui.CalcTextSize(display);
+        Vector4 textCol = active
+            ? EditorTheme.TextOnAccent
+            : (hovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary);
+        draw.PushClipRect(new Vector2(min.X + 3f, min.Y), new Vector2(max.X - 3f, max.Y), true);
+        draw.AddText(
+            new Vector2(min.X + (width - txtSz.X) * 0.5f, min.Y + (height - txtSz.Y) * 0.5f + (active ? 0.5f : 0f)),
+            EditorTheme.ColorU32(textCol),
+            display);
+        draw.PopClipRect();
+        EditorUi.PopFont(bold);
     }
 
     public bool SetVfxSpriteRegionName(
@@ -1331,6 +1709,14 @@ public sealed unsafe class VfxLookWorkspace
             }
 
             EditorUi.EndPropertyGrid();
+        }
+
+        if (p.Enabled == 0)
+        {
+            EditorUi.DrawWrappedEmptyState(
+                EditorIcons.EyeOff,
+                "Post-Processing Bypassed",
+                "Enable Post-FX above to preview HDR Bloom, Tone Mapping, Vignette, and custom fullscreen shaders.");
         }
 
         ImGui.Dummy(new Vector2(0f, 4f));

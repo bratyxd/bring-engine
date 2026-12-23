@@ -76,6 +76,36 @@ public readonly struct LevelInspectorAction
     }
 }
 
+/// <summary>
+/// Read-only Hierarchy search item descriptor exposed for Command Palette (<c>Ctrl+K</c>)
+/// and cross-workspace quick navigation.
+/// </summary>
+public readonly struct LevelHierarchySearchItem
+{
+    public readonly int SceneIndex;
+    public readonly LevelSelectionKind Kind;
+    public readonly int Index;
+    public readonly string Name;
+    public readonly string Subtitle;
+    public readonly string Icon;
+
+    public LevelHierarchySearchItem(
+        int sceneIndex,
+        LevelSelectionKind kind,
+        int index,
+        string name,
+        string subtitle,
+        string icon)
+    {
+        SceneIndex = sceneIndex;
+        Kind = kind;
+        Index = index;
+        Name = name;
+        Subtitle = subtitle;
+        Icon = icon;
+    }
+}
+
 public enum LookPresetResolutionKind : byte
 {
     None = 0,
@@ -283,9 +313,24 @@ public sealed unsafe class LevelWorkspace
     private LevelSelectionKind _selectionKind = LevelSelectionKind.None;
     private int _selectionIndex = -1;
     private GizmoDragState _gizmoDrag;
+    private LevelViewportTool _activeTool = LevelViewportTool.Move;
+    private GizmoCoordinateSpace _coordinateSpace = GizmoCoordinateSpace.World;
+    private EditorConsoleLog? _lastConsoleLog;
+    private bool _inspectorLocked;
+    private int _lockedSceneIndex = -1;
+    private LevelSelectionKind _lockedSelectionKind = LevelSelectionKind.None;
+    private int _lockedSelectionIndex = -1;
     private string _hierarchySearch = string.Empty;
+    private int _hierarchyRowCounter;
+    private int _hierarchyExpandAllMode;
+    private bool _hierarchyAllExpanded = true;
+    private bool _pendingFocusFromHierarchy;
+    private int _pendingFocusScene = -1;
+    private LevelSelectionKind _pendingFocusKind = LevelSelectionKind.None;
+    private int _pendingFocusIndex = -1;
     private string _importTilemapPath = string.Empty;
     private bool _openImportModal;
+    private int _importModalDrawnFrame = -1;
 
     // Unity-style 3D camera state
     private Vec3 _camPos = new Vec3(7.5f, 6.2f, 9.2f);
@@ -384,6 +429,76 @@ public sealed unsafe class LevelWorkspace
 
     internal int GizmoActiveAxis => _gizmoDrag.ActiveAxis;
 
+    public LevelViewportTool ActiveTool => _activeTool;
+
+    public GizmoCoordinateSpace CoordinateSpace
+    {
+        get => _coordinateSpace;
+        set => _coordinateSpace = value;
+    }
+
+    public bool IsInspectorLocked
+    {
+        get => _inspectorLocked;
+        set => SetInspectorLocked(value);
+    }
+
+    public void SetInspectorLocked(bool locked)
+    {
+        if (locked)
+        {
+            if (HasValidSelection())
+            {
+                _inspectorLocked = true;
+                _lockedSceneIndex = _selectedSceneIndex;
+                _lockedSelectionKind = _selectionKind;
+                _lockedSelectionIndex = _selectionIndex;
+            }
+            else
+            {
+                _inspectorLocked = false;
+                _lockedSceneIndex = -1;
+                _lockedSelectionKind = LevelSelectionKind.None;
+                _lockedSelectionIndex = -1;
+            }
+        }
+        else
+        {
+            UnlockInspector();
+        }
+    }
+
+    public void UnlockInspector()
+    {
+        _inspectorLocked = false;
+        _lockedSceneIndex = -1;
+        _lockedSelectionKind = LevelSelectionKind.None;
+        _lockedSelectionIndex = -1;
+    }
+
+    public void SetActiveTool(LevelViewportTool tool)
+    {
+        _activeTool = tool;
+        switch (tool)
+        {
+            case LevelViewportTool.Move:
+                SetGizmoMode(GizmoMode.Translate);
+                break;
+
+            case LevelViewportTool.Rotate:
+                SetGizmoMode(GizmoMode.Rotate);
+                break;
+
+            case LevelViewportTool.Scale:
+                SetGizmoMode(GizmoMode.Scale);
+                break;
+
+            default:
+                _gizmoDrag = GizmoDragState.None;
+                break;
+        }
+    }
+
     public void SetGizmoMode(GizmoMode mode)
     {
         if (Gizmos.Mode != mode)
@@ -391,6 +506,296 @@ public sealed unsafe class LevelWorkspace
             Gizmos.Mode = mode;
             _gizmoDrag = GizmoDragState.None;
         }
+
+        _activeTool = mode switch
+        {
+            GizmoMode.Rotate => LevelViewportTool.Rotate,
+            GizmoMode.Scale => LevelViewportTool.Scale,
+            _ => LevelViewportTool.Move,
+        };
+    }
+
+    public void ResetEditorCamera()
+    {
+        if (Is2DMode)
+        {
+            _cam2DCenter = Vec2.Zero;
+            _cam2DOrthoHeight = Default2DOrthoHeight;
+            return;
+        }
+
+        _camPos = new Vec3(7.5f, 6.2f, 9.2f);
+        _camYaw = 0.68f;
+        _camPitch = -0.42f;
+        _orbitPivot = Vec3.Zero;
+        _orbitDist = 12.5f;
+    }
+
+    public void ApplyCameraOrientationSnap(CameraOrientationSnap snap)
+    {
+        if (snap == CameraOrientationSnap.None)
+        {
+            return;
+        }
+
+        if (snap == CameraOrientationSnap.Toggle2D3D)
+        {
+            SetViewportMode(Is2DMode ? LevelViewportMode.View3D : LevelViewportMode.View2D);
+            return;
+        }
+
+        if (snap == CameraOrientationSnap.Reset)
+        {
+            ResetEditorCamera();
+            return;
+        }
+
+        if (Is2DMode)
+        {
+            SetViewportMode(LevelViewportMode.View3D);
+        }
+
+        switch (snap)
+        {
+            case CameraOrientationSnap.PosX:
+                _camYaw = DetMath.HalfPi;
+                _camPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.NegX:
+                _camYaw = -DetMath.HalfPi;
+                _camPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.PosY:
+                _camYaw = 0f;
+                _camPitch = -1.46f;
+                break;
+
+            case CameraOrientationSnap.NegY:
+                _camYaw = 0f;
+                _camPitch = 1.46f;
+                break;
+
+            case CameraOrientationSnap.PosZ:
+                _camYaw = 0f;
+                _camPitch = 0f;
+                break;
+
+            case CameraOrientationSnap.NegZ:
+                _camYaw = DetMath.Pi;
+                _camPitch = 0f;
+                break;
+        }
+
+        _orbitDist = Math.Clamp(_orbitDist, 2.0f, 150f);
+        _camPos = _orbitPivot - ComputeCameraForward() * _orbitDist;
+    }
+
+    /// <summary>
+    /// Creates an identity-transform <see cref="LevelObjectKind.Empty"/> parent container and reparents
+    /// the currently selected object beneath it (<c>Ctrl+Shift+G</c>), matching Bring Engine's canonical
+    /// grouped <c>.blevel.json</c> hierarchy convention.
+    /// </summary>
+    public bool TryGroupSelectedUnderEmpty(EditorConsoleLog? log = null, string? groupName = null)
+    {
+        if (_selectionKind != LevelSelectionKind.Object || (uint)_selectedSceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[_selectedSceneIndex].Doc;
+        int selIdx = _selectionIndex;
+        if ((uint)selIdx >= (uint)doc.Objects.Count)
+        {
+            return false;
+        }
+
+        _gizmoDrag = default;
+        LevelObjectData selectedObj = doc.Objects[selIdx];
+        int origParent = selectedObj.ParentIndex;
+        string selName = selectedObj.Name.Length > 0 ? selectedObj.Name.ToString() : $"Object_{selIdx}";
+        string finalGroupName = string.IsNullOrWhiteSpace(groupName) ? $"{selName}_Group" : groupName.Trim();
+
+        int insertIndex = selIdx;
+        LevelObjectData emptyParent = LevelObjectData.Default;
+        emptyParent.Id = StringId.Hash($"{finalGroupName}_{doc.Objects.Count}");
+        emptyParent.Name = FixedString64.From(finalGroupName);
+        emptyParent.Kind = LevelObjectKind.Empty;
+        emptyParent.ParentIndex = origParent >= insertIndex ? origParent + 1 : origParent;
+        emptyParent.Position = Vec3.Zero;
+        emptyParent.RotationEulerDeg = Vec3.Zero;
+        emptyParent.Scale = Vec3.One;
+        emptyParent.Visible = 1;
+
+        doc.Objects.Insert(insertIndex, emptyParent);
+
+        int shiftedSelectedIdx = selIdx + 1;
+        for (int i = 0; i < doc.Objects.Count; i++)
+        {
+            if (i == insertIndex)
+            {
+                continue;
+            }
+
+            LevelObjectData item = doc.Objects[i];
+            if (i == shiftedSelectedIdx)
+            {
+                item.ParentIndex = insertIndex;
+                doc.Objects[i] = item;
+            }
+            else if (item.ParentIndex >= insertIndex)
+            {
+                item.ParentIndex++;
+                doc.Objects[i] = item;
+            }
+        }
+
+        if (_inspectorLocked &&
+            _lockedSceneIndex == _selectedSceneIndex &&
+            _lockedSelectionKind == LevelSelectionKind.Object &&
+            _lockedSelectionIndex >= insertIndex)
+        {
+            _lockedSelectionIndex++;
+        }
+
+        SetSelection(_selectedSceneIndex, LevelSelectionKind.Object, insertIndex);
+        doc.CommitUndo();
+        _sceneDirty = true;
+        log?.Info($"Grouped '{selName}' under Empty parent '{finalGroupName}' in '{doc.DisplayName}'.");
+        return true;
+    }
+
+    public void CollectHierarchySearchItems(List<LevelHierarchySearchItem> results)
+    {
+        if (results == null)
+        {
+            return;
+        }
+
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelDocument doc = _scenes[s].Doc;
+            string sceneTag = GetShortSceneLabel(doc.DisplayName);
+
+            for (int i = 0; i < doc.Objects.Count; i++)
+            {
+                LevelObjectData obj = doc.Objects[i];
+                string name = obj.Name.Length > 0 ? obj.Name.ToString() : $"Object_{i}";
+                results.Add(new LevelHierarchySearchItem(
+                    s,
+                    LevelSelectionKind.Object,
+                    i,
+                    name,
+                    $"{obj.Kind} · {sceneTag}",
+                    GetObjectKindIcon(obj.Kind)));
+            }
+
+            for (int i = 0; i < doc.Colliders.Count; i++)
+            {
+                LevelColliderData col = doc.Colliders[i];
+                string name = col.Name.Length > 0 ? col.Name.ToString() : $"Collider_{i}";
+                results.Add(new LevelHierarchySearchItem(
+                    s,
+                    LevelSelectionKind.Collider,
+                    i,
+                    name,
+                    $"Collider ({col.Kind}) · {sceneTag}",
+                    EditorIcons.SquareDashed));
+            }
+
+            for (int i = 0; i < doc.Markers.Count; i++)
+            {
+                LevelMarkerData mk = doc.Markers[i];
+                string name = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{i}";
+                string kindText = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
+                results.Add(new LevelHierarchySearchItem(
+                    s,
+                    LevelSelectionKind.Marker,
+                    i,
+                    name,
+                    $"Marker ({kindText}) · {sceneTag}",
+                    EditorIcons.MapPin));
+            }
+        }
+    }
+
+    public bool TrySelectByHistoryEntry(in EditorSelectionHistoryEntry entry)
+    {
+        if ((uint)entry.SubIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSelectionKind kind = (LevelSelectionKind)entry.Kind;
+        LevelDocument doc = _scenes[entry.SubIndex].Doc;
+        bool valid = kind switch
+        {
+            LevelSelectionKind.Object => (uint)entry.Index < (uint)doc.Objects.Count,
+            LevelSelectionKind.Collider => (uint)entry.Index < (uint)doc.Colliders.Count,
+            LevelSelectionKind.Marker => (uint)entry.Index < (uint)doc.Markers.Count,
+            _ => false,
+        };
+
+        if (!valid)
+        {
+            return false;
+        }
+
+        SetSelection(entry.SubIndex, kind, entry.Index);
+        return true;
+    }
+
+    public bool TryGetCurrentSelectionEntry(out EditorSelectionHistoryEntry entry)
+    {
+        if (!HasValidSelection())
+        {
+            entry = default;
+            return false;
+        }
+
+        string label = GetCurrentSelectionSummary();
+        string key = $"level:{_selectedSceneIndex}:{(int)_selectionKind}:{_selectionIndex}";
+        entry = new EditorSelectionHistoryEntry(
+            key,
+            label,
+            workspace: 1,
+            kind: (int)_selectionKind,
+            index: _selectionIndex,
+            subIndex: _selectedSceneIndex);
+        return true;
+    }
+
+    public string GetCurrentSelectionSummary()
+    {
+        if (!HasValidSelection())
+        {
+            return "No Selection";
+        }
+
+        LevelDocument doc = _scenes[_selectedSceneIndex].Doc;
+        if (_selectionKind == LevelSelectionKind.Object)
+        {
+            LevelObjectData obj = doc.Objects[_selectionIndex];
+            string name = obj.Name.Length > 0 ? obj.Name.ToString() : $"Object_{_selectionIndex}";
+            return $"{name} ({obj.Kind})";
+        }
+
+        if (_selectionKind == LevelSelectionKind.Collider)
+        {
+            LevelColliderData col = doc.Colliders[_selectionIndex];
+            string name = col.Name.Length > 0 ? col.Name.ToString() : $"Collider_{_selectionIndex}";
+            return $"{name} ({col.Kind})";
+        }
+
+        if (_selectionKind == LevelSelectionKind.Marker)
+        {
+            LevelMarkerData mk = doc.Markers[_selectionIndex];
+            string name = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{_selectionIndex}";
+            return $"{name} (Marker)";
+        }
+
+        return "No Selection";
     }
 
     public void SetViewportMode(LevelViewportMode mode)
@@ -2558,16 +2963,141 @@ public sealed unsafe class LevelWorkspace
             ? renderedCam.OrthoHeight
             : _cam2DOrthoHeight;
 
+        if (_pendingFocusFromHierarchy)
+        {
+            _pendingFocusFromHierarchy = false;
+            if ((uint)_pendingFocusScene < (uint)_scenes.Count && _pendingFocusKind != LevelSelectionKind.None)
+            {
+                SetSelection(_pendingFocusScene, _pendingFocusKind, _pendingFocusIndex);
+                FocusSelected(in world);
+            }
+        }
+
+        // Unity 7 floating translucent viewport overlays (submitted before mouse picking/drag so
+        // overlay hit rects block accidental 3D picking or camera orbit on the exact same frame).
+        string toolHint = _activeTool switch
+        {
+            LevelViewportTool.OrbitView => "View (Q)",
+            LevelViewportTool.Rotate => "Rotate (E)",
+            LevelViewportTool.Scale => "Scale (R)",
+            _ => "Move (W)",
+        };
+        string spaceHint = _coordinateSpace == GizmoCoordinateSpace.Local ? "Local" : "World";
+        string snapHint = Gizmos.SnapEnabled ? $" · Snap {Gizmos.SnapTranslate:0.##}" : string.Empty;
+        string statsHint = renderedIs2D
+            ? $"{toolHint} · {spaceHint} · 2D Ortho (H={renderedOrthoHeight:F1}){snapHint}"
+            : $"{toolHint} · {spaceHint} · RMB+WASD Fly · Alt+LMB Orbit{snapHint}";
+
+        LevelOverlayState ovState = new()
+        {
+            Tool = _activeTool,
+            CoordinateSpace = _coordinateSpace,
+            Is2DMode = Is2DMode,
+            ShowGrid = Gizmos.ShowGrid,
+            ShowWireframes = Gizmos.ShowWireframes,
+            SnapEnabled = Gizmos.SnapEnabled,
+            SnapTranslate = Gizmos.SnapTranslate,
+            SnapRotateDeg = Gizmos.SnapRotateDeg,
+            SnapScale = Gizmos.SnapScale,
+            StatsText = statsHint,
+            StatsAccentDot = Gizmos.SnapEnabled ? EditorTheme.Warning : EditorTheme.AccentBright,
+            ViewMatrix = renderedCam.ViewMatrix,
+        };
+
+        LevelOverlayResult ovResult = EditorViewportOverlays.DrawLevelOverlays(
+            vpMin,
+            vpSize,
+            ref EditorPreferencesSystem.Current.Overlays,
+            ref ovState);
+
+        if (ovResult.ToolChanged)
+        {
+            SetActiveTool(ovState.Tool);
+        }
+
+        if (ovResult.CoordinateSpaceChanged)
+        {
+            _coordinateSpace = ovState.CoordinateSpace;
+        }
+
+        if (ovResult.Mode2DChanged)
+        {
+            SetViewportMode(ovState.Is2DMode ? LevelViewportMode.View2D : LevelViewportMode.View3D);
+        }
+
+        if (ovResult.GridChanged)
+        {
+            Gizmos.ShowGrid = ovState.ShowGrid;
+        }
+
+        if (ovResult.WireframesChanged)
+        {
+            Gizmos.ShowWireframes = ovState.ShowWireframes;
+        }
+
+        if (ovResult.SnapChanged)
+        {
+            Gizmos.SnapEnabled = ovState.SnapEnabled;
+            Gizmos.SnapTranslate = ovState.SnapTranslate;
+            Gizmos.SnapRotateDeg = ovState.SnapRotateDeg;
+            Gizmos.SnapScale = ovState.SnapScale;
+        }
+
+        if (ovResult.FocusSelectedClicked)
+        {
+            FocusSelected(in world);
+        }
+
+        if (ovResult.ResetCameraClicked)
+        {
+            ResetEditorCamera();
+        }
+
+        if (ovResult.ImportTilemapClicked)
+        {
+            _openImportModal = true;
+        }
+
+        if (ovResult.OrientationSnap != CameraOrientationSnap.None)
+        {
+            ApplyCameraOrientationSnap(ovResult.OrientationSnap);
+        }
+
+        if (ovResult.PreferencesChanged && EditorPreferencesSystem.PersistToDisk)
+        {
+            EditorPreferencesSystem.Save();
+        }
+
+        bool effectiveViewportHovered = viewportHovered &&
+            !EditorViewportOverlays.IsOverlayHovered &&
+            !EditorViewportOverlays.IsAnyOverlayActive;
+
         ImGuiIOPtr io = ImGui.GetIO();
         bool rmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Right);
         bool mmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Middle);
         bool altDown = io.KeyAlt;
         bool is2D = Is2DMode;
+        bool primaryMod = OperatingSystem.IsMacOS() ? (io.KeySuper || io.KeyCtrl) : io.KeyCtrl;
+
+        // Ctrl+Shift+G: Group selected object under an Empty parent container
+        if (!io.WantTextInput &&
+            primaryMod &&
+            io.KeyShift &&
+            !io.KeyAlt &&
+            ImGui.IsKeyPressed(ImGuiKey.G) &&
+            !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+        {
+            TryGroupSelectedUnderEmpty(_lastConsoleLog);
+        }
 
         // Hotkeys (when not flying/panning with RMB, not holding modifiers, and not typing)
         if (!io.WantTextInput && !rmbDown && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper)
         {
-            if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.W))
+            if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.Q))
+            {
+                SetActiveTool(LevelViewportTool.OrbitView);
+            }
+            else if (!_gizmoDrag.IsDragging && ImGui.IsKeyPressed(ImGuiKey.W))
             {
                 SetGizmoMode(GizmoMode.Translate);
             }
@@ -2579,7 +3109,7 @@ public sealed unsafe class LevelWorkspace
             {
                 SetGizmoMode(GizmoMode.Scale);
             }
-            else if (ImGui.IsKeyPressed(ImGuiKey.F) && viewportHovered)
+            else if (ImGui.IsKeyPressed(ImGuiKey.F) && effectiveViewportHovered)
             {
                 FocusSelected(in world);
             }
@@ -2588,12 +3118,16 @@ public sealed unsafe class LevelWorkspace
         // Viewport camera controls (2D Orthographic XY pan/zoom vs. 3D Unity-style fly/orbit/pan/zoom)
         if (is2D)
         {
-            if (viewportHovered && (ImGui.IsMouseClicked(ImGuiMouseButton.Right) || ImGui.IsMouseClicked(ImGuiMouseButton.Middle)))
+            bool orbitToolLmbPan = _activeTool == LevelViewportTool.OrbitView && ImGui.IsMouseDown(ImGuiMouseButton.Left);
+            if (effectiveViewportHovered &&
+                (ImGui.IsMouseClicked(ImGuiMouseButton.Right) ||
+                 ImGui.IsMouseClicked(ImGuiMouseButton.Middle) ||
+                 (_activeTool == LevelViewportTool.OrbitView && ImGui.IsMouseClicked(ImGuiMouseButton.Left))))
             {
                 _isPanning2D = true;
             }
 
-            if (!rmbDown && !mmbDown)
+            if (!rmbDown && !mmbDown && !orbitToolLmbPan)
             {
                 _isPanning2D = false;
             }
@@ -2607,7 +3141,7 @@ public sealed unsafe class LevelWorkspace
                 }
             }
 
-            if (viewportHovered && !io.WantTextInput)
+            if (effectiveViewportHovered && !io.WantTextInput)
             {
                 float panRate = _cam2DOrthoHeight * (io.KeyShift ? 1.6f : 0.7f) * Math.Max(0.001f, dt);
                 if (rmbDown)
@@ -2661,7 +3195,7 @@ public sealed unsafe class LevelWorkspace
                 }
             }
         }
-        else if (viewportHovered)
+        else if (effectiveViewportHovered)
         {
             _isPanning2D = false;
             if (rmbDown)
@@ -2709,7 +3243,7 @@ public sealed unsafe class LevelWorkspace
 
                 _orbitPivot = _camPos + fwd * _orbitDist;
             }
-            else if (altDown && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            else if ((altDown || _activeTool == LevelViewportTool.OrbitView) && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
             {
                 Vector2 delta = io.MouseDelta;
                 _camYaw -= delta.X * 0.007f;
@@ -2850,11 +3384,12 @@ public sealed unsafe class LevelWorkspace
             }
         }
 
-        // Interactive 3D / 2D Transform Gizmo on selected item (only when owning scene is visible)
+        // Interactive 3D / 2D Transform Gizmo on selected item (only when owning scene is visible and not in View/Orbit tool)
         bool gizmoConsumedMouse = false;
+        bool gizmoEnabled = _activeTool != LevelViewportTool.OrbitView;
         LevelSceneSlot selSlot = SelectedScene;
         LevelDocument selDoc = selSlot.Doc;
-        if (selSlot.Visible && _selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)selDoc.Objects.Count)
+        if (gizmoEnabled && selSlot.Visible && _selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)selDoc.Objects.Count)
         {
             LevelObjectData obj = selDoc.Objects[_selectionIndex];
             Vec3 worldPos = GetObjectWorldPos(in world, selSlot, _selectionIndex, obj.Position);
@@ -2869,7 +3404,7 @@ public sealed unsafe class LevelWorkspace
                 renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
-                viewportHovered,
+                effectiveViewportHovered,
                 in Gizmos,
                 ref _gizmoDrag,
                 ref pos,
@@ -2904,7 +3439,7 @@ public sealed unsafe class LevelWorkspace
                 selDoc.CommitUndo();
             }
         }
-        else if (selSlot.Visible && _selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)selDoc.Colliders.Count)
+        else if (gizmoEnabled && selSlot.Visible && _selectionKind == LevelSelectionKind.Collider && (uint)_selectionIndex < (uint)selDoc.Colliders.Count)
         {
             LevelColliderData col = selDoc.Colliders[_selectionIndex];
             bool isSphere = col.Kind is LevelColliderKind.Sphere3D or LevelColliderKind.Circle2D;
@@ -2918,7 +3453,7 @@ public sealed unsafe class LevelWorkspace
                 renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
-                viewportHovered,
+                effectiveViewportHovered,
                 in Gizmos,
                 ref _gizmoDrag,
                 ref pos,
@@ -2959,7 +3494,7 @@ public sealed unsafe class LevelWorkspace
                 selDoc.CommitUndo();
             }
         }
-        else if (selSlot.Visible && _selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)selDoc.Markers.Count)
+        else if (gizmoEnabled && selSlot.Visible && _selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)selDoc.Markers.Count)
         {
             LevelMarkerData mk = selDoc.Markers[_selectionIndex];
             Vec3 pos = mk.Position;
@@ -2972,7 +3507,7 @@ public sealed unsafe class LevelWorkspace
                 renderedCam.ShakenPosition,
                 vpMin,
                 vpSize,
-                viewportHovered,
+                effectiveViewportHovered,
                 in Gizmos,
                 ref _gizmoDrag,
                 ref pos,
@@ -2998,31 +3533,15 @@ public sealed unsafe class LevelWorkspace
             }
         }
 
-        // Ray-pick on viewport LMB click when not using gizmo or Alt-orbit
-        if (viewportHovered && (!altDown || renderedIs2D) && !gizmoConsumedMouse && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
+        // Ray-pick on viewport LMB click when not over an overlay, gizmo, or Orbit tool
+        if (effectiveViewportHovered &&
+            (!altDown || renderedIs2D) &&
+            !gizmoConsumedMouse &&
+            _activeTool != LevelViewportTool.OrbitView &&
+            ImGui.IsMouseClicked(ImGuiMouseButton.Left))
         {
             PickAtScreenPos(in world, in renderedCam, ImGui.GetMousePos(), vpMin, vpSize);
         }
-
-        ViewportGizmos.DrawAxisTriad(draw, in renderedCam.ViewMatrix, vpMin, vpSize, renderedIs2D);
-
-        // Clean translucent floating HUD pills (zero toolbar clipping)
-        string gizmoHint = Gizmos.Mode switch
-        {
-            GizmoMode.Rotate => "Rotate (E)",
-            GizmoMode.Scale => "Scale (R)",
-            _ => "Move (W)",
-        };
-        string navHint = renderedIs2D
-            ? $"{gizmoHint}   ·   2D Ortho (H={renderedOrthoHeight:F1})  ·  RMB/MMB Drag (+WASD) Pan  ·  Wheel Zoom  ·  F Focus"
-            : $"{gizmoHint}   ·   RMB+WASD Fly  ·  Alt+LMB Orbit  ·  MMB Pan  ·  F Focus";
-        EditorUi.DrawViewportHudPill(
-            draw,
-            new Vector2(vpMin.X + 10f, vpMin.Y + vpSize.Y - 10f),
-            navHint,
-            alignRight: false,
-            alignBottom: true,
-            accentDot: Gizmos.SnapEnabled ? EditorTheme.Warning : EditorTheme.AccentBright);
 
         draw.PopClipRect();
     }
@@ -3159,66 +3678,29 @@ public sealed unsafe class LevelWorkspace
 
     public void DrawViewportToolbar(EditorConsoleLog log, in EngineWorld world)
     {
-        if (EditorUi.SegmentedButton("GizMove", EditorIcons.Move + "  Move", Gizmos.Mode == GizmoMode.Translate, first: true, last: false, minWidth: 64f, height: 24f, tooltip: "Translate gizmo (W)"))
+        _lastConsoleLog = log;
+        _ = world;
+
+        // Backward-compatible minimal context strip while Wave 3 removes ##ViewportHeaderBar from EditorApp.
+        // All interactive viewport tools live inside EditorViewportOverlays over the viewport canvas.
+        ImGui.AlignTextToFramePadding();
+        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+        string sceneLabel = GetShortSceneLabel(ActiveScene.Doc.DisplayName);
+        string modeLabel = Is2DMode ? "2D Orthographic" : "3D Perspective";
+        ImGui.TextUnformatted($"{EditorIcons.Layers}  {sceneLabel}  ·  {modeLabel}");
+        ImGui.PopStyleColor();
+
+        string ovBtnLabel = $"Overlays {EditorIcons.ChevronDown}";
+        float ovBtnW = ImGui.CalcTextSize(EditorIcons.SlidersHorizontal + " " + ovBtnLabel).X + 20f;
+        float rightX = ImGui.GetWindowWidth() - ovBtnW - 8f;
+        if (rightX > ImGui.GetCursorPosX() + 12f)
         {
-            SetGizmoMode(GizmoMode.Translate);
-        }
-
-        if (EditorUi.SegmentedButton("GizRot", EditorIcons.Rotate + "  Rotate", Gizmos.Mode == GizmoMode.Rotate, first: false, last: false, minWidth: 72f, height: 24f, tooltip: "Rotate gizmo (E)"))
-        {
-            SetGizmoMode(GizmoMode.Rotate);
-        }
-
-        if (EditorUi.SegmentedButton("GizScl", EditorIcons.Scale + "  Scale", Gizmos.Mode == GizmoMode.Scale, first: false, last: true, minWidth: 64f, height: 24f, tooltip: "Scale gizmo (R)"))
-        {
-            SetGizmoMode(GizmoMode.Scale);
-        }
-
-        ImGui.SameLine(0f, 6f);
-        EditorUi.VerticalSeparator(16f, 2f);
-        ImGui.SameLine(0f, 6f);
-
-        if (EditorUi.SegmentedButton("LvMode2D", "2D", Is2DMode, first: true, last: false, minWidth: 34f, height: 24f, tooltip: "2D Orthographic XY viewport facing -Z (RMB/MMB drag pan, wheel ortho zoom)"))
-        {
-            SetViewportMode(LevelViewportMode.View2D);
-        }
-
-        if (EditorUi.SegmentedButton("LvMode3D", "3D", !Is2DMode, first: false, last: true, minWidth: 34f, height: 24f, tooltip: "3D Perspective viewport (RMB+WASD fly, Alt+LMB orbit, MMB pan)"))
-        {
-            SetViewportMode(LevelViewportMode.View3D);
-        }
-
-        ImGui.SameLine(0f, 6f);
-        EditorUi.VerticalSeparator(16f, 2f);
-        ImGui.SameLine(0f, 6f);
-
-        EditorUi.IconTogglePill("LvSnap", EditorIcons.Magnet, "Snap", ref Gizmos.SnapEnabled, "Toggle grid snapping", activeBg: EditorTheme.WarningFill, height: 24f);
-        if (Gizmos.SnapEnabled)
-        {
-            ImGui.SameLine(0f, 4f);
-            ImGui.SetNextItemWidth(52f);
-            EditorUi.NumericDragFloat("##SnapT", ref Gizmos.SnapTranslate, out _, 0.05f, 0.05f, 10f, "%.2f");
-            EditorUi.Tooltip("Grid snap step (click to type or drag)");
-        }
-
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("LvGrid", EditorIcons.Grid, "Grid", ref Gizmos.ShowGrid, Is2DMode ? "Toggle 2D XY reference grid (Z = 0)" : "Toggle 3D XZ ground reference grid (Y = 0)", height: 24f);
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("LvWire", EditorIcons.Box, "Wire", ref Gizmos.ShowWireframes, "Toggle collider, camera, & selection wireframes", height: 24f);
-
-        ImGui.SameLine(0f, 6f);
-        EditorUi.VerticalSeparator(16f, 2f);
-        ImGui.SameLine(0f, 6f);
-
-        if (EditorUi.ToolbarButton("LvFocus", EditorIcons.Focus, "Focus", "Frame selected item in camera (F)", height: 24f))
-        {
-            FocusSelected(in world);
-        }
-
-        ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("LvImport", EditorIcons.Map, "Import", "Import LDtk (.ldtk/.ldtkl) or Tiled (.tmj) tilemap", height: 24f))
-        {
-            _openImportModal = true;
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(rightX);
+            if (EditorUi.ToolbarButton("LvHeaderOvMenu", EditorIcons.SlidersHorizontal, ovBtnLabel, "Configure floating viewport overlays (`)", height: 22f))
+            {
+                EditorViewportOverlays.OpenOverlaysMenu();
+            }
         }
 
         DrawImportTilemapModal(log);
@@ -3226,52 +3708,138 @@ public sealed unsafe class LevelWorkspace
 
     public LevelHierarchyAction DrawHierarchyPanel(EditorConsoleLog log)
     {
+        bool dummyOpen = true;
+        return DrawHierarchyPanelCore(log, useClosable: false, ref dummyOpen, ImGuiWindowFlags.None);
+    }
+
+    public LevelHierarchyAction DrawHierarchyPanel(
+        EditorConsoleLog log,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return default;
+        }
+
+        return DrawHierarchyPanelCore(log, useClosable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private LevelHierarchyAction DrawHierarchyPanelCore(
+        EditorConsoleLog log,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
+    {
+        _lastConsoleLog = log;
         LevelHierarchyAction pendingAction = default;
-        if (!ImGui.Begin(EditorPanels.Hierarchy))
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Hierarchy, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Hierarchy, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return pendingAction;
         }
 
-        // Primary compact icon toolbar
-        if (EditorUi.ToolbarButton("LvAddBtn", EditorIcons.Plus, "Add", "Add object, collider, or marker to active scene", fill: EditorTheme.AccentSoftBg, hover: EditorTheme.AccentSoftHover, active: EditorTheme.AccentPrimary, height: 24f))
+        ImGuiIOPtr io = ImGui.GetIO();
+        bool primaryMod = OperatingSystem.IsMacOS() ? (io.KeySuper || io.KeyCtrl) : io.KeyCtrl;
+        if (ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
+            !io.WantTextInput &&
+            primaryMod &&
+            io.KeyShift &&
+            !io.KeyAlt &&
+            ImGui.IsKeyPressed(ImGuiKey.G))
+        {
+            TryGroupSelectedUnderEmpty(log);
+        }
+
+        CountHierarchySearchMatches(out int matchedCount, out int totalCount);
+        bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
+        bool hasSel = HasValidSelection();
+        bool canGroupObj = _selectionKind == LevelSelectionKind.Object && HasValidSelection();
+
+        // Clean single-row Unity 7 Hierarchy header: [+] [Search + match badge] [Expand/Collapse] [⋮ Menu]
+        float hdrH = MathF.Round(24f * EditorTheme.ActiveScale);
+        if (EditorUi.ToolbarButton("LvAddBtn", EditorIcons.Plus, null, "Add object, collider, or marker to active scene", height: hdrH))
         {
             ImGui.OpenPopup("AddLevelElementPopup");
         }
 
-        bool hasSel = HasValidSelection();
         ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("LvDupBtn", EditorIcons.Copy, null, "Duplicate selected item (Ctrl+D)", enabled: hasSel, height: 24f))
+        string matchText = hasSearch ? $"{matchedCount}/{totalCount}" : $"{totalCount}";
+        bool smBadge = EditorUi.PushMono(11.0f);
+        float badgeW = ImGui.CalcTextSize(matchText).X + 12f;
+        EditorUi.PopFont(smBadge);
+
+        float rightBtnsW = hdrH * 2f + badgeW + 20f;
+        float searchW = MathF.Max(64f, ImGui.GetContentRegionAvail().X - rightBtnsW);
+        EditorUi.SearchInput("HierSearch", "Search...", ref _hierarchySearch, searchW, 64u);
+
+        ImGui.SameLine(0f, 4f);
+        Vector4 badgeBg = hasSearch
+            ? (matchedCount > 0 ? EditorTheme.SelectionBg : EditorTheme.DangerFill)
+            : EditorTheme.BgSubPanel;
+        Vector4 badgeTxt = hasSearch ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary;
+        bool smMatch = EditorUi.PushMono(11.0f);
+        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f);
+        EditorUi.PopFont(smMatch);
+        EditorUi.Tooltip(hasSearch ? $"{matchedCount} of {totalCount} items match filter" : $"{totalCount} total scene items");
+
+        ImGui.SameLine(0f, 4f);
+        string toggleExpIcon = _hierarchyAllExpanded ? EditorIcons.Minimize2 : EditorIcons.Maximize2;
+        if (EditorUi.ToolbarButton(
+            "LvExpToggle",
+            toggleExpIcon,
+            null,
+            _hierarchyAllExpanded ? "Collapse all hierarchy groups" : "Expand all hierarchy groups",
+            height: hdrH))
         {
-            DuplicateSelected(log);
+            _hierarchyAllExpanded = !_hierarchyAllExpanded;
+            _hierarchyExpandAllMode = _hierarchyAllExpanded ? 1 : -1;
         }
 
         ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("LvDelBtn", EditorIcons.Trash, null, "Delete selected item (Del)", enabled: hasSel, height: 24f))
+        if (EditorUi.ToolbarButton("LvHierMore", EditorIcons.MoreVertical, null, "Hierarchy & scene actions", height: hdrH))
         {
-            DeleteSelected(log);
+            ImGui.OpenPopup("LevelHierarchyActionsPopup");
         }
 
-        ImGui.SameLine(0f, 5f);
-        EditorUi.VerticalSeparator(16f, 1f);
-        ImGui.SameLine(0f, 5f);
-
-        if (EditorUi.ToolbarButton("LvNewScene", EditorIcons.FolderPlus, null, "Add new additive scene", height: 24f))
+        if (ImGui.BeginPopup("LevelHierarchyActionsPopup"))
         {
-            int addedIdx = AddNewAdditiveScene();
-            log.Info($"Added new additive scene '{_scenes[addedIdx].Doc.DisplayName}'.");
-        }
+            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate Selected", "Ctrl+D", false, hasSel))
+            {
+                DuplicateSelected(log);
+            }
 
-        ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("LvOpenAdd", EditorIcons.FolderOpen, null, "Open additive scene from disk", height: 24f))
-        {
-            pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.OpenSceneAdditive, -1);
-        }
+            if (ImGui.MenuItem(EditorIcons.FolderPlus + "  Group Under Empty Parent", "Ctrl+Shift+G", false, canGroupObj))
+            {
+                TryGroupSelectedUnderEmpty(log);
+            }
 
-        ImGui.SameLine(0f, 4f);
-        if (EditorUi.ToolbarButton("LvImpTile", EditorIcons.Map, null, "Import LDtk / Tiled tilemap", height: 24f))
-        {
-            _openImportModal = true;
+            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete Selected", "Del", false, hasSel))
+            {
+                DeleteSelected(log);
+            }
+
+            ImGui.Separator();
+            if (ImGui.MenuItem(EditorIcons.FolderPlus + "  New Additive Scene"))
+            {
+                int addedIdx = AddNewAdditiveScene();
+                log.Info($"Added new additive scene '{_scenes[addedIdx].Doc.DisplayName}'.");
+            }
+
+            if (ImGui.MenuItem(EditorIcons.FolderOpen + "  Open Additive Scene..."))
+            {
+                pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.OpenSceneAdditive, -1);
+            }
+
+            if (ImGui.MenuItem(EditorIcons.Map + "  Import LDtk / Tiled Tilemap..."))
+            {
+                _openImportModal = true;
+            }
+
+            ImGui.EndPopup();
         }
 
         if (ImGui.BeginPopup("AddLevelElementPopup"))
@@ -3282,6 +3850,11 @@ public sealed unsafe class LevelWorkspace
             if (ImGui.MenuItem(EditorIcons.Box + "  Empty Object"))
             {
                 AddObject(LevelObjectKind.Empty, "Empty", string.Empty);
+            }
+
+            if (canGroupObj && ImGui.MenuItem(EditorIcons.FolderPlus + "  Group Selected Under Empty", "Ctrl+Shift+G"))
+            {
+                TryGroupSelectedUnderEmpty(log);
             }
 
             if (ImGui.MenuItem(EditorIcons.Cuboid + "  Preview Box (3D)"))
@@ -3369,15 +3942,15 @@ public sealed unsafe class LevelWorkspace
             ImGui.EndPopup();
         }
 
-        ImGui.Dummy(new Vector2(0f, 2f));
-        EditorUi.SearchInput("HierSearch", "Search hierarchy...", ref _hierarchySearch, -1f, 64u);
-        ImGui.Dummy(new Vector2(0f, 2f));
+        ImGui.Dummy(new Vector2(0f, 3f));
 
-        // Recessed hierarchy tree container
+        // Recessed hierarchy tree container with alternating zebra row shading
         ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 6f));
         if (ImGui.BeginChild("LevelHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
+            _hierarchyRowCounter = 0;
+
             // Unity-style collapsible scene list (Active Scene accented + per-scene controls)
             for (int s = 0; s < _scenes.Count; s++)
             {
@@ -3390,19 +3963,19 @@ public sealed unsafe class LevelWorkspace
                 {
                     if (isActiveScene)
                     {
-                        ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.145f, 0.235f, 0.365f, 0.92f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.180f, 0.290f, 0.445f, 1.0f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.200f, 0.340f, 0.520f, 1.0f));
+                        ImGui.PushStyleColor(ImGuiCol.Header, EditorTheme.SelectionBg);
+                        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, EditorTheme.AccentSoftHover);
+                        ImGui.PushStyleColor(ImGuiCol.HeaderActive, EditorTheme.AccentPrimary);
                     }
                     else if (!slot.Visible)
                     {
-                        ImGui.PushStyleColor(ImGuiCol.Header, new Vector4(0.115f, 0.125f, 0.148f, 0.72f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, new Vector4(0.155f, 0.168f, 0.200f, 0.85f));
-                        ImGui.PushStyleColor(ImGuiCol.HeaderActive, new Vector4(0.185f, 0.205f, 0.245f, 0.92f));
+                        ImGui.PushStyleColor(ImGuiCol.Header, EditorTheme.BgPanelAlt);
+                        ImGui.PushStyleColor(ImGuiCol.HeaderHovered, EditorTheme.BgCardHover);
+                        ImGui.PushStyleColor(ImGuiCol.HeaderActive, EditorTheme.BgButtonHover);
                     }
                     else
                     {
-                        ImGui.PushStyleColor(ImGuiCol.Header, EditorTheme.BgElevated);
+                        ImGui.PushStyleColor(ImGuiCol.Header, EditorTheme.BgSectionHeader);
                         ImGui.PushStyleColor(ImGuiCol.HeaderHovered, EditorTheme.BgCardHover);
                         ImGui.PushStyleColor(ImGuiCol.HeaderActive, EditorTheme.BgButtonHover);
                     }
@@ -3413,8 +3986,23 @@ public sealed unsafe class LevelWorkspace
                     string shortName = ImGuiFieldHelpers.SanitizeImGuiLabel(GetShortSceneLabel(doc.DisplayName));
                     string headerPrefix = $"{EditorIcons.Layers}  {shortName}{dirtyMark}{activeTag}{hiddenTag}";
                     string headerLabel = ImGuiFieldHelpers.AppendId(headerPrefix, "###SceneHeader");
+                    if (_hierarchyExpandAllMode != 0)
+                    {
+                        ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
+                    }
+
                     bool boldHdr = isActiveScene && EditorUi.PushSemiBold();
+                    if (isActiveScene)
+                    {
+                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextOnAccent);
+                    }
+
                     bool sceneOpen = ImGui.CollapsingHeader(headerLabel, ImGuiTreeNodeFlags.DefaultOpen);
+                    if (isActiveScene)
+                    {
+                        ImGui.PopStyleColor();
+                    }
+
                     EditorUi.PopFont(boldHdr);
                     ImGui.PopStyleColor(3);
 
@@ -3459,7 +4047,7 @@ public sealed unsafe class LevelWorkspace
 
                     if (sceneOpen)
                     {
-                        // Compact per-scene quick action strip
+                        // Compact per-scene quick action strip with crisp readable counts
                         ImGui.Dummy(new Vector2(0f, 1f));
                         if (!isActiveScene)
                         {
@@ -3502,10 +4090,17 @@ public sealed unsafe class LevelWorkspace
                         ImGui.SameLine(0f, 6f);
                         bool smallCounts = EditorUi.PushMono(11.5f);
                         ImGui.AlignTextToFramePadding();
-                        ImGuiFieldHelpers.TextDisabledUnformatted($"{doc.Objects.Count}O · {doc.Colliders.Count}C · {doc.Markers.Count}M");
+                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
+                        ImGui.TextUnformatted($"{doc.Objects.Count}O · {doc.Colliders.Count}C · {doc.Markers.Count}M");
+                        ImGui.PopStyleColor();
                         EditorUi.PopFont(smallCounts);
 
                         ImGui.Indent(6f);
+
+                        if (_hierarchyExpandAllMode != 0)
+                        {
+                            ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
+                        }
 
                         if (ImGui.TreeNodeEx($"{EditorIcons.Boxes}  Objects ({doc.Objects.Count})###ObjectsNode", ImGuiTreeNodeFlags.DefaultOpen))
                         {
@@ -3513,11 +4108,16 @@ public sealed unsafe class LevelWorkspace
                             {
                                 if (doc.Objects[i].ParentIndex < 0)
                                 {
-                                    DrawObjectTreeNode(s, i, 0);
+                                    DrawObjectTreeNode(s, i, 0, log);
                                 }
                             }
 
                             ImGui.TreePop();
+                        }
+
+                        if (_hierarchyExpandAllMode != 0)
+                        {
+                            ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
                         }
 
                         if (ImGui.TreeNodeEx($"{EditorIcons.SquareDashed}  Colliders ({doc.Colliders.Count})###CollidersNode", ImGuiTreeNodeFlags.DefaultOpen))
@@ -3532,22 +4132,68 @@ public sealed unsafe class LevelWorkspace
                                 }
 
                                 bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
+                                float rowH = ImGui.GetFrameHeight();
+                                EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+
                                 ImGui.PushID(i);
+                                Vector2 rowPos = ImGui.GetCursorScreenPos();
+                                float rowAvailW = ImGui.GetContentRegionAvail().X;
+                                bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
+
                                 ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.KindCollider);
                                 ImGui.AlignTextToFramePadding();
                                 ImGui.TextUnformatted(EditorIcons.SquareDashed);
                                 ImGui.PopStyleColor();
                                 ImGui.SameLine(0f, 6f);
-                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###col"), selected, ImGuiSelectableFlags.None, new Vector2(0f, ImGui.GetFrameHeight())))
+
+                                float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
+                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###col"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
                                 {
                                     SetSelection(s, LevelSelectionKind.Collider, i);
                                 }
 
+                                if (ImGui.BeginPopupContextItem("ColRowCtx"))
+                                {
+                                    SetSelection(s, LevelSelectionKind.Collider, i);
+                                    if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                    {
+                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                    }
+
+                                    if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                    {
+                                        DuplicateSelected(log);
+                                    }
+
+                                    ImGui.Separator();
+                                    if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                    {
+                                        DeleteSelected(log);
+                                    }
+
+                                    ImGui.EndPopup();
+                                }
+
                                 EditorUi.Tooltip($"Collider · {c.Kind}");
+
+                                if (rowMouseHover)
+                                {
+                                    ImGui.SameLine(0f, 2f);
+                                    if (DrawHierarchyRowFocusButton("##col_foc", rowH))
+                                    {
+                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                    }
+                                }
+
                                 ImGui.PopID();
                             }
 
                             ImGui.TreePop();
+                        }
+
+                        if (_hierarchyExpandAllMode != 0)
+                        {
+                            ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
                         }
 
                         if (ImGui.TreeNodeEx($"{EditorIcons.MapPin}  Markers ({doc.Markers.Count})###MarkersNode", ImGuiTreeNodeFlags.DefaultOpen))
@@ -3563,18 +4209,59 @@ public sealed unsafe class LevelWorkspace
 
                                 string rawKindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
                                 bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
+                                float rowH = ImGui.GetFrameHeight();
+                                EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+
                                 ImGui.PushID(i);
+                                Vector2 rowPos = ImGui.GetCursorScreenPos();
+                                float rowAvailW = ImGui.GetContentRegionAvail().X;
+                                bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
+
                                 ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.KindMarker);
                                 ImGui.AlignTextToFramePadding();
                                 ImGui.TextUnformatted(EditorIcons.MapPin);
                                 ImGui.PopStyleColor();
                                 ImGui.SameLine(0f, 6f);
-                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###mkr"), selected, ImGuiSelectableFlags.None, new Vector2(0f, ImGui.GetFrameHeight())))
+
+                                float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
+                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###mkr"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
                                 {
                                     SetSelection(s, LevelSelectionKind.Marker, i);
                                 }
 
+                                if (ImGui.BeginPopupContextItem("MkrRowCtx"))
+                                {
+                                    SetSelection(s, LevelSelectionKind.Marker, i);
+                                    if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                    {
+                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                    }
+
+                                    if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                    {
+                                        DuplicateSelected(log);
+                                    }
+
+                                    ImGui.Separator();
+                                    if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                    {
+                                        DeleteSelected(log);
+                                    }
+
+                                    ImGui.EndPopup();
+                                }
+
                                 EditorUi.Tooltip($"Marker · {rawKindTxt}");
+
+                                if (rowMouseHover)
+                                {
+                                    ImGui.SameLine(0f, 2f);
+                                    if (DrawHierarchyRowFocusButton("##mkr_foc", rowH))
+                                    {
+                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                    }
+                                }
+
                                 ImGui.PopID();
                             }
 
@@ -3590,11 +4277,14 @@ public sealed unsafe class LevelWorkspace
                     ImGui.PopID();
                 }
             }
+
+            _hierarchyExpandAllMode = 0;
         }
 
         ImGui.EndChild();
         ImGui.PopStyleVar();
         ImGui.PopStyleColor();
+        DrawImportTilemapModal(log);
         ImGui.End();
         return pendingAction;
     }
@@ -3604,12 +4294,39 @@ public sealed unsafe class LevelWorkspace
         EditorConsoleLog? log = null,
         AssetBrowserPanel? assetBrowser = null)
     {
+        bool dummyOpen = true;
         return DrawInspectorPanelCore(
             ref world,
             log,
             assetBrowser,
             assetBrowser?.LookAssets,
-            assetBrowser?.Revision ?? 0);
+            assetBrowser?.Revision ?? 0,
+            useClosable: false,
+            ref dummyOpen,
+            ImGuiWindowFlags.None);
+    }
+
+    public LevelInspectorAction DrawInspectorPanel(
+        ref EngineWorld world,
+        ref bool isOpen,
+        EditorConsoleLog? log = null,
+        AssetBrowserPanel? assetBrowser = null,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return default;
+        }
+
+        return DrawInspectorPanelCore(
+            ref world,
+            log,
+            assetBrowser,
+            assetBrowser?.LookAssets,
+            assetBrowser?.Revision ?? 0,
+            useClosable: true,
+            ref isOpen,
+            extraWindowFlags);
     }
 
     public LevelInspectorAction DrawInspectorPanel(
@@ -3618,7 +4335,16 @@ public sealed unsafe class LevelWorkspace
         IReadOnlyList<ProjectAssetItem>? lookAssets,
         int lookAssetsRevision = 0)
     {
-        return DrawInspectorPanelCore(ref world, log, assetBrowser: null, lookAssets, lookAssetsRevision);
+        bool dummyOpen = true;
+        return DrawInspectorPanelCore(
+            ref world,
+            log,
+            assetBrowser: null,
+            lookAssets,
+            lookAssetsRevision,
+            useClosable: false,
+            ref dummyOpen,
+            ImGuiWindowFlags.None);
     }
 
     private LevelInspectorAction DrawInspectorPanelCore(
@@ -3626,10 +4352,21 @@ public sealed unsafe class LevelWorkspace
         EditorConsoleLog? log,
         AssetBrowserPanel? assetBrowser,
         IReadOnlyList<ProjectAssetItem>? lookAssets,
-        int lookAssetsRevision)
+        int lookAssetsRevision,
+        bool useClosable,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags)
     {
+        if (log != null)
+        {
+            _lastConsoleLog = log;
+        }
+
         LevelInspectorAction pendingAction = default;
-        if (!ImGui.Begin(EditorPanels.Inspector))
+        bool windowOpen = useClosable
+            ? ImGui.Begin(EditorPanels.Inspector, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Inspector, extraWindowFlags);
+        if (!windowOpen)
         {
             ImGui.End();
             return pendingAction;
@@ -3637,17 +4374,43 @@ public sealed unsafe class LevelWorkspace
 
         try
         {
-            bool hasSelection = HasValidSelection();
-            int inspectedSceneIdx = hasSelection ? _selectedSceneIndex : _activeSceneIndex;
+            bool hasTarget;
+            int inspectedSceneIdx;
+            LevelSelectionKind inspectedKind;
+            int inspectedIdx;
+
+            if (_inspectorLocked && IsValidTarget(_lockedSceneIndex, _lockedSelectionKind, _lockedSelectionIndex))
+            {
+                hasTarget = true;
+                inspectedSceneIdx = _lockedSceneIndex;
+                inspectedKind = _lockedSelectionKind;
+                inspectedIdx = _lockedSelectionIndex;
+            }
+            else
+            {
+                if (_inspectorLocked)
+                {
+                    UnlockInspector();
+                }
+
+                hasTarget = HasValidSelection();
+                inspectedSceneIdx = hasTarget ? _selectedSceneIndex : _activeSceneIndex;
+                inspectedKind = hasTarget ? _selectionKind : LevelSelectionKind.None;
+                inspectedIdx = hasTarget ? _selectionIndex : -1;
+            }
+
             LevelSceneSlot inspectedSlot = _scenes[inspectedSceneIdx];
             LevelDocument inspectedDoc = inspectedSlot.Doc;
 
             ImGui.PushID((int)inspectedSlot.RuntimeSceneId.Raw);
             try
             {
-                // Owning scene breadcrumb row
+                // Owning scene breadcrumb row + right-aligned Unity 7 Inspector Lock padlock
                 bool isActiveScene = inspectedSceneIdx == _activeSceneIndex;
                 string dirtyMark = inspectedDoc.IsDirty ? "*" : string.Empty;
+                float lockBtnSize = MathF.Max(20f, ImGui.GetFrameHeight());
+
+                ImGui.AlignTextToFramePadding();
                 ImGui.PushStyleColor(ImGuiCol.Text, isActiveScene ? EditorTheme.AccentBright : EditorTheme.TextSecondary);
                 ImGui.TextUnformatted(EditorIcons.Layers);
                 ImGui.PopStyleColor();
@@ -3658,15 +4421,37 @@ public sealed unsafe class LevelWorkspace
                 ImGui.SameLine(0f, 6f);
                 EditorUi.DrawPillBadge(
                     isActiveScene ? "Active" : "Additive",
-                    isActiveScene ? new Vector4(0.13f, 0.28f, 0.45f, 0.90f) : EditorTheme.BgElevated,
-                    isActiveScene ? EditorTheme.AccentBright : EditorTheme.TextSecondary,
+                    isActiveScene ? EditorTheme.SelectionBg : EditorTheme.BgElevated,
+                    isActiveScene ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary,
                     padX: 6f,
                     padY: 1f);
 
                 if (!inspectedSlot.Visible)
                 {
                     ImGui.SameLine(0f, 5f);
-                    EditorUi.DrawPillBadge("Hidden", new Vector4(0.42f, 0.28f, 0.08f, 0.85f), EditorTheme.Warning, padX: 6f, padY: 1f);
+                    EditorUi.DrawPillBadge("Hidden", EditorTheme.WarningFill, EditorTheme.TextOnAccent, padX: 6f, padY: 1f);
+                }
+
+                float lockRightX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - lockBtnSize;
+                if (lockRightX > ImGui.GetCursorPosX() + 6f)
+                {
+                    ImGui.SameLine();
+                    ImGui.SetCursorPosX(lockRightX);
+                }
+                else
+                {
+                    ImGui.SameLine(0f, 6f);
+                }
+
+                bool lockState = _inspectorLocked;
+                string lockTooltip = lockState
+                    ? "Inspector Locked — pinned to current target (click to unlock)"
+                    : (hasTarget
+                        ? "Lock Inspector to current selection"
+                        : "Select an item to lock the Inspector");
+                if (EditorUi.PanelHeaderLockButton("LvInspLock", ref lockState, lockTooltip))
+                {
+                    SetInspectorLocked(lockState);
                 }
 
                 if (EditorUi.BeginSection("InspLevelDoc", EditorIcons.FileJson, "Level Document", defaultOpen: false))
@@ -3729,22 +4514,24 @@ public sealed unsafe class LevelWorkspace
                     EditorUi.EndSection();
                 }
 
-                if (hasSelection && _selectionKind == LevelSelectionKind.Object)
+                if (hasTarget && inspectedKind == LevelSelectionKind.Object)
                 {
-                    DrawObjectInspector(ref world, inspectedSceneIdx, _selectionIndex, log, assetBrowser, ref pendingAction);
+                    DrawObjectInspector(ref world, inspectedSceneIdx, inspectedIdx, log, assetBrowser, ref pendingAction);
                 }
-                else if (hasSelection && _selectionKind == LevelSelectionKind.Collider)
+                else if (hasTarget && inspectedKind == LevelSelectionKind.Collider)
                 {
-                    DrawColliderInspector(inspectedSceneIdx, _selectionIndex);
+                    DrawColliderInspector(inspectedSceneIdx, inspectedIdx);
                 }
-                else if (hasSelection && _selectionKind == LevelSelectionKind.Marker)
+                else if (hasTarget && inspectedKind == LevelSelectionKind.Marker)
                 {
-                    DrawMarkerInspector(inspectedSceneIdx, _selectionIndex);
+                    DrawMarkerInspector(inspectedSceneIdx, inspectedIdx);
                 }
                 else
                 {
-                    ImGui.Spacing();
-                    ImGuiFieldHelpers.TextDisabledUnformatted("Select an Object, Collider, or Marker in the Hierarchy or click in the Viewport.");
+                    EditorUi.DrawWrappedEmptyState(
+                        EditorIcons.MousePointer,
+                        "No Selection",
+                        "Select an Object, Collider, or Marker in the Hierarchy or click in the Viewport to inspect its properties.");
                 }
             }
             finally
@@ -4370,7 +5157,7 @@ public sealed unsafe class LevelWorkspace
         doc.CommitUndo();
     }
 
-    private void DrawObjectTreeNode(int sceneIdx, int index, int depth)
+    private void DrawObjectTreeNode(int sceneIdx, int index, int depth, EditorConsoleLog log)
     {
         LevelDocument doc = _scenes[sceneIdx].Doc;
         if ((uint)index >= (uint)doc.Objects.Count || depth > 16)
@@ -4391,7 +5178,7 @@ public sealed unsafe class LevelWorkspace
             }
         }
 
-        if (!MatchesSearch(rawLabel) && !hasChildren)
+        if (!MatchesSearch(rawLabel) && (!hasChildren || !HasMatchingDescendant(doc, index, depth)))
         {
             return;
         }
@@ -4399,10 +5186,17 @@ public sealed unsafe class LevelWorkspace
         ImGui.PushID(index);
         try
         {
+            float rowH = ImGui.GetFrameHeight();
+            EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+
             if (depth > 0)
             {
                 ImGui.Indent(14f);
             }
+
+            Vector2 rowPos = ImGui.GetCursorScreenPos();
+            float rowAvailW = ImGui.GetContentRegionAvail().X;
+            bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
 
             bool vis = obj.Visible != 0;
             if (EditorUi.EyeToggleButton("##vis", ref vis))
@@ -4427,7 +5221,8 @@ public sealed unsafe class LevelWorkspace
                 ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
             }
 
-            if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###obj"), selected, ImGuiSelectableFlags.None, new Vector2(0f, ImGui.GetFrameHeight())))
+            float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
+            if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###obj"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
             {
                 SetSelection(sceneIdx, LevelSelectionKind.Object, index);
             }
@@ -4437,7 +5232,52 @@ public sealed unsafe class LevelWorkspace
                 ImGui.PopStyleColor();
             }
 
+            if (ImGui.BeginPopupContextItem("ObjRowCtx"))
+            {
+                SetSelection(sceneIdx, LevelSelectionKind.Object, index);
+                if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                {
+                    QueueFocusFromHierarchy(sceneIdx, LevelSelectionKind.Object, index);
+                }
+
+                if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                {
+                    DuplicateSelected(log);
+                }
+
+                if (ImGui.MenuItem(EditorIcons.FolderPlus + "  Group Under Empty Parent", "Ctrl+Shift+G"))
+                {
+                    TryGroupSelectedUnderEmpty(log);
+                }
+
+                if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Object" : EditorIcons.Eye + "  Show Object"))
+                {
+                    LevelObjectData curObj = doc.Objects[index];
+                    curObj.Visible = (byte)(curObj.Visible != 0 ? 0 : 1);
+                    doc.Objects[index] = curObj;
+                    doc.CommitUndo();
+                    _sceneDirty = true;
+                }
+
+                ImGui.Separator();
+                if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                {
+                    DeleteSelected(log);
+                }
+
+                ImGui.EndPopup();
+            }
+
             EditorUi.Tooltip($"{obj.Kind} · #{index}");
+
+            if (rowMouseHover)
+            {
+                ImGui.SameLine(0f, 2f);
+                if (DrawHierarchyRowFocusButton("##obj_foc", rowH))
+                {
+                    QueueFocusFromHierarchy(sceneIdx, LevelSelectionKind.Object, index);
+                }
+            }
 
             if (hasChildren)
             {
@@ -4445,7 +5285,7 @@ public sealed unsafe class LevelWorkspace
                 {
                     if (doc.Objects[i].ParentIndex == index)
                     {
-                        DrawObjectTreeNode(sceneIdx, i, depth + 1);
+                        DrawObjectTreeNode(sceneIdx, i, depth + 1, log);
                     }
                 }
             }
@@ -4608,18 +5448,42 @@ public sealed unsafe class LevelWorkspace
 
             ImGui.Dummy(new Vector2(0f, 4f));
 
-            if (EditorUi.BeginSection("ObjTransform", EditorIcons.Move, "Transform", defaultOpen: true))
+            string transformTitle = _coordinateSpace == GizmoCoordinateSpace.Local
+                ? "Transform  [Local]"
+                : "Transform  [World]";
+            bool transformSectionOpen = EditorUi.BeginSectionWithAction(
+                "ObjTransform",
+                transformTitle,
+                EditorIcons.Move,
+                EditorIcons.RotateCcw,
+                "Reset Transform to Identity (Position 0, Rotation 0, Scale 1)",
+                out bool resetTransformClicked,
+                defaultOpen: true);
+
+            if (resetTransformClicked)
+            {
+                obj.Position = Vec3.Zero;
+                obj.RotationEulerDeg = Vec3.Zero;
+                obj.Scale = Vec3.One;
+                transformChanged = true;
+                commit = true;
+            }
+
+            if (transformSectionOpen)
             {
                 if (EditorUi.BeginPropertyGrid("ObjTransformGrid", 84f))
                 {
                     transformChanged |= EditorUi.PropertyVec3("Position", ref obj.Position, out bool cPos, 0.05f, resetValue: 0f);
                     commit |= cPos;
+                    DrawModifiedPropertyRowAccent(!IsNearVec3(obj.Position, Vec3.Zero));
 
                     transformChanged |= EditorUi.PropertyVec3("Rotation", ref obj.RotationEulerDeg, out bool cRot, 0.5f, resetValue: 0f, format: "%.1f");
                     commit |= cRot;
+                    DrawModifiedPropertyRowAccent(!IsNearVec3(obj.RotationEulerDeg, Vec3.Zero));
 
                     transformChanged |= EditorUi.PropertyVec3("Scale", ref obj.Scale, out bool cScl, 0.02f, resetValue: 1f, min: 0.01f, max: 200f);
                     commit |= cScl;
+                    DrawModifiedPropertyRowAccent(!IsNearVec3(obj.Scale, Vec3.One));
 
                     EditorUi.EndPropertyGrid();
                 }
@@ -4648,6 +5512,7 @@ public sealed unsafe class LevelWorkspace
                     }
 
                     commit |= cCol;
+                    DrawModifiedPropertyRowAccent(!IsNearColor(obj.Color, ColorF.White));
 
                     if (EditorUi.PropertyLayerMask("Layer Mask", ref obj.LayerMask, out bool maskCommitted))
                     {
@@ -4655,6 +5520,7 @@ public sealed unsafe class LevelWorkspace
                     }
 
                     commit |= maskCommitted;
+                    DrawModifiedPropertyRowAccent(obj.LayerMask != 1u);
 
                     EditorUi.EndPropertyGrid();
                 }
@@ -5408,6 +6274,7 @@ public sealed unsafe class LevelWorkspace
                 }
 
                 commit |= cPos;
+                DrawModifiedPropertyRowAccent(!IsNearVec3(mk.Position, Vec3.Zero));
 
                 if (EditorUi.PropertyVec3("Rotation", ref mk.RotationEulerDeg, out bool cRot, 0.5f, 0f, format: "%.1f"))
                 {
@@ -5415,6 +6282,7 @@ public sealed unsafe class LevelWorkspace
                 }
 
                 commit |= cRot;
+                DrawModifiedPropertyRowAccent(!IsNearVec3(mk.RotationEulerDeg, Vec3.Zero));
 
                 if (EditorUi.PropertyVec3("Scale", ref mk.Scale, out bool cScl, 0.02f, 1f, 0.01f, 100f))
                 {
@@ -5422,6 +6290,7 @@ public sealed unsafe class LevelWorkspace
                 }
 
                 commit |= cScl;
+                DrawModifiedPropertyRowAccent(!IsNearVec3(mk.Scale, Vec3.One));
 
                 EditorUi.EndPropertyGrid();
             }
@@ -5556,6 +6425,14 @@ public sealed unsafe class LevelWorkspace
 
     private void DrawImportTilemapModal(EditorConsoleLog log)
     {
+        int frame = ImGui.GetFrameCount();
+        if (_importModalDrawnFrame == frame)
+        {
+            return;
+        }
+
+        _importModalDrawnFrame = frame;
+
         if (_openImportModal)
         {
             ImGui.OpenPopup(EditorIcons.Map + "  Import LDtk / Tiled Tilemap###ImportTilemapModal");
@@ -6586,21 +7463,167 @@ public sealed unsafe class LevelWorkspace
                text.Contains(_hierarchySearch, StringComparison.OrdinalIgnoreCase);
     }
 
-    public bool HasValidSelection()
+    private bool HasMatchingDescendant(LevelDocument doc, int parentIndex, int depth)
     {
-        if (_selectionKind == LevelSelectionKind.None || (uint)_selectedSceneIndex >= (uint)_scenes.Count)
+        if (depth > 16 || string.IsNullOrWhiteSpace(_hierarchySearch))
+        {
+            return true;
+        }
+
+        for (int i = 0; i < doc.Objects.Count; i++)
+        {
+            if (doc.Objects[i].ParentIndex != parentIndex)
+            {
+                continue;
+            }
+
+            string label = doc.Objects[i].Name.Length > 0 ? doc.Objects[i].Name.ToString() : $"Object_{i}";
+            if (MatchesSearch(label) || HasMatchingDescendant(doc, i, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CountHierarchySearchMatches(out int matched, out int total)
+    {
+        matched = 0;
+        total = 0;
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelDocument doc = _scenes[s].Doc;
+            for (int i = 0; i < doc.Objects.Count; i++)
+            {
+                total++;
+                string label = doc.Objects[i].Name.Length > 0 ? doc.Objects[i].Name.ToString() : $"Object_{i}";
+                if (MatchesSearch(label))
+                {
+                    matched++;
+                }
+            }
+
+            for (int i = 0; i < doc.Colliders.Count; i++)
+            {
+                total++;
+                string label = doc.Colliders[i].Name.Length > 0 ? doc.Colliders[i].Name.ToString() : $"Collider_{i}";
+                if (MatchesSearch(label))
+                {
+                    matched++;
+                }
+            }
+
+            for (int i = 0; i < doc.Markers.Count; i++)
+            {
+                total++;
+                string label = doc.Markers[i].Name.Length > 0 ? doc.Markers[i].Name.ToString() : $"Marker_{i}";
+                if (MatchesSearch(label))
+                {
+                    matched++;
+                }
+            }
+        }
+    }
+
+    private void QueueFocusFromHierarchy(int sceneIndex, LevelSelectionKind kind, int index)
+    {
+        SetSelection(sceneIndex, kind, index);
+        _pendingFocusFromHierarchy = true;
+        _pendingFocusScene = sceneIndex;
+        _pendingFocusKind = kind;
+        _pendingFocusIndex = index;
+    }
+
+    private static bool IsHierarchyRowBandHovered(Vector2 rowStart, float availWidth, float rowHeight)
+    {
+        if (!ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
         {
             return false;
         }
 
-        LevelDocument doc = _scenes[_selectedSceneIndex].Doc;
-        return _selectionKind switch
+        Vector2 mouse = ImGui.GetMousePos();
+        Vector2 winPos = ImGui.GetWindowPos();
+        float x0 = winPos.X;
+        float x1 = MathF.Max(rowStart.X + availWidth + 8f, winPos.X + ImGui.GetWindowWidth());
+        return mouse.X >= x0 && mouse.X <= x1 && mouse.Y >= rowStart.Y && mouse.Y < rowStart.Y + rowHeight;
+    }
+
+    private static bool DrawHierarchyRowFocusButton(string id, float rowHeight)
+    {
+        float btnW = 20f;
+        Vector2 min = ImGui.GetCursorScreenPos();
+        Vector2 max = new(min.X + btnW, min.Y + rowHeight);
+
+        ImGui.PushID(id);
+        bool clicked = ImGui.InvisibleButton("##hfoc", new Vector2(btnW, rowHeight));
+        bool hovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+        EditorUi.Tooltip("Focus / Frame in Viewport (F)");
+
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        if (hovered)
         {
-            LevelSelectionKind.Object => (uint)_selectionIndex < (uint)doc.Objects.Count,
-            LevelSelectionKind.Collider => (uint)_selectionIndex < (uint)doc.Colliders.Count,
-            LevelSelectionKind.Marker => (uint)_selectionIndex < (uint)doc.Markers.Count,
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgButtonHover, 0.85f), 3f);
+        }
+
+        Vector2 icSz = ImGui.CalcTextSize(EditorIcons.Focus);
+        draw.AddText(
+            new Vector2(min.X + (btnW - icSz.X) * 0.5f, min.Y + (rowHeight - icSz.Y) * 0.5f),
+            EditorTheme.ColorU32(hovered ? EditorTheme.AccentBright : EditorTheme.TextSecondary),
+            EditorIcons.Focus);
+
+        return clicked;
+    }
+
+    private static void DrawModifiedPropertyRowAccent(bool modified)
+    {
+        if (!modified)
+        {
+            return;
+        }
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float leftX = ImGui.GetWindowPos().X + MathF.Max(2f, ImGui.GetStyle().WindowPadding.X - 5f);
+        EditorUi.DrawModifiedAccentBar(new Vector2(leftX, itemMin.Y), new Vector2(leftX + 2f, itemMax.Y));
+    }
+
+    private static bool IsNearVec3(Vec3 a, Vec3 b)
+    {
+        return MathF.Abs(a.X - b.X) < 1e-4f &&
+               MathF.Abs(a.Y - b.Y) < 1e-4f &&
+               MathF.Abs(a.Z - b.Z) < 1e-4f;
+    }
+
+    private static bool IsNearColor(ColorF a, ColorF b)
+    {
+        return MathF.Abs(a.R - b.R) < 1e-3f &&
+               MathF.Abs(a.G - b.G) < 1e-3f &&
+               MathF.Abs(a.B - b.B) < 1e-3f &&
+               MathF.Abs(a.A - b.A) < 1e-3f;
+    }
+
+    private bool IsValidTarget(int sceneIndex, LevelSelectionKind kind, int index)
+    {
+        if (kind == LevelSelectionKind.None || (uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[sceneIndex].Doc;
+        return kind switch
+        {
+            LevelSelectionKind.Object => (uint)index < (uint)doc.Objects.Count,
+            LevelSelectionKind.Collider => (uint)index < (uint)doc.Colliders.Count,
+            LevelSelectionKind.Marker => (uint)index < (uint)doc.Markers.Count,
             _ => false,
         };
+    }
+
+    public bool HasValidSelection()
+    {
+        return IsValidTarget(_selectedSceneIndex, _selectionKind, _selectionIndex);
     }
 
     private void ValidateSelection()
