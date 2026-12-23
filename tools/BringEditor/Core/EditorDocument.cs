@@ -161,6 +161,8 @@ public sealed class EditorConsoleLog
     public void Clear()
     {
         _entries.Clear();
+        _collapsedScratch.Clear();
+        _collapseMapScratch.Clear();
         _selectedEntryIndex = -1;
         _infoCount = 0;
         _warnCount = 0;
@@ -309,6 +311,7 @@ public sealed class EditorConsoleLog
             }
 
             int colCount = _collapseDuplicates ? 4 : 3;
+            bool clearRequested = false;
             if (ImGui.BeginTable("ConsoleLogTable", colCount, tableFlags))
             {
                 ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, MathF.Round(64f * scale));
@@ -326,7 +329,7 @@ public sealed class EditorConsoleLog
                     {
                         CollapsedConsoleEntry group = _collapsedScratch[g];
                         shown++;
-                        DrawConsoleTableRow(g, group.SampleEntryIndex, in group.Sample, group.RepeatCount, showCountColumn: true);
+                        DrawConsoleTableRow(g, group.SampleEntryIndex, in group.Sample, group.RepeatCount, showCountColumn: true, hasSelected, in selectedEntry, ref clearRequested);
                     }
                 }
                 else
@@ -340,11 +343,18 @@ public sealed class EditorConsoleLog
                         }
 
                         shown++;
-                        DrawConsoleTableRow(i, i, in entry, repeatCount: 1, showCountColumn: false);
+                        DrawConsoleTableRow(i, i, in entry, repeatCount: 1, showCountColumn: false, hasSelected, in selectedEntry, ref clearRequested);
                     }
                 }
 
                 ImGui.EndTable();
+            }
+
+            if (clearRequested)
+            {
+                Clear();
+                hasSelected = false;
+                showDetails = false;
             }
 
             EditorUi.PopFont(mono);
@@ -379,12 +389,22 @@ public sealed class EditorConsoleLog
         ImGui.End();
     }
 
-    private void DrawConsoleTableRow(int rowId, int entryIndex, in EditorLogEntry entry, int repeatCount, bool showCountColumn)
+    private void DrawConsoleTableRow(
+        int rowId,
+        int entryIndex,
+        in EditorLogEntry entry,
+        int repeatCount,
+        bool showCountColumn,
+        bool hasSelected,
+        in EditorLogEntry selectedEntry,
+        ref bool clearRequested)
     {
         ImGui.TableNextRow();
         ImGui.PushID(rowId);
 
-        bool selected = _selectedEntryIndex == entryIndex;
+        bool selected = showCountColumn
+            ? (hasSelected && entry.Level == selectedEntry.Level && string.Equals(entry.Message, selectedEntry.Message, StringComparison.Ordinal))
+            : _selectedEntryIndex == entryIndex;
         (string tag, Vector4 sevCol, Vector4 msgCol) = GetSeverityColors(entry.Level);
 
         // Col 0: Timestamp + full-row selectable
@@ -404,7 +424,7 @@ public sealed class EditorConsoleLog
 
             if (ImGui.MenuItem(EditorIcons.Trash + " Clear Console"))
             {
-                Clear();
+                clearRequested = true;
             }
 
             ImGui.EndPopup();

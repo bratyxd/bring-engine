@@ -128,6 +128,22 @@ public sealed class EditorPackController
         }
     }
 
+    public float Progress
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                if (!_isPacking || _totalBundles <= 0)
+                {
+                    return 0f;
+                }
+
+                return Math.Clamp((float)_completedBundles / _totalBundles, 0f, 1f);
+            }
+        }
+    }
+
     public int StaleBundleCount
     {
         get

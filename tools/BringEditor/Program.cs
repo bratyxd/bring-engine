@@ -383,6 +383,15 @@ public static class Program
             }
         }
 
+        if (positionalArg != null ||
+            explicitProjectDir != null ||
+            explicitOpenFile != null ||
+            options.AdditiveScenes.Count > 0 ||
+            hasLoadedProject)
+        {
+            options.ExplicitProjectOrFile = true;
+        }
+
         // Apply .bproj manifest defaults first so explicit CLI flags always take precedence regardless of order
         if (hasLoadedProject)
         {

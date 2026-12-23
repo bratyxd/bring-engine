@@ -124,7 +124,6 @@ public struct EditorShellActions
     // Window & layout
     public bool OpenSaveLayoutModal;
     public bool ToggleMaximizeActivePanel;
-    public bool ResetDockLayout;
 
     // Tools, Play transport & Pack
     public bool PlayOrRestart;
@@ -453,7 +452,7 @@ public static class EditorShellChrome
                 {
                     EditorLogLevel.Error => EditorTheme.Danger,
                     EditorLogLevel.Warn => EditorTheme.Warning,
-                    _ => previewHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary,
+                    _ => previewHovered || EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextSecondary,
                 };
                 draw.AddText(new Vector2(previewMin.X + 3f + iconAdvance, textY), EditorTheme.ColorU32(msgCol), rawMsg);
                 draw.PopClipRect();
@@ -510,10 +509,10 @@ public static class EditorShellChrome
 
             ImGui.SetCursorPos(new Vector2(rx, 2f));
             Vector4 liveTextCol = state.HotReloadEnabled
-                ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.Success)
+                ? (EditorTheme.IsLightTheme ? new Vector4(0.05f, 0.34f, 0.15f, 1.0f) : EditorTheme.Success)
                 : chromeMuted;
             Vector4 liveBg = state.HotReloadEnabled && EditorTheme.IsLightTheme
-                ? new Vector4(EditorTheme.Success.X, EditorTheme.Success.Y, EditorTheme.Success.Z, 0.22f)
+                ? new Vector4(0.12f, 0.54f, 0.26f, 0.22f)
                 : Vector4.Zero;
             string liveTip = state.HotReloadEnabled
                 ? $"Asset Live Hot-Reload: ON ({state.HotReloadEventCount} events detected).\nClick to toggle."
@@ -525,12 +524,13 @@ public static class EditorShellChrome
 
             rx += liveW + rightGap;
             ImGui.SetCursorPos(new Vector2(rx, 2f));
+            Vector4 chromeInfoCol = EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextSecondary;
             if (DrawStatusChip(
                 "##SbThemeScale",
                 themeScaleText,
                 themeScaleW,
                 lineH,
-                EditorTheme.TextSecondary,
+                chromeInfoCol,
                 new Vector4(EditorTheme.BgButton.X, EditorTheme.BgButton.Y, EditorTheme.BgButton.Z, 0.42f),
                 $"Theme: {EditorTheme.GetThemeDisplayName(prefs.Theme)}  ·  UI Scale: {scalePct}%\nClick to open Appearance Preferences."))
             {
@@ -541,7 +541,7 @@ public static class EditorShellChrome
             rx += themeScaleW + rightGap;
             bool mono = EditorUi.PushMono(11.5f);
             float monoY = winPos.Y + (barH - ImGui.GetTextLineHeight()) * 0.5f;
-            draw.AddText(new Vector2(winPos.X + rx, monoY), EditorTheme.ColorU32(EditorTheme.TextSecondary), perfText);
+            draw.AddText(new Vector2(winPos.X + rx, monoY), EditorTheme.ColorU32(chromeInfoCol), perfText);
             EditorUi.PopFont(mono);
 
             EditorUi.PopFont(smallFont);
@@ -829,10 +829,15 @@ public static class EditorShellChrome
 
         ImGui.Separator();
 
-        if (ImGui.MenuItem(EditorIcons.Eye + "  Show Viewport Overlays", "`", ref prefs.Overlays.ShowOverlays))
+        if (ImGui.MenuItem(EditorIcons.Eye + "  Show Viewport Overlays", string.Empty, ref prefs.Overlays.ShowOverlays))
         {
             actions.ToggleOverlays = true;
             actions.PreferencesChanged = true;
+        }
+
+        if (ImGui.MenuItem(EditorIcons.Layers + "  Viewport Overlays Menu...", "`"))
+        {
+            EditorViewportOverlays.OpenOverlaysMenu();
         }
 
         if (ImGui.MenuItem(EditorIcons.List + "  Alternating Row Shading", string.Empty, ref prefs.AlternatingRows))
@@ -1182,7 +1187,7 @@ public static class EditorShellChrome
             }
 
             string packLabel = GetPackButtonLabel(in state);
-            w += ImGui.CalcTextSize(EditorIcons.Package + " " + packLabel).X + MathF.Round(18f * scale);
+            w += EditorUi.MeasureToolbarButtonWidth(EditorIcons.Package, packLabel);
         }
 
         return w;
@@ -1365,8 +1370,10 @@ public static class EditorShellChrome
 
         if (config.ShowSelectionHistory)
         {
-            float histBtnW = MathF.Round(24f * scale);
-            w += histBtnW * 2f + MathF.Round(2f * scale) + gap;
+            w += EditorUi.MeasureToolbarButtonWidth(EditorIcons.ChevronLeft, null) +
+                 MathF.Round(2f * scale) +
+                 EditorUi.MeasureToolbarButtonWidth(EditorIcons.ChevronRight, null) +
+                 gap;
         }
 
         if (config.ShowSearchButton)
@@ -1376,17 +1383,16 @@ public static class EditorShellChrome
 
         if (config.ShowLayoutDropdown)
         {
-            float layW = ImGui.CalcTextSize(EditorIcons.LayoutGrid + " " + layoutLabel + " " + EditorIcons.ChevronDown).X + MathF.Round(16f * scale);
-            w += MathF.Max(MathF.Round(84f * scale), layW) + gap;
+            w += EditorUi.MeasureToolbarButtonWidth(EditorIcons.LayoutGrid, $"{layoutLabel} {EditorIcons.ChevronDown}") + gap;
         }
 
         if (config.ShowPreferencesButton)
         {
-            w += MathF.Round(28f * scale) + gap;
+            w += EditorUi.MeasureToolbarButtonWidth(EditorIcons.Settings, null) + gap;
         }
 
         // Customize toolbar button is always present
-        w += MathF.Round(24f * scale);
+        w += EditorUi.MeasureToolbarButtonWidth(EditorIcons.MoreVertical, null);
         return w;
     }
 
@@ -1790,7 +1796,7 @@ public static class EditorShellChrome
 
     private static Vector4 GetChromeMutedTextColor()
     {
-        return EditorTheme.IsLightTheme ? EditorTheme.TextSecondary : EditorTheme.TextMuted;
+        return EditorTheme.IsLightTheme ? new Vector4(0.08f, 0.08f, 0.08f, 1.0f) : EditorTheme.TextMuted;
     }
 
     private static string SingleLineText(string text)

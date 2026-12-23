@@ -2126,17 +2126,27 @@ public static class EditorViewportOverlays
         _ = vpSize;
     }
 
+    public static bool IsOverlaysMenuHandledThisFrame => s_popupHandledFrame == ImGui.GetFrameCount();
+
     private static void CheckBacktickHotkey(Vector2 vpMin, Vector2 vpMax)
     {
+        _ = vpMin;
+        _ = vpMax;
+
         ImGuiIOPtr io = ImGui.GetIO();
         if (io.WantTextInput || io.KeyCtrl || io.KeyAlt || io.KeySuper)
         {
             return;
         }
 
-        Vector2 mouse = ImGui.GetMousePos();
-        bool mouseInViewport = mouse.X >= vpMin.X && mouse.X <= vpMax.X && mouse.Y >= vpMin.Y && mouse.Y <= vpMax.Y;
-        if ((mouseInViewport || ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows)) && ImGui.IsKeyPressed(ImGuiKey.GraveAccent))
+        if (ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+        {
+            return;
+        }
+
+        bool viewportHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows);
+        bool viewportFocused = ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows);
+        if ((viewportHovered || viewportFocused) && ImGui.IsKeyPressed(ImGuiKey.GraveAccent))
         {
             OpenOverlaysMenu();
         }
@@ -2144,11 +2154,7 @@ public static class EditorViewportOverlays
 
     private static void TrackActivePopups()
     {
-        if (ImGui.IsPopupOpen(OverlaysPopupId) ||
-            ImGui.IsPopupOpen("##OvSnapPopup") ||
-            ImGui.IsPopupOpen("##OvViewPopup") ||
-            ImGui.IsPopupOpen("##OvUiResPopup") ||
-            ImGui.IsPopupOpen("##OvVfxBackdropPopup"))
+        if (ImGui.IsPopupOpen(OverlaysPopupId))
         {
             s_isOverlayHovered = true;
             s_isAnyOverlayActive = true;

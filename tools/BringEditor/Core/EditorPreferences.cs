@@ -346,7 +346,7 @@ public struct EditorPreferencesData
             AlternatingRows = true,
             ShowShortcutHelperBar = true,
             ReopenLastProject = true,
-            AutoSaveOnPlay = false,
+            AutoSaveOnPlay = true,
             HotReloadEnabled = true,
             AssetBrowserMode = AssetBrowserColumnMode.TwoColumn,
             AssetThumbnailSize = DefaultThumbnailSize,
@@ -425,18 +425,30 @@ public struct EditorPreferencesData
         }
         else
         {
-            for (int i = RecentProjects.Count - 1; i >= 0; i--)
+            StringComparer cmp = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var seen = new HashSet<string>(cmp);
+            var deduped = new List<string>(Math.Min(RecentProjects.Count, MaxRecentProjects));
+            for (int i = 0; i < RecentProjects.Count; i++)
             {
-                if (string.IsNullOrWhiteSpace(RecentProjects[i]))
+                string raw = RecentProjects[i];
+                if (string.IsNullOrWhiteSpace(raw))
                 {
-                    RecentProjects.RemoveAt(i);
+                    continue;
+                }
+
+                string trimmed = raw.Trim();
+                if (seen.Add(trimmed))
+                {
+                    deduped.Add(trimmed);
+                    if (deduped.Count >= MaxRecentProjects)
+                    {
+                        break;
+                    }
                 }
             }
 
-            if (RecentProjects.Count > MaxRecentProjects)
-            {
-                RecentProjects.RemoveRange(MaxRecentProjects, RecentProjects.Count - MaxRecentProjects);
-            }
+            RecentProjects.Clear();
+            RecentProjects.AddRange(deduped);
         }
     }
 
@@ -586,6 +598,30 @@ public struct EditorSelectionHistory
         }
 
         entry = _entries[(_start + _cursor) % Capacity];
+        return true;
+    }
+
+    public readonly bool TryPeekBack(out EditorSelectionHistoryEntry entry)
+    {
+        if (!CanGoBack || _entries == null)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[(_start + _cursor - 1) % Capacity];
+        return true;
+    }
+
+    public readonly bool TryPeekForward(out EditorSelectionHistoryEntry entry)
+    {
+        if (!CanGoForward || _entries == null)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[(_start + _cursor + 1) % Capacity];
         return true;
     }
 

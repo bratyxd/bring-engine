@@ -237,7 +237,25 @@ public sealed unsafe class VfxLookWorkspace
     public bool IsPlaying
     {
         get => _playing;
-        set => _playing = value;
+        set
+        {
+            if (_playing != value)
+            {
+                _playing = value;
+                _pendingSyncEmitter = true;
+            }
+        }
+    }
+
+    internal EmitterHandle EmitterForTest => _emitter;
+
+    public void PrepareStepFrame(ref EngineWorld world)
+    {
+        if (_emitter.IsValid && _isActive && VfxDoc.Preset.Enabled != 0)
+        {
+            ParticleSystem.SetEmitterEnabled(ref world.Particles, _emitter, enabled: true);
+            _pendingSyncEmitter = true;
+        }
     }
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
@@ -571,7 +589,7 @@ public sealed unsafe class VfxLookWorkspace
 
         if (ovResult.PlayPauseToggled)
         {
-            _playing = ovState.IsPlaying;
+            IsPlaying = ovState.IsPlaying;
         }
 
         if (ovResult.GridChanged)
@@ -886,9 +904,7 @@ public sealed unsafe class VfxLookWorkspace
 
         if (active)
         {
-            Vector4 activeBg = EditorTheme.IsLightTheme
-                ? EditorTheme.SelectionBg
-                : EditorTheme.SelectionBg;
+            Vector4 activeBg = EditorTheme.SelectionBg;
             draw.AddRectFilled(
                 new Vector2(min.X + 1f, min.Y + 1f),
                 new Vector2(max.X - 1f, max.Y - 1f),

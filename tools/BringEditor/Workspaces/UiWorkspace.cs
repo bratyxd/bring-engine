@@ -223,6 +223,26 @@ public sealed unsafe class UiWorkspace
         _lockedNodeIndex = -1;
     }
 
+    internal int LockedNodeIndexForTest => _lockedNodeIndex;
+
+    public int MoveNodeSibling(int index, int delta)
+    {
+        int newIdx = Doc.MoveNodeSibling(index, delta);
+        if (newIdx != index && _inspectorLocked)
+        {
+            if (_lockedNodeIndex == index)
+            {
+                _lockedNodeIndex = newIdx;
+            }
+            else if (_lockedNodeIndex == newIdx)
+            {
+                _lockedNodeIndex = index;
+            }
+        }
+
+        return newIdx;
+    }
+
     public void CollectHierarchySearchItems(List<UiHierarchySearchItem> results)
     {
         if (results == null)
@@ -987,14 +1007,14 @@ public sealed unsafe class UiWorkspace
 
             if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Sibling Up", string.Empty, false, hasSel))
             {
-                _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, -1);
+                _selectedNodeIndex = MoveNodeSibling(_selectedNodeIndex, -1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
             }
 
             if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Sibling Down", string.Empty, false, hasSel))
             {
-                _selectedNodeIndex = Doc.MoveNodeSibling(_selectedNodeIndex, 1);
+                _selectedNodeIndex = MoveNodeSibling(_selectedNodeIndex, 1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
             }
@@ -1964,9 +1984,56 @@ public sealed unsafe class UiWorkspace
             return;
         }
 
-        string name = Doc.Nodes[_selectedNodeIndex].Name.ToString();
-        Doc.RemoveNodeSubtree(_selectedNodeIndex);
-        _selectedNodeIndex = Doc.Nodes.Count > 0 ? Math.Min(_selectedNodeIndex, Doc.Nodes.Count - 1) : -1;
+        int deletedIndex = _selectedNodeIndex;
+        if (_inspectorLocked && (uint)_lockedNodeIndex < (uint)Doc.Nodes.Count)
+        {
+            int count = Doc.Nodes.Count;
+            bool[] removeMask = new bool[count];
+            removeMask[deletedIndex] = true;
+            bool expanded = true;
+            while (expanded)
+            {
+                expanded = false;
+                for (int i = 0; i < count; i++)
+                {
+                    if (!removeMask[i])
+                    {
+                        int p = Doc.Nodes[i].ParentIndex;
+                        if (p >= 0 && p < count && removeMask[p])
+                        {
+                            removeMask[i] = true;
+                            expanded = true;
+                        }
+                    }
+                }
+            }
+
+            if (removeMask[_lockedNodeIndex])
+            {
+                UnlockInspector();
+            }
+            else
+            {
+                int removedBefore = 0;
+                for (int i = 0; i < _lockedNodeIndex; i++)
+                {
+                    if (removeMask[i])
+                    {
+                        removedBefore++;
+                    }
+                }
+
+                _lockedNodeIndex -= removedBefore;
+            }
+        }
+        else if (_inspectorLocked)
+        {
+            UnlockInspector();
+        }
+
+        string name = Doc.Nodes[deletedIndex].Name.ToString();
+        Doc.RemoveNodeSubtree(deletedIndex);
+        _selectedNodeIndex = Doc.Nodes.Count > 0 ? Math.Min(deletedIndex, Doc.Nodes.Count - 1) : -1;
         Doc.CommitUndo();
         _layoutDirty = true;
         log.Info($"Deleted UI widget '{name}'.");
@@ -1979,6 +2046,7 @@ public sealed unsafe class UiWorkspace
             return false;
         }
 
+        UnlockInspector();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -1996,6 +2064,7 @@ public sealed unsafe class UiWorkspace
             return false;
         }
 
+        UnlockInspector();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -2584,14 +2653,14 @@ public sealed unsafe class UiWorkspace
 
             if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Up"))
             {
-                _selectedNodeIndex = Doc.MoveNodeSibling(index, -1);
+                _selectedNodeIndex = MoveNodeSibling(index, -1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
             }
 
             if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Down"))
             {
-                _selectedNodeIndex = Doc.MoveNodeSibling(index, 1);
+                _selectedNodeIndex = MoveNodeSibling(index, 1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
             }

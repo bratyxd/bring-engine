@@ -208,15 +208,24 @@ public static unsafe class EditorLayoutManager
         EditorLayoutPreset preset,
         uint dockSpaceId,
         Vector2 dockPos,
-        Vector2 dockSize)
+        Vector2 dockSize,
+        bool applyPresetPanelVisibility = true)
     {
-        ApplyPanelVisibilityForPreset(ref prefs.Panels, preset);
+        if (applyPresetPanelVisibility)
+        {
+            ApplyPanelVisibilityForPreset(ref prefs.Panels, preset);
+        }
+        else if (!HasAnyStandardPanelVisible(in prefs.Panels))
+        {
+            prefs.Panels.ResetStandardPanels();
+        }
+
         prefs.ActiveLayoutPreset = preset;
         prefs.ActiveLayoutName = GetPresetDisplayName(preset);
 
         ApplyBuiltInPreset(ref state, preset, dockSpaceId, dockPos, dockSize);
 
-        if (EditorPreferencesSystem.PersistToDisk)
+        if (applyPresetPanelVisibility && EditorPreferencesSystem.PersistToDisk)
         {
             EditorPreferencesSystem.Save();
         }
@@ -277,7 +286,11 @@ public static unsafe class EditorLayoutManager
         return true;
     }
 
-    public static bool LoadNamedLayout(ref EditorLayoutState state, ref EditorPreferencesData prefs, string name)
+    public static bool LoadNamedLayout(
+        ref EditorLayoutState state,
+        ref EditorPreferencesData prefs,
+        string name,
+        bool applyPresetPanelVisibility = true)
     {
         if (!LoadNamedLayout(ref state, name))
         {
@@ -285,8 +298,16 @@ public static unsafe class EditorLayoutManager
         }
 
         prefs.ActiveLayoutName = state.ActiveLayoutName;
-        prefs.Panels.ResetStandardPanels();
-        if (EditorPreferencesSystem.PersistToDisk)
+        if (applyPresetPanelVisibility)
+        {
+            prefs.Panels.ResetStandardPanels();
+        }
+        else if (!HasAnyStandardPanelVisible(in prefs.Panels))
+        {
+            prefs.Panels.ResetStandardPanels();
+        }
+
+        if (applyPresetPanelVisibility && EditorPreferencesSystem.PersistToDisk)
         {
             EditorPreferencesSystem.Save();
         }
@@ -376,13 +397,20 @@ public static unsafe class EditorLayoutManager
                 !IsBuiltInPresetDisplayName(prefs.ActiveLayoutName) &&
                 EditorPreferencesSystem.TryLoadLayoutIni(prefs.ActiveLayoutName, out _))
             {
-                if (LoadNamedLayout(ref state, ref prefs, prefs.ActiveLayoutName))
+                if (LoadNamedLayout(ref state, ref prefs, prefs.ActiveLayoutName, applyPresetPanelVisibility: false))
                 {
                     return true;
                 }
             }
 
-            ApplyBuiltInPreset(ref state, ref prefs, prefs.ActiveLayoutPreset, dockSpaceId, dockPos, dockSize);
+            ApplyBuiltInPreset(
+                ref state,
+                ref prefs,
+                prefs.ActiveLayoutPreset,
+                dockSpaceId,
+                dockPos,
+                dockSize,
+                applyPresetPanelVisibility: false);
             return true;
         }
 
@@ -468,12 +496,17 @@ public static unsafe class EditorLayoutManager
 
     public static bool ShouldRenderPanel(in EditorLayoutState state, string panelTitle, bool isPanelVisible)
     {
+        if (!isPanelVisible)
+        {
+            return false;
+        }
+
         if (HasMaximizedPanel(in state))
         {
             return IsPanelMaximized(in state, panelTitle);
         }
 
-        return isPanelVisible;
+        return true;
     }
 
     /// <summary>
@@ -728,10 +761,27 @@ public static unsafe class EditorLayoutManager
             ResetToDefault(ref state, ref prefs);
         }
 
-        if (panelChanged && EditorPreferencesSystem.PersistToDisk)
+        if (panelChanged)
         {
-            EditorPreferencesSystem.Save();
+            if (HasMaximizedPanel(in state))
+            {
+                RestoreMaximizedPanel(ref state);
+            }
+
+            if (EditorPreferencesSystem.PersistToDisk)
+            {
+                EditorPreferencesSystem.Save();
+            }
         }
+    }
+
+    private static bool HasAnyStandardPanelVisible(in EditorPanelVisibility panels)
+    {
+        return panels.Hierarchy ||
+               panels.Viewport ||
+               panels.Inspector ||
+               panels.AssetBrowser ||
+               panels.Console;
     }
 
     private static void ApplyPanelVisibilityForPreset(ref EditorPanelVisibility panels, EditorLayoutPreset preset)

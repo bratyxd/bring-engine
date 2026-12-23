@@ -142,14 +142,21 @@ public static class EditorPreferencesWindow
         state.ShortcutFilter ??= string.Empty;
 
         float scale = EditorTheme.ActiveScale;
-        ImGui.SetNextWindowSize(new Vector2(MathF.Round(780f * scale), MathF.Round(540f * scale)), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSizeConstraints(
-            new Vector2(MathF.Round(560f * scale), MathF.Round(360f * scale)),
-            new Vector2(1600f, 1200f));
+        bool isMaximized = (extraWindowFlags & ImGuiWindowFlags.NoResize) != 0;
+        if (!isMaximized)
+        {
+            ImGui.SetNextWindowSize(new Vector2(MathF.Round(780f * scale), MathF.Round(540f * scale)), ImGuiCond.FirstUseEver);
+            ImGui.SetNextWindowSizeConstraints(
+                new Vector2(MathF.Round(560f * scale), MathF.Round(360f * scale)),
+                new Vector2(float.MaxValue, float.MaxValue));
+        }
 
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, isMaximized ? 0.0f : 1.0f);
+        ImGui.PushStyleColor(ImGuiCol.Border, EditorTheme.BorderLight);
         bool visible = ImGui.Begin(EditorPanels.Preferences, ref isOpen, extraWindowFlags);
-        ImGui.PopStyleVar();
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar(2);
 
         if (visible)
         {
@@ -259,8 +266,8 @@ public static class EditorPreferencesWindow
         DrawSidebarNavItem(ref state, PreferencesTab.General, EditorIcons.SlidersHorizontal, "General", navH, scale, hasSearch);
         DrawSidebarNavItem(ref state, PreferencesTab.Shortcuts, EditorIcons.Keyboard, "Shortcuts", navH, scale, hasSearch);
 
-        // Push Reset Defaults button cleanly to the bottom of the sidebar
-        float footerReserve = state.ResetConfirmPending ? MathF.Round(56f * scale) : MathF.Round(34f * scale);
+        // Push Reset Defaults button cleanly to the bottom of the sidebar with comfortable bottom margin
+        float footerReserve = state.ResetConfirmPending ? MathF.Round(80f * scale) : MathF.Round(52f * scale);
         float remainingY = ImGui.GetContentRegionAvail().Y - footerReserve;
         if (remainingY > 8f)
         {
@@ -296,6 +303,8 @@ public static class EditorPreferencesWindow
                 state.ResetConfirmPending = false;
             }
         }
+
+        ImGui.Dummy(new Vector2(0f, MathF.Round(6f * scale)));
     }
 
     private static void DrawSidebarNavItem(
@@ -653,11 +662,24 @@ public static class EditorPreferencesWindow
                     bool isCurrent = layout.IsUserLayoutActive &&
                                      string.Equals(layout.ActiveLayoutName, userName, StringComparison.OrdinalIgnoreCase);
                     ImGui.PushID(i);
-                    float rightBtnsX = ImGui.GetCursorPosX() + MathF.Max(MathF.Round(180f * scale), ImGui.GetContentRegionAvail().X - MathF.Round(96f * scale));
+                    float loadBtnW = EditorUi.MeasureToolbarButtonWidth(EditorIcons.FolderOpen, "Load");
+                    float delBtnW = EditorUi.MeasureToolbarButtonWidth(EditorIcons.Trash, null);
+                    float btnGapX = MathF.Round(4f * scale);
+                    float btnsTotalW = loadBtnW + btnGapX + delBtnW;
+                    float rowAvail = MathF.Max(btnsTotalW + 40f, ImGui.GetContentRegionAvail().X);
+                    float startCursorX = ImGui.GetCursorPosX();
+                    float rightBtnsX = startCursorX + rowAvail - btnsTotalW;
+                    float labelMaxW = MathF.Max(32f, rightBtnsX - startCursorX - MathF.Round(8f * scale));
+                    string clippedLayoutName = EditorUi.TruncateTextWithEllipsis($"{EditorIcons.Star}  {userName}", labelMaxW);
+
                     ImGui.AlignTextToFramePadding();
                     ImGui.PushStyleColor(ImGuiCol.Text, isCurrent ? EditorTheme.AccentBright : EditorTheme.TextPrimary);
-                    ImGui.TextUnformatted($"{EditorIcons.Star}  {userName}");
+                    ImGui.TextUnformatted(clippedLayoutName);
                     ImGui.PopStyleColor();
+                    if (!string.Equals(clippedLayoutName, $"{EditorIcons.Star}  {userName}", StringComparison.Ordinal))
+                    {
+                        EditorUi.Tooltip(userName);
+                    }
 
                     ImGui.SameLine(rightBtnsX);
                     if (EditorUi.ToolbarButton("LoadUsr", EditorIcons.FolderOpen, "Load", "Load this saved layout", height: MathF.Round(22f * scale)))
@@ -666,7 +688,7 @@ public static class EditorPreferencesWindow
                         state.DirtyFlag = true;
                     }
 
-                    ImGui.SameLine(0f, MathF.Round(4f * scale));
+                    ImGui.SameLine(0f, btnGapX);
                     if (EditorUi.ToolbarButton("DelUsr", EditorIcons.Trash, null, $"Delete saved layout '{userName}'", height: MathF.Round(22f * scale)))
                     {
                         EditorLayoutManager.DeleteNamedLayout(ref layout, ref prefs, userName);
@@ -709,6 +731,11 @@ public static class EditorPreferencesWindow
 
             if (panelChanged)
             {
+                if (EditorLayoutManager.HasMaximizedPanel(in layout))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref layout);
+                }
+
                 state.DirtyFlag = true;
             }
 
@@ -716,6 +743,11 @@ public static class EditorPreferencesWindow
             if (EditorUi.ToolbarButton("PrefsShowAllPanels", EditorIcons.Eye, "Show All Standard Panels", height: btnH))
             {
                 prefs.Panels.ResetStandardPanels();
+                if (EditorLayoutManager.HasMaximizedPanel(in layout))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref layout);
+                }
+
                 state.DirtyFlag = true;
             }
 

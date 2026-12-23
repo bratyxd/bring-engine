@@ -73,6 +73,7 @@ public sealed class EditorLaunchOptions
     public readonly List<string> AdditiveScenes = new();
     public EditorWorkspaceKind InitialWorkspace = EditorWorkspaceKind.Level;
     public bool ExplicitWorkspace;
+    public bool ExplicitProjectOrFile;
     public string? GameExePath;
     public bool ExplicitGameExe;
     public bool Headless;
@@ -297,6 +298,14 @@ public sealed unsafe class EditorApp
         {
             EditorPreferencesSystem.Current.AutoSaveOnPlay = _playController.AutoSaveOnPlay;
             EditorPreferencesSystem.Current.HotReloadEnabled = _hotReloadEnabled;
+        }
+
+        if (persistPrefs &&
+            !_options.ExplicitProjectOrFile &&
+            !_hasProjectData &&
+            EditorPreferencesSystem.Current.ReopenLastProject)
+        {
+            TryApplyReopenLastProjectAtStartup();
         }
 
         ApplyLaunchPreferenceOverrides();
@@ -741,6 +750,7 @@ public sealed unsafe class EditorApp
             }
             else if (_pendingVfxStepFrame)
             {
+                _vfxWorkspace.PrepareStepFrame(ref world);
                 simDt = 1f / 60f;
                 _pendingVfxStepFrame = false;
             }
@@ -827,11 +837,7 @@ public sealed unsafe class EditorApp
         HandleGlobalShortcuts(ref world, ref alloc, projectRoot);
         DrawDockSpaceAndMainMenuBar(ref world, ref alloc, projectRoot);
         DrawActiveWorkspacePanels(ref world, ref alloc, projectRoot, dt);
-
-        if (EditorViewportOverlays.DrawOverlaysMenuPopup(ref EditorPreferencesSystem.Current.Overlays))
-        {
-            MarkPreferencesModified();
-        }
+        DrawFallbackOverlaysMenuPopup();
 
         ref EditorPanelVisibility panels = ref EditorPreferencesSystem.Current.Panels;
 
@@ -895,6 +901,7 @@ public sealed unsafe class EditorApp
 
         DrawStudioStatusBar(ref world, ref alloc, projectRoot);
         DrawFileModals(ref world, ref alloc, projectRoot);
+        _levelWorkspace.DrawModals(_console);
         if (_spriteSliceEditor.DrawModal(_thumbnailCache, _imguiRenderer, _console))
         {
             RecordInternalSave(_spriteSliceEditor.PackJsonPath);
@@ -958,7 +965,7 @@ public sealed unsafe class EditorApp
             AutoPackStaleOnPlay = _autoPackStaleOnPlay,
             PendingPlayAfterPack = _pendingPlayAfterPack,
             IsPacking = _packController.IsPacking,
-            PackProgress = 0f,
+            PackProgress = _packController.Progress,
             PackStatusLabel = _packController.StatusLabel,
             PackCurrentBundle = _packController.CurrentBundle,
             HasStaleBundles = _packController.HasStaleBundles,
@@ -968,8 +975,8 @@ public sealed unsafe class EditorApp
             HotReloadEventCount = _hotReloadEventCount,
             CanGoBack = _selectionHistory.CanGoBack,
             CanGoForward = _selectionHistory.CanGoForward,
-            BackTooltip = null,
-            ForwardTooltip = null,
+            BackTooltip = _selectionHistory.TryPeekBack(out EditorSelectionHistoryEntry backEntry) ? backEntry.Label : null,
+            ForwardTooltip = _selectionHistory.TryPeekForward(out EditorSelectionHistoryEntry fwdEntry) ? fwdEntry.Label : null,
             LatestConsoleMessage = hasLatestLog ? latestLog.Message : string.Empty,
             LatestConsoleLevel = hasLatestLog ? latestLog.Level : EditorLogLevel.Info,
             ConsoleInfoCount = _console.InfoCount,
@@ -1053,6 +1060,123 @@ public sealed unsafe class EditorApp
         ImGui.End();
     }
 
+    private void DrawFallbackOverlaysMenuPopup()
+    {
+        if (EditorViewportOverlays.IsOverlaysMenuHandledThisFrame)
+        {
+            return;
+        }
+
+        ImGuiWindowFlags hostFlags = ImGuiWindowFlags.NoTitleBar |
+                                     ImGuiWindowFlags.NoCollapse |
+                                     ImGuiWindowFlags.NoResize |
+                                     ImGuiWindowFlags.NoMove |
+                                     ImGuiWindowFlags.NoBringToFrontOnFocus |
+                                     ImGuiWindowFlags.NoNavFocus |
+                                     ImGuiWindowFlags.NoDocking;
+
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        if (ImGui.Begin("##BringStudioDockHost", hostFlags))
+        {
+            if (EditorViewportOverlays.DrawOverlaysMenuPopup(ref EditorPreferencesSystem.Current.Overlays))
+            {
+                MarkPreferencesModified();
+            }
+        }
+
+        ImGui.End();
+        ImGui.PopStyleVar(3);
+    }
+
+    private void TryApplyReopenLastProjectAtStartup()
+    {
+        List<string>? recents = EditorPreferencesSystem.Current.RecentProjects;
+        if (recents == null || recents.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < recents.Count; i++)
+        {
+            string candidate = recents[i];
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+
+            string fullTarget;
+            try
+            {
+                fullTarget = Path.GetFullPath(candidate.Trim());
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (File.Exists(fullTarget) && fullTarget.EndsWith(".bproj", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!BringProjectSystem.TryLoadFromFile(fullTarget, out BringProjectData projData, out _))
+                {
+                    continue;
+                }
+
+                string dir = Path.GetDirectoryName(fullTarget) ?? Directory.GetCurrentDirectory();
+                _projectRoot = dir;
+                _hasProjectData = true;
+                _projectData = projData;
+                _projectFilePath = fullTarget;
+                _projectName = projData.Name.ToString();
+                if (!_options.ExplicitWorkspace)
+                {
+                    _activeWorkspace = Program.MapProjectWorkspace(projData.DefaultWorkspace);
+                }
+
+                if (string.IsNullOrWhiteSpace(_options.OpenFile) &&
+                    projData.StartupScene.Length > 0 &&
+                    BringProjectSystem.TryResolveProjectPath(_projectRoot, projData.StartupScene.ToString().AsSpan(), out string startupPath) &&
+                    File.Exists(startupPath))
+                {
+                    _options.OpenFile = startupPath;
+                }
+
+                return;
+            }
+
+            if (Directory.Exists(fullTarget))
+            {
+                _projectRoot = fullTarget;
+                if (BringProjectSystem.TryFindInDirectory(fullTarget, out string foundBproj, out BringProjectData foundData, out _))
+                {
+                    _hasProjectData = true;
+                    _projectData = foundData;
+                    _projectFilePath = foundBproj;
+                    _projectName = foundData.Name.ToString();
+                    if (!_options.ExplicitWorkspace)
+                    {
+                        _activeWorkspace = Program.MapProjectWorkspace(foundData.DefaultWorkspace);
+                    }
+
+                    if (string.IsNullOrWhiteSpace(_options.OpenFile) &&
+                        foundData.StartupScene.Length > 0 &&
+                        BringProjectSystem.TryResolveProjectPath(_projectRoot, foundData.StartupScene.ToString().AsSpan(), out string startupPath) &&
+                        File.Exists(startupPath))
+                    {
+                        _options.OpenFile = startupPath;
+                    }
+                }
+                else
+                {
+                    _projectName = DeriveProjectNameFromDirectory(fullTarget);
+                }
+
+                return;
+            }
+        }
+    }
+
     private void DrawStudioStatusBar(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
@@ -1129,10 +1253,9 @@ public sealed unsafe class EditorApp
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
             }
 
-            if (!EditorPreferencesSystem.Current.Panels.Hierarchy)
+            if (EditorLayoutManager.HasMaximizedPanel(in _layoutState))
             {
-                EditorPreferencesSystem.Current.Panels.Hierarchy = true;
-                MarkPreferencesModified();
+                EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
             }
 
             _levelWorkspace.RequestOpenImportTilemapModal();
@@ -1268,17 +1391,6 @@ public sealed unsafe class EditorApp
             EditorLayoutManager.ToggleMaximizePanel(ref _layoutState, GetMaximizeTargetPanelTitle());
         }
 
-        if (actions.ResetDockLayout)
-        {
-            EditorLayoutManager.ResetToDefault(
-                ref _layoutState,
-                ref EditorPreferencesSystem.Current,
-                _lastDockSpaceId,
-                _lastDockPos,
-                _lastDockSize);
-            MarkPreferencesModified();
-        }
-
         if (actions.PlayOrRestart)
         {
             StartOrRestartPlay(projectRoot, in world);
@@ -1375,7 +1487,6 @@ public sealed unsafe class EditorApp
         if (actions.ResetPreferences)
         {
             EditorPreferencesSystem.ResetToDefaults(saveIfPersisting: EditorPreferencesSystem.PersistToDisk);
-            EditorPreferencesSystem.Current.AutoSaveOnPlay = true;
             SyncAppFromPreferences();
             _themeDirty = true;
             EditorLayoutManager.ResetToDefault(
@@ -1888,26 +1999,52 @@ public sealed unsafe class EditorApp
 
             case "panel:hierarchy":
                 EditorPreferencesSystem.Current.Panels.Hierarchy = !EditorPreferencesSystem.Current.Panels.Hierarchy;
+                if (EditorLayoutManager.HasMaximizedPanel(in _layoutState))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
                 MarkPreferencesModified();
                 break;
 
             case "panel:viewport":
                 EditorPreferencesSystem.Current.Panels.Viewport = !EditorPreferencesSystem.Current.Panels.Viewport;
+                if (EditorLayoutManager.HasMaximizedPanel(in _layoutState))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
                 MarkPreferencesModified();
                 break;
 
             case "panel:inspector":
                 EditorPreferencesSystem.Current.Panels.Inspector = !EditorPreferencesSystem.Current.Panels.Inspector;
+                if (EditorLayoutManager.HasMaximizedPanel(in _layoutState))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
                 MarkPreferencesModified();
                 break;
 
             case "panel:assetbrowser":
                 EditorPreferencesSystem.Current.Panels.AssetBrowser = !EditorPreferencesSystem.Current.Panels.AssetBrowser;
+                if (EditorLayoutManager.HasMaximizedPanel(in _layoutState))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
                 MarkPreferencesModified();
                 break;
 
             case "panel:console":
                 EditorPreferencesSystem.Current.Panels.Console = true;
+                if (EditorLayoutManager.HasMaximizedPanel(in _layoutState) &&
+                    !EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Console))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
                 _focusConsoleNextFrame = true;
                 MarkPreferencesModified();
                 break;
@@ -2026,6 +2163,12 @@ public sealed unsafe class EditorApp
                 if (!string.IsNullOrWhiteSpace(item.PayloadString))
                 {
                     EditorPreferencesSystem.Current.Panels.AssetBrowser = true;
+                    if (EditorLayoutManager.HasMaximizedPanel(in _layoutState) &&
+                        !EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.AssetBrowser))
+                    {
+                        EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                    }
+
                     if (_assetBrowser.TrySelectAssetByPath(item.PayloadString, out ProjectAssetItem selectedAsset))
                     {
                         if (IsSupportedAuthoringExtension(selectedAsset.FullPath))
@@ -2482,7 +2625,12 @@ public sealed unsafe class EditorApp
             return;
         }
 
-        if (!primaryMod && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.GraveAccent) && !suppressTextHotkeys)
+        if (!primaryMod &&
+            !io.KeyAlt &&
+            !io.KeyShift &&
+            ImGui.IsKeyPressed(ImGuiKey.GraveAccent) &&
+            !suppressTextHotkeys &&
+            !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
         {
             EditorViewportOverlays.OpenOverlaysMenu();
             return;
@@ -3716,6 +3864,7 @@ public sealed unsafe class EditorApp
 
             case PendingDestructiveActionKind.NewUi:
                 _uiWorkspace.Doc.NewDefault();
+                _uiWorkspace.UnlockInspector();
                 _uiWorkspace.MarkLayoutDirty();
                 SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
                 _console.Info("Created new UI Layout document.");
@@ -4034,6 +4183,7 @@ public sealed unsafe class EditorApp
         {
             if (_uiWorkspace.Doc.TryLoadFromFile(full, out string err))
             {
+                _uiWorkspace.UnlockInspector();
                 _uiWorkspace.MarkLayoutDirty();
                 SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
                 _console.Info($"Opened UI Layout: '{full}'");
@@ -5363,6 +5513,7 @@ public sealed unsafe class EditorApp
                 if (_uiWorkspace.Doc.TryLoadFromFile(fullPath, out string uiErr))
                 {
                     _stageAssets.ClearFailedCache();
+                    _uiWorkspace.UnlockInspector();
                     _uiWorkspace.MarkLayoutDirty();
                     _console.Info($"[Hot-Reload] Reloaded UI layout '{_uiWorkspace.Doc.DisplayName}'.");
                 }
@@ -16926,29 +17077,43 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("EditorTheme Playmode tint failed to tint chrome when active.");
             }
 
-            // Repeated scale application: zero compounding of FramePadding / ItemSpacing / WindowPadding
-            EditorPreferencesData scalePrefs = EditorPreferencesData.CreateDefault();
-            scalePrefs.UiScale = 1.25f;
-            EditorTheme.Apply(in scalePrefs, displayDpiScale: 1.5f, isPlayModeActive: false);
-            Vector2 fpFirst = ImGui.GetStyle().FramePadding;
-            Vector2 isFirst = ImGui.GetStyle().ItemSpacing;
-            Vector2 wpFirst = ImGui.GetStyle().WindowPadding;
-            float fontScaleFirst = ImGui.GetStyle().FontScaleMain;
-
-            for (int iter = 0; iter < 10; iter++)
+            // Repeated scale application: zero compounding of all ImGuiStyle metrics at both 1.5f and 0.85f (B1)
+            float[] scaleTests = { 1.5f, 0.85f };
+            for (int st = 0; st < scaleTests.Length; st++)
             {
+                EditorPreferencesData scalePrefs = EditorPreferencesData.CreateDefault();
+                scalePrefs.UiScale = scaleTests[st];
                 EditorTheme.Apply(in scalePrefs, displayDpiScale: 1.5f, isPlayModeActive: false);
+                Vector2 fpFirst = ImGui.GetStyle().FramePadding;
+                Vector2 isFirst = ImGui.GetStyle().ItemSpacing;
+                Vector2 wpFirst = ImGui.GetStyle().WindowPadding;
+                float fontScaleFirst = ImGui.GetStyle().FontScaleMain;
+                float borderHoverFirst = ImGui.GetStyle().WindowBorderHoverPadding;
+                float scrollbarFirst = ImGui.GetStyle().ScrollbarSize;
+                float grabMinFirst = ImGui.GetStyle().GrabMinSize;
+                float dockSepFirst = ImGui.GetStyle().DockingSeparatorSize;
+                float tabOverlineFirst = ImGui.GetStyle().TabBarOverlineSize;
+
+                for (int iter = 0; iter < 10; iter++)
+                {
+                    EditorTheme.Apply(in scalePrefs, displayDpiScale: 1.5f, isPlayModeActive: false);
+                }
+
+                if (Vector2.Distance(fpFirst, ImGui.GetStyle().FramePadding) > 1e-4f ||
+                    Vector2.Distance(isFirst, ImGui.GetStyle().ItemSpacing) > 1e-4f ||
+                    Vector2.Distance(wpFirst, ImGui.GetStyle().WindowPadding) > 1e-4f ||
+                    MathF.Abs(fontScaleFirst - ImGui.GetStyle().FontScaleMain) > 1e-4f ||
+                    MathF.Abs(borderHoverFirst - ImGui.GetStyle().WindowBorderHoverPadding) > 1e-4f ||
+                    MathF.Abs(scrollbarFirst - ImGui.GetStyle().ScrollbarSize) > 1e-4f ||
+                    MathF.Abs(grabMinFirst - ImGui.GetStyle().GrabMinSize) > 1e-4f ||
+                    MathF.Abs(dockSepFirst - ImGui.GetStyle().DockingSeparatorSize) > 1e-4f ||
+                    MathF.Abs(tabOverlineFirst - ImGui.GetStyle().TabBarOverlineSize) > 1e-4f)
+                {
+                    throw new InvalidOperationException($"Repeated EditorTheme.Apply calls compounded ImGuiStyle metrics at UiScale={scaleTests[st]}.");
+                }
             }
 
-            if (Vector2.Distance(fpFirst, ImGui.GetStyle().FramePadding) > 1e-4f ||
-                Vector2.Distance(isFirst, ImGui.GetStyle().ItemSpacing) > 1e-4f ||
-                Vector2.Distance(wpFirst, ImGui.GetStyle().WindowPadding) > 1e-4f ||
-                MathF.Abs(fontScaleFirst - ImGui.GetStyle().FontScaleMain) > 1e-4f)
-            {
-                throw new InvalidOperationException("Repeated EditorTheme.Apply calls compounded ImGuiStyle metrics.");
-            }
-
-            // 4. EditorLayoutManager: preset labels, panel visibility, maximize/restore
+            // 4. EditorLayoutManager: preset labels, panel visibility, startup preservation, maximize/restore (B3)
             HashSet<string> presetLabels = new(StringComparer.Ordinal);
             for (int lp = 0; lp <= (int)EditorLayoutPreset.FocusedViewport; lp++)
             {
@@ -16971,9 +17136,10 @@ public sealed unsafe class EditorApp
                 !EditorLayoutManager.HasMaximizedPanel(in layState) ||
                 !EditorLayoutManager.IsPanelMaximized(in layState, EditorPanels.Viewport) ||
                 !EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Viewport, isPanelVisible: true) ||
+                EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Viewport, isPanelVisible: false) ||
                 EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Inspector, isPanelVisible: true))
             {
-                throw new InvalidOperationException("EditorLayoutManager.ToggleMaximizePanel failed to isolate maximized panel.");
+                throw new InvalidOperationException("EditorLayoutManager.ToggleMaximizePanel failed to isolate maximized panel or respect panel visibility.");
             }
 
             if (EditorLayoutManager.ToggleMaximizePanel(ref layState, EditorPanels.Viewport) ||
@@ -16981,6 +17147,65 @@ public sealed unsafe class EditorApp
                 !EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Inspector, isPanelVisible: true))
             {
                 throw new InvalidOperationException("EditorLayoutManager.ToggleMaximizePanel failed to restore panels.");
+            }
+
+            // Startup layout build must preserve persisted hidden panels (B3)
+            EditorPreferencesData startupLayoutPrefs = EditorPreferencesData.CreateDefault();
+            startupLayoutPrefs.Panels.Console = false;
+            EditorLayoutState startupLayState = EditorLayoutState.CreateDefault();
+            EditorLayoutManager.ApplyPendingLayoutIfNeeded(
+                ref startupLayState,
+                ref startupLayoutPrefs,
+                dockSpaceId: 12345u,
+                dockPos: Vector2.Zero,
+                dockSize: new Vector2(1280f, 720f));
+            if (startupLayoutPrefs.Panels.Console)
+            {
+                throw new InvalidOperationException("Startup layout build wiped persisted prefs.Panels.Console == false.");
+            }
+
+            // FocusedViewport -> Default restores hidden panels
+            EditorLayoutManager.ApplyBuiltInPreset(
+                ref startupLayState,
+                ref startupLayoutPrefs,
+                EditorLayoutPreset.FocusedViewport,
+                dockSpaceId: 12345u,
+                dockPos: Vector2.Zero,
+                dockSize: new Vector2(1280f, 720f));
+            if (startupLayoutPrefs.Panels.Hierarchy || startupLayoutPrefs.Panels.Console || startupLayoutPrefs.Panels.AssetBrowser)
+            {
+                throw new InvalidOperationException("FocusedViewport preset did not hide secondary panels.");
+            }
+
+            EditorLayoutManager.ApplyBuiltInPreset(
+                ref startupLayState,
+                ref startupLayoutPrefs,
+                EditorLayoutPreset.Default,
+                dockSpaceId: 12345u,
+                dockPos: Vector2.Zero,
+                dockSize: new Vector2(1280f, 720f));
+            if (!startupLayoutPrefs.Panels.Hierarchy || !startupLayoutPrefs.Panels.Console || !startupLayoutPrefs.Panels.AssetBrowser)
+            {
+                throw new InvalidOperationException("Switching FocusedViewport -> Default did not restore standard panels.");
+            }
+
+            // All-hidden fallback restores standard panels on startup
+            EditorPreferencesData allHiddenPrefs = EditorPreferencesData.CreateDefault();
+            allHiddenPrefs.Panels.Hierarchy = false;
+            allHiddenPrefs.Panels.Viewport = false;
+            allHiddenPrefs.Panels.Inspector = false;
+            allHiddenPrefs.Panels.AssetBrowser = false;
+            allHiddenPrefs.Panels.Console = false;
+            EditorLayoutState allHiddenState = EditorLayoutState.CreateDefault();
+            EditorLayoutManager.ApplyPendingLayoutIfNeeded(
+                ref allHiddenState,
+                ref allHiddenPrefs,
+                dockSpaceId: 12346u,
+                dockPos: Vector2.Zero,
+                dockSize: new Vector2(1280f, 720f));
+            if (!allHiddenPrefs.Panels.Viewport || !allHiddenPrefs.Panels.Hierarchy)
+            {
+                throw new InvalidOperationException("Startup layout build did not recover when all 5 standard panels were hidden.");
             }
 
             // 5. EditorCommandPalette.ComputeFuzzyScore ordering invariants
@@ -17021,9 +17246,20 @@ public sealed unsafe class EditorApp
 
             history.Push("k1", "Obj 1", workspace: 1, kind: 1, index: 1, subIndex: 0);
             history.Push("k2", "Obj 2", workspace: 1, kind: 1, index: 2, subIndex: 0);
+            if (!history.TryPeekBack(out EditorSelectionHistoryEntry peekBack1) || peekBack1.Label != "Obj 1" ||
+                history.TryPeekForward(out _))
+            {
+                throw new InvalidOperationException("EditorSelectionHistory.TryPeekBack/TryPeekForward failed.");
+            }
+
             if (!history.CanGoBack || history.CanGoForward || !history.GoBack(out EditorSelectionHistoryEntry back1) || back1.Key != "k1")
             {
                 throw new InvalidOperationException("EditorSelectionHistory.GoBack failed.");
+            }
+
+            if (!history.TryPeekForward(out EditorSelectionHistoryEntry peekFwd1) || peekFwd1.Label != "Obj 2")
+            {
+                throw new InvalidOperationException("EditorSelectionHistory.TryPeekForward failed after GoBack.");
             }
 
             if (!history.CanGoForward || !history.GoForward(out EditorSelectionHistoryEntry fwd1) || fwd1.Key != "k2")
@@ -17111,7 +17347,57 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Program.TryParseArgs accepted invalid enum CLI values.");
             }
 
-            Console.WriteLine("[BringEditor --headless] Unity 7 UI Overhaul self-test PASSED (Preferences, Themes/Scale non-compounding, LayoutManager, CommandPalette, SelectionHistory, CLI QA flags).");
+            // Missing trailing values on CLI flags must fail cleanly (P8)
+            string[] missingValueFlags =
+            {
+                "--verify-width",
+                "--verify-height",
+                "--verify-out-name",
+                "--theme",
+                "--layout",
+                "--ui-scale",
+                "--density",
+                "--verify-shot",
+            };
+            for (int mf = 0; mf < missingValueFlags.Length; mf++)
+            {
+                if (Program.TryParseArgs(new[] { missingValueFlags[mf] }, out _, out _))
+                {
+                    throw new InvalidOperationException($"Program.TryParseArgs accepted missing trailing value for '{missingValueFlags[mf]}'.");
+                }
+            }
+
+            // 8. RecentProjects dedup & corrupt preferences.json recovery + AutoSaveOnPlay default (B10, P8)
+            if (!EditorPreferencesData.CreateDefault().AutoSaveOnPlay)
+            {
+                throw new InvalidOperationException("EditorPreferencesData.CreateDefault().AutoSaveOnPlay must be true.");
+            }
+
+            EditorPreferencesData dupRecents = EditorPreferencesData.CreateDefault();
+            dupRecents.RecentProjects.Add("C:/Proj/Alpha.bproj");
+            dupRecents.RecentProjects.Add("C:/Proj/Beta.bproj");
+            dupRecents.RecentProjects.Add("C:/Proj/Alpha.bproj");
+            dupRecents.RecentProjects.Add("   ");
+            dupRecents.Sanitize();
+            if (dupRecents.RecentProjects.Count != 2 || dupRecents.RecentProjects[0] != "C:/Proj/Alpha.bproj" || dupRecents.RecentProjects[1] != "C:/Proj/Beta.bproj")
+            {
+                throw new InvalidOperationException("EditorPreferencesData.Sanitize did not deduplicate RecentProjects cleanly.");
+            }
+
+            string corruptPrefsDir = Path.Combine(tempRoot, "corrupt_prefs_test");
+            Directory.CreateDirectory(corruptPrefsDir);
+            File.WriteAllText(Path.Combine(corruptPrefsDir, EditorPreferencesSystem.PreferencesFileName), "{ this is not valid json !!!");
+            EditorPreferencesSystem.Initialize(persistToDisk: true, overrideDirectory: corruptPrefsDir);
+            if (EditorPreferencesSystem.Current.Theme != EditorThemePreset.Unity7Graphite ||
+                !EditorPreferencesSystem.Current.AutoSaveOnPlay)
+            {
+                throw new InvalidOperationException("Corrupt preferences.json did not recover cleanly to factory defaults.");
+            }
+
+            // 9. Inspector Lock (LevelWorkspace + UiWorkspace) and VFX Play/Pause/Step regression tests (B2, B4)
+            RunWorkspaceLockAndVfxPlaySelfTests(tempRoot);
+
+            Console.WriteLine("[BringEditor --headless] Unity 7 UI Overhaul self-test PASSED (Preferences, Themes/Scale non-compounding, LayoutManager, CommandPalette, SelectionHistory, CLI QA flags, InspectorLock, VfxPlayStep).");
         }
         finally
         {
@@ -17129,6 +17415,214 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunUnity7UiOverhaulSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunWorkspaceLockAndVfxPlaySelfTests(string tempRoot)
+    {
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 1 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var levelWs = new LevelWorkspace();
+        var uiWs = new UiWorkspace();
+        var vfxWs = new VfxLookWorkspace();
+        var console = new EditorConsoleLog();
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 1024);
+            stageAssets.Initialize(ref world, ref alloc);
+
+            // A. LevelWorkspace Inspector Lock across DeleteSelected (before/after/at), MoveObjectToScene, and UnloadScene (B2)
+            levelWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            LevelDocument sc0 = levelWs.Scenes[0].Doc;
+            for (int i = 0; i < 4; i++)
+            {
+                LevelObjectData o = LevelObjectData.Default;
+                o.Name = FixedString64.From($"obj_{i}");
+                o.Id = o.Name.ToStringId();
+                sc0.Objects.Add(o);
+            }
+
+            sc0.CommitUndo();
+
+            // Lock onto obj_2 (index 2)
+            levelWs.Select(0, LevelSelectionKind.Object, 2);
+            levelWs.SetInspectorLocked(true);
+            if (!levelWs.IsInspectorLocked || levelWs.LockedSelectionIndexForTest != 2)
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to lock Inspector onto obj_2.");
+            }
+
+            // Delete obj_3 (after locked index 2) -> locked index must stay 2 (still obj_2)
+            levelWs.Select(0, LevelSelectionKind.Object, 3);
+            levelWs.DeleteSelected(console);
+            if (!levelWs.IsInspectorLocked || levelWs.LockedSelectionIndexForTest != 2 || sc0.Objects[2].Name.ToString() != "obj_2")
+            {
+                throw new InvalidOperationException("LevelWorkspace lock drifted when deleting an object after locked index.");
+            }
+
+            // Delete obj_0 (before locked index 2) -> locked index must decrement to 1 (still obj_2)
+            levelWs.Select(0, LevelSelectionKind.Object, 0);
+            levelWs.DeleteSelected(console);
+            if (!levelWs.IsInspectorLocked || levelWs.LockedSelectionIndexForTest != 1 || sc0.Objects[1].Name.ToString() != "obj_2")
+            {
+                throw new InvalidOperationException("LevelWorkspace lock did not decrement when deleting an object before locked index.");
+            }
+
+            // Move locked obj_2 (scene 0, idx 1) to scene 1 while obj_1 (scene 0, idx 0) is selected -> must move obj_2, NOT obj_1!
+            int scene1Idx = levelWs.AddNewAdditiveScene("sub_lock_target");
+            levelWs.Select(0, LevelSelectionKind.Object, 0);
+            if (!levelWs.MoveObjectToScene(0, 1, scene1Idx, console))
+            {
+                throw new InvalidOperationException("LevelWorkspace.MoveObjectToScene failed for locked object.");
+            }
+
+            if (sc0.Objects.Count != 1 || sc0.Objects[0].Name.ToString() != "obj_1" ||
+                levelWs.Scenes[scene1Idx].Doc.Objects.Count != 1 || levelWs.Scenes[scene1Idx].Doc.Objects[0].Name.ToString() != "obj_2" ||
+                !levelWs.IsInspectorLocked || levelWs.LockedSceneIndexForTest != scene1Idx || levelWs.LockedSelectionIndexForTest != 0)
+            {
+                throw new InvalidOperationException("LevelWorkspace.MoveObjectToScene moved wrong object or failed to remap Inspector Lock.");
+            }
+
+            // Unload scene 0 (before locked scene 1) -> locked scene index must decrement to 0
+            if (!levelWs.UnloadScene(0, ref world, ref alloc, out _) ||
+                !levelWs.IsInspectorLocked ||
+                levelWs.LockedSceneIndexForTest != 0 ||
+                levelWs.Scenes[0].Doc.Objects[0].Name.ToString() != "obj_2")
+            {
+                throw new InvalidOperationException("LevelWorkspace.UnloadScene failed to decrement locked scene index.");
+            }
+
+            // Delete at locked index (scene 0, idx 0) -> must unlock
+            levelWs.Select(0, LevelSelectionKind.Object, 0);
+            levelWs.DeleteSelected(console);
+            if (levelWs.IsInspectorLocked)
+            {
+                throw new InvalidOperationException("LevelWorkspace did not unlock Inspector when locked object was deleted.");
+            }
+
+            // Unload locked scene -> must unlock
+            int extraSceneIdx = levelWs.AddNewAdditiveScene("sub_unload_locked");
+            LevelObjectData extraObj = LevelObjectData.Default;
+            extraObj.Name = FixedString64.From("extra_obj");
+            extraObj.Id = extraObj.Name.ToStringId();
+            levelWs.Scenes[extraSceneIdx].Doc.Objects.Add(extraObj);
+            levelWs.Select(extraSceneIdx, LevelSelectionKind.Object, 0);
+            levelWs.SetInspectorLocked(true);
+            if (!levelWs.UnloadScene(extraSceneIdx, ref world, ref alloc, out _) || levelWs.IsInspectorLocked)
+            {
+                throw new InvalidOperationException("LevelWorkspace did not unlock Inspector when locked scene was unloaded.");
+            }
+
+            // B. UiWorkspace Inspector Lock across MoveNodeSibling and DeleteSelected (B2)
+            uiWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            uiWs.Doc.Nodes.Clear();
+            UiLayoutNodeData rootNode = new()
+            {
+                ParentIndex = -1,
+                Visible = 1,
+                Name = FixedString64.From("Root"),
+                IdText = FixedString64.From("root"),
+            };
+            rootNode.Id = rootNode.IdText.ToStringId();
+            uiWs.Doc.Nodes.Add(rootNode);
+
+            for (int c = 0; c < 3; c++)
+            {
+                UiLayoutNodeData child = new()
+                {
+                    ParentIndex = 0,
+                    Visible = 1,
+                    Name = FixedString64.From($"Child_{c}"),
+                    IdText = FixedString64.From($"child_{c}"),
+                };
+                child.Id = child.IdText.ToStringId();
+                uiWs.Doc.Nodes.Add(child);
+            }
+
+            uiWs.Doc.CommitUndo();
+
+            // Lock onto Child_1 (index 2) and move it up -> swaps with Child_0 (index 1)
+            uiWs.SelectNodeForTest(2);
+            uiWs.SetInspectorLocked(true);
+            int movedNodeIdx = uiWs.MoveNodeSibling(2, -1);
+            if (movedNodeIdx != 1 || !uiWs.IsInspectorLocked || uiWs.LockedNodeIndexForTest != 1 || uiWs.Doc.Nodes[1].Name.ToString() != "Child_1")
+            {
+                throw new InvalidOperationException("UiWorkspace.MoveNodeSibling failed to remap locked widget index.");
+            }
+
+            // Delete Child_2 (index 3, after locked index 1) -> lock stays at 1
+            uiWs.SelectNodeForTest(3);
+            uiWs.DeleteSelected(console);
+            if (!uiWs.IsInspectorLocked || uiWs.LockedNodeIndexForTest != 1 || uiWs.Doc.Nodes[1].Name.ToString() != "Child_1")
+            {
+                throw new InvalidOperationException("UiWorkspace.DeleteSelected corrupted locked widget after deletion.");
+            }
+
+            // Move Child_1 down to index 2, then delete Child_0 (index 1, before locked index 2) -> lock decrements to 1
+            _ = uiWs.MoveNodeSibling(1, 1);
+            uiWs.SelectNodeForTest(1);
+            uiWs.DeleteSelected(console);
+            if (!uiWs.IsInspectorLocked || uiWs.LockedNodeIndexForTest != 1 || uiWs.Doc.Nodes[1].Name.ToString() != "Child_1")
+            {
+                throw new InvalidOperationException("UiWorkspace.DeleteSelected did not decrement locked widget index.");
+            }
+
+            // Delete locked widget (index 1) -> unlocks
+            uiWs.SelectNodeForTest(1);
+            uiWs.DeleteSelected(console);
+            if (uiWs.IsInspectorLocked)
+            {
+                throw new InvalidOperationException("UiWorkspace.DeleteSelected did not unlock when locked widget was deleted.");
+            }
+
+            // C. VfxLookWorkspace Pause -> Sync -> Resume -> EnsureAssetsSynced & StepFrame (B4)
+            vfxWs.Initialize(ref world, ref alloc, stageAssets);
+            vfxWs.SetActive(ref world, active: true);
+            vfxWs.IsPlaying = false;
+            vfxWs.EnsureAssetsSynced(ref world, tempRoot, ref alloc, stageAssets);
+            ParticleEmitterData* emPtr = ParticleSystem.TryGetEmitter(in world.Particles, vfxWs.EmitterForTest);
+            if (emPtr == null || emPtr->Enabled != 0)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace emitter was not disabled after IsPlaying = false + sync.");
+            }
+
+            // StepFrame must temporarily re-enable emitter for stepped tick, then next paused sync disables it again
+            vfxWs.PrepareStepFrame(ref world);
+            emPtr = ParticleSystem.TryGetEmitter(in world.Particles, vfxWs.EmitterForTest);
+            if (emPtr == null || emPtr->Enabled == 0)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace.PrepareStepFrame did not enable emitter for stepped tick.");
+            }
+
+            vfxWs.EnsureAssetsSynced(ref world, tempRoot, ref alloc, stageAssets);
+            emPtr = ParticleSystem.TryGetEmitter(in world.Particles, vfxWs.EmitterForTest);
+            if (emPtr == null || emPtr->Enabled != 0)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace emitter did not return to disabled after stepped tick while paused.");
+            }
+
+            // Resume via IsPlaying = true must re-enable emitter on EnsureAssetsSynced
+            vfxWs.IsPlaying = true;
+            vfxWs.EnsureAssetsSynced(ref world, tempRoot, ref alloc, stageAssets);
+            emPtr = ParticleSystem.TryGetEmitter(in world.Particles, vfxWs.EmitterForTest);
+            if (emPtr == null || emPtr->Enabled == 0)
+            {
+                throw new InvalidOperationException("VfxLookWorkspace IsPlaying = true did not re-enable GPU emitter on EnsureAssetsSynced.");
+            }
+        }
+        finally
+        {
+            uiWs.Dispose();
+            levelWs.Dispose(ref world, ref alloc);
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
         }
     }
 

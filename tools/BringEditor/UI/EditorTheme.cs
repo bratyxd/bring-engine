@@ -494,12 +494,19 @@ public static unsafe class EditorTheme
     {
         style.Alpha = 1.0f;
         style.DisabledAlpha = 0.60f;
+        style.MainScale = 1.0f;
+        style.WindowBorderHoverPadding = 4.0f;
         style.WindowMinSize = new Vector2(32.0f, 32.0f);
         style.WindowTitleAlign = new Vector2(0.0f, 0.5f);
         style.WindowMenuButtonPosition = ImGuiDir.None;
         style.ColorButtonPosition = ImGuiDir.Right;
         style.ButtonTextAlign = new Vector2(0.5f, 0.5f);
         style.SelectableTextAlign = new Vector2(0.0f, 0.5f);
+        style.SeparatorTextAlign = new Vector2(0.0f, 0.5f);
+        style.TableAngledHeadersAngle = 35.0f * (MathF.PI / 180.0f);
+        style.TableAngledHeadersTextAlign = new Vector2(0.5f, 0.0f);
+        style.CurveTessellationTol = 1.25f;
+        style.CircleTessellationMaxError = 0.30f;
         style.DisplayWindowPadding = new Vector2(12.0f, 12.0f);
         style.DisplaySafeAreaPadding = new Vector2(3.0f, 3.0f);
         style.MouseCursorScale = 1.0f;
@@ -677,7 +684,9 @@ public static unsafe class EditorTheme
         c[(int)ImGuiCol.HeaderActive] = headerActive;
 
         // Separators, grips & trees
-        c[(int)ImGuiCol.Separator] = p.BorderSubtle;
+        c[(int)ImGuiCol.Separator] = p.IsLightTheme
+            ? p.BorderSubtle
+            : Blend(p.BgPanel, p.BorderSubtle, 0.55f);
         c[(int)ImGuiCol.SeparatorHovered] = new Vector4(p.FocusBorder.X, p.FocusBorder.Y, p.FocusBorder.Z, 0.78f);
         c[(int)ImGuiCol.SeparatorActive] = p.FocusBorder;
 
@@ -782,9 +791,9 @@ public static unsafe class EditorTheme
             ZebraRowOdd = Hex(0x3F3F3F),
             RowHover = Hex(0x474747),
 
-            BorderSubtle = Hex(0x212121),
-            BorderLight = Hex(0x585858),
-            TreeLineColor = Hex(0x585858, 0.75f),
+            BorderSubtle = Hex(0x4C4C4C),
+            BorderLight = Hex(0x666666),
+            TreeLineColor = Hex(0x5E5E5E, 0.78f),
 
             TextPrimary = Hex(0xEEEEEE),
             TextSecondary = Hex(0xD2D2D2),
@@ -1012,10 +1021,10 @@ public static unsafe class EditorTheme
         {
             IsLightTheme = true,
 
-            // Unity 7 Light Studio ramp
-            BgChrome = Hex(0x8A8A8A),
-            BgGutter = Hex(0x939393),
-            BgCanvas = Hex(0x8A8A8A),
+            // Unity 7 Light Studio ramp (lifted chrome for crisp text/icon legibility)
+            BgChrome = Hex(0xAEAEAE),
+            BgGutter = Hex(0x9C9C9C),
+            BgCanvas = Hex(0xAEAEAE),
             BgPanel = Hex(0xC8C8C8),
             BgPanelAlt = Hex(0xC2C2C2),
             BgSubPanel = Hex(0xD6D6D6),

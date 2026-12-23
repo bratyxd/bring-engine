@@ -1021,13 +1021,13 @@ public sealed class AssetBrowserPanel
     private void DrawSingleRowTopToolbar(EditorThumbnailCache? thumbnails, float scale, bool isOneColumn)
     {
         float toolbarH = MathF.Round(24f * scale);
-        float availW = MathF.Max(180f, ImGui.GetContentRegionAvail().X);
+        float availW = MathF.Max(120f, ImGui.GetContentRegionAvail().X);
         float startX = ImGui.GetCursorPosX();
         float startY = ImGui.GetCursorPosY();
         const float Gap = 5f;
 
         // Compute exact right-pinned group width matching EditorUi.ToolbarButton & SegmentedButton padding
-        float refreshBtnW = ImGui.CalcTextSize(EditorIcons.Refresh).X + 14f;
+        float refreshBtnW = EditorUi.MeasureToolbarButtonWidth(EditorIcons.Refresh, null);
         float modeMinW = MathF.Round(26f * scale);
         float twoColBtnW = MathF.Max(modeMinW, ImGui.CalcTextSize(EditorIcons.Columns2).X + 18f);
         float oneColBtnW = MathF.Max(modeMinW, ImGui.CalcTextSize(EditorIcons.List).X + 18f);
@@ -1093,22 +1093,26 @@ public sealed class AssetBrowserPanel
             usedLeftW += Gap + ImGui.GetItemRectSize().X;
         }
 
-        // Flexible middle budget for Search input + optional Breadcrumb trail
-        float middleAvailW = MathF.Max(64f * scale, availW - usedLeftW - rightGroupW - Gap * 2f);
-        bool showBreadcrumbs = !isOneColumn && middleAvailW >= 255f * scale;
+        // Flexible middle budget for Search input + optional Breadcrumb trail (gracefully compacts on narrow Tall docks)
+        float rawMiddleAvailW = availW - usedLeftW - rightGroupW - Gap * 2f;
+        bool showSearch = rawMiddleAvailW >= 42f * scale;
+        bool showBreadcrumbs = !isOneColumn && rawMiddleAvailW >= 255f * scale;
         float searchW = showBreadcrumbs
-            ? Math.Clamp(middleAvailW * 0.48f, 130f * scale, 220f * scale)
-            : middleAvailW;
+            ? Math.Clamp(rawMiddleAvailW * 0.48f, 130f * scale, 220f * scale)
+            : MathF.Max(0f, rawMiddleAvailW);
 
-        ImGui.SameLine(0f, Gap);
-        float framePadY = MathF.Max(1f, (toolbarH - ImGui.GetFontSize()) * 0.5f);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, framePadY));
-        EditorUi.SearchInput("AssetSearch", "Search assets...", ref _searchFilter, searchW);
-        ImGui.PopStyleVar();
+        if (showSearch)
+        {
+            ImGui.SameLine(0f, Gap);
+            float framePadY = MathF.Max(1f, (toolbarH - ImGui.GetFontSize()) * 0.5f);
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, framePadY));
+            EditorUi.SearchInput("AssetSearch", "Search assets...", ref _searchFilter, searchW);
+            ImGui.PopStyleVar();
+        }
 
         if (showBreadcrumbs)
         {
-            float crumbMaxW = middleAvailW - searchW - Gap * 2f;
+            float crumbMaxW = rawMiddleAvailW - searchW - Gap * 2f;
             if (crumbMaxW >= 72f * scale)
             {
                 ImGui.SameLine(0f, Gap + 2f);
@@ -1116,8 +1120,9 @@ public sealed class AssetBrowserPanel
             }
         }
 
-        // Right-aligned group: Refresh + Two Column / One Column layout toggle
-        float rightStartX = startX + MathF.Max(usedLeftW + searchW + Gap * 2f, availW - rightGroupW);
+        // Right-aligned group: Refresh + Two Column / One Column layout toggle (never clips off right edge)
+        float minRightX = usedLeftW + (showSearch ? searchW + Gap * 2f : Gap);
+        float rightStartX = startX + MathF.Max(minRightX, availW - rightGroupW);
         ImGui.SetCursorPos(new Vector2(rightStartX, startY));
         if (EditorUi.ToolbarButton("AssetRefresh", EditorIcons.Refresh, null, "Rescan project assets and refresh thumbnails", height: toolbarH))
         {
@@ -1845,9 +1850,18 @@ public sealed class AssetBrowserPanel
 
         float cardW = MathF.Round(cardWUnscaled * scale);
         float cardH = MathF.Round(cardHUnscaled * scale);
+        float availH = ImGui.GetContentRegionAvail().Y;
+        const float MinCompactCardH = 42f;
+        if (availH >= MinCompactCardH + 2f && cardH > availH - 2f)
+        {
+            cardH = MathF.Max(MinCompactCardH, MathF.Floor(availH - 2f));
+        }
+
         float gap = MathF.Round(7f * scale);
-        bool showMetaLine = cardHUnscaled >= 64f;
-        float textAreaH = MathF.Round((showMetaLine ? 29f : 18f) * scale);
+        bool showMetaLine = cardHUnscaled >= 64f && cardH >= MathF.Round(66f * scale);
+        float textAreaH = showMetaLine
+            ? MathF.Round(29f * scale)
+            : MathF.Min(MathF.Round(18f * scale), MathF.Max(14f, cardH * 0.34f));
 
         int cols = Math.Max(1, (int)((availW + gap) / (cardW + gap)));
         int col = 0;
@@ -1961,7 +1975,7 @@ public sealed class AssetBrowserPanel
                 float iconFontPx = Math.Clamp(previewH * 0.56f, 16f, 34f);
                 bool bigIcon = EditorUi.PushFontSize(iconFontPx);
                 Vector2 iconSz = ImGui.CalcTextSize(icon);
-                Vector4 iconCol = selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol;
+                Vector4 iconCol = selected ? EditorTheme.TextOnAccent : catCol;
                 draw.AddText(
                     new Vector2(min.X + (cardW - iconSz.X) * 0.5f, previewTop + (previewH - iconSz.Y) * 0.5f),
                     EditorTheme.ColorU32(iconCol),
@@ -2536,6 +2550,11 @@ public sealed class AssetBrowserPanel
         }
 
         if (lo > 0 && char.IsHighSurrogate(text[lo - 1]))
+        {
+            lo--;
+        }
+
+        while (lo > 0 && (text[lo - 1] == '.' || text[lo - 1] == ' '))
         {
             lo--;
         }

@@ -1598,6 +1598,14 @@ public static unsafe class EditorUi
         return clicked;
     }
 
+    public static float MeasureToolbarButtonWidth(string icon, string? label)
+    {
+        string display = string.IsNullOrEmpty(label) ? icon : $"{icon} {label}";
+        Vector2 textSz = ImGui.CalcTextSize(display);
+        float padX = string.IsNullOrEmpty(label) ? 7f : 9f;
+        return textSz.X + padX * 2f;
+    }
+
     public static bool ToolbarButton(
         string id,
         string icon,
@@ -1611,8 +1619,7 @@ public static unsafe class EditorUi
     {
         string display = string.IsNullOrEmpty(label) ? icon : $"{icon} {label}";
         Vector2 textSz = ImGui.CalcTextSize(display);
-        float padX = string.IsNullOrEmpty(label) ? 7f : 9f;
-        float w = textSz.X + padX * 2f;
+        float w = MeasureToolbarButtonWidth(icon, label);
 
         ImGui.BeginDisabled(!enabled);
         Vector2 min = ImGui.GetCursorScreenPos();
@@ -1782,17 +1789,73 @@ public static unsafe class EditorUi
         Vector4 titleCol = held ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary;
         Vector4 subtitleCol = held ? EditorTheme.TextOnAccent : EditorTheme.TextMuted;
         float textX = icMax.X + 9f;
+        float textMaxW = MathF.Max(20f, max.X - 8f - textX);
         draw.PushClipRect(new Vector2(textX, min.Y), new Vector2(max.X - 8f, max.Y), true);
         bool bold = PushSemiBold(13.5f);
-        draw.AddText(new Vector2(textX, min.Y + 6f), EditorTheme.ColorU32(titleCol), title);
+        string clippedTitle = TruncateTextWithEllipsis(title, textMaxW);
+        draw.AddText(new Vector2(textX, min.Y + 6f), EditorTheme.ColorU32(titleCol), clippedTitle);
         PopFont(bold);
 
         bool small = PushFontSize(12.0f);
-        draw.AddText(new Vector2(textX, min.Y + 23f), EditorTheme.ColorU32(subtitleCol), subtitle);
+        string clippedSubtitle = TruncateTextWithEllipsis(subtitle, textMaxW);
+        draw.AddText(new Vector2(textX, min.Y + 23f), EditorTheme.ColorU32(subtitleCol), clippedSubtitle);
         PopFont(small);
         draw.PopClipRect();
 
+        if (hovered)
+        {
+            Tooltip(string.IsNullOrEmpty(subtitle) ? title : $"{title}\n{subtitle}");
+        }
+
         return clicked;
+    }
+
+    public static string TruncateTextWithEllipsis(string text, float maxWidth)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0f)
+        {
+            return string.Empty;
+        }
+
+        if (ImGui.CalcTextSize(text).X <= maxWidth)
+        {
+            return text;
+        }
+
+        const string Ellipsis = "...";
+        float ellipsisW = ImGui.CalcTextSize(Ellipsis).X;
+        if (maxWidth <= ellipsisW)
+        {
+            return Ellipsis;
+        }
+
+        float targetW = maxWidth - ellipsisW;
+        int lo = 0;
+        int hi = text.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >> 1;
+            if (ImGui.CalcTextSize(text.Substring(0, mid)).X <= targetW)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        if (lo > 0 && char.IsHighSurrogate(text[lo - 1]))
+        {
+            lo--;
+        }
+
+        while (lo > 0 && (text[lo - 1] == '.' || text[lo - 1] == ' '))
+        {
+            lo--;
+        }
+
+        return lo <= 0 ? Ellipsis : string.Concat(text.AsSpan(0, lo), Ellipsis);
     }
 
     public static void DrawViewportHudPill(

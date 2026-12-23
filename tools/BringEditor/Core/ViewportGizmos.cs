@@ -1192,7 +1192,8 @@ public static class ViewportGizmos
         out bool commitUndo,
         out bool wantsMouse,
         bool is2DMode,
-        float orthoHeight)
+        float orthoHeight,
+        Quat? gizmoOrientation = null)
     {
         commitUndo = false;
         wantsMouse = drag.IsDragging;
@@ -1227,7 +1228,23 @@ public static class ViewportGizmos
         bool lmbClicked = ImGui.IsMouseClicked(ImGuiMouseButton.Left);
         bool altDown = ImGui.GetIO().KeyAlt;
 
-        Span<Vec3> axes = stackalloc Vec3[3] { Vec3.UnitX, Vec3.UnitY, Vec3.UnitZ };
+        Quat orient = gizmoOrientation ?? Quat.Identity;
+        float qLenSq = orient.X * orient.X + orient.Y * orient.Y + orient.Z * orient.Z + orient.W * orient.W;
+        if (!float.IsFinite(qLenSq) || qLenSq < 1e-6f)
+        {
+            orient = Quat.Identity;
+        }
+        else
+        {
+            orient = orient.Normalized();
+        }
+
+        Span<Vec3> axes = stackalloc Vec3[3]
+        {
+            orient.Rotate(Vec3.UnitX),
+            orient.Rotate(Vec3.UnitY),
+            orient.Rotate(Vec3.UnitZ),
+        };
         Span<uint> baseCols = stackalloc uint[3]
         {
             ImGuiFieldHelpers.PackRgba(238, 72, 72, 245),
@@ -1302,8 +1319,8 @@ public static class ViewportGizmos
                 bool ringActive = (drag.IsDragging && drag.ActiveAxis == a) || (!drag.IsDragging && hoveredAxis == a);
                 uint col = ringActive ? hiCol : baseCols[a];
                 float thick = ringActive ? 3.2f : 2.0f;
-                Vec3 u = a == 0 ? Vec3.UnitY : Vec3.UnitX;
-                Vec3 v = a == 2 ? Vec3.UnitY : Vec3.UnitZ;
+                Vec3 u = a == 0 ? axes[1] : axes[0];
+                Vec3 v = a == 2 ? axes[1] : axes[2];
                 DrawWireCircle(draw, in viewProj, vpMin, vpSize, position, u, v, ringRadius, col, thick, 28);
             }
         }
@@ -1500,10 +1517,10 @@ public static class ViewportGizmos
             {
                 float h0 = axisLen * 0.20f;
                 float h1 = axisLen * 0.48f;
-                xyValid = WorldToScreen(position + new Vec3(h0, h0, 0f), in viewProj, vpMin, vpSize, out xyA, out _) &&
-                    WorldToScreen(position + new Vec3(h1, h0, 0f), in viewProj, vpMin, vpSize, out xyB, out _) &&
-                    WorldToScreen(position + new Vec3(h1, h1, 0f), in viewProj, vpMin, vpSize, out xyC, out _) &&
-                    WorldToScreen(position + new Vec3(h0, h1, 0f), in viewProj, vpMin, vpSize, out xyD, out _);
+                xyValid = WorldToScreen(position + axes[0] * h0 + axes[1] * h0, in viewProj, vpMin, vpSize, out xyA, out _) &&
+                    WorldToScreen(position + axes[0] * h1 + axes[1] * h0, in viewProj, vpMin, vpSize, out xyB, out _) &&
+                    WorldToScreen(position + axes[0] * h1 + axes[1] * h1, in viewProj, vpMin, vpSize, out xyC, out _) &&
+                    WorldToScreen(position + axes[0] * h0 + axes[1] * h1, in viewProj, vpMin, vpSize, out xyD, out _);
 
                 if (viewportHovered && !altDown && !drag.IsDragging)
                 {

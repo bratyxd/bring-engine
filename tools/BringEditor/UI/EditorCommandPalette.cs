@@ -301,13 +301,13 @@ public static class EditorCommandPalette
 
         float popupRounding = MathF.Max(6f, ImGui.GetStyle().PopupRounding + 1f);
         Vector4 panelBg = new(EditorTheme.BgPopup.X, EditorTheme.BgPopup.Y, EditorTheme.BgPopup.Z, 0.97f);
-        Vector4 borderCol = EditorTheme.IsLightTheme ? EditorTheme.BorderLight : EditorTheme.FocusBorder;
+        Vector4 borderCol = EditorTheme.BorderLight;
 
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, popupRounding);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1.0f);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(MathF.Round(10f * scale), MathF.Round(10f * scale)));
         ImGui.PushStyleColor(ImGuiCol.WindowBg, panelBg);
-        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(borderCol.X, borderCol.Y, borderCol.Z, 0.72f));
+        ImGui.PushStyleColor(ImGuiCol.Border, new Vector4(borderCol.X, borderCol.Y, borderCol.Z, 0.85f));
 
         ImGuiWindowFlags paletteFlags = ImGuiWindowFlags.NoTitleBar |
                                         ImGuiWindowFlags.NoResize |
@@ -367,6 +367,8 @@ public static class EditorCommandPalette
                 state.SelectedIndex = 0;
                 state.ScrollToSelection = true;
                 state.FocusInputNextFrame = true;
+                BuildSortedMatches(in state, items);
+                state.LastMatchCount = s_matches.Count;
             }
 
             // Search input header
@@ -402,11 +404,17 @@ public static class EditorCommandPalette
 
             ImGui.Dummy(new Vector2(0f, MathF.Round(4f * scale)));
 
-            // Results list region (reserve exact space for bottom footer)
+            // Results list region (snap height to whole rows so the bottom item is never sliced in half)
             float footerH = MathF.Round(24f * scale);
-            float listH = MathF.Max(80f, ImGui.GetContentRegionAvail().Y - footerH - MathF.Round(4f * scale));
+            float rowH = MathF.Round(30f * scale);
+            float rowSpacing = ImGui.GetStyle().ItemSpacing.Y;
+            float availListH = MathF.Max(rowH + 10f, ImGui.GetContentRegionAvail().Y - footerH - MathF.Round(4f * scale));
+            int wholeRows = Math.Max(1, (int)MathF.Floor((availListH - 10f + rowSpacing) / (rowH + rowSpacing)));
+            float listH = MathF.Min(availListH, 10f + wholeRows * rowH + Math.Max(0, wholeRows - 1) * rowSpacing);
+            float leftoverH = MathF.Max(0f, availListH - listH);
 
             ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+            ImGui.PushStyleColor(ImGuiCol.Border, EditorTheme.BorderLight);
             ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 4f));
             if (ImGui.BeginChild("##PaletteResults", new Vector2(0f, listH), ImGuiChildFlags.Borders, ImGuiWindowFlags.None))
             {
@@ -419,7 +427,6 @@ public static class EditorCommandPalette
                 }
                 else
                 {
-                    float rowH = MathF.Round(30f * scale);
                     for (int i = 0; i < s_matches.Count; i++)
                     {
                         CommandPaletteItem item = items[s_matches[i].ItemIndex];
@@ -441,7 +448,12 @@ public static class EditorCommandPalette
 
             ImGui.EndChild();
             ImGui.PopStyleVar();
-            ImGui.PopStyleColor();
+            ImGui.PopStyleColor(2);
+
+            if (leftoverH > 0.5f)
+            {
+                ImGui.Dummy(new Vector2(0f, leftoverH));
+            }
 
             // Bottom match-count & keyboard hint footer
             DrawFooter(s_matches.Count, items.Length, scale);
