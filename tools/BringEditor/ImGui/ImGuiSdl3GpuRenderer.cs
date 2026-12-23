@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using BringEditor.UI;
 using BringEngine.Core.Math;
 using BringEngine.Rendering.Gpu;
 using Hexa.NET.ImGui;
@@ -382,10 +383,11 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         }
 
         // 4. Record ImGui RenderPass
+        Vector4 clearBg = EditorTheme.BgCanvas;
         var colorTarget = new SDL.GPUColorTargetInfo
         {
             Texture = targetTex,
-            ClearColor = new SDL.FColor { R = 0.051f, G = 0.057f, B = 0.070f, A = 1.0f },
+            ClearColor = new SDL.FColor { R = clearBg.X, G = clearBg.Y, B = clearBg.Z, A = 1.0f },
             LoadOp = SDL.GPULoadOp.Clear,
             StoreOp = SDL.GPUStoreOp.Store,
             Cycle = captureToOffscreen,

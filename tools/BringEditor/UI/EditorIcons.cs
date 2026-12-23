@@ -2,6 +2,7 @@ namespace BringEditor.UI;
 
 /// <summary>
 /// Verified Lucide 1.88.0 Private-Use-Area Unicode icon codepoints merged into Bring Editor's fonts.
+/// Every codepoint is verified against the embedded <c>Fonts/lucide.ttf</c> cmap/post table.
 /// </summary>
 public static class EditorIcons
 {
@@ -9,7 +10,9 @@ public static class EditorIcons
     public const string Play = "\uE13C";
     public const string Stop = "\uE167";
     public const string Pause = "\uE12E";
+    public const string StepForward = "\uE3EA";
     public const string Restart = "\uE149";
+    public const string RotateCcw = "\uE148";
     public const string Hammer = "\uE0EC";
     public const string AppWindow = "\uE426";
     public const string Flame = "\uE0D2";
@@ -18,6 +21,7 @@ public static class EditorIcons
     public const string Sparkles = "\uE412";
     public const string Layers = "\uE529";
     public const string LayoutTemplate = "\uE207";
+    public const string LayoutPanelLeft = "\uE470";
     public const string FolderTree = "\uE33C";
     public const string Monitor = "\uE11D";
     public const string SlidersHorizontal = "\uE29A";
@@ -25,8 +29,12 @@ public static class EditorIcons
     public const string FolderOpen = "\uE247";
     public const string Folder = "\uE0D7";
     public const string FolderPlus = "\uE0D9";
+    public const string PanelLeft = "\uE12A";
+    public const string PanelRight = "\uE431";
+    public const string PanelBottom = "\uE42C";
+    public const string Columns2 = "\uE098";
 
-    // Common actions & toolbar
+    // Common actions, customization & toolbar
     public const string Save = "\uE14D";
     public const string FilePlus = "\uE0C9";
     public const string Undo = "\uE2A1";
@@ -37,6 +45,7 @@ public static class EditorIcons
     public const string Refresh = "\uE145";
     public const string Radio = "\uE142";
     public const string Search = "\uE151";
+    public const string Command = "\uE09A";
     public const string Close = "\uE1B2";
     public const string Plus = "\uE13D";
     public const string Minus = "\uE11C";
@@ -45,12 +54,25 @@ public static class EditorIcons
     public const string ArrowDown = "\uE042";
     public const string ChevronUp = "\uE070";
     public const string ChevronDown = "\uE06D";
+    public const string ChevronLeft = "\uE06E";
     public const string ChevronRight = "\uE06F";
     public const string Download = "\uE0B2";
     public const string Settings = "\uE154";
     public const string Wrench = "\uE1B1";
+    public const string MoreVertical = "\uE0B7";
+    public const string MoreHorizontal = "\uE0B6";
+    public const string Lock = "\uE10B";
+    public const string Unlock = "\uE10C";
+    public const string Maximize2 = "\uE113";
+    public const string Minimize2 = "\uE11B";
+    public const string Pin = "\uE259";
+    public const string PinOff = "\uE2B6";
+    public const string Star = "\uE176";
+    public const string Keyboard = "\uE284";
+    public const string History = "\uE1F5";
 
     // Viewport, gizmos & display modes
+    public const string Hand = "\uE1D7";
     public const string Move = "\uE121";
     public const string Rotate = "\uE2EA";
     public const string Scale = "\uE2EC";
@@ -60,6 +82,7 @@ public static class EditorIcons
     public const string List = "\uE106";
     public const string Focus = "\uE29E";
     public const string Crosshair = "\uE0AC";
+    public const string Compass = "\uE09B";
     public const string Map = "\uE110";
     public const string Eye = "\uE0BA";
     public const string EyeOff = "\uE0BB";
@@ -71,6 +94,7 @@ public static class EditorIcons
     // Console & status
     public const string Info = "\uE0F9";
     public const string AlertTriangle = "\uE193";
+    public const string AlertCircle = "\uE077";
     public const string CircleX = "\uE084";
     public const string CircleDot = "\uE345";
     public const string Activity = "\uE038";

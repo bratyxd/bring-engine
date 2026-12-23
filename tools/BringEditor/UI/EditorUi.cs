@@ -19,6 +19,7 @@ public static class EditorPanels
     public const string Inspector = EditorIcons.SlidersHorizontal + " Inspector###Inspector";
     public const string AssetBrowser = EditorIcons.FolderOpen + " Asset Browser###AssetBrowser";
     public const string Console = EditorIcons.Terminal + " Console###Console";
+    public const string Preferences = EditorIcons.Settings + " Preferences###Preferences";
 }
 
 public enum AssetPickerValueStatus : byte
@@ -208,20 +209,21 @@ public static unsafe class EditorUi
         string? subtitle = null)
     {
         float availW = MathF.Max(120f, ImGui.GetContentRegionAvail().X);
-        float cardH = string.IsNullOrEmpty(subtitle) ? 44f : 56f;
+        float cardH = string.IsNullOrEmpty(subtitle) ? 42f : 54f;
+        float rounding = MathF.Max(3f, ImGui.GetStyle().ChildRounding);
         Vector2 min = ImGui.GetCursorScreenPos();
         Vector2 max = new(min.X + availW, min.Y + cardH);
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgElevated), 6f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.BorderSubtle), 6f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgSectionHeader), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.BorderSubtle), rounding, ImDrawFlags.None, 1f);
 
         // Left accent icon tile
         float iconBox = 28f;
-        Vector2 iconMin = new(min.X + 9f, min.Y + (cardH - iconBox) * 0.5f);
+        Vector2 iconMin = new(min.X + 8f, min.Y + (cardH - iconBox) * 0.5f);
         Vector2 iconMax = iconMin + new Vector2(iconBox, iconBox);
-        draw.AddRectFilled(iconMin, iconMax, EditorTheme.ColorU32(iconColor, 0.16f), 5f);
-        draw.AddRect(iconMin, iconMax, EditorTheme.ColorU32(iconColor, 0.45f), 5f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(iconMin, iconMax, EditorTheme.ColorU32(iconColor, EditorTheme.IsLightTheme ? 0.14f : 0.18f), 4f);
+        draw.AddRect(iconMin, iconMax, EditorTheme.ColorU32(iconColor, 0.48f), 4f, ImDrawFlags.None, 1f);
 
         Vector2 iconSz = ImGui.CalcTextSize(icon);
         draw.AddText(
@@ -233,10 +235,10 @@ public static unsafe class EditorUi
         Vector2 badgeTextSz = ImGui.CalcTextSize(badgeText);
         float badgeW = badgeTextSz.X + 14f;
         float badgeH = badgeTextSz.Y + 4f;
-        Vector2 badgeMin = new(max.X - badgeW - 9f, min.Y + (string.IsNullOrEmpty(subtitle) ? (cardH - badgeH) * 0.5f : 9f));
+        Vector2 badgeMin = new(max.X - badgeW - 8f, min.Y + (string.IsNullOrEmpty(subtitle) ? (cardH - badgeH) * 0.5f : 8f));
         Vector2 badgeMax = badgeMin + new Vector2(badgeW, badgeH);
-        draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(badgeColor, 0.18f), badgeH * 0.5f);
-        draw.AddRect(badgeMin, badgeMax, EditorTheme.ColorU32(badgeColor, 0.45f), badgeH * 0.5f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(badgeColor, EditorTheme.IsLightTheme ? 0.14f : 0.18f), badgeH * 0.5f);
+        draw.AddRect(badgeMin, badgeMax, EditorTheme.ColorU32(badgeColor, 0.48f), badgeH * 0.5f, ImDrawFlags.None, 1f);
         draw.AddText(badgeMin + new Vector2(7f, 2f), EditorTheme.ColorU32(badgeColor), badgeText);
 
         // Title & optional subtitle (clipped before badge)
@@ -246,7 +248,7 @@ public static unsafe class EditorUi
         Vector2 titleSz = ImGui.CalcTextSize(title);
         float titleY = string.IsNullOrEmpty(subtitle)
             ? min.Y + (cardH - titleSz.Y) * 0.5f
-            : min.Y + 9f;
+            : min.Y + 8f;
         draw.PushClipRect(new Vector2(textX, min.Y), new Vector2(textMaxX, max.Y), true);
         draw.AddText(new Vector2(textX, titleY), EditorTheme.ColorU32(EditorTheme.TextPrimary), title);
         draw.PopClipRect();
@@ -254,8 +256,8 @@ public static unsafe class EditorUi
 
         if (!string.IsNullOrEmpty(subtitle))
         {
-            draw.PushClipRect(new Vector2(textX, min.Y), new Vector2(max.X - 9f, max.Y), true);
-            draw.AddText(new Vector2(textX, min.Y + 31f), EditorTheme.ColorU32(EditorTheme.TextMuted), subtitle);
+            draw.PushClipRect(new Vector2(textX, min.Y), new Vector2(max.X - 8f, max.Y), true);
+            draw.AddText(new Vector2(textX, min.Y + 30f), EditorTheme.ColorU32(EditorTheme.TextMuted), subtitle);
             draw.PopClipRect();
         }
 
@@ -265,63 +267,124 @@ public static unsafe class EditorUi
 
     public static bool BeginSection(string id, string icon, string title, bool defaultOpen = true)
     {
+        return BeginSectionCore(id, title, icon, actionIcon: null, actionTooltip: null, out _, defaultOpen);
+    }
+
+    public static bool BeginSectionWithAction(
+        string id,
+        string title,
+        string? icon,
+        string actionIcon,
+        string actionTooltip,
+        out bool actionClicked,
+        bool defaultOpen = true)
+    {
+        return BeginSectionCore(id, title, icon, actionIcon, actionTooltip, out actionClicked, defaultOpen);
+    }
+
+    private static bool BeginSectionCore(
+        string id,
+        string title,
+        string? icon,
+        string? actionIcon,
+        string? actionTooltip,
+        out bool actionClicked,
+        bool defaultOpen)
+    {
+        actionClicked = false;
         uint storageId = ImGui.GetID(id);
         ImGuiStoragePtr storage = ImGui.GetStateStorage();
         bool isOpen = storage.GetBool(storageId, defaultOpen);
 
         float availW = MathF.Max(60f, ImGui.GetContentRegionAvail().X);
-        const float HeaderH = 26f;
+        float headerH = MathF.Max(22f, ImGui.GetFrameHeight() + 2f);
+        float rounding = MathF.Min(4f, ImGui.GetStyle().FrameRounding);
+        bool hasAction = !string.IsNullOrEmpty(actionIcon);
+        float actionW = hasAction ? MathF.Min(24f, availW * 0.3f) : 0f;
+        float mainHitW = MathF.Max(32f, availW - actionW);
+
         Vector2 min = ImGui.GetCursorScreenPos();
-        Vector2 max = new(min.X + availW, min.Y + HeaderH);
+        Vector2 max = new(min.X + availW, min.Y + headerH);
 
         ImGui.PushID(id);
-        bool clicked = ImGui.InvisibleButton("##sec_hdr", new Vector2(availW, HeaderH));
-        bool hovered = ImGui.IsItemHovered();
+        bool headerClicked = ImGui.InvisibleButton("##sec_hdr", new Vector2(mainHitW, headerH));
+        bool headerHovered = ImGui.IsItemHovered();
+
+        bool actionHovered = false;
+        Vector2 actionMin = new(max.X - actionW, min.Y);
+        if (hasAction)
+        {
+            ImGui.SameLine(0f, 0f);
+            actionClicked = ImGui.InvisibleButton("##sec_act", new Vector2(actionW, headerH));
+            actionHovered = ImGui.IsItemHovered();
+            Tooltip(actionTooltip);
+        }
+
         ImGui.PopID();
 
-        if (clicked)
+        if (headerClicked)
         {
             isOpen = !isOpen;
             storage.SetBool(storageId, isOpen);
         }
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        Vector4 bg = hovered ? EditorTheme.BgCardHover : EditorTheme.BgElevated;
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), 4f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.BorderSubtle, 0.7f), 4f, ImDrawFlags.None, 1f);
+        Vector4 bg = headerHovered ? EditorTheme.BgCardHover : EditorTheme.BgSectionHeader;
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.BorderSubtle), rounding, ImDrawFlags.None, 1f);
 
         if (isOpen)
         {
             draw.AddRectFilled(
-                new Vector2(min.X, min.Y + 4f),
-                new Vector2(min.X + 2.5f, max.Y - 4f),
+                new Vector2(min.X + 1f, min.Y + 3f),
+                new Vector2(min.X + 3f, max.Y - 3f),
                 EditorTheme.ColorU32(EditorTheme.AccentPrimary),
-                1.5f);
+                1.0f);
         }
 
         string chevron = isOpen ? EditorIcons.ChevronDown : EditorIcons.ChevronRight;
         Vector2 chevSz = ImGui.CalcTextSize(chevron);
-        float cy = min.Y + (HeaderH - chevSz.Y) * 0.5f;
+        float cy = min.Y + (headerH - chevSz.Y) * 0.5f;
         draw.AddText(new Vector2(min.X + 8f, cy), EditorTheme.ColorU32(EditorTheme.TextSecondary), chevron);
 
-        float labelX = min.X + 26f;
+        float labelX = min.X + 25f;
+        float labelMaxX = hasAction ? actionMin.X - 4f : max.X - 6f;
+        draw.PushClipRect(new Vector2(labelX, min.Y), new Vector2(MathF.Max(labelX + 12f, labelMaxX), max.Y), true);
+
         if (!string.IsNullOrEmpty(icon))
         {
             Vector2 icSz = ImGui.CalcTextSize(icon);
             draw.AddText(
-                new Vector2(labelX, min.Y + (HeaderH - icSz.Y) * 0.5f),
-                EditorTheme.ColorU32(isOpen ? EditorTheme.AccentBright : EditorTheme.TextSecondary),
+                new Vector2(labelX, min.Y + (headerH - icSz.Y) * 0.5f),
+                EditorTheme.ColorU32(isOpen ? EditorTheme.AccentPrimary : EditorTheme.TextSecondary),
                 icon);
-            labelX += icSz.X + 7f;
+            labelX += icSz.X + 6f;
         }
 
         bool bold = PushSemiBold();
         Vector2 textSz = ImGui.CalcTextSize(title);
         draw.AddText(
-            new Vector2(labelX, min.Y + (HeaderH - textSz.Y) * 0.5f),
+            new Vector2(labelX, min.Y + (headerH - textSz.Y) * 0.5f),
             EditorTheme.ColorU32(EditorTheme.TextPrimary),
             title);
         PopFont(bold);
+        draw.PopClipRect();
+
+        if (hasAction)
+        {
+            Vector2 actInnerMin = new(actionMin.X + 2f, min.Y + 2f);
+            Vector2 actInnerMax = new(max.X - 2f, max.Y - 2f);
+            if (actionHovered)
+            {
+                draw.AddRectFilled(actInnerMin, actInnerMax, EditorTheme.ColorU32(EditorTheme.BgButtonHover), 3f);
+            }
+
+            Vector2 actSz = ImGui.CalcTextSize(actionIcon!);
+            draw.AddText(
+                new Vector2(actionMin.X + (actionW - actSz.X) * 0.5f, min.Y + (headerH - actSz.Y) * 0.5f),
+                EditorTheme.ColorU32(actionHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary),
+                actionIcon!);
+        }
 
         if (isOpen)
         {
@@ -334,6 +397,321 @@ public static unsafe class EditorUi
     public static void EndSection()
     {
         ImGui.Dummy(new Vector2(0f, 4f));
+    }
+
+    public static void DrawZebraRowBackground(int rowIndex, float rowHeight, bool enabled = true)
+    {
+        if (!enabled || (rowIndex & 1) == 0 || rowHeight <= 0f)
+        {
+            return;
+        }
+
+        Vector2 cursor = ImGui.GetCursorScreenPos();
+        Vector2 winPos = ImGui.GetWindowPos();
+        float x0 = winPos.X;
+        float rightEdge = cursor.X + ImGui.GetContentRegionAvail().X + ImGui.GetStyle().WindowPadding.X;
+        float x1 = MathF.Min(winPos.X + ImGui.GetWindowWidth(), rightEdge);
+        if (x1 <= x0)
+        {
+            return;
+        }
+
+        ImGui.GetWindowDrawList().AddRectFilled(
+            new Vector2(x0, cursor.Y),
+            new Vector2(x1, cursor.Y + rowHeight),
+            EditorTheme.ColorU32(EditorTheme.ZebraRowOdd));
+    }
+
+    public static void DrawModifiedAccentBar(Vector2 min, Vector2 max)
+    {
+        float y0 = min.Y + 1f;
+        float y1 = MathF.Max(y0 + 2f, max.Y - 1f);
+        ImGui.GetWindowDrawList().AddRectFilled(
+            new Vector2(min.X, y0),
+            new Vector2(min.X + 2f, y1),
+            EditorTheme.ColorU32(EditorTheme.AccentPrimary));
+    }
+
+    public static void DrawWrappedEmptyState(string icon, string title, string subtitle)
+    {
+        float availW = MathF.Max(80f, ImGui.GetContentRegionAvail().X);
+        float pad = 10f;
+        float wrapW = MathF.Max(48f, availW - pad * 2f);
+
+        ImGui.Dummy(new Vector2(0f, 6f));
+        ImGui.Indent(pad);
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + wrapW);
+
+        if (!string.IsNullOrEmpty(icon) || !string.IsNullOrEmpty(title))
+        {
+            if (!string.IsNullOrEmpty(icon))
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+                ImGui.TextUnformatted(icon);
+                ImGui.PopStyleColor();
+                if (!string.IsNullOrEmpty(title))
+                {
+                    ImGui.SameLine(0f, 6f);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(title))
+            {
+                bool bold = PushSemiBold();
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextPrimary);
+                ImGui.TextWrapped(title);
+                ImGui.PopStyleColor();
+                PopFont(bold);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            ImGui.Spacing();
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+            ImGui.TextWrapped(subtitle);
+            ImGui.PopStyleColor();
+        }
+
+        ImGui.PopTextWrapPos();
+        ImGui.Unindent(pad);
+    }
+
+    public static bool BeginViewportOverlay(string id, Vector2 topLeft, float opacity, bool border = true)
+    {
+        float clampedAlpha = Math.Clamp(opacity, 0.25f, 1.0f);
+        Vector4 bg = new(EditorTheme.BgOverlay.X, EditorTheme.BgOverlay.Y, EditorTheme.BgOverlay.Z, clampedAlpha);
+        Vector4 borderCol = EditorTheme.IsLightTheme
+            ? new Vector4(EditorTheme.BorderSubtle.X, EditorTheme.BorderSubtle.Y, EditorTheme.BorderSubtle.Z, 0.90f)
+            : new Vector4(EditorTheme.BorderLight.X, EditorTheme.BorderLight.Y, EditorTheme.BorderLight.Z, 0.55f);
+
+        ImGui.SetCursorScreenPos(topLeft);
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, bg);
+        ImGui.PushStyleColor(ImGuiCol.Border, borderCol);
+        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, MathF.Max(4f, ImGui.GetStyle().ChildRounding + 1f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(5f, 4f));
+
+        ImGuiChildFlags childFlags = ImGuiChildFlags.AlwaysAutoResize |
+                                     ImGuiChildFlags.AutoResizeX |
+                                     ImGuiChildFlags.AutoResizeY |
+                                     ImGuiChildFlags.AlwaysUseWindowPadding;
+        if (border)
+        {
+            childFlags |= ImGuiChildFlags.Borders;
+        }
+
+        ImGuiWindowFlags winFlags = ImGuiWindowFlags.NoScrollbar |
+                                    ImGuiWindowFlags.NoScrollWithMouse |
+                                    ImGuiWindowFlags.NoSavedSettings;
+        return ImGui.BeginChild(id, Vector2.Zero, childFlags, winFlags);
+    }
+
+    public static void EndViewportOverlay()
+    {
+        ImGui.EndChild();
+        ImGui.PopStyleVar(2);
+        ImGui.PopStyleColor(2);
+    }
+
+    public static bool OverlayIconButton(string id, string icon, string tooltip, bool active, float size = 26f)
+    {
+        float scaledSize = MathF.Round(size * EditorTheme.ActiveScale);
+        Vector2 min = ImGui.GetCursorScreenPos();
+        Vector2 max = new(min.X + scaledSize, min.Y + scaledSize);
+
+        ImGui.PushID(id);
+        bool clicked = ImGui.InvisibleButton("##ov_ibtn", new Vector2(scaledSize, scaledSize));
+        bool hovered = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
+        ImGui.PopID();
+        Tooltip(tooltip);
+
+        float rounding = MathF.Min(4f, ImGui.GetStyle().FrameRounding);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+
+        Vector4 iconCol;
+        if (active)
+        {
+            Vector4 bg = hovered ? EditorTheme.AccentSoftHover : EditorTheme.SelectionBg;
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
+            draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.FocusBorder), rounding, ImDrawFlags.None, 1f);
+            iconCol = EditorTheme.TextOnAccent;
+        }
+        else if (held)
+        {
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgButtonActive), rounding);
+            iconCol = EditorTheme.TextPrimary;
+        }
+        else if (hovered)
+        {
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgButtonHover, 0.85f), rounding);
+            iconCol = EditorTheme.TextPrimary;
+        }
+        else
+        {
+            iconCol = EditorTheme.TextSecondary;
+        }
+
+        Vector2 sz = ImGui.CalcTextSize(icon);
+        draw.AddText(
+            new Vector2(min.X + (scaledSize - sz.X) * 0.5f, min.Y + (scaledSize - sz.Y) * 0.5f),
+            EditorTheme.ColorU32(iconCol),
+            icon);
+
+        return clicked;
+    }
+
+    public static bool OverlayToggleChip(string id, string icon, string label, bool active, string tooltip)
+    {
+        bool hasLabel = !string.IsNullOrEmpty(label);
+        string display = hasLabel
+            ? (string.IsNullOrEmpty(icon) ? label : $"{icon} {label}")
+            : icon;
+        Vector2 textSz = ImGui.CalcTextSize(display);
+        float height = MathF.Round(22f * EditorTheme.ActiveScale);
+        float padX = hasLabel ? 7f : 6f;
+        float w = MathF.Max(height, textSz.X + padX * 2f);
+
+        Vector2 min = ImGui.GetCursorScreenPos();
+        Vector2 max = new(min.X + w, min.Y + height);
+
+        ImGui.PushID(id);
+        bool clicked = ImGui.InvisibleButton("##ov_chip", new Vector2(w, height));
+        bool hovered = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
+        ImGui.PopID();
+        Tooltip(tooltip);
+
+        float rounding = MathF.Min(4f, ImGui.GetStyle().FrameRounding);
+        Vector4 bg;
+        Vector4 border;
+        Vector4 textCol;
+        if (active)
+        {
+            bg = hovered ? EditorTheme.AccentSoftHover : EditorTheme.SelectionBg;
+            border = EditorTheme.FocusBorder;
+            textCol = EditorTheme.TextOnAccent;
+        }
+        else if (held)
+        {
+            bg = EditorTheme.BgButtonActive;
+            border = EditorTheme.BorderLight;
+            textCol = EditorTheme.TextPrimary;
+        }
+        else if (hovered)
+        {
+            bg = EditorTheme.BgButtonHover;
+            border = EditorTheme.BorderLight;
+            textCol = EditorTheme.TextPrimary;
+        }
+        else
+        {
+            bg = new Vector4(EditorTheme.BgButton.X, EditorTheme.BgButton.Y, EditorTheme.BgButton.Z, 0.55f);
+            border = EditorTheme.BorderSubtle;
+            textCol = EditorTheme.TextSecondary;
+        }
+
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(border), rounding, ImDrawFlags.None, 1f);
+        draw.AddText(
+            new Vector2(min.X + (w - textSz.X) * 0.5f, min.Y + (height - textSz.Y) * 0.5f),
+            EditorTheme.ColorU32(textCol),
+            display);
+
+        return clicked;
+    }
+
+    public static bool DrawAccentSwatch(string id, Vector4 color, bool selected, string tooltip, float size = 22f)
+    {
+        float scaledSize = MathF.Round(size * EditorTheme.ActiveScale);
+        Vector2 min = ImGui.GetCursorScreenPos();
+        Vector2 max = new(min.X + scaledSize, min.Y + scaledSize);
+
+        ImGui.PushID(id);
+        bool clicked = ImGui.InvisibleButton("##swatch", new Vector2(scaledSize, scaledSize));
+        bool hovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+        Tooltip(tooltip);
+
+        float rounding = MathF.Max(3f, ImGui.GetStyle().FrameRounding);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(new Vector4(color.X, color.Y, color.Z, 1.0f)), rounding);
+
+        if (selected)
+        {
+            draw.AddRect(
+                new Vector2(min.X - 1.5f, min.Y - 1.5f),
+                new Vector2(max.X + 1.5f, max.Y + 1.5f),
+                EditorTheme.ColorU32(EditorTheme.TextPrimary),
+                rounding + 1f,
+                ImDrawFlags.None,
+                1.75f);
+
+            Vector4 checkCol = EditorTheme.RelativeLuminance(color) > 0.55f
+                ? new Vector4(0.06f, 0.06f, 0.06f, 1.0f)
+                : new Vector4(1.00f, 1.00f, 1.00f, 1.0f);
+            Vector2 checkSz = ImGui.CalcTextSize(EditorIcons.Check);
+            draw.AddText(
+                new Vector2(min.X + (scaledSize - checkSz.X) * 0.5f, min.Y + (scaledSize - checkSz.Y) * 0.5f),
+                EditorTheme.ColorU32(checkCol),
+                EditorIcons.Check);
+        }
+        else
+        {
+            Vector4 borderCol = hovered ? EditorTheme.TextPrimary : EditorTheme.BorderSubtle;
+            draw.AddRect(min, max, EditorTheme.ColorU32(borderCol), rounding, ImDrawFlags.None, hovered ? 1.5f : 1.0f);
+        }
+
+        return clicked;
+    }
+
+    public static bool PanelHeaderLockButton(string id, ref bool locked, string tooltip)
+    {
+        float size = MathF.Max(20f, ImGui.GetFrameHeight());
+        Vector2 min = ImGui.GetCursorScreenPos();
+        Vector2 max = new(min.X + size, min.Y + size);
+
+        ImGui.PushID(id);
+        bool clicked = ImGui.InvisibleButton("##lock_btn", new Vector2(size, size));
+        bool hovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+
+        if (clicked)
+        {
+            locked = !locked;
+        }
+
+        Tooltip(tooltip);
+
+        float rounding = MathF.Min(4f, ImGui.GetStyle().FrameRounding);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        string icon = locked ? EditorIcons.Lock : EditorIcons.Unlock;
+
+        Vector4 iconCol;
+        if (locked)
+        {
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(hovered ? EditorTheme.AccentSoftHover : EditorTheme.SelectionBg), rounding);
+            draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.FocusBorder), rounding, ImDrawFlags.None, 1f);
+            iconCol = EditorTheme.TextOnAccent;
+        }
+        else if (hovered)
+        {
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgButtonHover), rounding);
+            iconCol = EditorTheme.TextPrimary;
+        }
+        else
+        {
+            iconCol = EditorTheme.TextMuted;
+        }
+
+        Vector2 sz = ImGui.CalcTextSize(icon);
+        draw.AddText(
+            new Vector2(min.X + (size - sz.X) * 0.5f, min.Y + (size - sz.Y) * 0.5f),
+            EditorTheme.ColorU32(iconCol),
+            icon);
+
+        return clicked;
     }
 
     public static bool BeginPropertyGrid(string id, float labelColumnWidth = 114f)
@@ -1044,13 +1422,17 @@ public static unsafe class EditorUi
         float h = ImGui.GetFrameHeight();
 
         // Compact colored axis pill button (skip Tab stop so keyboard Tab flows straight across numeric fields)
+        Vector4 pillTextCol = EditorTheme.RelativeLuminance(pillColor) > 0.58f
+            ? new Vector4(0.06f, 0.06f, 0.06f, 1.0f)
+            : new Vector4(0.98f, 0.98f, 0.98f, 1.0f);
         ImGui.PushItemFlag(ImGuiItemFlags.NoTabStop, true);
         ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(0f, ImGui.GetStyle().FramePadding.Y));
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 3f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, MathF.Min(3f, ImGui.GetStyle().FrameRounding));
         ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 0f);
         ImGui.PushStyleColor(ImGuiCol.Button, pillColor);
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, pillHover);
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, pillColor);
+        ImGui.PushStyleColor(ImGuiCol.Text, pillTextCol);
         bool bold = PushSemiBold(12.5f);
         if (ImGui.Button(axisLabel, new Vector2(pillW, h)))
         {
@@ -1060,7 +1442,7 @@ public static unsafe class EditorUi
         }
 
         PopFont(bold);
-        ImGui.PopStyleColor(3);
+        ImGui.PopStyleColor(4);
         ImGui.PopStyleVar(3);
         ImGui.PopItemFlag();
         Tooltip($"Reset {axisLabel} to {resetValue:G}");
@@ -1120,8 +1502,8 @@ public static unsafe class EditorUi
         Vector4 textCol;
         if (active)
         {
-            bg = hovered ? EditorTheme.AccentSoftHover : EditorTheme.AccentSoftBg;
-            textCol = EditorTheme.TextPrimary;
+            bg = hovered ? EditorTheme.AccentSoftHover : EditorTheme.SelectionBg;
+            textCol = EditorTheme.TextOnAccent;
         }
         else if (held)
         {
@@ -1135,18 +1517,18 @@ public static unsafe class EditorUi
         }
         else
         {
-            bg = EditorTheme.BgElevated;
+            bg = EditorTheme.BgButton;
             textCol = EditorTheme.TextSecondary;
         }
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        const float Rounding = 5f;
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), Rounding, roundFlags);
+        float rounding = MathF.Max(2f, ImGui.GetStyle().FrameRounding);
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding, roundFlags);
         draw.AddRect(
             min,
             max,
-            EditorTheme.ColorU32(active ? EditorTheme.AccentPrimary : EditorTheme.BorderSubtle, active ? 0.85f : 0.9f),
-            Rounding,
+            EditorTheme.ColorU32(active ? EditorTheme.FocusBorder : EditorTheme.BorderSubtle),
+            rounding,
             roundFlags,
             1f);
 
@@ -1195,16 +1577,19 @@ public static unsafe class EditorUi
             value = !value;
         }
 
-        Vector4 onBg = activeBg ?? EditorTheme.AccentSoftBg;
+        Vector4 onBg = activeBg ?? EditorTheme.SelectionBg;
         Vector4 bg = value
             ? (hovered ? new Vector4(MathF.Min(1f, onBg.X + 0.06f), MathF.Min(1f, onBg.Y + 0.06f), MathF.Min(1f, onBg.Z + 0.06f), 1f) : onBg)
-            : (hovered ? EditorTheme.BgButtonHover : EditorTheme.BgElevated);
-        Vector4 border = value ? EditorTheme.AccentPrimary : EditorTheme.BorderSubtle;
-        Vector4 textCol = value ? EditorTheme.TextPrimary : EditorTheme.TextSecondary;
+            : (hovered ? EditorTheme.BgButtonHover : EditorTheme.BgButton);
+        Vector4 border = value ? EditorTheme.FocusBorder : EditorTheme.BorderSubtle;
+        Vector4 textCol = value
+            ? (EditorTheme.RelativeLuminance(bg) > 0.58f ? new Vector4(0.06f, 0.06f, 0.06f, 1.0f) : EditorTheme.TextOnAccent)
+            : (hovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary);
 
+        float rounding = MathF.Max(2f, ImGui.GetStyle().FrameRounding);
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), 4f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(border, value ? 0.85f : 0.75f), 4f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(border), rounding, ImDrawFlags.None, 1f);
         draw.AddText(
             new Vector2(min.X + (w - textSz.X) * 0.5f, min.Y + (height - textSz.Y) * 0.5f),
             EditorTheme.ColorU32(textCol),
@@ -1247,12 +1632,31 @@ public static unsafe class EditorUi
         Vector4 activeFill = active ?? EditorTheme.BgButtonActive;
 
         Vector4 bg = held ? activeFill : (hovered ? hoverFill : baseFill);
-        float alpha = enabled ? 1.0f : 0.45f;
-        Vector4 textCol = enabled ? EditorTheme.TextPrimary : EditorTheme.TextMuted;
+        float alpha = enabled ? 1.0f : 0.58f;
+        Vector4 textCol;
+        if (!enabled)
+        {
+            textCol = EditorTheme.TextMuted;
+        }
+        else if (fill.HasValue)
+        {
+            textCol = EditorTheme.RelativeLuminance(bg) > 0.58f
+                ? new Vector4(0.06f, 0.06f, 0.06f, 1.0f)
+                : EditorTheme.TextOnAccent;
+        }
+        else
+        {
+            textCol = EditorTheme.TextPrimary;
+        }
+
+        float rounding = MathF.Max(2f, ImGui.GetStyle().FrameRounding);
+        Vector4 borderCol = fill.HasValue
+            ? new Vector4(hoverFill.X, hoverFill.Y, hoverFill.Z, 0.85f * alpha)
+            : new Vector4(EditorTheme.BorderSubtle.X, EditorTheme.BorderSubtle.Y, EditorTheme.BorderSubtle.Z, alpha);
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg, bg.W * alpha), 4f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(fill.HasValue ? hoverFill : EditorTheme.BorderSubtle, 0.75f * alpha), 4f, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg, bg.W * alpha), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(borderCol), rounding, ImDrawFlags.None, 1f);
         draw.AddText(
             new Vector2(min.X + (w - textSz.X) * 0.5f, min.Y + (height - textSz.Y) * 0.5f),
             EditorTheme.ColorU32(textCol),
@@ -1266,11 +1670,12 @@ public static unsafe class EditorUi
         ImGui.PushID(id);
         float avail = width > 0f ? width : MathF.Max(80f, ImGui.GetContentRegionAvail().X);
         bool hasText = !string.IsNullOrEmpty(value);
-        float clearBtnW = hasText ? 22f : 0f;
+        float clearBtnW = hasText ? MathF.Round(22f * EditorTheme.ActiveScale) : 0f;
         float inputW = MathF.Max(48f, avail - (hasText ? clearBtnW + 3f : 0f));
 
         Vector2 startPos = ImGui.GetCursorScreenPos();
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(24f, ImGui.GetStyle().FramePadding.Y));
+        float iconPadLeft = MathF.Round(24f * EditorTheme.ActiveScale);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(iconPadLeft, ImGui.GetStyle().FramePadding.Y));
         ImGui.SetNextItemWidth(inputW);
         bool changed = ImGui.InputTextWithHint("##q", hint, ref value, maxLen);
         ImGui.PopStyleVar();
@@ -1280,7 +1685,7 @@ public static unsafe class EditorUi
         Vector2 iconSz = ImGui.CalcTextSize(EditorIcons.Search);
         ImGui.GetWindowDrawList().AddText(
             new Vector2(startPos.X + 7f, startPos.Y + (frameH - iconSz.Y) * 0.5f),
-            EditorTheme.ColorU32(hasText ? EditorTheme.AccentBright : EditorTheme.TextMuted),
+            EditorTheme.ColorU32(hasText ? EditorTheme.AccentPrimary : EditorTheme.TextMuted),
             EditorIcons.Search);
 
         if (hasText)
@@ -1350,11 +1755,12 @@ public static unsafe class EditorUi
         bool held = ImGui.IsItemActive();
         ImGui.PopID();
 
+        float rounding = MathF.Max(3f, ImGui.GetStyle().ChildRounding);
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        Vector4 bg = held ? EditorTheme.AccentSoftBg : (hovered ? EditorTheme.BgCardHover : EditorTheme.BgCard);
-        Vector4 border = hovered ? new Vector4(swatchColor.X, swatchColor.Y, swatchColor.Z, 0.65f) : EditorTheme.BorderSubtle;
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), 5f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(border), 5f, ImDrawFlags.None, 1f);
+        Vector4 bg = held ? EditorTheme.SelectionBg : (hovered ? EditorTheme.BgCardHover : EditorTheme.BgCard);
+        Vector4 border = hovered ? new Vector4(swatchColor.X, swatchColor.Y, swatchColor.Z, 0.75f) : EditorTheme.BorderSubtle;
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(border), rounding, ImDrawFlags.None, 1f);
 
         // Left swatch accent stripe
         draw.AddRectFilled(
@@ -1366,21 +1772,23 @@ public static unsafe class EditorUi
         // Icon badge
         Vector2 icMin = new(min.X + 11f, min.Y + 9f);
         Vector2 icMax = icMin + new Vector2(26f, 26f);
-        draw.AddRectFilled(icMin, icMax, EditorTheme.ColorU32(swatchColor, 0.16f), 5f);
+        draw.AddRectFilled(icMin, icMax, EditorTheme.ColorU32(swatchColor, EditorTheme.IsLightTheme ? 0.14f : 0.18f), 4f);
         Vector2 icSz = ImGui.CalcTextSize(icon);
         draw.AddText(
             new Vector2(icMin.X + (26f - icSz.X) * 0.5f, icMin.Y + (26f - icSz.Y) * 0.5f),
             EditorTheme.ColorU32(swatchColor),
             icon);
 
+        Vector4 titleCol = held ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary;
+        Vector4 subtitleCol = held ? EditorTheme.TextOnAccent : EditorTheme.TextMuted;
         float textX = icMax.X + 9f;
         draw.PushClipRect(new Vector2(textX, min.Y), new Vector2(max.X - 8f, max.Y), true);
         bool bold = PushSemiBold(13.5f);
-        draw.AddText(new Vector2(textX, min.Y + 6f), EditorTheme.ColorU32(EditorTheme.TextPrimary), title);
+        draw.AddText(new Vector2(textX, min.Y + 6f), EditorTheme.ColorU32(titleCol), title);
         PopFont(bold);
 
         bool small = PushFontSize(12.0f);
-        draw.AddText(new Vector2(textX, min.Y + 23f), EditorTheme.ColorU32(EditorTheme.TextMuted), subtitle);
+        draw.AddText(new Vector2(textX, min.Y + 23f), EditorTheme.ColorU32(subtitleCol), subtitle);
         PopFont(small);
         draw.PopClipRect();
 
@@ -1407,8 +1815,14 @@ public static unsafe class EditorUi
             alignBottom ? anchor.Y - size.Y : anchor.Y);
         Vector2 max = min + size;
 
-        draw.AddRectFilled(min, max, EditorTheme.ColorU32(new Vector4(0.055f, 0.063f, 0.082f, 0.84f)), 5f);
-        draw.AddRect(min, max, EditorTheme.ColorU32(EditorTheme.BorderLight, 0.55f), 5f, ImDrawFlags.None, 1f);
+        float rounding = MathF.Max(4f, ImGui.GetStyle().ChildRounding);
+        Vector4 pillBg = new(EditorTheme.BgOverlay.X, EditorTheme.BgOverlay.Y, EditorTheme.BgOverlay.Z, 0.88f);
+        Vector4 pillBorder = EditorTheme.IsLightTheme
+            ? new Vector4(EditorTheme.BorderSubtle.X, EditorTheme.BorderSubtle.Y, EditorTheme.BorderSubtle.Z, 0.85f)
+            : new Vector4(EditorTheme.BorderLight.X, EditorTheme.BorderLight.Y, EditorTheme.BorderLight.Z, 0.55f);
+
+        draw.AddRectFilled(min, max, EditorTheme.ColorU32(pillBg), rounding);
+        draw.AddRect(min, max, EditorTheme.ColorU32(pillBorder), rounding, ImDrawFlags.None, 1f);
 
         float textX = min.X + PadX;
         if (accentDot.HasValue)

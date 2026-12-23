@@ -33,13 +33,19 @@ public static unsafe class ImGuiSdl3Input
 {
     private static byte* s_clipboardUtf8Buffer;
     private static nuint s_clipboardUtf8ByteCount;
+    private static readonly nint[] s_systemCursors = new nint[(int)ImGuiMouseCursor.Count];
+    private static bool s_cursorsInitialized;
+    private static ImGuiMouseCursor s_lastAppliedCursor = (ImGuiMouseCursor)(-2);
+    private static bool s_cursorHiddenByImGui;
 
     public static void ConfigureContext()
     {
         ImGuiIOPtr io = ImGui.GetIO();
         io.ConfigFlags |= ImGuiConfigFlags.DockingEnable | ImGuiConfigFlags.NavEnableKeyboard;
         io.ConfigDragClickToInputText = true;
-        io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset | ImGuiBackendFlags.RendererHasTextures;
+        io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset |
+                           ImGuiBackendFlags.RendererHasTextures |
+                           ImGuiBackendFlags.HasMouseCursors;
         io.IniFilename = null;
         io.Fonts.TexDesiredFormat = ImTextureFormat.Rgba32;
 
@@ -52,7 +58,159 @@ public static unsafe class ImGuiSdl3Input
 
     public static void Shutdown()
     {
+        DestroySystemCursors();
         FreeClipboardBuffer();
+    }
+
+    /// <summary>
+    /// Queries SDL3's display content scale for <paramref name="window"/>, safely clamped to <c>1.0..3.0</c>
+    /// (falling back to <c>1.0</c> in headless mode or when <paramref name="window"/> is null).
+    /// </summary>
+    public static float GetDisplayScale(nint window)
+    {
+        if (window == nint.Zero)
+        {
+            return 1.0f;
+        }
+
+        try
+        {
+            float scale = SDL.GetWindowDisplayScale(window);
+            if (!float.IsFinite(scale) || scale <= 0.0f)
+            {
+                return 1.0f;
+            }
+
+            return Math.Clamp(scale, 1.0f, 3.0f);
+        }
+        catch
+        {
+            return 1.0f;
+        }
+    }
+
+    /// <summary>
+    /// Syncs the OS mouse cursor with Dear ImGui's requested <see cref="ImGui.GetMouseCursor"/> shape
+    /// using cached SDL3 system cursors. Safely no-ops in headless mode or when <paramref name="window"/> is null.
+    /// </summary>
+    public static void UpdateMouseCursor(nint window)
+    {
+        if (window == nint.Zero || ImGui.GetCurrentContext().Handle == null)
+        {
+            return;
+        }
+
+        ImGuiIOPtr io = ImGui.GetIO();
+        if ((io.ConfigFlags & ImGuiConfigFlags.NoMouseCursorChange) != 0)
+        {
+            return;
+        }
+
+        ImGuiMouseCursor requested = ImGui.GetMouseCursor();
+        if (requested == ImGuiMouseCursor.None || io.MouseDrawCursor)
+        {
+            if (!s_cursorHiddenByImGui)
+            {
+                SDL.HideCursor();
+                s_cursorHiddenByImGui = true;
+                s_lastAppliedCursor = ImGuiMouseCursor.None;
+            }
+
+            return;
+        }
+
+        EnsureSystemCursorsCreated();
+
+        if (s_cursorHiddenByImGui)
+        {
+            SDL.ShowCursor();
+            s_cursorHiddenByImGui = false;
+        }
+
+        if (requested == s_lastAppliedCursor)
+        {
+            return;
+        }
+
+        int idx = (int)requested;
+        nint handle = (uint)idx < (uint)s_systemCursors.Length ? s_systemCursors[idx] : nint.Zero;
+        if (handle == nint.Zero && (uint)ImGuiMouseCursor.Arrow < (uint)s_systemCursors.Length)
+        {
+            handle = s_systemCursors[(int)ImGuiMouseCursor.Arrow];
+        }
+
+        if (handle != nint.Zero)
+        {
+            SDL.SetCursor(handle);
+        }
+
+        s_lastAppliedCursor = requested;
+    }
+
+    private static void EnsureSystemCursorsCreated()
+    {
+        if (s_cursorsInitialized)
+        {
+            return;
+        }
+
+        s_cursorsInitialized = true;
+        TryCreateCursor(ImGuiMouseCursor.Arrow, SDL.SystemCursor.Default);
+        TryCreateCursor(ImGuiMouseCursor.TextInput, SDL.SystemCursor.Text);
+        TryCreateCursor(ImGuiMouseCursor.ResizeAll, SDL.SystemCursor.Move);
+        TryCreateCursor(ImGuiMouseCursor.ResizeNs, SDL.SystemCursor.NSResize);
+        TryCreateCursor(ImGuiMouseCursor.ResizeEw, SDL.SystemCursor.EWResize);
+        TryCreateCursor(ImGuiMouseCursor.ResizeNesw, SDL.SystemCursor.NESWResize);
+        TryCreateCursor(ImGuiMouseCursor.ResizeNwse, SDL.SystemCursor.NWSEResize);
+        TryCreateCursor(ImGuiMouseCursor.Hand, SDL.SystemCursor.Pointer);
+        TryCreateCursor(ImGuiMouseCursor.Wait, SDL.SystemCursor.Wait);
+        TryCreateCursor(ImGuiMouseCursor.Progress, SDL.SystemCursor.Progress);
+        TryCreateCursor(ImGuiMouseCursor.NotAllowed, SDL.SystemCursor.NotAllowed);
+    }
+
+    private static void TryCreateCursor(ImGuiMouseCursor cursor, SDL.SystemCursor sdlCursor)
+    {
+        int idx = (int)cursor;
+        if ((uint)idx >= (uint)s_systemCursors.Length)
+        {
+            return;
+        }
+
+        try
+        {
+            s_systemCursors[idx] = SDL.CreateSystemCursor(sdlCursor);
+        }
+        catch
+        {
+            s_systemCursors[idx] = nint.Zero;
+        }
+    }
+
+    private static void DestroySystemCursors()
+    {
+        if (s_cursorsInitialized)
+        {
+            for (int i = 0; i < s_systemCursors.Length; i++)
+            {
+                if (s_systemCursors[i] != nint.Zero)
+                {
+                    try
+                    {
+                        SDL.DestroyCursor(s_systemCursors[i]);
+                    }
+                    catch
+                    {
+                    }
+
+                    s_systemCursors[i] = nint.Zero;
+                }
+            }
+
+            s_cursorsInitialized = false;
+        }
+
+        s_lastAppliedCursor = (ImGuiMouseCursor)(-2);
+        s_cursorHiddenByImGui = false;
     }
 
     internal static byte* StoreClipboardUtf8(string? text)
@@ -152,6 +310,10 @@ public static unsafe class ImGuiSdl3Input
         bool extraWantTextInput = false)
     {
         SyncTextInputState(ref win, allowTextInputSync, extraWantTextInput);
+        if (allowTextInputSync && win.Window != nint.Zero)
+        {
+            UpdateMouseCursor(win.Window);
+        }
     }
 
     internal static bool ComputeDesiredTextInputActive(bool imguiWantTextInput, bool extraWantTextInput)
