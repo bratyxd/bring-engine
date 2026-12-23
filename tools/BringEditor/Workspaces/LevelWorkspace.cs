@@ -4194,7 +4194,6 @@ public sealed unsafe class LevelWorkspace
                         ImGui.PopStyleVar();
                         if (objectsOpen)
                         {
-                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Objects.Count; i++)
                             {
                                 if (doc.Objects[i].ParentIndex < 0)
@@ -4203,7 +4202,6 @@ public sealed unsafe class LevelWorkspace
                                 }
                             }
 
-                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 
@@ -4217,7 +4215,6 @@ public sealed unsafe class LevelWorkspace
                         ImGui.PopStyleVar();
                         if (collidersOpen)
                         {
-                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Colliders.Count; i++)
                             {
                                 LevelColliderData c = doc.Colliders[i];
@@ -4279,7 +4276,6 @@ public sealed unsafe class LevelWorkspace
                                 ImGui.PopID();
                             }
 
-                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 
@@ -4293,7 +4289,6 @@ public sealed unsafe class LevelWorkspace
                         ImGui.PopStyleVar();
                         if (markersOpen)
                         {
-                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Markers.Count; i++)
                             {
                                 LevelMarkerData mk = doc.Markers[i];
@@ -4356,7 +4351,6 @@ public sealed unsafe class LevelWorkspace
                                 ImGui.PopID();
                             }
 
-                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 

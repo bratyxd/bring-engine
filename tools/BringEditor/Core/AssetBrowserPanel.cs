@@ -1210,18 +1210,18 @@ public sealed class AssetBrowserPanel
 
                 string icon = cat == AssetCategory.All ? EditorIcons.Folder : CategoryIcon(cat);
                 Vector2 iconSz = ImGui.CalcTextSize(icon);
-                draw.AddText(new Vector2(MathF.Round(itemMin.X + 6f), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(iconCol), icon);
+                draw.AddText(new Vector2(MathF.Round(itemMin.X + 6f * scale), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(iconCol), icon);
 
                 string label = CategoryDropdownLabel(cat);
                 Vector2 labelSz = ImGui.CalcTextSize(label);
-                draw.AddText(new Vector2(MathF.Round(itemMin.X + 26f), EditorUi.CenteredTextY(itemMin.Y, itemH, labelSz.Y)), EditorTheme.ColorU32(textCol), label);
+                draw.AddText(new Vector2(MathF.Round(itemMin.X + 26f * scale), EditorUi.CenteredTextY(itemMin.Y, itemH, labelSz.Y)), EditorTheme.ColorU32(textCol), label);
 
                 string countText = count.ToString();
                 Vector2 countSz = ImGui.CalcTextSize(countText);
                 Vector4 countCol = active && !EditorTheme.IsLightTheme
                     ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
                     : EditorTheme.TextMuted;
-                draw.AddText(new Vector2(MathF.Round(itemMax.X - countSz.X - 6f), EditorUi.CenteredTextY(itemMin.Y, itemH, countSz.Y)), EditorTheme.ColorU32(countCol), countText);
+                draw.AddText(new Vector2(MathF.Round(itemMax.X - countSz.X - 6f * scale), EditorUi.CenteredTextY(itemMin.Y, itemH, countSz.Y)), EditorTheme.ColorU32(countCol), countText);
 
                 if (clicked)
                 {

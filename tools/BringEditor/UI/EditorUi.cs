@@ -132,6 +132,7 @@ public static unsafe class EditorUi
     {
         return MathF.Floor(minY + (containerHeight - textHeight) * 0.5f);
     }
+
     public static bool PushSemiBold(float sizeOverride = 0f)
     {
         if (!EditorTheme.HasCustomFonts || EditorTheme.FontSemiBold.Handle == null)
@@ -182,6 +183,11 @@ public static unsafe class EditorUi
             return;
         }
 
+        DrawTooltipBody(text);
+    }
+
+    private static void DrawTooltipBody(string text)
+    {
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(9f, 6f));
         if (ImGui.BeginTooltip())
         {
@@ -492,79 +498,107 @@ public static unsafe class EditorUi
         float rowH = MathF.Round(ImGui.GetFrameHeight());
         Vector2 rowStart = ImGui.GetCursorScreenPos();
         float availW = MathF.Max(40f, ImGui.GetContentRegionAvail().X);
+        float rowRightX = rowStart.X + availW;
 
         Vector2 winPos = ImGui.GetWindowPos();
         float bandMinX = winPos.X;
-        float rightContentEdge = rowStart.X + availW + ImGui.GetStyle().WindowPadding.X;
+        float rightContentEdge = rowRightX + ImGui.GetStyle().WindowPadding.X;
         float bandMaxX = MathF.Min(winPos.X + ImGui.GetWindowWidth(), rightContentEdge);
         Vector2 bandMin = new(bandMinX, rowStart.Y);
         Vector2 bandMax = new(MathF.Max(bandMinX + 1f, bandMaxX), rowStart.Y + rowH);
 
-        float indentPx = Math.Max(0, depth) * MathF.Round(14f * scale);
         float eyeW = showEye ? MathF.Round(20f * scale) : 0f;
+        Vector2 iconSz = ImGui.CalcTextSize(icon);
+        float eyeToIconGap = showEye ? MathF.Round(5f * scale) : MathF.Round(2f * scale);
+        float iconToNameGap = MathF.Round(6f * scale);
+        float minContentW = eyeW + eyeToIconGap + iconSz.X + iconToNameGap + MathF.Round(16f * scale);
+        float maxIndentPx = MathF.Max(0f, availW - minContentW);
+        float indentPx = MathF.Min(Math.Max(0, depth) * MathF.Round(14f * scale), maxIndentPx);
+
         Vector2 eyeMin = new(rowStart.X + indentPx, rowStart.Y);
-        Vector2 eyeMax = new(eyeMin.X + eyeW, rowStart.Y + rowH);
+        Vector2 eyeMax = new(MathF.Min(rowRightX, eyeMin.X + eyeW), rowStart.Y + rowH);
+        float clampedEyeW = MathF.Max(0f, eyeMax.X - eyeMin.X);
+        bool canShowEye = showEye && clampedEyeW >= 4f;
 
         float iconX = showEye
-            ? (eyeMax.X + MathF.Round(5f * scale))
-            : (rowStart.X + indentPx + MathF.Round(2f * scale));
-        Vector2 iconSz = ImGui.CalcTextSize(icon);
-        float nameX = iconX + iconSz.X + MathF.Round(6f * scale);
+            ? (eyeMax.X + eyeToIconGap)
+            : (rowStart.X + indentPx + eyeToIconGap);
+        float nameX = iconX + iconSz.X + iconToNameGap;
 
-        float focusW = showFocusButton ? MathF.Round(20f * scale) : 0f;
-        Vector2 focusMin = new(MathF.Max(nameX + 8f, rowStart.X + availW - focusW), rowStart.Y);
+        float focusW = showFocusButton ? MathF.Min(MathF.Round(20f * scale), availW) : 0f;
+        Vector2 focusMin = new(MathF.Max(rowStart.X, rowRightX - focusW), rowStart.Y);
         Vector2 focusMax = new(focusMin.X + focusW, rowStart.Y + rowH);
+        bool canShowFocus = showFocusButton && focusW > 0f && focusMin.X >= iconX + iconSz.X + MathF.Round(4f * scale);
 
         Vector2 mouse = ImGui.GetMousePos();
-        bool mouseInEye = showEye && mouse.X >= eyeMin.X && mouse.X <= eyeMax.X && mouse.Y >= eyeMin.Y && mouse.Y < eyeMax.Y;
-        bool mouseInFocus = showFocusButton && mouse.X >= focusMin.X && mouse.X <= focusMax.X && mouse.Y >= focusMin.Y && mouse.Y < focusMax.Y;
+        bool bandHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) &&
+            mouse.X >= rowStart.X && mouse.X < rowRightX &&
+            mouse.Y >= rowStart.Y && mouse.Y < rowStart.Y + rowH;
 
-        ImGui.SetNextItemAllowOverlap();
-        bool rowClicked = ImGui.InvisibleButton("##hrow", new Vector2(availW, rowH));
-        bool rowHovered = ImGui.IsItemHovered();
-        if (rowHovered && !mouseInEye && !mouseInFocus && !string.IsNullOrEmpty(tooltip))
-        {
-            Tooltip(tooltip);
-        }
-
-        bool bandHovered = rowHovered ||
-            (ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) &&
-             mouse.X >= bandMin.X && mouse.X <= bandMax.X &&
-             mouse.Y >= bandMin.Y && mouse.Y < bandMax.Y);
-
-        bool movedCursor = false;
         bool eyeClicked = false;
         bool eyeHovered = false;
-        if (showEye)
-        {
-            ImGui.SetCursorScreenPos(eyeMin);
-            eyeClicked = ImGui.InvisibleButton("##heye", new Vector2(eyeW, rowH));
-            eyeHovered = ImGui.IsItemHovered();
-            Tooltip(visible ? "Hide in viewport" : "Show in viewport");
-            movedCursor = true;
-        }
+        bool eyePopupHovered = false;
+        bool eyeTooltipHovered = false;
 
         bool focusClicked = false;
         bool focusHovered = false;
-        if (showFocusButton && (bandHovered || eyeHovered))
+        bool focusPopupHovered = false;
+        bool focusTooltipHovered = false;
+
+        bool rowClicked;
+        bool rowHovered;
+        bool rowPopupHovered;
+        bool rowTooltipHovered;
+
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
+
+        if (canShowEye)
+        {
+            ImGui.SetCursorScreenPos(eyeMin);
+            eyeClicked = ImGui.InvisibleButton("##heye", new Vector2(clampedEyeW, rowH));
+            eyeHovered = ImGui.IsItemHovered();
+            eyePopupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByPopup);
+            eyeTooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
+        }
+
+        if (canShowFocus && (bandHovered || eyeHovered))
         {
             ImGui.SetCursorScreenPos(focusMin);
             focusClicked = ImGui.InvisibleButton("##hfoc", new Vector2(focusW, rowH));
             focusHovered = ImGui.IsItemHovered();
-            Tooltip("Focus / Frame in Viewport (F)");
-            movedCursor = true;
+            focusPopupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByPopup);
+            focusTooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
         }
 
-        if (movedCursor)
+        ImGui.SetCursorScreenPos(rowStart);
+        rowClicked = ImGui.InvisibleButton("##hrow", new Vector2(availW, rowH));
+        rowHovered = ImGui.IsItemHovered();
+        rowPopupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByPopup);
+        rowTooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
+
+        ImGui.PopStyleVar();
+
+        if (eyeTooltipHovered)
         {
-            ImGui.SetCursorScreenPos(new Vector2(rowStart.X, rowStart.Y + rowH));
-            ImGui.Dummy(Vector2.Zero);
+            DrawTooltipBody(visible ? "Hide in viewport" : "Show in viewport");
+        }
+        else if (focusTooltipHovered)
+        {
+            DrawTooltipBody("Focus / Frame in Viewport (F)");
+        }
+        else if (rowTooltipHovered && !string.IsNullOrEmpty(tooltip))
+        {
+            DrawTooltipBody(tooltip);
         }
 
         bool anyHover = rowHovered || eyeHovered || focusHovered;
+        bool anyPopupHover = rowPopupHovered || eyePopupHovered || focusPopupHovered;
+        ImGuiIOPtr io = ImGui.GetIO();
+        float dragThreshold = io.MouseDragThreshold;
         if (!string.IsNullOrEmpty(contextPopupId) &&
-            anyHover &&
-            ImGui.IsMouseReleased(ImGuiMouseButton.Right))
+            anyPopupHover &&
+            ImGui.IsMouseReleased(ImGuiMouseButton.Right) &&
+            io.MouseDragMaxDistanceSqr[(int)ImGuiMouseButton.Right] < dragThreshold * dragThreshold)
         {
             ImGui.OpenPopup(contextPopupId);
         }
@@ -607,7 +641,7 @@ public static unsafe class EditorUi
         }
 
         // 2. Eye toggle icon
-        if (showEye)
+        if (canShowEye)
         {
             if (eyeHovered)
             {
@@ -623,38 +657,48 @@ public static unsafe class EditorUi
             Vector4 eyeCol = visible
                 ? (darkSelected ? EditorTheme.TextOnAccent : (eyeHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary))
                 : (eyeHovered ? EditorTheme.Warning : EditorTheme.TextMuted);
+            draw.PushClipRect(eyeMin, eyeMax, true);
             draw.AddText(
-                new Vector2(MathF.Round(eyeMin.X + (eyeW - eyeSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, eyeSz.Y)),
+                new Vector2(MathF.Round(eyeMin.X + (clampedEyeW - eyeSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, eyeSz.Y)),
                 EditorTheme.ColorU32(eyeCol),
                 eyeIcon);
+            draw.PopClipRect();
         }
 
         // 3. Object / widget type icon
-        Vector4 resolvedIconCol = muted ? EditorTheme.TextMuted : iconColor;
-        draw.AddText(
-            new Vector2(MathF.Round(iconX), CenteredTextY(rowStart.Y, rowH, iconSz.Y)),
-            EditorTheme.ColorU32(resolvedIconCol),
-            icon);
+        if (iconX < rowRightX)
+        {
+            Vector4 resolvedIconCol = muted ? EditorTheme.TextMuted : iconColor;
+            draw.PushClipRect(new Vector2(rowStart.X, rowStart.Y), new Vector2(rowRightX, rowStart.Y + rowH), true);
+            draw.AddText(
+                new Vector2(MathF.Round(iconX), CenteredTextY(rowStart.Y, rowH, iconSz.Y)),
+                EditorTheme.ColorU32(resolvedIconCol),
+                icon);
+            draw.PopClipRect();
+        }
 
         // 4. Cleanly ellipsized object / widget name on the exact same vertical centerline
-        float nameRightEdge = (showFocusButton && anyHover)
+        float nameRightEdge = (canShowFocus && anyHover)
             ? focusMin.X - MathF.Round(4f * scale)
-            : rowStart.X + availW - MathF.Round(4f * scale);
-        float nameMaxW = MathF.Max(16f, nameRightEdge - nameX);
-        string clippedName = TruncateTextWithEllipsis(label, nameMaxW);
-        Vector2 nameSz = ImGui.CalcTextSize(clippedName);
-        Vector4 nameCol = muted
-            ? EditorTheme.TextMuted
-            : (darkSelected ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary);
-        draw.PushClipRect(new Vector2(nameX, rowStart.Y), new Vector2(MathF.Max(nameX + 8f, nameRightEdge), rowStart.Y + rowH), true);
-        draw.AddText(
-            new Vector2(MathF.Round(nameX), CenteredTextY(rowStart.Y, rowH, nameSz.Y)),
-            EditorTheme.ColorU32(nameCol),
-            clippedName);
-        draw.PopClipRect();
+            : rowRightX - MathF.Round(4f * scale);
+        float nameMaxW = nameRightEdge - nameX;
+        if (nameMaxW > 2f)
+        {
+            string clippedName = TruncateTextWithEllipsis(label, nameMaxW);
+            Vector2 nameSz = ImGui.CalcTextSize(clippedName);
+            Vector4 nameCol = muted
+                ? EditorTheme.TextMuted
+                : (darkSelected ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary);
+            draw.PushClipRect(new Vector2(nameX, rowStart.Y), new Vector2(nameRightEdge, rowStart.Y + rowH), true);
+            draw.AddText(
+                new Vector2(MathF.Round(nameX), CenteredTextY(rowStart.Y, rowH, nameSz.Y)),
+                EditorTheme.ColorU32(nameCol),
+                clippedName);
+            draw.PopClipRect();
+        }
 
         // 5. Optional right-aligned Focus button on hover
-        if (showFocusButton && anyHover)
+        if (canShowFocus && anyHover)
         {
             if (focusHovered)
             {
@@ -924,7 +968,7 @@ public static unsafe class EditorUi
 
     public static bool PanelHeaderLockButton(string id, ref bool locked, string tooltip)
     {
-        float size = MathF.Max(20f, ImGui.GetFrameHeight());
+        float size = MathF.Round(MathF.Max(20f * EditorTheme.ActiveScale, ImGui.GetFrameHeight()));
         Vector2 min = ImGui.GetCursorScreenPos();
         Vector2 max = new(min.X + size, min.Y + size);
 

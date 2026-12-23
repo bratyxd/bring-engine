@@ -411,7 +411,7 @@ public sealed class EditorConsoleLog
         ImGui.TableSetColumnIndex(0);
         float textH = ImGui.GetTextLineHeight();
         float rowH = MathF.Round(textH + 4f);
-        float textOffsetY = MathF.Round((rowH - textH) * 0.5f);
+        float textOffsetY = EditorUi.CenteredTextY(0f, rowH, textH);
         if (ImGui.Selectable("##logRow", selected, ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowOverlap, new Vector2(0f, rowH)))
         {
             _selectedEntryIndex = entryIndex;

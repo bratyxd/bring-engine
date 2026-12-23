@@ -1046,7 +1046,6 @@ public sealed unsafe class UiWorkspace
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 4f));
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
         if (ImGui.BeginChild("UiHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
             _hierarchyRowCounter = 0;
@@ -1060,7 +1059,7 @@ public sealed unsafe class UiWorkspace
         }
 
         ImGui.EndChild();
-        ImGui.PopStyleVar(2);
+        ImGui.PopStyleVar();
         ImGui.PopStyleColor();
         ImGui.End();
     }
@@ -1336,7 +1335,7 @@ public sealed unsafe class UiWorkspace
         bool hasTarget = (uint)inspectedIndex < (uint)Doc.Nodes.Count;
 
         // Top UI document breadcrumb + right-aligned Inspector Lock padlock
-        float lockBtnSize = MathF.Max(20f, ImGui.GetFrameHeight());
+        float lockBtnSize = MathF.Round(MathF.Max(20f * EditorTheme.ActiveScale, ImGui.GetFrameHeight()));
         ImGui.AlignTextToFramePadding();
         ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.AccentBright);
         ImGui.TextUnformatted(EditorIcons.LayoutTemplate);
