@@ -597,6 +597,11 @@ public sealed unsafe class LevelWorkspace
     /// the currently selected object beneath it (<c>Ctrl+Shift+G</c>), matching Bring Engine's canonical
     /// grouped <c>.blevel.json</c> hierarchy convention.
     /// </summary>
+    public void RequestOpenImportTilemapModal()
+    {
+        _openImportModal = true;
+    }
+
     public bool TryGroupSelectedUnderEmpty(EditorConsoleLog? log = null, string? groupName = null)
     {
         if (_selectionKind != LevelSelectionKind.Object || (uint)_selectedSceneIndex >= (uint)_scenes.Count)
@@ -3077,18 +3082,6 @@ public sealed unsafe class LevelWorkspace
         bool mmbDown = ImGui.IsMouseDown(ImGuiMouseButton.Middle);
         bool altDown = io.KeyAlt;
         bool is2D = Is2DMode;
-        bool primaryMod = OperatingSystem.IsMacOS() ? (io.KeySuper || io.KeyCtrl) : io.KeyCtrl;
-
-        // Ctrl+Shift+G: Group selected object under an Empty parent container
-        if (!io.WantTextInput &&
-            primaryMod &&
-            io.KeyShift &&
-            !io.KeyAlt &&
-            ImGui.IsKeyPressed(ImGuiKey.G) &&
-            !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
-        {
-            TryGroupSelectedUnderEmpty(_lastConsoleLog);
-        }
 
         // Hotkeys (when not flying/panning with RMB, not holding modifiers, and not typing)
         if (!io.WantTextInput && !rmbDown && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper)
@@ -3740,18 +3733,6 @@ public sealed unsafe class LevelWorkspace
         {
             ImGui.End();
             return pendingAction;
-        }
-
-        ImGuiIOPtr io = ImGui.GetIO();
-        bool primaryMod = OperatingSystem.IsMacOS() ? (io.KeySuper || io.KeyCtrl) : io.KeyCtrl;
-        if (ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
-            !io.WantTextInput &&
-            primaryMod &&
-            io.KeyShift &&
-            !io.KeyAlt &&
-            ImGui.IsKeyPressed(ImGuiKey.G))
-        {
-            TryGroupSelectedUnderEmpty(log);
         }
 
         CountHierarchySearchMatches(out int matchedCount, out int totalCount);

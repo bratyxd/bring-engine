@@ -45,8 +45,25 @@ public enum EditorWorkspaceKind : byte
     Ui = 2,
 }
 
+public enum EditorVerifyShotKind : byte
+{
+    Default = 0,
+    Inspector = 1,
+    Preferences = 2,
+    Palette = 3,
+    OverlaysMenu = 4,
+}
+
 public sealed class EditorLaunchOptions
 {
+    public const int DefaultVerifyWidth = 1280;
+    public const int DefaultVerifyHeight = 720;
+    public const int MinVerifyWidth = 640;
+    public const int MaxVerifyWidth = 3840;
+    public const int MinVerifyHeight = 480;
+    public const int MaxVerifyHeight = 2160;
+    public const string DefaultVerifyOutName = "editor_verify.png";
+
     public string ProjectDir = Directory.GetCurrentDirectory();
     public string? ProjectName;
     public string? ProjectFilePath;
@@ -61,6 +78,18 @@ public sealed class EditorLaunchOptions
     public bool Headless;
     public bool VerifyRender;
     public string? VerifyOutDir;
+    public int VerifyWidth = DefaultVerifyWidth;
+    public int VerifyHeight = DefaultVerifyHeight;
+    public string VerifyOutName = DefaultVerifyOutName;
+    public bool HasThemeOverride;
+    public EditorThemePreset ThemeOverride = EditorThemePreset.Unity7Graphite;
+    public bool HasLayoutOverride;
+    public EditorLayoutPreset LayoutOverride = EditorLayoutPreset.Default;
+    public bool HasUiScaleOverride;
+    public float UiScaleOverride = EditorPreferencesData.DefaultUiScale;
+    public bool HasDensityOverride;
+    public EditorDensityPreset DensityOverride = EditorDensityPreset.Default;
+    public EditorVerifyShotKind VerifyShot = EditorVerifyShotKind.Default;
     public bool ShowHelp;
 }
 
@@ -83,9 +112,44 @@ public sealed unsafe class EditorApp
     private readonly EditorThumbnailCache _thumbnailCache = new();
     private readonly SpriteSliceEditor _spriteSliceEditor = new();
 
+    private static readonly string[] s_trackedPanelTitles =
+    {
+        EditorPanels.Hierarchy,
+        EditorPanels.Viewport,
+        EditorPanels.Inspector,
+        EditorPanels.AssetBrowser,
+        EditorPanels.Console,
+        EditorPanels.Preferences,
+    };
+
     private EditorWorkspaceKind _activeWorkspace;
-    private bool _dockLayoutBuilt;
+    private string _projectRoot = string.Empty;
     private bool _quitRequested;
+
+    // Unity 7 shell, layout, command palette, preferences & selection history state
+    private EditorLayoutState _layoutState = EditorLayoutState.CreateDefault();
+    private EditorCommandPaletteState _commandPaletteState = EditorCommandPaletteState.CreateDefault();
+    private EditorPreferencesWindowState _preferencesWindowState = EditorPreferencesWindowState.CreateDefault();
+    private EditorSelectionHistory _selectionHistory = EditorSelectionHistory.Create();
+    private readonly List<CommandPaletteItem> _commandPaletteItems = new(160);
+    private readonly List<LevelHierarchySearchItem> _levelSearchScratch = new(64);
+    private readonly List<UiHierarchySearchItem> _uiSearchScratch = new(64);
+    private readonly List<SearchableAssetInfo> _assetSearchScratch = new(128);
+    private bool _hasLastSelectionEntry;
+    private EditorSelectionHistoryEntry _lastSelectionEntry;
+    private bool _suppressSelectionHistoryRecord;
+    private Vector2 _lastDockPos;
+    private Vector2 _lastDockSize;
+    private uint _lastDockSpaceId;
+    private bool _focusConsoleNextFrame;
+    private bool _focusPreferencesNextFrame;
+    private bool _centerPreferencesNextFrame;
+    private bool _pendingVfxStepFrame;
+    private float _lastDisplayDpiScale = 1.0f;
+    private bool _lastAppliedPlayModeActive;
+    private bool _themeDirty = true;
+    private bool _preferencesDirty;
+    private bool _verifyShotApplied;
 
     // Offscreen viewport dimensions (updated from ImGui Viewport panel each frame)
     private uint _viewportRenderWidth = 960u;
@@ -216,9 +280,26 @@ public sealed unsafe class EditorApp
     public int RunInteractiveOrVerifyRender()
     {
         bool captureMode = _options.VerifyRender;
-        string projectRoot = string.IsNullOrWhiteSpace(_options.ProjectDir)
+        _projectRoot = string.IsNullOrWhiteSpace(_options.ProjectDir)
             ? Directory.GetCurrentDirectory()
             : Path.GetFullPath(_options.ProjectDir);
+
+        bool persistPrefs = !captureMode && !_options.Headless;
+        EditorPreferencesSystem.Initialize(persistToDisk: persistPrefs);
+        bool loadedPersistedPrefs = persistPrefs &&
+                                    !string.IsNullOrEmpty(EditorPreferencesSystem.PreferencesFilePath) &&
+                                    File.Exists(EditorPreferencesSystem.PreferencesFilePath);
+        if (loadedPersistedPrefs)
+        {
+            SyncAppFromPreferences();
+        }
+        else
+        {
+            EditorPreferencesSystem.Current.AutoSaveOnPlay = _playController.AutoSaveOnPlay;
+            EditorPreferencesSystem.Current.HotReloadEnabled = _hotReloadEnabled;
+        }
+
+        ApplyLaunchPreferenceOverrides();
 
         EngineAllocators alloc = EngineAllocators.Create(
             persistentBytes: 32 * 1024 * 1024,
@@ -240,8 +321,8 @@ public sealed unsafe class EditorApp
 
             win = PlatformSystem.InitWindow(
                 title: string.IsNullOrWhiteSpace(_projectName) ? "Bring Editor" : $"Bring Editor — {_projectName}",
-                width: captureMode ? 1280 : 1440,
-                height: captureMode ? 720 : 900,
+                width: captureMode ? _options.VerifyWidth : 1440,
+                height: captureMode ? _options.VerifyHeight : 900,
                 hidden: captureMode,
                 mode: WindowMode.Windowed);
 
@@ -254,21 +335,27 @@ public sealed unsafe class EditorApp
             ImGui.SetCurrentContext(imguiCtx);
             imguiCreated = true;
             ImGuiSdl3Input.ConfigureContext();
+
+            _lastDisplayDpiScale = captureMode ? 1.0f : ImGuiSdl3Input.GetDisplayScale(win.Window);
+            _lastAppliedPlayModeActive = false;
+            EditorTheme.Apply(in EditorPreferencesSystem.Current, _lastDisplayDpiScale, isPlayModeActive: false);
+            _themeDirty = false;
+
             _imguiRenderer.Initialize(in *gpuPtr);
 
-            _assetBrowser.SetProjectRoot(projectRoot);
-            _stageAssets.RefreshProjectIndex(projectRoot);
+            _assetBrowser.SetProjectRoot(_projectRoot);
+            _stageAssets.RefreshProjectIndex(_projectRoot);
             _stageAssets.LogPendingIndexWarnings(_console);
-            _packController.RefreshStaleStatus(projectRoot);
+            _packController.RefreshStaleStatus(_projectRoot);
 
             _vfxWorkspace.Initialize(ref world, ref alloc, _stageAssets);
-            _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
-            _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets, projectRoot);
+            _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, _projectRoot);
+            _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets, _projectRoot);
 
             bool openedPrimaryLevel = false;
             if (!string.IsNullOrWhiteSpace(_options.OpenFile))
             {
-                openedPrimaryLevel = OpenDocumentFile(_options.OpenFile, ref world, ref alloc, projectRoot) &&
+                openedPrimaryLevel = OpenDocumentFile(_options.OpenFile, ref world, ref alloc, _projectRoot) &&
                                      _activeWorkspace == EditorWorkspaceKind.Level;
             }
 
@@ -276,7 +363,7 @@ public sealed unsafe class EditorApp
             {
                 for (int i = 0; i < _options.AdditiveScenes.Count; i++)
                 {
-                    OpenSceneAdditiveFile(_options.AdditiveScenes[i], ref world, projectRoot);
+                    OpenSceneAdditiveFile(_options.AdditiveScenes[i], ref world, _projectRoot);
                 }
 
                 if (openedPrimaryLevel)
@@ -287,13 +374,19 @@ public sealed unsafe class EditorApp
 
             ApplyStartupWorkspace(ref world);
 
+            if (!captureMode)
+            {
+                string recentTarget = !string.IsNullOrWhiteSpace(_projectFilePath) ? _projectFilePath : _projectRoot;
+                EditorPreferencesSystem.PushRecentProject(recentTarget, saveIfPersisting: true);
+            }
+
             // Start hot-reload watcher in interactive mode (prefer canonical assets/ and raw_assets/ roots)
-            if (!captureMode && Directory.Exists(projectRoot))
+            if (!captureMode && Directory.Exists(_projectRoot))
             {
                 watchPtr = alloc.Persistent.Alloc<AssetWatchState>(1, 64);
                 AssetWatchSystem.Start(watchPtr, ref alloc.Persistent, maxWatches: 16, eventCapacity: AssetWatchState.DefaultEventCapacity, pollIntervalMs: 120, debounceMs: 80);
                 _activeWatchPtr = watchPtr;
-                StartProjectWatches(watchPtr, projectRoot);
+                StartProjectWatches(watchPtr, _projectRoot);
             }
 
             if (!string.IsNullOrWhiteSpace(_projectFilePath))
@@ -302,12 +395,12 @@ public sealed unsafe class EditorApp
             }
             else
             {
-                _console.Info($"Bring Editor initialized. Project: '{projectRoot}'.");
+                _console.Info($"Bring Editor initialized. Project: '{_projectRoot}'.");
             }
 
             if (captureMode)
             {
-                return RunVerifyRenderFrames(ref win, ref world, ref alloc, gpuPtr, projectRoot);
+                return RunVerifyRenderFrames(ref win, ref world, ref alloc, gpuPtr, _projectRoot);
             }
 
             ImGuiSdl3InputBridgeData bridgeData = new ImGuiSdl3InputBridgeData
@@ -339,10 +432,10 @@ public sealed unsafe class EditorApp
                 {
                     if (watchPtr != null && _hotReloadEnabled)
                     {
-                        PollHotReloadEvents(watchPtr, projectRoot, ref world);
+                        PollHotReloadEvents(watchPtr, _projectRoot, ref world);
                     }
 
-                    HandleWindowFocusRegained(projectRoot, ref world, watchPtr);
+                    HandleWindowFocusRegained(_projectRoot, ref world, watchPtr);
                 }
 
                 _wasWindowFocused = isWindowFocused;
@@ -370,10 +463,10 @@ public sealed unsafe class EditorApp
                 if (win.Minimized != 0 || (win.Window != nint.Zero && (SDL.GetWindowFlags(win.Window) & SDL.WindowFlags.Minimized) != 0))
                 {
                     _playController.Poll(_console);
-                    PollPackAndPendingPlay(projectRoot, ref world, out bool launchPlayWhileMinimized, watchPtr);
+                    PollPackAndPendingPlay(_projectRoot, ref world, out bool launchPlayWhileMinimized, watchPtr);
                     if (launchPlayWhileMinimized)
                     {
-                        LaunchPlayNow(projectRoot);
+                        LaunchPlayNow(_projectRoot);
                     }
 
                     SDL.Delay(16u);
@@ -382,10 +475,10 @@ public sealed unsafe class EditorApp
 
                 if (watchPtr != null && _hotReloadEnabled)
                 {
-                    PollHotReloadEvents(watchPtr, projectRoot, ref world);
+                    PollHotReloadEvents(watchPtr, _projectRoot, ref world);
                 }
 
-                ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, projectRoot, dt, captureToOffscreen: false);
+                ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, _projectRoot, dt, captureToOffscreen: false);
                 UpdateWindowTitle(ref win);
             }
 
@@ -393,6 +486,12 @@ public sealed unsafe class EditorApp
         }
         finally
         {
+            if (EditorPreferencesSystem.PersistToDisk && _preferencesDirty)
+            {
+                EditorPreferencesSystem.Save();
+                _preferencesDirty = false;
+            }
+
             _playController.Dispose();
             _packController.Dispose();
 
@@ -442,15 +541,22 @@ public sealed unsafe class EditorApp
             : Path.GetFullPath(_options.VerifyOutDir);
         Directory.CreateDirectory(outDir);
 
-        const int TotalFrames = 6;
+        _verifyShotApplied = false;
+        const int TotalFrames = 8;
         _thumbnailCache.MaxUploadsPerFrame = 12;
         for (int f = 0; f < TotalFrames; f++)
         {
+            if (f == 2)
+            {
+                ApplyVerifyShotIfNeeded();
+            }
+
             bool finalFrame = f == TotalFrames - 1;
             ExecuteSingleFrame(ref win, ref world, ref alloc, gpuPtr, projectRoot, dt: 1f / 60f, captureToOffscreen: true, waitForFence: finalFrame);
         }
 
-        string pngPath = Path.Combine(outDir, "editor_verify.png");
+        string safeOutName = Program.SanitizeVerifyOutName(_options.VerifyOutName);
+        string pngPath = Path.Combine(outDir, safeOutName);
         GpuSystem.SaveCaptureTextureToPng(ref *gpuPtr, pngPath);
 
         int w = (int)gpuPtr->CaptureWidth;
@@ -490,6 +596,116 @@ public sealed unsafe class EditorApp
         return 0;
     }
 
+    private void ApplyVerifyShotIfNeeded()
+    {
+        if (_verifyShotApplied)
+        {
+            return;
+        }
+
+        _verifyShotApplied = true;
+        switch (_options.VerifyShot)
+        {
+            case EditorVerifyShotKind.Inspector:
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    LevelDocument activeDoc = _levelWorkspace.ActiveScene.Doc;
+                    if (activeDoc.Objects.Count > 0)
+                    {
+                        int targetIdx = 0;
+                        for (int i = 0; i < activeDoc.Objects.Count; i++)
+                        {
+                            if (activeDoc.Objects[i].Kind != LevelObjectKind.Empty)
+                            {
+                                targetIdx = i;
+                                break;
+                            }
+                        }
+
+                        _levelWorkspace.Select(LevelSelectionKind.Object, targetIdx);
+                    }
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    if (_uiWorkspace.Doc.Nodes.Count > 0)
+                    {
+                        int targetNode = _uiWorkspace.Doc.Nodes.Count > 1 ? 1 : 0;
+                        EditorSelectionHistoryEntry entry = new("verify_ui", "verify_ui", workspace: 2, kind: 0, index: targetNode, subIndex: 0);
+                        _uiWorkspace.TrySelectByHistoryEntry(in entry);
+                    }
+                }
+                else
+                {
+                    _vfxWorkspace.SelectVfxTab();
+                }
+
+                break;
+
+            case EditorVerifyShotKind.Preferences:
+                EditorPreferencesSystem.Current.Panels.Preferences = true;
+                _preferencesWindowState.ActiveTab = PreferencesTab.Appearance;
+                _focusPreferencesNextFrame = true;
+                _centerPreferencesNextFrame = true;
+                break;
+
+            case EditorVerifyShotKind.Palette:
+                EditorCommandPalette.Open(ref _commandPaletteState, CommandPaletteCategory.All);
+                break;
+
+            case EditorVerifyShotKind.OverlaysMenu:
+                Vector2 anchor = new(
+                    _lastViewportMin.X + MathF.Max(220f, _lastViewportSize.X - 18f),
+                    _lastViewportMin.Y + MathF.Max(220f, _lastViewportSize.Y - 40f));
+                EditorViewportOverlays.OpenOverlaysMenu(anchor);
+                break;
+        }
+    }
+
+    private void ApplyLaunchPreferenceOverrides()
+    {
+        ref EditorPreferencesData prefs = ref EditorPreferencesSystem.Current;
+        if (_options.HasThemeOverride)
+        {
+            prefs.Theme = _options.ThemeOverride;
+        }
+
+        if (_options.HasUiScaleOverride)
+        {
+            prefs.UiScale = _options.UiScaleOverride;
+        }
+
+        if (_options.HasDensityOverride)
+        {
+            prefs.Density = _options.DensityOverride;
+        }
+
+        if (_options.HasLayoutOverride)
+        {
+            prefs.ActiveLayoutPreset = _options.LayoutOverride;
+            prefs.ActiveLayoutName = EditorLayoutManager.GetPresetDisplayName(_options.LayoutOverride);
+            EditorLayoutManager.RequestBuiltInPreset(ref _layoutState, _options.LayoutOverride);
+        }
+
+        prefs.Sanitize();
+    }
+
+    private void SyncAppFromPreferences()
+    {
+        ref readonly EditorPreferencesData prefs = ref EditorPreferencesSystem.Current;
+        _hotReloadEnabled = prefs.HotReloadEnabled;
+        _playController.AutoSaveOnPlay = prefs.AutoSaveOnPlay;
+    }
+
+    private void MarkPreferencesModified(bool saveImmediately = true)
+    {
+        _preferencesDirty = true;
+        if (saveImmediately && EditorPreferencesSystem.PersistToDisk)
+        {
+            EditorPreferencesSystem.Save();
+            _preferencesDirty = false;
+        }
+    }
+
     private void ExecuteSingleFrame(
         ref PlatformWindow win,
         ref EngineWorld world,
@@ -519,7 +735,19 @@ public sealed unsafe class EditorApp
             _vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, _stageAssets);
             _vfxWorkspace.StepCamera(ref world);
             _vfxWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
-            simDt = _vfxWorkspace.IsPlaying ? dt : 0f;
+            if (_vfxWorkspace.IsPlaying)
+            {
+                simDt = dt;
+            }
+            else if (_pendingVfxStepFrame)
+            {
+                simDt = 1f / 60f;
+                _pendingVfxStepFrame = false;
+            }
+            else
+            {
+                simDt = 0f;
+            }
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
@@ -559,14 +787,27 @@ public sealed unsafe class EditorApp
             (int)gpuPtr->SceneColorWidth,
             (int)gpuPtr->SceneColorHeight);
 
-        // 2. Build Dear ImGui Studio Frame
+        // 2. Apply live theme/DPI/playmode-tint updates cleanly before ImGui.NewFrame()
+        float displayDpi = captureToOffscreen ? 1.0f : ImGuiSdl3Input.GetDisplayScale(win.Window);
+        bool isPlayModeActive = _playController.State == EditorPlayState.Running;
+        if (_themeDirty ||
+            MathF.Abs(displayDpi - _lastDisplayDpiScale) > 0.01f ||
+            isPlayModeActive != _lastAppliedPlayModeActive)
+        {
+            _lastDisplayDpiScale = displayDpi;
+            _lastAppliedPlayModeActive = isPlayModeActive;
+            _themeDirty = false;
+            EditorTheme.Apply(in EditorPreferencesSystem.Current, displayDpi, isPlayModeActive);
+        }
+
+        // 3. Build Dear ImGui Studio Frame
         ImGuiSdl3Input.BeginFrame(
             ref win,
             dt,
             allowTextInputSync: !captureToOffscreen,
             forceOffscreenDimensions: captureToOffscreen,
-            offscreenWidth: 1280,
-            offscreenHeight: 720,
+            offscreenWidth: _options.VerifyWidth,
+            offscreenHeight: _options.VerifyHeight,
             extraWantTextInput: _uiWorkspace.WantsOsTextInput);
         _thumbnailCache.BeginFrame(_imguiRenderer);
         ImGui.NewFrame();
@@ -587,19 +828,72 @@ public sealed unsafe class EditorApp
         DrawDockSpaceAndMainMenuBar(ref world, ref alloc, projectRoot);
         DrawActiveWorkspacePanels(ref world, ref alloc, projectRoot, dt);
 
-        AssetBrowserAction browserAction = _assetBrowser.DrawPanel(_thumbnailCache, _imguiRenderer);
-        if (_assetBrowser.ConsumeManualRefreshSignal())
+        if (EditorViewportOverlays.DrawOverlaysMenuPopup(ref EditorPreferencesSystem.Current.Overlays))
         {
-            HandleManualAssetRefresh(projectRoot, ref world, _activeWatchPtr, invalidateThumbnails: false);
+            MarkPreferencesModified();
         }
 
-        if (browserAction.Kind != AssetBrowserActionKind.None)
+        ref EditorPanelVisibility panels = ref EditorPreferencesSystem.Current.Panels;
+
+        if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.AssetBrowser, panels.AssetBrowser))
         {
-            HandleAssetBrowserAction(browserAction, ref world, ref alloc, projectRoot);
+            ImGuiWindowFlags abFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.AssetBrowser, _lastDockPos, _lastDockSize);
+            bool prevOpen = panels.AssetBrowser;
+            AssetBrowserAction browserAction = _assetBrowser.DrawPanel(ref panels.AssetBrowser, _thumbnailCache, _imguiRenderer, abFlags);
+            if (prevOpen != panels.AssetBrowser)
+            {
+                if (!panels.AssetBrowser && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.AssetBrowser))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
+            }
+
+            if (_assetBrowser.ConsumeManualRefreshSignal())
+            {
+                HandleManualAssetRefresh(projectRoot, ref world, _activeWatchPtr, invalidateThumbnails: false);
+            }
+
+            if (browserAction.Kind != AssetBrowserActionKind.None)
+            {
+                HandleAssetBrowserAction(browserAction, ref world, ref alloc, projectRoot);
+            }
         }
 
-        _console.DrawPanel();
-        DrawStudioStatusBar();
+        if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Console, panels.Console))
+        {
+            ImGuiWindowFlags conFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Console, _lastDockPos, _lastDockSize);
+            if (_focusConsoleNextFrame)
+            {
+                ImGui.SetNextWindowFocus();
+                _focusConsoleNextFrame = false;
+            }
+
+            bool prevOpen = panels.Console;
+            _console.DrawPanel(ref panels.Console, conFlags);
+            if (prevOpen != panels.Console)
+            {
+                if (!panels.Console && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Console))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
+            }
+        }
+
+        DrawPreferencesPanel();
+
+        if (EditorLayoutManager.DrawSaveLayoutModal(ref _layoutState, ref EditorPreferencesSystem.Current))
+        {
+            _console.Info($"Saved layout preset '{_layoutState.ActiveLayoutName}'.");
+            MarkPreferencesModified();
+        }
+
+        DrawCommandPalette(ref world, ref alloc, projectRoot);
+
+        DrawStudioStatusBar(ref world, ref alloc, projectRoot);
         DrawFileModals(ref world, ref alloc, projectRoot);
         if (_spriteSliceEditor.DrawModal(_thumbnailCache, _imguiRenderer, _console))
         {
@@ -616,310 +910,111 @@ public sealed unsafe class EditorApp
         DrawConfirmUnsavedActionModal(ref world, ref alloc, projectRoot);
         DrawConfirmQuitModal(projectRoot, ref world);
 
+        UpdateFocusedPanelTracking();
+        TrackSelectionHistory();
+
         ImGui.Render();
         ImGuiSdl3Input.EndFrame(
             ref win,
             allowTextInputSync: !captureToOffscreen,
             extraWantTextInput: _uiWorkspace.WantsOsTextInput);
 
-        // 3. Submit ImGui to swapchain or CaptureColorTexture
+        // 4. Submit ImGui to swapchain or CaptureColorTexture
         _imguiRenderer.Render(
             ref *gpuPtr,
             ImGui.GetDrawData(),
             captureToOffscreen: captureToOffscreen,
-            captureWidth: captureToOffscreen ? 1280u : 0u,
-            captureHeight: captureToOffscreen ? 720u : 0u,
+            captureWidth: captureToOffscreen ? (uint)_options.VerifyWidth : 0u,
+            captureHeight: captureToOffscreen ? (uint)_options.VerifyHeight : 0u,
             waitForFence: waitForFence);
+    }
+
+    private EditorShellState BuildShellState()
+    {
+        bool hasLatestLog = _console.TryGetLatestEntry(out EditorLogEntry latestLog);
+        uint vpW = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasWidth : _viewportRenderWidth;
+        uint vpH = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasHeight : _viewportRenderHeight;
+        float fps = _smoothedDt > 1e-5f ? 1f / _smoothedDt : 60f;
+        float frameMs = _smoothedDt * 1000f;
+
+        return new EditorShellState
+        {
+            ActiveWorkspace = _activeWorkspace,
+            ProjectName = _projectName ?? string.Empty,
+            EngineVersion = EngineInfo.Version,
+            ActiveDocumentBanner = GetActiveDocumentBanner(),
+            IsActiveDocumentDirty = IsActiveDocumentDirty(),
+            CanUndo = CanActiveWorkspaceUndo(),
+            CanRedo = CanActiveWorkspaceRedo(),
+            IsLevel2DMode = _levelWorkspace.Is2DMode,
+            ShowReferenceGrid = _levelWorkspace.Gizmos.ShowGrid,
+            ShowWireframes = _levelWorkspace.Gizmos.ShowWireframes,
+            PlayState = _playController.State,
+            IsPlayPaused = _activeWorkspace == EditorWorkspaceKind.VfxLook && !_vfxWorkspace.IsPlaying,
+            CanPauseOrStep = _activeWorkspace == EditorWorkspaceKind.VfxLook,
+            PlaySource = _playController.Source,
+            LaunchWindowed = _playController.LaunchWindowed,
+            AutoSaveOnPlay = _playController.AutoSaveOnPlay,
+            AutoPackStaleOnPlay = _autoPackStaleOnPlay,
+            PendingPlayAfterPack = _pendingPlayAfterPack,
+            IsPacking = _packController.IsPacking,
+            PackProgress = 0f,
+            PackStatusLabel = _packController.StatusLabel,
+            PackCurrentBundle = _packController.CurrentBundle,
+            HasStaleBundles = _packController.HasStaleBundles,
+            StaleBundleCount = _packController.StaleBundleCount,
+            StaleBundlesSummary = _packController.StaleBundlesSummary,
+            HotReloadEnabled = _hotReloadEnabled,
+            HotReloadEventCount = _hotReloadEventCount,
+            CanGoBack = _selectionHistory.CanGoBack,
+            CanGoForward = _selectionHistory.CanGoForward,
+            BackTooltip = null,
+            ForwardTooltip = null,
+            LatestConsoleMessage = hasLatestLog ? latestLog.Message : string.Empty,
+            LatestConsoleLevel = hasLatestLog ? latestLog.Level : EditorLogLevel.Info,
+            ConsoleInfoCount = _console.InfoCount,
+            ConsoleWarnCount = _console.WarnCount,
+            ConsoleErrorCount = _console.ErrorCount,
+            Fps = fps,
+            FrameMs = frameMs,
+            ViewportWidth = vpW,
+            ViewportHeight = vpH,
+            ActiveLayoutLabel = EditorLayoutManager.GetActiveLayoutDisplayLabel(in _layoutState),
+            MaximizedPanelLabel = EditorLayoutManager.HasMaximizedPanel(in _layoutState)
+                ? EditorLayoutManager.GetPanelDisplayName(_layoutState.MaximizedPanelTitle)
+                : null,
+            RecentProjects = EditorPreferencesSystem.Current.RecentProjects,
+        };
     }
 
     private void DrawDockSpaceAndMainMenuBar(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
+        EditorShellState shellState = BuildShellState();
+        EditorShellActions shellActions = default;
 
-        // 1. Slim top menu bar (menus + right-aligned project/version badge)
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(8f, 5f));
-        if (ImGui.BeginMainMenuBar())
-        {
-            if (ImGui.BeginMenu("File"))
-            {
-                if (ImGui.MenuItem(EditorIcons.Sparkles + "  New VFX Preset"))
-                {
-                    RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref world, ref alloc, projectRoot);
-                }
+        // 1. Main Menu Bar
+        EditorShellChrome.DrawMainMenuBar(in shellState, ref _layoutState, ref EditorPreferencesSystem.Current, ref shellActions);
 
-                if (ImGui.MenuItem(EditorIcons.Sun + "  New Look Preset"))
-                {
-                    RequestGuardedAction(PendingDestructiveActionKind.NewLook, ref world, ref alloc, projectRoot);
-                }
+        // 2. Unity 7 3-Zone Global Main Toolbar directly below menu bar
+        float topY = MathF.Max(mainViewport.Pos.Y + ImGui.GetFrameHeight(), mainViewport.WorkPos.Y);
+        EditorShellChrome.DrawMainToolbar(
+            in shellState,
+            ref _layoutState,
+            ref EditorPreferencesSystem.Current,
+            ref shellActions,
+            new Vector2(mainViewport.Pos.X, topY),
+            mainViewport.Size.X);
 
-                if (ImGui.MenuItem(EditorIcons.Layers + "  New Level"))
-                {
-                    RequestGuardedAction(PendingDestructiveActionKind.NewLevel, ref world, ref alloc, projectRoot);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.FolderPlus + "  New Additive Scene"))
-                {
-                    int addedIdx = _levelWorkspace.AddNewAdditiveScene();
-                    SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                    _console.Info($"Added new additive scene '{_levelWorkspace.Scenes[addedIdx].Doc.DisplayName}'.");
-                }
-
-                if (ImGui.MenuItem(EditorIcons.LayoutTemplate + "  New UI Layout"))
-                {
-                    RequestGuardedAction(PendingDestructiveActionKind.NewUi, ref world, ref alloc, projectRoot);
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.FolderOpen + "  Open File..."))
-                {
-                    _openFileAdditiveMode = false;
-                    _modalFilePath = projectRoot;
-                    _openFileModal = true;
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Layers + "  Open Scene Additive..."))
-                {
-                    _openFileAdditiveMode = true;
-                    _modalFilePath = projectRoot;
-                    _openFileModal = true;
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Save + "  Save", "Ctrl+S"))
-                {
-                    SaveActiveDocument(in world, projectRoot);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Save + "  Save All Scenes", "Ctrl+Shift+S", false, _activeWorkspace == EditorWorkspaceKind.Level))
-                {
-                    SaveAllLevelScenes();
-                }
-
-                if (ImGui.MenuItem(EditorIcons.FilePlus + "  Save As..."))
-                {
-                    BeginSaveAs("active", projectRoot);
-                }
-
-                if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
-                {
-                    if (ImGui.MenuItem("Save VFX As..."))
-                    {
-                        BeginSaveAs("vfx", projectRoot);
-                    }
-
-                    if (ImGui.MenuItem("Save Look As..."))
-                    {
-                        BeginSaveAs("look", projectRoot);
-                    }
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Refresh + "  Reload From Disk"))
-                {
-                    ReloadActiveDocument(ref world, ref alloc, projectRoot);
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Package + "  Save Project (.bproj)"))
-                {
-                    SaveProjectManifest(projectRoot, out _, out _);
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Close + "  Exit"))
-                {
-                    RequestQuit();
-                }
-
-                ImGui.EndMenu();
-            }
-
-            if (ImGui.BeginMenu("Edit"))
-            {
-                if (ImGui.MenuItem(EditorIcons.Undo + "  Undo", "Ctrl+Z", false, CanActiveWorkspaceUndo()))
-                {
-                    PerformUndo(ref world, ref alloc, projectRoot);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Redo + "  Redo", "Ctrl+Y", false, CanActiveWorkspaceRedo()))
-                {
-                    PerformRedo(ref world, ref alloc, projectRoot);
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
-                {
-                    PerformDuplicate();
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
-                {
-                    PerformDelete();
-                }
-
-                ImGui.EndMenu();
-            }
-
-            if (ImGui.BeginMenu("View"))
-            {
-                bool isLevelWs = _activeWorkspace == EditorWorkspaceKind.Level;
-                if (ImGui.MenuItem(EditorIcons.Frame + "  2D Orthographic Viewport", string.Empty, isLevelWs && _levelWorkspace.Is2DMode))
-                {
-                    if (!isLevelWs)
-                    {
-                        SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                    }
-
-                    _levelWorkspace.SetViewportMode(LevelViewportMode.View2D);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Cuboid + "  3D Perspective Viewport", string.Empty, isLevelWs && !_levelWorkspace.Is2DMode))
-                {
-                    if (!isLevelWs)
-                    {
-                        SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                    }
-
-                    _levelWorkspace.SetViewportMode(LevelViewportMode.View3D);
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Grid + "  Show Reference Grid", string.Empty, isLevelWs && _levelWorkspace.Gizmos.ShowGrid, isLevelWs))
-                {
-                    _levelWorkspace.Gizmos.ShowGrid = !_levelWorkspace.Gizmos.ShowGrid;
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Box + "  Show Wireframes", string.Empty, isLevelWs && _levelWorkspace.Gizmos.ShowWireframes, isLevelWs))
-                {
-                    _levelWorkspace.Gizmos.ShowWireframes = !_levelWorkspace.Gizmos.ShowWireframes;
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Focus + "  Focus Selected", "F", false, isLevelWs))
-                {
-                    _levelWorkspace.FocusSelected(in world);
-                }
-
-                ImGui.EndMenu();
-            }
-
-            if (ImGui.BeginMenu("Workspace"))
-            {
-                if (ImGui.MenuItem(EditorIcons.Sparkles + "  1. VFX & Look-Dev", string.Empty, _activeWorkspace == EditorWorkspaceKind.VfxLook))
-                {
-                    SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Layers + "  2. Level Placement", string.Empty, _activeWorkspace == EditorWorkspaceKind.Level))
-                {
-                    SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.LayoutTemplate + "  3. UI Layout Designer", string.Empty, _activeWorkspace == EditorWorkspaceKind.Ui))
-                {
-                    SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
-                }
-
-                ImGui.EndMenu();
-            }
-
-            if (ImGui.BeginMenu("Tools"))
-            {
-                EditorPlayState playState = _playController.State;
-                bool isPacking = _packController.IsPacking;
-                bool pendingPackPlay = _pendingPlayAfterPack && isPacking;
-                string playMenuLabel = playState == EditorPlayState.Running
-                    ? EditorIcons.Restart + "  Restart Game"
-                    : EditorIcons.Play + "  Play / Restart Game";
-                if (ImGui.MenuItem(playMenuLabel, "F5", false, playState != EditorPlayState.Building && !pendingPackPlay))
-                {
-                    StartOrRestartPlay(projectRoot, in world);
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Stop + "  Stop Game", "Shift+F5", false, playState != EditorPlayState.Idle || _pendingPlayAfterPack))
-                {
-                    StopPlay();
-                }
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Hammer + "  Build & Play (Source .csproj)", string.Empty, _playController.Source == EditorPlaySource.BuildAndPlay))
-                {
-                    _playController.Source = EditorPlaySource.BuildAndPlay;
-                }
-
-                if (ImGui.MenuItem(EditorIcons.Package + "  Launch Published Exe (dist/)", string.Empty, _playController.Source == EditorPlaySource.PublishedExe))
-                {
-                    _playController.Source = EditorPlaySource.PublishedExe;
-                }
-
-                bool launchWindowed = _playController.LaunchWindowed;
-                if (ImGui.MenuItem(EditorIcons.AppWindow + "  Launch Windowed (--windowed)", string.Empty, ref launchWindowed))
-                {
-                    _playController.LaunchWindowed = launchWindowed;
-                }
-
-                bool autoSaveOnPlay = _playController.AutoSaveOnPlay;
-                if (ImGui.MenuItem(EditorIcons.Save + "  Auto-Save Pathed Docs on Play", string.Empty, ref autoSaveOnPlay))
-                {
-                    _playController.AutoSaveOnPlay = autoSaveOnPlay;
-                }
-
-                ImGui.MenuItem(EditorIcons.Package + "  Auto-Pack Stale Bundles on Play", string.Empty, ref _autoPackStaleOnPlay);
-
-                ImGui.Separator();
-                if (ImGui.MenuItem(EditorIcons.Package + "  Pack Assets (raw_assets/ -> bundles/)", string.Empty, false, !isPacking))
-                {
-                    RunBringPacker(projectRoot);
-                }
-
-                if (isPacking && ImGui.MenuItem(EditorIcons.Stop + "  Cancel Asset Packing"))
-                {
-                    CancelAssetPacking();
-                }
-
-                ImGui.Separator();
-                ImGui.MenuItem($"{EditorIcons.Radio}  Hot-Reload Watcher ({(_hotReloadEnabled ? "ON" : "OFF")}, {_hotReloadEventCount} events)", string.Empty, ref _hotReloadEnabled);
-                if (ImGui.MenuItem(EditorIcons.LayoutGrid + "  Reset Dock Layout"))
-                {
-                    _dockLayoutBuilt = false;
-                }
-
-                ImGui.EndMenu();
-            }
-
-            // Right-aligned project name + Bring Engine version readout
-            string projectBadge = string.IsNullOrWhiteSpace(_projectName)
-                ? $"Bring Studio  ·  v{EngineInfo.Version}"
-                : $"{_projectName}  ·  Bring v{EngineInfo.Version}";
-            bool dirty = IsActiveDocumentDirty();
-            float rightW = ImGui.CalcTextSize(projectBadge).X + (dirty ? 72f : 12f);
-            float rightX = MathF.Max(ImGui.GetCursorPosX() + 12f, ImGui.GetWindowWidth() - rightW - 10f);
-            ImGui.SetCursorPosX(rightX);
-            if (dirty)
-            {
-                EditorUi.DrawPillBadge("Unsaved", new Vector4(0.45f, 0.30f, 0.08f, 0.90f), EditorTheme.Warning, padX: 6f, padY: 1f);
-                ImGui.SameLine(0f, 8f);
-            }
-
-            ImGuiFieldHelpers.TextDisabledUnformatted(projectBadge);
-            ImGui.EndMainMenuBar();
-        }
-
-        ImGui.PopStyleVar();
-
-        // 2. Dedicated top studio toolbar (38px height) directly below main menu bar
-        float menuH = ImGui.GetFrameHeight() + 2f;
-        float topY = mainViewport.Pos.Y + menuH;
-        if (mainViewport.WorkPos.Y > topY)
-        {
-            topY = mainViewport.WorkPos.Y;
-        }
-
-        DrawStudioToolbar(mainViewport, topY, ref world, ref alloc, projectRoot);
+        HandleShellActions(in shellActions, ref world, ref alloc, projectRoot);
 
         // 3. Borderless central DockSpace host strictly between top toolbar and bottom status bar
         float dockY = topY + EditorTheme.TopToolbarHeight;
         float dockH = MathF.Max(120f, mainViewport.Pos.Y + mainViewport.Size.Y - dockY - EditorTheme.StatusBarHeight);
         Vector2 dockPos = new(mainViewport.Pos.X, dockY);
         Vector2 dockSize = new(mainViewport.Size.X, dockH);
+        _lastDockPos = dockPos;
+        _lastDockSize = dockSize;
 
         ImGui.SetNextWindowPos(dockPos);
         ImGui.SetNextWindowSize(dockSize);
@@ -936,7 +1031,7 @@ public sealed unsafe class EditorApp
         ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgCanvas);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgGutter);
         bool dockHostOpen = ImGui.Begin("##BringStudioDockHost", hostFlags);
         ImGui.PopStyleColor();
         ImGui.PopStyleVar(3);
@@ -944,357 +1039,1146 @@ public sealed unsafe class EditorApp
         if (dockHostOpen)
         {
             uint dockspaceId = ImGui.GetID("BringStudioDockSpace");
+            _lastDockSpaceId = dockspaceId;
             ImGui.DockSpace(dockspaceId, Vector2.Zero, ImGuiDockNodeFlags.PassthruCentralNode);
 
-            if (!_dockLayoutBuilt && dockspaceId != 0u)
-            {
-                _dockLayoutBuilt = true;
-                BuildDefaultDockLayout(dockspaceId, dockPos, dockSize);
-            }
+            EditorLayoutManager.ApplyPendingLayoutIfNeeded(
+                ref _layoutState,
+                ref EditorPreferencesSystem.Current,
+                dockspaceId,
+                dockPos,
+                dockSize);
         }
 
         ImGui.End();
     }
 
-    private void DrawStudioToolbar(
-        ImGuiViewportPtr mainViewport,
-        float topY,
+    private void DrawStudioStatusBar(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
+        float barY = mainViewport.Pos.Y + mainViewport.Size.Y - EditorTheme.StatusBarHeight;
+        EditorShellState shellState = BuildShellState();
+        EditorShellActions statusActions = default;
+
+        EditorShellChrome.DrawStatusBar(
+            in shellState,
+            ref EditorPreferencesSystem.Current,
+            ref statusActions,
+            new Vector2(mainViewport.Pos.X, barY),
+            mainViewport.Size.X);
+
+        HandleShellActions(in statusActions, ref world, ref alloc, projectRoot);
+    }
+
+    private void HandleShellActions(
+        in EditorShellActions actions,
         ref EngineWorld world,
         ref EngineAllocators alloc,
         string projectRoot)
     {
-        ImGui.SetNextWindowPos(new Vector2(mainViewport.Pos.X, topY));
-        ImGui.SetNextWindowSize(new Vector2(mainViewport.Size.X, EditorTheme.TopToolbarHeight));
-        ImGui.SetNextWindowViewport(mainViewport.ID);
-
-        ImGuiWindowFlags barFlags = ImGuiWindowFlags.NoTitleBar |
-                                    ImGuiWindowFlags.NoResize |
-                                    ImGuiWindowFlags.NoMove |
-                                    ImGuiWindowFlags.NoScrollbar |
-                                    ImGuiWindowFlags.NoScrollWithMouse |
-                                    ImGuiWindowFlags.NoSavedSettings |
-                                    ImGuiWindowFlags.NoDocking |
-                                    ImGuiWindowFlags.NoNavFocus;
-
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 6f));
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgElevated);
-        if (ImGui.Begin("##BringStudioToolbar", barFlags))
+        if (actions.NewVfx)
         {
-            // Crisp bottom hairline border
-            Vector2 barMin = ImGui.GetWindowPos();
-            Vector2 barMax = barMin + ImGui.GetWindowSize();
-            ImGui.GetWindowDrawList().AddLine(
-                new Vector2(barMin.X, barMax.Y - 1f),
-                new Vector2(barMax.X, barMax.Y - 1f),
-                EditorTheme.ColorU32(EditorTheme.BorderSubtle),
-                1f);
+            RequestGuardedAction(PendingDestructiveActionKind.NewVfx, ref world, ref alloc, projectRoot);
+        }
 
-            const float BtnH = 26f;
+        if (actions.NewLook)
+        {
+            RequestGuardedAction(PendingDestructiveActionKind.NewLook, ref world, ref alloc, projectRoot);
+        }
 
-            // Left: Quick document actions (Save, Undo, Redo) + Segmented Workspace Switcher
-            if (EditorUi.ToolbarButton("TbSave", EditorIcons.Save, null, "Save active document (Ctrl+S)", height: BtnH))
-            {
-                SaveActiveDocument(in world, projectRoot);
-            }
+        if (actions.NewLevel)
+        {
+            RequestGuardedAction(PendingDestructiveActionKind.NewLevel, ref world, ref alloc, projectRoot);
+        }
 
-            ImGui.SameLine(0f, 4f);
-            if (EditorUi.ToolbarButton("TbUndo", EditorIcons.Undo, null, "Undo (Ctrl+Z)", enabled: CanActiveWorkspaceUndo(), height: BtnH))
-            {
-                PerformUndo(ref world, ref alloc, projectRoot);
-            }
+        if (actions.NewAdditiveScene)
+        {
+            int addedIdx = _levelWorkspace.AddNewAdditiveScene();
+            SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            _console.Info($"Added new additive scene '{_levelWorkspace.Scenes[addedIdx].Doc.DisplayName}'.");
+        }
 
-            ImGui.SameLine(0f, 4f);
-            if (EditorUi.ToolbarButton("TbRedo", EditorIcons.Redo, null, "Redo (Ctrl+Y)", enabled: CanActiveWorkspaceRedo(), height: BtnH))
-            {
-                PerformRedo(ref world, ref alloc, projectRoot);
-            }
+        if (actions.NewUi)
+        {
+            RequestGuardedAction(PendingDestructiveActionKind.NewUi, ref world, ref alloc, projectRoot);
+        }
 
-            ImGui.SameLine(0f, 6f);
-            EditorUi.VerticalSeparator(18f, 3f);
-            ImGui.SameLine(0f, 6f);
+        if (actions.OpenFile)
+        {
+            _openFileAdditiveMode = false;
+            _modalFilePath = projectRoot;
+            _openFileModal = true;
+        }
 
-            if (EditorUi.SegmentedButton("WsVfx", EditorIcons.Sparkles + "  VFX & Look", _activeWorkspace == EditorWorkspaceKind.VfxLook, first: true, last: false, minWidth: 108f, height: BtnH, tooltip: "VFX & Look-Dev Studio"))
-            {
-                SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
-            }
+        if (actions.OpenSceneAdditive)
+        {
+            _openFileAdditiveMode = true;
+            _modalFilePath = projectRoot;
+            _openFileModal = true;
+        }
 
-            if (EditorUi.SegmentedButton("WsLevel", EditorIcons.Layers + "  Level", _activeWorkspace == EditorWorkspaceKind.Level, first: false, last: false, minWidth: 84f, height: BtnH, tooltip: "Level & Multi-Scene Placement Studio"))
+        if (!string.IsNullOrWhiteSpace(actions.OpenRecentProjectPath))
+        {
+            OpenRecentProject(actions.OpenRecentProjectPath, ref world, ref alloc);
+        }
+
+        if (actions.ImportTilemap)
+        {
+            if (_activeWorkspace != EditorWorkspaceKind.Level)
             {
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
             }
 
-            if (EditorUi.SegmentedButton("WsUi", EditorIcons.LayoutTemplate + "  UI Layout", _activeWorkspace == EditorWorkspaceKind.Ui, first: false, last: true, minWidth: 96f, height: BtnH, tooltip: "UI Layout Designer"))
+            if (!EditorPreferencesSystem.Current.Panels.Hierarchy)
             {
-                SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+                EditorPreferencesSystem.Current.Panels.Hierarchy = true;
+                MarkPreferencesModified();
             }
 
-            // Center: Out-of-process Play Transport controls (centered cleanly on the studio bar)
-            float leftEndX = ImGui.GetItemRectMax().X - barMin.X;
-            bool isPacking = _packController.IsPacking;
-            bool pendingPackPlay = _pendingPlayAfterPack && isPacking;
-            float playGroupW = _playController.State == EditorPlayState.Running
-                ? 215f
-                : (_playController.State == EditorPlayState.Building || pendingPackPlay ? 255f : 182f);
-            float targetCenterX = MathF.Max(leftEndX + 16f, (mainViewport.Size.X - playGroupW) * 0.5f);
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(targetCenterX);
-            DrawPlayToolbarControls(projectRoot, in world, BtnH);
-
-            // Right: Hot-Reload status pill + Pack Assets button
-            string liveText = _hotReloadEnabled ? "Live Reload" : "Reload Off";
-            bool hasStaleBundles = !isPacking && _packController.HasStaleBundles;
-            string packLabel = isPacking
-                ? _packController.StatusLabel
-                : (hasStaleBundles ? "Pack *" : "Pack");
-            float liveW = ImGui.CalcTextSize(EditorIcons.Radio + " " + liveText).X + 20f;
-            float packW = ImGui.CalcTextSize(EditorIcons.Package + " " + packLabel).X + 20f;
-            float rightGroupW = liveW + 6f + packW;
-            float rightStartX = mainViewport.Size.X - rightGroupW - 12f;
-            if (rightStartX > ImGui.GetItemRectMax().X - barMin.X + 14f)
-            {
-                ImGui.SameLine();
-                ImGui.SetCursorPosX(rightStartX);
-                EditorUi.IconTogglePill(
-                    "TbHotReload",
-                    EditorIcons.Radio,
-                    liveText,
-                    ref _hotReloadEnabled,
-                    $"File hot-reload watcher ({_hotReloadEventCount} events detected)",
-                    activeBg: new Vector4(0.11f, 0.36f, 0.23f, 0.90f),
-                    height: BtnH);
-
-                ImGui.SameLine(0f, 6f);
-                string packTooltip = isPacking
-                    ? $"Packing raw_assets/ bundle '{_packController.CurrentBundle}' into bundles/...\nClick to cancel packing."
-                    : (hasStaleBundles
-                        ? $"{_packController.StaleBundleCount} stale bundle(s): {_packController.StaleBundlesSummary}\nClick to pack all bundles now, or press F5 to auto-pack stale bundles on Play."
-                        : "All asset bundles are up to date.\nClick to manually rebuild all raw_assets/<bundle>/ folders into bundles/<bundle>.bpack via BringPacker.");
-                bool useAmberPack = isPacking || hasStaleBundles;
-                if (EditorUi.ToolbarButton(
-                        "TbPack",
-                        EditorIcons.Package,
-                        packLabel,
-                        packTooltip,
-                        enabled: true,
-                        fill: useAmberPack ? EditorTheme.WarningFill : null,
-                        hover: useAmberPack ? EditorTheme.WarningHover : null,
-                        active: useAmberPack ? EditorTheme.WarningActive : null,
-                        height: BtnH))
-                {
-                    if (isPacking)
-                    {
-                        CancelAssetPacking();
-                    }
-                    else
-                    {
-                        RunBringPacker(projectRoot);
-                    }
-                }
-            }
+            _levelWorkspace.RequestOpenImportTilemapModal();
         }
 
-        ImGui.End();
-        ImGui.PopStyleColor();
-        ImGui.PopStyleVar(3);
+        if (actions.Save)
+        {
+            SaveActiveDocument(in world, projectRoot);
+        }
+
+        if (actions.SaveAllScenes)
+        {
+            SaveAllLevelScenes();
+        }
+
+        if (actions.SaveAs)
+        {
+            BeginSaveAs("active", projectRoot);
+        }
+
+        if (actions.SaveVfxAs)
+        {
+            BeginSaveAs("vfx", projectRoot);
+        }
+
+        if (actions.SaveLookAs)
+        {
+            BeginSaveAs("look", projectRoot);
+        }
+
+        if (actions.ReloadFromDisk)
+        {
+            ReloadActiveDocument(ref world, ref alloc, projectRoot);
+        }
+
+        if (actions.SaveProjectManifest)
+        {
+            SaveProjectManifest(projectRoot, out _, out _);
+        }
+
+        if (actions.Exit)
+        {
+            RequestQuit();
+        }
+
+        if (actions.Undo)
+        {
+            PerformUndo(ref world, ref alloc, projectRoot);
+        }
+
+        if (actions.Redo)
+        {
+            PerformRedo(ref world, ref alloc, projectRoot);
+        }
+
+        if (actions.Duplicate)
+        {
+            PerformDuplicate();
+        }
+
+        if (actions.Delete)
+        {
+            PerformDelete();
+        }
+
+        if (actions.GroupUnderEmpty && _activeWorkspace == EditorWorkspaceKind.Level)
+        {
+            _levelWorkspace.TryGroupSelectedUnderEmpty(_console);
+        }
+
+        if (actions.OpenPreferences)
+        {
+            OpenPreferencesPanel(actions.OpenPreferencesTab);
+        }
+
+        if (actions.SwitchTo2D)
+        {
+            if (_activeWorkspace != EditorWorkspaceKind.Level)
+            {
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            }
+
+            _levelWorkspace.SetViewportMode(LevelViewportMode.View2D);
+        }
+
+        if (actions.SwitchTo3D)
+        {
+            if (_activeWorkspace != EditorWorkspaceKind.Level)
+            {
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+            }
+
+            _levelWorkspace.SetViewportMode(LevelViewportMode.View3D);
+        }
+
+        if (actions.ToggleReferenceGrid)
+        {
+            _levelWorkspace.Gizmos.ShowGrid = !_levelWorkspace.Gizmos.ShowGrid;
+        }
+
+        if (actions.ToggleWireframes)
+        {
+            _levelWorkspace.Gizmos.ShowWireframes = !_levelWorkspace.Gizmos.ShowWireframes;
+        }
+
+        if (actions.FocusSelected && _activeWorkspace == EditorWorkspaceKind.Level)
+        {
+            _levelWorkspace.FocusSelected(in world);
+        }
+
+        if (actions.ThemeOrStyleChanged)
+        {
+            _themeDirty = true;
+            MarkPreferencesModified();
+        }
+        else if (actions.PreferencesChanged || actions.ToggleOverlays)
+        {
+            MarkPreferencesModified();
+        }
+
+        if (actions.SwitchWorkspaceRequested)
+        {
+            SwitchWorkspace(actions.RequestedWorkspace, ref world);
+        }
+
+        if (actions.OpenSaveLayoutModal)
+        {
+            _layoutState.OpenSaveLayoutModalRequested = true;
+        }
+
+        if (actions.ToggleMaximizeActivePanel)
+        {
+            EditorLayoutManager.ToggleMaximizePanel(ref _layoutState, GetMaximizeTargetPanelTitle());
+        }
+
+        if (actions.ResetDockLayout)
+        {
+            EditorLayoutManager.ResetToDefault(
+                ref _layoutState,
+                ref EditorPreferencesSystem.Current,
+                _lastDockSpaceId,
+                _lastDockPos,
+                _lastDockSize);
+            MarkPreferencesModified();
+        }
+
+        if (actions.PlayOrRestart)
+        {
+            StartOrRestartPlay(projectRoot, in world);
+        }
+
+        if (actions.StopPlay)
+        {
+            StopPlay();
+        }
+
+        if (actions.TogglePause && _activeWorkspace == EditorWorkspaceKind.VfxLook)
+        {
+            _vfxWorkspace.IsPlaying = !_vfxWorkspace.IsPlaying;
+        }
+
+        if (actions.StepFrame && _activeWorkspace == EditorWorkspaceKind.VfxLook)
+        {
+            _vfxWorkspace.IsPlaying = false;
+            _pendingVfxStepFrame = true;
+        }
+
+        if (actions.PlaySourceChanged)
+        {
+            _playController.Source = actions.NewPlaySource;
+        }
+
+        if (actions.ToggleLaunchWindowed)
+        {
+            _playController.LaunchWindowed = !_playController.LaunchWindowed;
+        }
+
+        if (actions.ToggleAutoSaveOnPlay)
+        {
+            _playController.AutoSaveOnPlay = !_playController.AutoSaveOnPlay;
+            EditorPreferencesSystem.Current.AutoSaveOnPlay = _playController.AutoSaveOnPlay;
+            MarkPreferencesModified();
+        }
+
+        if (actions.ToggleAutoPackStaleOnPlay)
+        {
+            _autoPackStaleOnPlay = !_autoPackStaleOnPlay;
+        }
+
+        if (actions.PackAssets)
+        {
+            RunBringPacker(projectRoot);
+        }
+
+        if (actions.CancelPack)
+        {
+            CancelAssetPacking();
+        }
+
+        if (actions.OpenSpriteSliceEditor)
+        {
+            OpenSpriteSliceEditorFromSelection(projectRoot);
+        }
+
+        if (actions.ToggleHotReload)
+        {
+            _hotReloadEnabled = !_hotReloadEnabled;
+            EditorPreferencesSystem.Current.HotReloadEnabled = _hotReloadEnabled;
+            MarkPreferencesModified();
+        }
+
+        if (actions.OpenCommandPalette)
+        {
+            EditorCommandPalette.Open(ref _commandPaletteState);
+        }
+
+        if (actions.SelectionBack)
+        {
+            NavigateSelectionHistory(forward: false, ref world);
+        }
+
+        if (actions.SelectionForward)
+        {
+            NavigateSelectionHistory(forward: true, ref world);
+        }
+
+        if (actions.OpenConsole)
+        {
+            EditorPreferencesSystem.Current.Panels.Console = true;
+            if (EditorLayoutManager.HasMaximizedPanel(in _layoutState) &&
+                !EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Console))
+            {
+                EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+            }
+
+            _focusConsoleNextFrame = true;
+            MarkPreferencesModified();
+        }
+
+        if (actions.ResetPreferences)
+        {
+            EditorPreferencesSystem.ResetToDefaults(saveIfPersisting: EditorPreferencesSystem.PersistToDisk);
+            EditorPreferencesSystem.Current.AutoSaveOnPlay = true;
+            SyncAppFromPreferences();
+            _themeDirty = true;
+            EditorLayoutManager.ResetToDefault(
+                ref _layoutState,
+                ref EditorPreferencesSystem.Current,
+                _lastDockSpaceId,
+                _lastDockPos,
+                _lastDockSize);
+            _preferencesDirty = false;
+            _console.Info("Reset editor preferences and docking layout to defaults.");
+        }
     }
 
-    private void DrawPlayToolbarControls(string projectRoot, in EngineWorld world, float btnHeight)
+    private void OpenPreferencesPanel(PreferencesTab? tab = null)
     {
-        EditorPlayState playState = _playController.State;
-        bool pendingPackPlay = _pendingPlayAfterPack && _packController.IsPacking;
-        if (pendingPackPlay)
+        if (tab.HasValue)
         {
-            if (EditorUi.ToolbarButton(
-                "TbStopPackPlay",
-                EditorIcons.Stop,
-                "Stop (Packing...)",
-                "Cancel stale asset packing and pending game launch (Shift+F5)",
-                fill: EditorTheme.WarningFill,
-                hover: EditorTheme.WarningHover,
-                active: EditorTheme.WarningActive,
-                height: btnHeight))
-            {
-                StopPlay();
-            }
+            _preferencesWindowState.ActiveTab = tab.Value;
         }
-        else if (playState == EditorPlayState.Idle)
+
+        bool wasOpen = EditorPreferencesSystem.Current.Panels.Preferences;
+        EditorPreferencesSystem.Current.Panels.Preferences = true;
+        if (EditorLayoutManager.HasMaximizedPanel(in _layoutState) &&
+            !EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Preferences))
         {
-            string modeLabel = _playController.Source == EditorPlaySource.BuildAndPlay ? "Build & Play" : "Published Exe";
-            if (EditorUi.ToolbarButton(
-                "TbPlay",
-                EditorIcons.Play,
-                "Play",
-                $"Play game (F5) — {modeLabel}",
-                fill: EditorTheme.SuccessFill,
-                hover: EditorTheme.SuccessHover,
-                active: EditorTheme.SuccessActive,
-                height: btnHeight))
-            {
-                StartOrRestartPlay(projectRoot, in world);
-            }
+            EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
         }
-        else if (playState == EditorPlayState.Building)
+
+        _focusPreferencesNextFrame = true;
+        if (!wasOpen)
         {
-            if (EditorUi.ToolbarButton(
-                "TbStopBuild",
-                EditorIcons.Stop,
-                "Building...",
-                "Cancel active build (Shift+F5)",
-                fill: EditorTheme.WarningFill,
-                hover: EditorTheme.WarningHover,
-                active: EditorTheme.WarningActive,
-                height: btnHeight))
+            _centerPreferencesNextFrame = true;
+        }
+
+        MarkPreferencesModified();
+    }
+
+    private void OpenSpriteSliceEditorFromSelection(string projectRoot)
+    {
+        if (_assetBrowser.TryGetSelectedAsset(out ProjectAssetItem selected) && selected.IsImage2D)
+        {
+            _spriteSliceEditor.Open(selected.FullPath, projectRoot, _console);
+            return;
+        }
+
+        if (_assetBrowser.SpriteRegionAssets.Count > 0)
+        {
+            _spriteSliceEditor.Open(_assetBrowser.SpriteRegionAssets[0].FullPath, projectRoot, _console);
+            return;
+        }
+
+        _console.Warn("Select a PNG/JPG sprite in the Asset Browser to open the Sprite Slice Editor.");
+    }
+
+    private void OpenRecentProject(string targetPath, ref EngineWorld world, ref EngineAllocators alloc)
+    {
+        if (HasAnyUnsavedChanges())
+        {
+            _console.Warn("Save or discard unsaved changes before switching projects.");
+            return;
+        }
+
+        string trimmed = targetPath.Trim();
+        string fullTarget;
+        try
+        {
+            fullTarget = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex)
+        {
+            _console.Error($"Invalid recent project path '{targetPath}': {ex.Message}");
+            return;
+        }
+
+        string newRoot;
+        string? newBprojPath = null;
+        BringProjectData newProjectData = default;
+        bool hasNewProj = false;
+
+        if (File.Exists(fullTarget) && fullTarget.EndsWith(".bproj", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!BringProjectSystem.TryLoadFromFile(fullTarget, out newProjectData, out string loadErr))
             {
-                StopPlay();
+                _console.Error($"Failed to open recent project '{fullTarget}': {loadErr}");
+                return;
+            }
+
+            hasNewProj = true;
+            newBprojPath = fullTarget;
+            newRoot = Path.GetDirectoryName(fullTarget) ?? Directory.GetCurrentDirectory();
+        }
+        else if (Directory.Exists(fullTarget))
+        {
+            newRoot = fullTarget;
+            if (BringProjectSystem.TryFindInDirectory(newRoot, out string foundPath, out BringProjectData foundData, out _))
+            {
+                hasNewProj = true;
+                newBprojPath = foundPath;
+                newProjectData = foundData;
             }
         }
         else
         {
-            if (EditorUi.ToolbarButton(
-                "TbStopRun",
-                EditorIcons.Stop,
-                "Stop",
-                "Stop running game (Shift+F5)",
-                fill: EditorTheme.DangerFill,
-                hover: EditorTheme.DangerHover,
-                active: EditorTheme.DangerActive,
-                height: btnHeight))
-            {
-                StopPlay();
-            }
-
-            ImGui.SameLine(0f, 4f);
-            if (EditorUi.ToolbarButton("TbRestart", EditorIcons.Restart, null, "Stop and relaunch game (F5)", height: btnHeight))
-            {
-                StartOrRestartPlay(projectRoot, in world);
-            }
+            _console.Error($"Recent project path no longer exists: '{fullTarget}'.");
+            return;
         }
 
-        // Quick Build & Play vs Published Exe mode chip
-        ImGui.SameLine(0f, 6f);
-        bool isBuildMode = _playController.Source == EditorPlaySource.BuildAndPlay;
-        string srcIcon = isBuildMode ? EditorIcons.Hammer : EditorIcons.Package;
-        string srcLabel = isBuildMode ? "Build" : "Exe";
-        if (EditorUi.ToolbarButton(
-            "TbPlayMode",
-            srcIcon,
-            srcLabel,
-            isBuildMode
-                ? "Play mode: Build & Play (compiles source .csproj). Click to switch to Published Exe."
-                : "Play mode: Published Exe (launches dist/). Click to switch to Build & Play.",
-            enabled: playState != EditorPlayState.Building && !pendingPackPlay,
-            height: btnHeight))
+        _projectRoot = newRoot;
+        _hasProjectData = hasNewProj;
+        _projectData = newProjectData;
+        _projectFilePath = newBprojPath;
+        _projectName = hasNewProj ? newProjectData.Name.ToString() : DeriveProjectNameFromDirectory(newRoot);
+
+        _thumbnailCache.InvalidateAll();
+        _assetBrowser.SetProjectRoot(_projectRoot);
+        _stageAssets.RefreshProjectIndex(_projectRoot, ref world, reloadLoadedAssets: true);
+        _stageAssets.LogPendingIndexWarnings(_console);
+        _packController.RefreshStaleStatus(_projectRoot);
+        _uiWorkspace.SetProjectRoot(_projectRoot);
+
+        if (_activeWatchPtr != null)
         {
-            _playController.Source = isBuildMode ? EditorPlaySource.PublishedExe : EditorPlaySource.BuildAndPlay;
+            StopProjectWatches(_activeWatchPtr);
+            StartProjectWatches(_activeWatchPtr, _projectRoot);
         }
 
-        // Quick --windowed launch toggle pill
-        ImGui.SameLine(0f, 4f);
-        bool launchWin = _playController.LaunchWindowed;
-        if (EditorUi.IconTogglePill("TbWindowed", EditorIcons.AppWindow, null, ref launchWin, "Launch game in windowed mode (--windowed)", height: btnHeight))
+        if (hasNewProj &&
+            newProjectData.StartupScene.Length > 0 &&
+            BringProjectSystem.TryResolveProjectPath(_projectRoot, newProjectData.StartupScene.ToString().AsSpan(), out string startupPath) &&
+            File.Exists(startupPath))
         {
-            _playController.LaunchWindowed = launchWin;
+            OpenDocumentFile(startupPath, ref world, ref alloc, _projectRoot);
+        }
+
+        EditorPreferencesSystem.PushRecentProject(newBprojPath ?? _projectRoot, saveIfPersisting: true);
+        _console.Info($"Opened project '{_projectName}' ('{_projectRoot}').");
+    }
+
+    private void DrawPreferencesPanel()
+    {
+        ref EditorPanelVisibility panels = ref EditorPreferencesSystem.Current.Panels;
+        if (!EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Preferences, panels.Preferences))
+        {
+            return;
+        }
+
+        ImGuiWindowFlags prefFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Preferences, _lastDockPos, _lastDockSize);
+        if (_focusPreferencesNextFrame)
+        {
+            ImGui.SetNextWindowFocus();
+            _focusPreferencesNextFrame = false;
+        }
+
+        if (_centerPreferencesNextFrame && !EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Preferences))
+        {
+            ImGuiViewportPtr vp = ImGui.GetMainViewport();
+            float scale = EditorTheme.ActiveScale;
+            float prefW = MathF.Min(MathF.Round(760f * scale), MathF.Max(560f, vp.Size.X - 80f));
+            float prefH = MathF.Min(MathF.Round(510f * scale), MathF.Max(360f, vp.Size.Y - 110f));
+            Vector2 center = vp.Pos + vp.Size * 0.5f;
+            ImGui.SetNextWindowPos(center, ImGuiCond.Always, new Vector2(0.5f, 0.5f));
+            ImGui.SetNextWindowSize(new Vector2(prefW, prefH), ImGuiCond.Always);
+            _centerPreferencesNextFrame = false;
+        }
+
+        bool prevOpen = panels.Preferences;
+        EditorPreferencesWindow.Draw(
+            ref _preferencesWindowState,
+            ref EditorPreferencesSystem.Current,
+            ref _layoutState,
+            ref panels.Preferences,
+            prefFlags,
+            out bool themeOrStyleChanged,
+            out bool resetLayoutRequested,
+            out bool saveLayoutRequested,
+            out EditorLayoutPreset? applyPresetRequested,
+            out string? loadUserLayoutRequested);
+
+        if (prevOpen != panels.Preferences)
+        {
+            if (!panels.Preferences && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Preferences))
+            {
+                EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+            }
+
+            MarkPreferencesModified();
+        }
+
+        if (themeOrStyleChanged)
+        {
+            _themeDirty = true;
+            MarkPreferencesModified();
+        }
+
+        if (resetLayoutRequested)
+        {
+            EditorLayoutManager.ResetToDefault(
+                ref _layoutState,
+                ref EditorPreferencesSystem.Current,
+                _lastDockSpaceId,
+                _lastDockPos,
+                _lastDockSize);
+            MarkPreferencesModified();
+        }
+
+        if (saveLayoutRequested)
+        {
+            _layoutState.OpenSaveLayoutModalRequested = true;
+        }
+
+        if (applyPresetRequested.HasValue)
+        {
+            EditorLayoutManager.RequestBuiltInPreset(ref _layoutState, applyPresetRequested.Value);
+            MarkPreferencesModified();
+        }
+
+        if (!string.IsNullOrEmpty(loadUserLayoutRequested))
+        {
+            EditorLayoutManager.RequestUserLayout(ref _layoutState, loadUserLayoutRequested);
+            MarkPreferencesModified();
+        }
+
+        if (_preferencesWindowState.DirtyFlag)
+        {
+            _preferencesWindowState.DirtyFlag = false;
+            SyncAppFromPreferences();
+            MarkPreferencesModified();
         }
     }
 
-    private void DrawStudioStatusBar()
+    private void DrawCommandPalette(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
-        ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
-        float barY = mainViewport.Pos.Y + mainViewport.Size.Y - EditorTheme.StatusBarHeight;
-        ImGui.SetNextWindowPos(new Vector2(mainViewport.Pos.X, barY));
-        ImGui.SetNextWindowSize(new Vector2(mainViewport.Size.X, EditorTheme.StatusBarHeight));
-        ImGui.SetNextWindowViewport(mainViewport.ID);
-
-        ImGuiWindowFlags flags = ImGuiWindowFlags.NoTitleBar |
-                                 ImGuiWindowFlags.NoResize |
-                                 ImGuiWindowFlags.NoMove |
-                                 ImGuiWindowFlags.NoScrollbar |
-                                 ImGuiWindowFlags.NoScrollWithMouse |
-                                 ImGuiWindowFlags.NoSavedSettings |
-                                 ImGuiWindowFlags.NoDocking |
-                                 ImGuiWindowFlags.NoNavFocus;
-
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 3f));
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, new Vector2(32f, EditorTheme.StatusBarHeight));
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, new Vector4(0.067f, 0.075f, 0.092f, 1.00f));
-        if (ImGui.Begin("##BringStudioStatusBar", flags))
+        if (!_commandPaletteState.IsOpen)
         {
-            Vector2 pos = ImGui.GetWindowPos();
-            ImGui.GetWindowDrawList().AddLine(pos, new Vector2(pos.X + ImGui.GetWindowSize().X, pos.Y), EditorTheme.ColorU32(EditorTheme.BorderSubtle), 1f);
-
-            bool smallFont = EditorUi.PushFontSize(12.5f);
-
-            // Left: Workspace icon + active document breadcrumb
-            string wsIcon = _activeWorkspace switch
-            {
-                EditorWorkspaceKind.VfxLook => EditorIcons.Sparkles,
-                EditorWorkspaceKind.Ui => EditorIcons.LayoutTemplate,
-                _ => EditorIcons.Layers,
-            };
-            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.AccentBright);
-            ImGui.TextUnformatted(wsIcon);
-            ImGui.PopStyleColor();
-            ImGui.SameLine(0f, 6f);
-            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
-            ImGui.TextUnformatted(GetActiveDocumentBanner());
-            ImGui.PopStyleColor();
-
-            if (_playController.State != EditorPlayState.Idle)
-            {
-                ImGui.SameLine(0f, 12f);
-                bool building = _playController.State == EditorPlayState.Building;
-                ImGui.PushStyleColor(ImGuiCol.Text, building ? EditorTheme.Warning : EditorTheme.Success);
-                ImGui.TextUnformatted(building ? EditorIcons.Hammer + "  Building project..." : EditorIcons.Play + "  Game Running");
-                ImGui.PopStyleColor();
-            }
-            else if (_pendingPlayAfterPack && _packController.IsPacking)
-            {
-                ImGui.SameLine(0f, 12f);
-                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
-                ImGui.TextUnformatted(EditorIcons.Package + "  Packing stale bundles...");
-                ImGui.PopStyleColor();
-            }
-
-            float leftEndX = ImGui.GetItemRectMax().X - pos.X;
-
-            // Right: Error/Warn summary + Viewport resolution + FPS/ms in monospace
-            bool mono = EditorUi.PushMono(12.0f);
-            uint vpW = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasWidth : _viewportRenderWidth;
-            uint vpH = _activeWorkspace == EditorWorkspaceKind.Ui ? (uint)_uiWorkspace.CanvasHeight : _viewportRenderHeight;
-            float fps = _smoothedDt > 1e-5f ? 1f / _smoothedDt : 60f;
-            float ms = _smoothedDt * 1000f;
-            string perfStr = $"{vpW}x{vpH}  ·  {fps:F0} FPS ({ms:F1} ms)";
-            string errStr = $"{EditorIcons.CircleX} {_console.ErrorCount}";
-            string wrnStr = $"{EditorIcons.AlertTriangle} {_console.WarnCount}";
-
-            float totalRightW = ImGui.CalcTextSize(errStr).X + ImGui.CalcTextSize(wrnStr).X + ImGui.CalcTextSize(perfStr).X + 34f;
-            float rx = MathF.Max(leftEndX + 12f, mainViewport.Size.X - totalRightW - 10f);
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(rx);
-
-            ImGui.PushStyleColor(ImGuiCol.Text, _console.ErrorCount > 0 ? EditorTheme.Danger : EditorTheme.TextMuted);
-            ImGui.TextUnformatted(errStr);
-            ImGui.PopStyleColor();
-            ImGui.SameLine(0f, 8f);
-            ImGui.PushStyleColor(ImGuiCol.Text, _console.WarnCount > 0 ? EditorTheme.Warning : EditorTheme.TextMuted);
-            ImGui.TextUnformatted(wrnStr);
-            ImGui.PopStyleColor();
-            ImGui.SameLine(0f, 14f);
-            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
-            ImGui.TextUnformatted(perfStr);
-            ImGui.PopStyleColor();
-
-            EditorUi.PopFont(mono);
-            EditorUi.PopFont(smallFont);
+            return;
         }
 
-        ImGui.End();
-        ImGui.PopStyleColor();
-        ImGui.PopStyleVar(4);
+        PopulateCommandPaletteItems();
+        if (EditorCommandPalette.Draw(
+                ref _commandPaletteState,
+                CollectionsMarshal.AsSpan(_commandPaletteItems),
+                out CommandPaletteItem executed))
+        {
+            ExecuteCommandPaletteItem(in executed, ref world, ref alloc, projectRoot);
+        }
+    }
+
+    private void PopulateCommandPaletteItems()
+    {
+        _commandPaletteItems.Clear();
+
+        // 1. Core Studio Actions
+        _commandPaletteItems.Add(new CommandPaletteItem("act:save", "Save Active Document", "File", CommandPaletteCategory.Actions, EditorIcons.Save, "Ctrl+S"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:save_all", "Save All Level Scenes", "File", CommandPaletteCategory.Actions, EditorIcons.Save, "Ctrl+Shift+S"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:undo", "Undo", "Edit", CommandPaletteCategory.Actions, EditorIcons.Undo, "Ctrl+Z"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:redo", "Redo", "Edit", CommandPaletteCategory.Actions, EditorIcons.Redo, "Ctrl+Y"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:duplicate", "Duplicate Selected", "Edit", CommandPaletteCategory.Actions, EditorIcons.Copy, "Ctrl+D"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:delete", "Delete Selected", "Edit", CommandPaletteCategory.Actions, EditorIcons.Trash, "Del"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:group_empty", "Group Selected Under Empty Parent", "Level Hierarchy", CommandPaletteCategory.Actions, EditorIcons.FolderPlus, "Ctrl+Shift+G"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:play", "Play / Restart Game", "Tools", CommandPaletteCategory.Actions, EditorIcons.Play, "F5"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:stop", "Stop Game / Build", "Tools", CommandPaletteCategory.Actions, EditorIcons.Stop, "Shift+F5"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:pack", "Pack Asset Bundles (raw_assets -> bundles)", "Tools", CommandPaletteCategory.Actions, EditorIcons.Package));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:ws_level", "Switch to Level Placement Workspace", "Workspace", CommandPaletteCategory.Actions, EditorIcons.Layers));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:ws_ui", "Switch to UI Layout Designer Workspace", "Workspace", CommandPaletteCategory.Actions, EditorIcons.LayoutTemplate));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:ws_vfx", "Switch to VFX & Look-Dev Workspace", "Workspace", CommandPaletteCategory.Actions, EditorIcons.Sparkles));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:toggle_2d3d", "Toggle Level 2D / 3D Viewport", "Viewport", CommandPaletteCategory.Actions, EditorIcons.Cuboid));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:focus", "Focus Selected in Viewport", "Viewport", CommandPaletteCategory.Actions, EditorIcons.Focus, "F"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:overlays_menu", "Open Viewport Overlays Menu", "Viewport", CommandPaletteCategory.Actions, EditorIcons.Eye, "`"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:hot_reload", "Toggle Live Hot-Reload Watcher", "Tools", CommandPaletteCategory.Actions, EditorIcons.Radio));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:prefs", "Open Editor Preferences", "Edit", CommandPaletteCategory.Actions, EditorIcons.Settings, "Ctrl+,"));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:hist_back", "Selection History Back", "Navigation", CommandPaletteCategory.Actions, EditorIcons.ChevronLeft, "Ctrl+Shift+["));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:hist_fwd", "Selection History Forward", "Navigation", CommandPaletteCategory.Actions, EditorIcons.ChevronRight, "Ctrl+Shift+]"));
+
+        // 2. Panels & Layouts
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:toggle_max", "Maximize / Restore Active Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Maximize2, "Shift+Space"));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:hierarchy", "Toggle Hierarchy Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.FolderTree));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:viewport", "Toggle Viewport Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Monitor));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:inspector", "Toggle Inspector Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.SlidersHorizontal));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:assetbrowser", "Toggle Asset Browser Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.FolderOpen));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:console", "Show & Focus Console Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Terminal));
+        _commandPaletteItems.Add(new CommandPaletteItem("panel:preferences", "Show & Focus Preferences Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Settings, "Ctrl+,"));
+
+        for (int i = 0; i <= (int)EditorLayoutPreset.FocusedViewport; i++)
+        {
+            EditorLayoutPreset preset = (EditorLayoutPreset)i;
+            _commandPaletteItems.Add(new CommandPaletteItem(
+                "layout:preset",
+                $"Layout: {EditorLayoutManager.GetPresetDisplayName(preset)}",
+                "Built-in Docking Layout",
+                CommandPaletteCategory.PanelsAndLayouts,
+                EditorIcons.LayoutGrid,
+                string.Empty,
+                payloadIndex: i));
+        }
+
+        string[] userLayouts = EditorPreferencesSystem.ListUserLayouts();
+        for (int i = 0; i < userLayouts.Length; i++)
+        {
+            _commandPaletteItems.Add(new CommandPaletteItem(
+                "layout:user",
+                $"Layout: {userLayouts[i]}",
+                "Saved User Layout",
+                CommandPaletteCategory.PanelsAndLayouts,
+                EditorIcons.Star,
+                string.Empty,
+                payloadIndex: i,
+                payloadString: userLayouts[i]));
+        }
+
+        _commandPaletteItems.Add(new CommandPaletteItem("layout:save", "Save Current Layout...", "Layouts", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Save));
+        _commandPaletteItems.Add(new CommandPaletteItem("layout:reset", "Reset Default Layout", "Layouts", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.RotateCcw));
+
+        // 3. Themes, Densities & Rounding
+        for (int i = 0; i <= (int)EditorThemePreset.HighContrast; i++)
+        {
+            EditorThemePreset theme = (EditorThemePreset)i;
+            _commandPaletteItems.Add(new CommandPaletteItem(
+                "theme:preset",
+                $"Theme: {EditorTheme.GetThemeDisplayName(theme)}",
+                "Appearance Theme",
+                CommandPaletteCategory.Themes,
+                EditorIcons.Palette,
+                string.Empty,
+                payloadIndex: i));
+        }
+
+        for (int i = 0; i <= (int)EditorDensityPreset.Comfortable; i++)
+        {
+            EditorDensityPreset density = (EditorDensityPreset)i;
+            _commandPaletteItems.Add(new CommandPaletteItem(
+                "density:preset",
+                $"Density: {density}",
+                "UI Spacing Density",
+                CommandPaletteCategory.Themes,
+                EditorIcons.SlidersHorizontal,
+                string.Empty,
+                payloadIndex: i));
+        }
+
+        // 4. Current Workspace Scene Objects / UI Widgets
+        if (_activeWorkspace == EditorWorkspaceKind.Level)
+        {
+            _levelSearchScratch.Clear();
+            _levelWorkspace.CollectHierarchySearchItems(_levelSearchScratch);
+            for (int i = 0; i < _levelSearchScratch.Count; i++)
+            {
+                LevelHierarchySearchItem item = _levelSearchScratch[i];
+                _commandPaletteItems.Add(new CommandPaletteItem(
+                    "obj:level",
+                    item.Name,
+                    item.Subtitle,
+                    CommandPaletteCategory.SceneObjects,
+                    item.Icon,
+                    string.Empty,
+                    payloadIndex: i));
+            }
+        }
+        else if (_activeWorkspace == EditorWorkspaceKind.Ui)
+        {
+            _uiSearchScratch.Clear();
+            _uiWorkspace.CollectHierarchySearchItems(_uiSearchScratch);
+            for (int i = 0; i < _uiSearchScratch.Count; i++)
+            {
+                UiHierarchySearchItem item = _uiSearchScratch[i];
+                _commandPaletteItems.Add(new CommandPaletteItem(
+                    "obj:ui",
+                    item.Name,
+                    $"{item.Kind} · #{item.Id}",
+                    CommandPaletteCategory.SceneObjects,
+                    item.Icon,
+                    string.Empty,
+                    payloadIndex: item.Index));
+            }
+        }
+        else
+        {
+            _commandPaletteItems.Add(new CommandPaletteItem("obj:vfx_tab", "VFX Particle Emitter", "VFX & Look-Dev Tab", CommandPaletteCategory.SceneObjects, EditorIcons.Sparkles, string.Empty, payloadIndex: 0));
+            _commandPaletteItems.Add(new CommandPaletteItem("obj:vfx_tab", "Scene Lighting & Shadows", "VFX & Look-Dev Tab", CommandPaletteCategory.SceneObjects, EditorIcons.Sun, string.Empty, payloadIndex: 1));
+            _commandPaletteItems.Add(new CommandPaletteItem("obj:vfx_tab", "Post-FX & Tone Mapping", "VFX & Look-Dev Tab", CommandPaletteCategory.SceneObjects, EditorIcons.Palette, string.Empty, payloadIndex: 2));
+        }
+
+        // 5. Project Assets
+        _assetSearchScratch.Clear();
+        _assetBrowser.CollectSearchableAssets(_assetSearchScratch);
+        for (int i = 0; i < _assetSearchScratch.Count; i++)
+        {
+            SearchableAssetInfo asset = _assetSearchScratch[i];
+            _commandPaletteItems.Add(new CommandPaletteItem(
+                "asset:select",
+                asset.FileName,
+                $"{asset.CategoryLabel} · {asset.RelativePath}",
+                CommandPaletteCategory.Assets,
+                asset.Icon,
+                string.Empty,
+                payloadIndex: asset.ItemIndex,
+                payloadString: asset.RelativePath));
+        }
+    }
+
+    private void ExecuteCommandPaletteItem(
+        in CommandPaletteItem item,
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        string projectRoot)
+    {
+        switch (item.Id)
+        {
+            case "act:save":
+                SaveActiveDocument(in world, projectRoot);
+                break;
+
+            case "act:save_all":
+                SaveAllLevelScenes();
+                break;
+
+            case "act:undo":
+                PerformUndo(ref world, ref alloc, projectRoot);
+                break;
+
+            case "act:redo":
+                PerformRedo(ref world, ref alloc, projectRoot);
+                break;
+
+            case "act:duplicate":
+                PerformDuplicate();
+                break;
+
+            case "act:delete":
+                PerformDelete();
+                break;
+
+            case "act:group_empty":
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.TryGroupSelectedUnderEmpty(_console);
+                }
+
+                break;
+
+            case "act:play":
+                StartOrRestartPlay(projectRoot, in world);
+                break;
+
+            case "act:stop":
+                StopPlay();
+                break;
+
+            case "act:pack":
+                RunBringPacker(projectRoot);
+                break;
+
+            case "act:ws_level":
+                SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                break;
+
+            case "act:ws_ui":
+                SwitchWorkspace(EditorWorkspaceKind.Ui, ref world);
+                break;
+
+            case "act:ws_vfx":
+                SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+                break;
+
+            case "act:toggle_2d3d":
+                if (_activeWorkspace != EditorWorkspaceKind.Level)
+                {
+                    SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
+                }
+
+                _levelWorkspace.SetViewportMode(_levelWorkspace.Is2DMode ? LevelViewportMode.View3D : LevelViewportMode.View2D);
+                break;
+
+            case "act:focus":
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.FocusSelected(in world);
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+                {
+                    _vfxWorkspace.ResetOrbitCamera();
+                }
+
+                break;
+
+            case "act:overlays_menu":
+                EditorViewportOverlays.OpenOverlaysMenu();
+                break;
+
+            case "act:hot_reload":
+                _hotReloadEnabled = !_hotReloadEnabled;
+                EditorPreferencesSystem.Current.HotReloadEnabled = _hotReloadEnabled;
+                MarkPreferencesModified();
+                break;
+
+            case "act:prefs":
+                OpenPreferencesPanel();
+                break;
+
+            case "act:hist_back":
+                NavigateSelectionHistory(forward: false, ref world);
+                break;
+
+            case "act:hist_fwd":
+                NavigateSelectionHistory(forward: true, ref world);
+                break;
+
+            case "panel:toggle_max":
+                EditorLayoutManager.ToggleMaximizePanel(ref _layoutState, GetMaximizeTargetPanelTitle());
+                break;
+
+            case "panel:hierarchy":
+                EditorPreferencesSystem.Current.Panels.Hierarchy = !EditorPreferencesSystem.Current.Panels.Hierarchy;
+                MarkPreferencesModified();
+                break;
+
+            case "panel:viewport":
+                EditorPreferencesSystem.Current.Panels.Viewport = !EditorPreferencesSystem.Current.Panels.Viewport;
+                MarkPreferencesModified();
+                break;
+
+            case "panel:inspector":
+                EditorPreferencesSystem.Current.Panels.Inspector = !EditorPreferencesSystem.Current.Panels.Inspector;
+                MarkPreferencesModified();
+                break;
+
+            case "panel:assetbrowser":
+                EditorPreferencesSystem.Current.Panels.AssetBrowser = !EditorPreferencesSystem.Current.Panels.AssetBrowser;
+                MarkPreferencesModified();
+                break;
+
+            case "panel:console":
+                EditorPreferencesSystem.Current.Panels.Console = true;
+                _focusConsoleNextFrame = true;
+                MarkPreferencesModified();
+                break;
+
+            case "panel:preferences":
+                OpenPreferencesPanel();
+                break;
+
+            case "layout:preset":
+                if (item.PayloadIndex >= 0 && item.PayloadIndex <= (int)EditorLayoutPreset.FocusedViewport)
+                {
+                    EditorLayoutPreset preset = (EditorLayoutPreset)item.PayloadIndex;
+                    EditorLayoutManager.RequestBuiltInPreset(ref _layoutState, preset);
+                    EditorPreferencesSystem.Current.ActiveLayoutPreset = preset;
+                    EditorPreferencesSystem.Current.ActiveLayoutName = EditorLayoutManager.GetPresetDisplayName(preset);
+                    MarkPreferencesModified();
+                }
+
+                break;
+
+            case "layout:user":
+                if (!string.IsNullOrWhiteSpace(item.PayloadString))
+                {
+                    EditorLayoutManager.RequestUserLayout(ref _layoutState, item.PayloadString);
+                    EditorPreferencesSystem.Current.ActiveLayoutName = item.PayloadString;
+                    MarkPreferencesModified();
+                }
+
+                break;
+
+            case "layout:save":
+                _layoutState.OpenSaveLayoutModalRequested = true;
+                break;
+
+            case "layout:reset":
+                EditorLayoutManager.ResetToDefault(
+                    ref _layoutState,
+                    ref EditorPreferencesSystem.Current,
+                    _lastDockSpaceId,
+                    _lastDockPos,
+                    _lastDockSize);
+                MarkPreferencesModified();
+                break;
+
+            case "theme:preset":
+                if (item.PayloadIndex >= 0 && item.PayloadIndex <= (int)EditorThemePreset.HighContrast)
+                {
+                    EditorPreferencesSystem.Current.Theme = (EditorThemePreset)item.PayloadIndex;
+                    _themeDirty = true;
+                    MarkPreferencesModified();
+                }
+
+                break;
+
+            case "density:preset":
+                if (item.PayloadIndex >= 0 && item.PayloadIndex <= (int)EditorDensityPreset.Comfortable)
+                {
+                    EditorPreferencesSystem.Current.Density = (EditorDensityPreset)item.PayloadIndex;
+                    _themeDirty = true;
+                    MarkPreferencesModified();
+                }
+
+                break;
+
+            case "obj:level":
+                if ((uint)item.PayloadIndex < (uint)_levelSearchScratch.Count)
+                {
+                    LevelHierarchySearchItem hit = _levelSearchScratch[item.PayloadIndex];
+                    EditorSelectionHistoryEntry entry = new(
+                        $"level:{hit.SceneIndex}:{(int)hit.Kind}:{hit.Index}",
+                        hit.Name,
+                        workspace: (int)EditorWorkspaceKind.Level,
+                        kind: (int)hit.Kind,
+                        index: hit.Index,
+                        subIndex: hit.SceneIndex);
+                    if (_levelWorkspace.TrySelectByHistoryEntry(in entry))
+                    {
+                        _levelWorkspace.FocusSelected(in world);
+                    }
+                }
+
+                break;
+
+            case "obj:ui":
+                if (item.PayloadIndex >= 0)
+                {
+                    EditorSelectionHistoryEntry entry = new(
+                        $"ui:{item.PayloadIndex}",
+                        item.Title,
+                        workspace: (int)EditorWorkspaceKind.Ui,
+                        kind: 0,
+                        index: item.PayloadIndex,
+                        subIndex: 0);
+                    _uiWorkspace.TrySelectByHistoryEntry(in entry);
+                }
+
+                break;
+
+            case "obj:vfx_tab":
+                if (item.PayloadIndex == 1)
+                {
+                    _vfxWorkspace.SelectLookTab();
+                }
+                else if (item.PayloadIndex == 2)
+                {
+                    _vfxWorkspace.SelectPostFxTab();
+                }
+                else
+                {
+                    _vfxWorkspace.SelectVfxTab();
+                }
+
+                break;
+
+            case "asset:select":
+                if (!string.IsNullOrWhiteSpace(item.PayloadString))
+                {
+                    EditorPreferencesSystem.Current.Panels.AssetBrowser = true;
+                    if (_assetBrowser.TrySelectAssetByPath(item.PayloadString, out ProjectAssetItem selectedAsset))
+                    {
+                        if (IsSupportedAuthoringExtension(selectedAsset.FullPath))
+                        {
+                            RequestGuardedAction(
+                                PendingDestructiveActionKind.OpenDocument,
+                                ref world,
+                                ref alloc,
+                                projectRoot,
+                                targetPath: selectedAsset.FullPath);
+                        }
+                        else
+                        {
+                            _console.Info($"Revealed asset in Asset Browser: '{selectedAsset.RelativePath}'.");
+                        }
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private void TrackSelectionHistory()
+    {
+        bool hasEntry = TryGetActiveWorkspaceSelectionEntry(out EditorSelectionHistoryEntry current);
+        if (_suppressSelectionHistoryRecord)
+        {
+            _suppressSelectionHistoryRecord = false;
+            _hasLastSelectionEntry = hasEntry;
+            _lastSelectionEntry = current;
+            return;
+        }
+
+        if (!hasEntry)
+        {
+            return;
+        }
+
+        if (!_hasLastSelectionEntry || !_lastSelectionEntry.EqualsEntry(in current))
+        {
+            _hasLastSelectionEntry = true;
+            _lastSelectionEntry = current;
+            _selectionHistory.Push(in current);
+        }
+    }
+
+    private bool TryGetActiveWorkspaceSelectionEntry(out EditorSelectionHistoryEntry entry)
+    {
+        return _activeWorkspace switch
+        {
+            EditorWorkspaceKind.Level => _levelWorkspace.TryGetCurrentSelectionEntry(out entry),
+            EditorWorkspaceKind.Ui => _uiWorkspace.TryGetCurrentSelectionEntry(out entry),
+            _ => _vfxWorkspace.TryGetCurrentSelectionEntry(out entry),
+        };
+    }
+
+    private void NavigateSelectionHistory(bool forward, ref EngineWorld world)
+    {
+        EditorSelectionHistoryEntry target;
+        bool ok = forward
+            ? _selectionHistory.GoForward(out target)
+            : _selectionHistory.GoBack(out target);
+        if (!ok)
+        {
+            return;
+        }
+
+        _suppressSelectionHistoryRecord = true;
+        EditorWorkspaceKind targetWs = target.Workspace switch
+        {
+            0 => EditorWorkspaceKind.VfxLook,
+            2 => EditorWorkspaceKind.Ui,
+            _ => EditorWorkspaceKind.Level,
+        };
+
+        if (_activeWorkspace != targetWs)
+        {
+            SwitchWorkspace(targetWs, ref world);
+        }
+
+        bool selected = targetWs switch
+        {
+            EditorWorkspaceKind.Level => _levelWorkspace.TrySelectByHistoryEntry(in target),
+            EditorWorkspaceKind.Ui => _uiWorkspace.TrySelectByHistoryEntry(in target),
+            _ => _vfxWorkspace.TrySelectByHistoryEntry(in target),
+        };
+
+        if (selected)
+        {
+            _hasLastSelectionEntry = true;
+            _lastSelectionEntry = target;
+        }
+    }
+
+    private void UpdateFocusedPanelTracking()
+    {
+        ImGuiContextPtr ctx = ImGui.GetCurrentContext();
+        if (ctx.Handle == null)
+        {
+            return;
+        }
+
+        string? navTitle = MatchPanelWindow(ctx.NavWindow);
+        if (navTitle != null)
+        {
+            EditorLayoutManager.TrackFocusedPanel(ref _layoutState, navTitle);
+        }
+    }
+
+    private string? GetMaximizeTargetPanelTitle()
+    {
+        ImGuiContextPtr ctx = ImGui.GetCurrentContext();
+        if (ctx.Handle != null)
+        {
+            string? hoveredTitle = MatchPanelWindow(ctx.HoveredWindow);
+            if (hoveredTitle != null)
+            {
+                return hoveredTitle;
+            }
+
+            string? navTitle = MatchPanelWindow(ctx.NavWindow);
+            if (navTitle != null)
+            {
+                return navTitle;
+            }
+        }
+
+        return _layoutState.LastFocusedPanelTitle;
+    }
+
+    private static string? MatchPanelWindow(ImGuiWindowPtr window)
+    {
+        if (window.Handle == null)
+        {
+            return null;
+        }
+
+        ImGuiWindowPtr root = window.RootWindow;
+        if (root.Handle == null)
+        {
+            root = window;
+        }
+
+        for (int i = 0; i < s_trackedPanelTitles.Length; i++)
+        {
+            ImGuiWindowPtr candidate = ImGuiP.FindWindowByName(s_trackedPanelTitles[i]);
+            if (candidate.Handle != null && candidate.Handle == root.Handle)
+            {
+                return s_trackedPanelTitles[i];
+            }
+        }
+
+        return null;
     }
 
     private bool CanActiveWorkspaceUndo() => _activeWorkspace switch
@@ -1334,173 +2218,178 @@ public sealed unsafe class EditorApp
         return _uiWorkspace.Doc.IsDirty;
     }
 
-    private void BuildDefaultDockLayout(uint dockspaceId, Vector2 dockPos, Vector2 dockSize)
-    {
-        ImGuiP.DockBuilderRemoveNode(dockspaceId);
-        ImGuiP.DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags.None);
-        ImGuiP.DockBuilderSetNodePos(dockspaceId, dockPos);
-        ImGuiP.DockBuilderSetNodeSize(dockspaceId, dockSize);
-
-        uint dockMain = dockspaceId;
-        uint dockLeft = 0u;
-        uint dockRight = 0u;
-        uint dockBottom = 0u;
-
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Left, 0.21f, &dockLeft, &dockMain);
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Right, 0.29f, &dockRight, &dockMain);
-        ImGuiP.DockBuilderSplitNode(dockMain, ImGuiDir.Down, 0.26f, &dockBottom, &dockMain);
-
-        ImGuiP.DockBuilderDockWindow(EditorPanels.Hierarchy, dockLeft);
-        ImGuiP.DockBuilderDockWindow(EditorPanels.Viewport, dockMain);
-        ImGuiP.DockBuilderDockWindow(EditorPanels.Inspector, dockRight);
-        ImGuiP.DockBuilderDockWindow(EditorPanels.AssetBrowser, dockBottom);
-        ImGuiP.DockBuilderDockWindow(EditorPanels.Console, dockBottom);
-        ImGuiP.DockBuilderFinish(dockspaceId);
-    }
-
     private void DrawActiveWorkspacePanels(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot, float dt)
     {
-        // 1. Left Hierarchy panel
-        if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+        ref EditorPanelVisibility panels = ref EditorPreferencesSystem.Current.Panels;
+
+        // 1. Left Hierarchy panel (closable & maximizable)
+        if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Hierarchy, panels.Hierarchy))
         {
-            _vfxWorkspace.DrawHierarchyPanel(ref world, projectRoot, ref alloc, _stageAssets, _console);
-        }
-        else if (_activeWorkspace == EditorWorkspaceKind.Level)
-        {
-            LevelHierarchyAction hierAction = _levelWorkspace.DrawHierarchyPanel(_console);
-            HandleLevelHierarchyAction(hierAction, ref world, ref alloc, projectRoot);
-        }
-        else
-        {
-            _uiWorkspace.DrawHierarchyPanel(_console);
-        }
-
-        // 2. Center Live Bring Engine Viewport (edge-to-edge canvas with dedicated slim header bar)
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
-        ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgCanvas);
-        if (ImGui.Begin(EditorPanels.Viewport))
-        {
-            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
-
-            // Dedicated slim viewport toolbar strip
-            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgElevated);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 5f));
-            if (ImGui.BeginChild("##ViewportHeaderBar", new Vector2(0f, 34f), ImGuiChildFlags.None, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
-            {
-                ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(6f, 4f));
-                if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
-                {
-                    _vfxWorkspace.DrawViewportToolbar(ref world, projectRoot, ref alloc, _stageAssets, _console);
-                }
-                else if (_activeWorkspace == EditorWorkspaceKind.Level)
-                {
-                    _levelWorkspace.DrawViewportToolbar(_console, in world);
-                }
-                else
-                {
-                    _uiWorkspace.DrawViewportToolbar();
-                }
-
-                ImGui.PopStyleVar();
-
-                Vector2 hbMin = ImGui.GetWindowPos();
-                Vector2 hbMax = hbMin + ImGui.GetWindowSize();
-                ImGui.GetWindowDrawList().AddLine(
-                    new Vector2(hbMin.X, hbMax.Y - 1f),
-                    new Vector2(hbMax.X, hbMax.Y - 1f),
-                    EditorTheme.ColorU32(EditorTheme.BorderSubtle),
-                    1f);
-            }
-
-            ImGui.EndChild();
-            ImGui.PopStyleVar();
-            ImGui.PopStyleColor();
-
-            Vector2 avail = ImGui.GetContentRegionAvail();
-            float availW = Math.Max(64f, avail.X);
-            float availH = Math.Max(64f, avail.Y);
-
-            Vector2 drawSize = new Vector2(availW, availH);
-            if (_activeWorkspace == EditorWorkspaceKind.Ui)
-            {
-                float padW = Math.Max(64f, availW - 24f);
-                float padH = Math.Max(64f, availH - 24f);
-                float targetAspect = (float)_uiWorkspace.CanvasWidth / Math.Max(1, _uiWorkspace.CanvasHeight);
-                float availAspect = padW / padH;
-                if (availAspect > targetAspect)
-                {
-                    drawSize = new Vector2(padH * targetAspect, padH);
-                }
-                else
-                {
-                    drawSize = new Vector2(padW, padW / targetAspect);
-                }
-
-                Vector2 cursor = ImGui.GetCursorPos();
-                ImGui.SetCursorPos(cursor + (new Vector2(availW, availH) - drawSize) * 0.5f);
-            }
-            else
-            {
-                ImGuiIOPtr io = ImGui.GetIO();
-                _viewportRenderWidth = (uint)Math.Clamp((int)(drawSize.X * io.DisplayFramebufferScale.X), 64, 4096);
-                _viewportRenderHeight = (uint)Math.Clamp((int)(drawSize.Y * io.DisplayFramebufferScale.Y), 64, 4096);
-            }
-
-            Vector2 imgMin = ImGui.GetCursorScreenPos();
-            ImGui.Image(ImGuiSdl3GpuRenderer.MakeTextureRef(ImGuiSdl3GpuRenderer.ViewportTextureId), drawSize);
-            bool hovered = ImGui.IsItemHovered();
-            ImGui.PopStyleVar();
-
-            if (_activeWorkspace == EditorWorkspaceKind.Ui)
-            {
-                ImGui.GetWindowDrawList().AddRect(
-                    imgMin - new Vector2(1f, 1f),
-                    imgMin + drawSize + new Vector2(1f, 1f),
-                    EditorTheme.ColorU32(EditorTheme.BorderLight, 0.65f),
-                    0f,
-                    ImDrawFlags.None,
-                    1f);
-            }
-
-            _lastViewportMin = imgMin;
-            _lastViewportSize = drawSize;
-            _lastViewportHovered = hovered;
-
+            ImGuiWindowFlags hierFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Hierarchy, _lastDockPos, _lastDockSize);
+            bool prevOpen = panels.Hierarchy;
             if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
             {
-                _vfxWorkspace.HandleViewportCameraInput(hovered);
-                _vfxWorkspace.DrawViewportOverlay(in world, imgMin, drawSize);
+                _vfxWorkspace.DrawHierarchyPanel(ref world, projectRoot, ref alloc, _stageAssets, _console, ref panels.Hierarchy, hierFlags);
             }
             else if (_activeWorkspace == EditorWorkspaceKind.Level)
             {
-                _levelWorkspace.HandleViewportInputAndOverlay(ref world, imgMin, drawSize, hovered, dt);
+                LevelHierarchyAction hierAction = _levelWorkspace.DrawHierarchyPanel(_console, ref panels.Hierarchy, hierFlags);
+                HandleLevelHierarchyAction(hierAction, ref world, ref alloc, projectRoot);
             }
             else
             {
-                _uiWorkspace.HandleViewportSelectionAndOverlay(imgMin, drawSize, hovered);
+                _uiWorkspace.DrawHierarchyPanel(_console, ref panels.Hierarchy, hierFlags);
+            }
+
+            if (prevOpen != panels.Hierarchy)
+            {
+                if (!panels.Hierarchy && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Hierarchy))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
             }
         }
 
-        ImGui.End();
-        ImGui.PopStyleColor();
-        ImGui.PopStyleVar();
+        // 2. Center Live Bring Engine Viewport (full edge-to-edge canvas with Unity 7 floating translucent overlays)
+        if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Viewport, panels.Viewport))
+        {
+            ImGuiWindowFlags vpFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Viewport, _lastDockPos, _lastDockSize);
+            bool prevOpen = panels.Viewport;
 
-        // 3. Right Inspector panel
-        if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
-        {
-            _vfxWorkspace.DrawInspectorPanel(ref world, projectRoot, ref alloc, _stageAssets, _assetBrowser);
-        }
-        else if (_activeWorkspace == EditorWorkspaceKind.Level)
-        {
-            LevelInspectorAction inspAction = _levelWorkspace.DrawInspectorPanel(
-                ref world,
-                _console,
-                _assetBrowser);
-            HandleLevelInspectorAction(inspAction, ref world, ref alloc, projectRoot);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+            ImGui.PushStyleColor(ImGuiCol.WindowBg, EditorTheme.BgCanvas);
+            if (ImGui.Begin(EditorPanels.Viewport, ref panels.Viewport, vpFlags))
+            {
+                if (ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
+                {
+                    EditorLayoutManager.TrackFocusedPanel(ref _layoutState, EditorPanels.Viewport);
+                }
+
+                Vector2 avail = ImGui.GetContentRegionAvail();
+                float availW = Math.Max(64f, avail.X);
+                float availH = Math.Max(64f, avail.Y);
+
+                Vector2 drawSize = new Vector2(availW, availH);
+                if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    float padW = Math.Max(64f, availW - 24f);
+                    float padH = Math.Max(64f, availH - 24f);
+                    float targetAspect = (float)_uiWorkspace.CanvasWidth / Math.Max(1, _uiWorkspace.CanvasHeight);
+                    float availAspect = padW / padH;
+                    if (availAspect > targetAspect)
+                    {
+                        drawSize = new Vector2(padH * targetAspect, padH);
+                    }
+                    else
+                    {
+                        drawSize = new Vector2(padW, padW / targetAspect);
+                    }
+
+                    Vector2 cursor = ImGui.GetCursorPos();
+                    ImGui.SetCursorPos(cursor + (new Vector2(availW, availH) - drawSize) * 0.5f);
+                }
+                else
+                {
+                    ImGuiIOPtr io = ImGui.GetIO();
+                    _viewportRenderWidth = (uint)Math.Clamp((int)(drawSize.X * io.DisplayFramebufferScale.X), 64, 4096);
+                    _viewportRenderHeight = (uint)Math.Clamp((int)(drawSize.Y * io.DisplayFramebufferScale.Y), 64, 4096);
+                }
+
+                Vector2 imgMin = ImGui.GetCursorScreenPos();
+                ImGui.Image(ImGuiSdl3GpuRenderer.MakeTextureRef(ImGuiSdl3GpuRenderer.ViewportTextureId), drawSize);
+                bool hovered = ImGui.IsItemHovered();
+
+                if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    ImGui.GetWindowDrawList().AddRect(
+                        imgMin - new Vector2(1f, 1f),
+                        imgMin + drawSize + new Vector2(1f, 1f),
+                        EditorTheme.ColorU32(EditorTheme.BorderLight, 0.65f),
+                        0f,
+                        ImDrawFlags.None,
+                        1f);
+                }
+
+                _lastViewportMin = imgMin;
+                _lastViewportSize = drawSize;
+
+                if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+                {
+                    _vfxWorkspace.DrawViewportOverlay(ref world, projectRoot, ref alloc, _stageAssets, _console, imgMin, drawSize);
+                    bool effectiveHovered = hovered && !EditorViewportOverlays.IsOverlayHovered && !EditorViewportOverlays.IsAnyOverlayActive;
+                    _lastViewportHovered = effectiveHovered;
+                    _vfxWorkspace.HandleViewportCameraInput(effectiveHovered);
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.HandleViewportInputAndOverlay(ref world, imgMin, drawSize, hovered, dt);
+                    _lastViewportHovered = hovered && !EditorViewportOverlays.IsOverlayHovered && !EditorViewportOverlays.IsAnyOverlayActive;
+                }
+                else
+                {
+                    _uiWorkspace.HandleViewportSelectionAndOverlay(imgMin, drawSize, hovered);
+                    _lastViewportHovered = hovered && !EditorViewportOverlays.IsOverlayHovered && !EditorViewportOverlays.IsAnyOverlayActive;
+                }
+            }
+            else
+            {
+                _lastViewportHovered = false;
+            }
+
+            ImGui.End();
+            ImGui.PopStyleColor();
+            ImGui.PopStyleVar();
+
+            if (prevOpen != panels.Viewport)
+            {
+                if (!panels.Viewport && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Viewport))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
+            }
         }
         else
         {
-            _uiWorkspace.DrawInspectorPanel(in world, _assetBrowser);
+            _lastViewportHovered = false;
+        }
+
+        // 3. Right Inspector panel (closable & maximizable)
+        if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Inspector, panels.Inspector))
+        {
+            ImGuiWindowFlags inspFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Inspector, _lastDockPos, _lastDockSize);
+            bool prevOpen = panels.Inspector;
+            if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+            {
+                _vfxWorkspace.DrawInspectorPanel(ref world, projectRoot, ref alloc, _stageAssets, ref panels.Inspector, _assetBrowser, inspFlags);
+            }
+            else if (_activeWorkspace == EditorWorkspaceKind.Level)
+            {
+                LevelInspectorAction inspAction = _levelWorkspace.DrawInspectorPanel(
+                    ref world,
+                    ref panels.Inspector,
+                    _console,
+                    _assetBrowser,
+                    inspFlags);
+                HandleLevelInspectorAction(inspAction, ref world, ref alloc, projectRoot);
+            }
+            else
+            {
+                _uiWorkspace.DrawInspectorPanel(in world, ref panels.Inspector, _assetBrowser, inspFlags);
+            }
+
+            if (prevOpen != panels.Inspector)
+            {
+                if (!panels.Inspector && EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Inspector))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
+            }
         }
     }
 
@@ -1545,13 +2434,81 @@ public sealed unsafe class EditorApp
 
         ImGuiIOPtr io = ImGui.GetIO();
         bool primaryMod = IsPrimaryShortcutModifierDown(OperatingSystem.IsMacOS(), io.KeyCtrl, io.KeySuper);
+
+        // Ctrl+K / Ctrl+P toggles Command Palette even while its search input is focused
+        if (primaryMod && !io.KeyAlt && !io.KeyShift && (ImGui.IsKeyPressed(ImGuiKey.K) || ImGui.IsKeyPressed(ImGuiKey.P)))
+        {
+            EditorCommandPalette.Toggle(ref _commandPaletteState);
+            return;
+        }
+
+        // Command Palette owns keyboard focus while open
+        if (_commandPaletteState.IsOpen)
+        {
+            return;
+        }
+
         bool uiPreviewActive = _activeWorkspace == EditorWorkspaceKind.Ui && _uiWorkspace.InteractivePreview;
-        bool suppressUndoRedo = ShouldSuppressUndoRedoShortcuts(io.WantTextInput, _uiWorkspace.WantsOsTextInput);
+        bool suppressTextHotkeys = ShouldSuppressUndoRedoShortcuts(io.WantTextInput, _uiWorkspace.WantsOsTextInput);
         bool suppressDeleteDuplicate = ShouldSuppressDeleteDuplicateShortcuts(
             io.WantTextInput,
             _uiWorkspace.WantsOsTextInput,
             uiPreviewActive,
             _lastViewportHovered);
+
+        if (primaryMod && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Comma))
+        {
+            if (EditorPreferencesSystem.Current.Panels.Preferences)
+            {
+                EditorPreferencesSystem.Current.Panels.Preferences = false;
+                if (EditorLayoutManager.IsPanelMaximized(in _layoutState, EditorPanels.Preferences))
+                {
+                    EditorLayoutManager.RestoreMaximizedPanel(ref _layoutState);
+                }
+
+                MarkPreferencesModified();
+            }
+            else
+            {
+                OpenPreferencesPanel();
+            }
+
+            return;
+        }
+
+        if (!primaryMod && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Space) && !suppressTextHotkeys)
+        {
+            EditorLayoutManager.ToggleMaximizePanel(ref _layoutState, GetMaximizeTargetPanelTitle());
+            return;
+        }
+
+        if (!primaryMod && !io.KeyAlt && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.GraveAccent) && !suppressTextHotkeys)
+        {
+            EditorViewportOverlays.OpenOverlaysMenu();
+            return;
+        }
+
+        if (primaryMod && io.KeyShift && !io.KeyAlt && ImGui.IsKeyPressed(ImGuiKey.G) && !suppressTextHotkeys)
+        {
+            if (_activeWorkspace == EditorWorkspaceKind.Level)
+            {
+                _levelWorkspace.TryGroupSelectedUnderEmpty(_console);
+            }
+
+            return;
+        }
+
+        if (primaryMod && io.KeyShift && !io.KeyAlt && ImGui.IsKeyPressed(ImGuiKey.LeftBracket) && !suppressTextHotkeys)
+        {
+            NavigateSelectionHistory(forward: false, ref world);
+            return;
+        }
+
+        if (primaryMod && io.KeyShift && !io.KeyAlt && ImGui.IsKeyPressed(ImGuiKey.RightBracket) && !suppressTextHotkeys)
+        {
+            NavigateSelectionHistory(forward: true, ref world);
+            return;
+        }
 
         if (!primaryMod && !io.KeyAlt && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.F5))
         {
@@ -1575,11 +2532,11 @@ public sealed unsafe class EditorApp
         {
             SaveActiveDocument(in world, projectRoot);
         }
-        else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z) && !suppressUndoRedo)
+        else if (primaryMod && !io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z) && !suppressTextHotkeys)
         {
             PerformUndo(ref world, ref alloc, projectRoot);
         }
-        else if (((primaryMod && ImGui.IsKeyPressed(ImGuiKey.Y)) || (primaryMod && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z))) && !suppressUndoRedo)
+        else if (((primaryMod && ImGui.IsKeyPressed(ImGuiKey.Y)) || (primaryMod && io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z))) && !suppressTextHotkeys)
         {
             PerformRedo(ref world, ref alloc, projectRoot);
         }
@@ -8356,6 +9313,9 @@ public sealed unsafe class EditorApp
 
                 // 15d. UI Shader Authoring, Browser Assignment & Real HTML-Imported main_menu.ui.json Self-Test
                 RunUiShaderAndHtmlImportSelfTest(tempDir);
+
+                // 15e. Unity 7 UI Overhaul Self-Test (Preferences JSON/layouts/in-memory safety, Themes/Scale non-compounding, LayoutManager, CommandPalette fuzzy scorer, SelectionHistory, CLI QA flags)
+                RunUnity7UiOverhaulSelfTest(tempDir);
 
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
@@ -15717,6 +16677,458 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunUiShaderAndHtmlImportSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunUnity7UiOverhaulSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string prefsTempDir = Path.Combine(tempRoot, "unity7_prefs_test");
+        Directory.CreateDirectory(prefsTempDir);
+
+        ImGuiContextPtr prevCtx = ImGui.GetCurrentContext();
+        ImGuiContextPtr testCtx = default;
+        bool createdCtx = false;
+
+        try
+        {
+            // 1. EditorPreferencesSystem: strictly in-memory when persistToDisk == false (never touches user AppData)
+            string appDataDir = PlatformPaths.ResolveAppDataDirectory(EditorPreferencesSystem.AppFolderName);
+            string appDataPrefsPath = Path.Combine(appDataDir, EditorPreferencesSystem.PreferencesFileName);
+            bool appDataExistedBefore = File.Exists(appDataPrefsPath);
+            DateTime appDataWriteBefore = appDataExistedBefore ? File.GetLastWriteTimeUtc(appDataPrefsPath) : DateTime.MinValue;
+
+            EditorPreferencesSystem.Initialize(persistToDisk: false);
+            if (EditorPreferencesSystem.PersistToDisk || !string.IsNullOrEmpty(EditorPreferencesSystem.PreferencesFilePath))
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem(persistToDisk: false) must remain strictly in-memory.");
+            }
+
+            EditorPreferencesSystem.Current.Theme = EditorThemePreset.LightStudio;
+            EditorPreferencesSystem.Current.UiScale = 1.25f;
+            if (EditorPreferencesSystem.Save())
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.Save() must return false when persistToDisk == false.");
+            }
+
+            bool appDataExistedAfter = File.Exists(appDataPrefsPath);
+            DateTime appDataWriteAfter = appDataExistedAfter ? File.GetLastWriteTimeUtc(appDataPrefsPath) : DateTime.MinValue;
+            if (appDataExistedBefore != appDataExistedAfter || appDataWriteBefore != appDataWriteAfter)
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem touched user AppData while persistToDisk == false.");
+            }
+
+            // 2. JSON round-trip & clamping/sanitization
+            EditorPreferencesData sample = EditorPreferencesData.CreateDefault();
+            sample.Theme = EditorThemePreset.MidnightSlate;
+            sample.UiScale = 1.35f;
+            sample.UseSystemDpi = false;
+            sample.Density = EditorDensityPreset.Comfortable;
+            sample.Rounding = EditorRoundingPreset.Soft;
+            sample.UseCustomAccent = true;
+            sample.CustomAccentRgb = new Vector4(0.18f, 0.68f, 0.42f, 1.0f);
+            sample.PlaymodeTintEnabled = true;
+            sample.PlaymodeTintColor = new Vector4(0.32f, 0.50f, 0.72f, 1.0f);
+            sample.AlternatingRows = false;
+            sample.ShowShortcutHelperBar = false;
+            sample.ReopenLastProject = false;
+            sample.AutoSaveOnPlay = true;
+            sample.HotReloadEnabled = false;
+            sample.AssetBrowserMode = AssetBrowserColumnMode.OneColumn;
+            sample.AssetThumbnailSize = 112f;
+            sample.ActiveLayoutPreset = EditorLayoutPreset.TwoByThree;
+            sample.ActiveLayoutName = "2 by 3";
+            sample.RecentProjects.Add("C:/Projects/Alpha/Alpha.bproj");
+            sample.Toolbar = EditorToolbarConfig.FromPreset(EditorToolbarPreset.Compact);
+            sample.Overlays = EditorOverlayConfig.FromPreset(EditorOverlayPreset.Minimal);
+            sample.Overlays.Opacity = 0.78f;
+            sample.Overlays.SetCollapsed(EditorOverlayConfig.CollapseToolsRail, true);
+            sample.Panels.Console = false;
+
+            string json = EditorPreferencesSystem.SerializeToJson(in sample);
+            if (!EditorPreferencesSystem.TryDeserializeJson(json, out EditorPreferencesData roundTrip))
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.TryDeserializeJson failed on valid serialized JSON.");
+            }
+
+            if (roundTrip.Theme != EditorThemePreset.MidnightSlate ||
+                MathF.Abs(roundTrip.UiScale - 1.35f) > 1e-3f ||
+                roundTrip.UseSystemDpi ||
+                roundTrip.Density != EditorDensityPreset.Comfortable ||
+                roundTrip.Rounding != EditorRoundingPreset.Soft ||
+                !roundTrip.UseCustomAccent ||
+                roundTrip.AlternatingRows ||
+                roundTrip.ShowShortcutHelperBar ||
+                !roundTrip.AutoSaveOnPlay ||
+                roundTrip.HotReloadEnabled ||
+                roundTrip.AssetBrowserMode != AssetBrowserColumnMode.OneColumn ||
+                MathF.Abs(roundTrip.AssetThumbnailSize - 112f) > 1e-2f ||
+                roundTrip.ActiveLayoutPreset != EditorLayoutPreset.TwoByThree ||
+                roundTrip.Toolbar.Preset != EditorToolbarPreset.Compact ||
+                roundTrip.Overlays.Preset != EditorOverlayPreset.Minimal ||
+                MathF.Abs(roundTrip.Overlays.Opacity - 0.78f) > 1e-3f ||
+                !roundTrip.Overlays.IsCollapsed(EditorOverlayConfig.CollapseToolsRail) ||
+                roundTrip.Panels.Console ||
+                roundTrip.RecentProjects.Count != 1)
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem JSON round-trip field mismatch.");
+            }
+
+            // Clamping / invalid value sanitization
+            EditorPreferencesData dirtyPrefs = EditorPreferencesData.CreateDefault();
+            dirtyPrefs.Theme = (EditorThemePreset)99;
+            dirtyPrefs.UiScale = 9.5f;
+            dirtyPrefs.Density = (EditorDensityPreset)77;
+            dirtyPrefs.Rounding = (EditorRoundingPreset)55;
+            dirtyPrefs.AssetThumbnailSize = -25f;
+            dirtyPrefs.Overlays.Opacity = 4.2f;
+            dirtyPrefs.ActiveLayoutPreset = (EditorLayoutPreset)42;
+            dirtyPrefs.ActiveLayoutName = "   ";
+            for (int i = 0; i < 15; i++)
+            {
+                dirtyPrefs.RecentProjects.Add($"proj_{i}");
+            }
+
+            dirtyPrefs.Sanitize();
+            if (dirtyPrefs.Theme != EditorThemePreset.Unity7Graphite ||
+                MathF.Abs(dirtyPrefs.UiScale - EditorPreferencesData.MaxUiScale) > 1e-4f ||
+                dirtyPrefs.Density != EditorDensityPreset.Default ||
+                dirtyPrefs.Rounding != EditorRoundingPreset.Standard ||
+                MathF.Abs(dirtyPrefs.AssetThumbnailSize - EditorPreferencesData.MinThumbnailSize) > 1e-4f ||
+                MathF.Abs(dirtyPrefs.Overlays.Opacity - EditorOverlayConfig.MaxOpacity) > 1e-4f ||
+                dirtyPrefs.ActiveLayoutPreset != EditorLayoutPreset.Default ||
+                dirtyPrefs.ActiveLayoutName != "Default" ||
+                dirtyPrefs.RecentProjects.Count != EditorPreferencesData.MaxRecentProjects)
+            {
+                throw new InvalidOperationException("EditorPreferencesData.Sanitize did not clamp out-of-range fields cleanly.");
+            }
+
+            // Temp-directory disk persistence & named layout .ini CRUD (zero AppData writes)
+            EditorPreferencesSystem.Initialize(persistToDisk: true, overrideDirectory: prefsTempDir);
+            EditorPreferencesSystem.Current = sample;
+            if (!EditorPreferencesSystem.Save() || !File.Exists(EditorPreferencesSystem.PreferencesFilePath))
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem failed to save preferences.json into isolated temp directory.");
+            }
+
+            EditorPreferencesSystem.Current.Theme = EditorThemePreset.Unity7Graphite;
+            if (!EditorPreferencesSystem.Load() || EditorPreferencesSystem.Current.Theme != EditorThemePreset.MidnightSlate)
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.Load failed to restore persisted temp preferences.");
+            }
+
+            const string TestIni = "[Window][Viewport]\nPos=100,60\nSize=800,500\n";
+            if (!EditorPreferencesSystem.SaveLayoutIni("../My Studio/Layout..", TestIni))
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.SaveLayoutIni failed.");
+            }
+
+            string safeLayoutName = EditorPreferencesSystem.SanitizeLayoutName("../My Studio/Layout..");
+            if (safeLayoutName.Contains("..", StringComparison.Ordinal) ||
+                safeLayoutName.Contains('/', StringComparison.Ordinal) ||
+                safeLayoutName.Contains('\\', StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"SanitizeLayoutName allowed unsafe characters: '{safeLayoutName}'.");
+            }
+
+            if (!EditorPreferencesSystem.TryLoadLayoutIni(safeLayoutName, out string loadedIni) || loadedIni != TestIni)
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.TryLoadLayoutIni failed round-trip.");
+            }
+
+            string[] listedLayouts = EditorPreferencesSystem.ListUserLayouts();
+            bool foundSavedLayout = false;
+            for (int i = 0; i < listedLayouts.Length; i++)
+            {
+                if (string.Equals(listedLayouts[i], safeLayoutName, StringComparison.OrdinalIgnoreCase))
+                {
+                    foundSavedLayout = true;
+                    break;
+                }
+            }
+
+            if (!foundSavedLayout)
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.ListUserLayouts missing saved layout.");
+            }
+
+            if (!EditorPreferencesSystem.DeleteLayoutIni(safeLayoutName) || EditorPreferencesSystem.TryLoadLayoutIni(safeLayoutName, out _))
+            {
+                throw new InvalidOperationException("EditorPreferencesSystem.DeleteLayoutIni failed to remove saved layout.");
+            }
+
+            // 3. EditorTheme.Apply across all 5 themes, custom accent, 3 densities, 3 roundings, Playmode tint, and zero compounding
+            testCtx = ImGui.CreateContext();
+            ImGui.SetCurrentContext(testCtx);
+            createdCtx = true;
+            ImGuiIOPtr testIo = ImGui.GetIO();
+            testIo.IniFilename = null;
+
+            for (int t = 0; t <= (int)EditorThemePreset.HighContrast; t++)
+            {
+                EditorThemePreset preset = (EditorThemePreset)t;
+                EditorPreferencesData p = EditorPreferencesData.CreateDefault();
+                p.Theme = preset;
+                EditorTheme.Apply(in p, displayDpiScale: 1.0f, isPlayModeActive: false);
+                if (EditorTheme.ActiveTheme != preset || EditorTheme.IsLightTheme != (preset == EditorThemePreset.LightStudio))
+                {
+                    throw new InvalidOperationException($"EditorTheme.Apply failed for preset {preset}.");
+                }
+            }
+
+            EditorPreferencesData accentPrefs = EditorPreferencesData.CreateDefault();
+            accentPrefs.UseCustomAccent = true;
+            accentPrefs.CustomAccentRgb = new Vector4(0.85f, 0.25f, 0.35f, 1.0f);
+            EditorTheme.Apply(in accentPrefs, displayDpiScale: 1.0f, isPlayModeActive: false);
+            if (MathF.Abs(EditorTheme.AccentPrimary.X - 0.85f) > 1e-3f || MathF.Abs(EditorTheme.TabOverline.X - 0.85f) > 1e-3f)
+            {
+                throw new InvalidOperationException("EditorTheme.Apply did not apply custom accent color.");
+            }
+
+            float[] densityFramePadY = new float[3];
+            float[] densityItemSpaceY = new float[3];
+            for (int d = 0; d < 3; d++)
+            {
+                EditorPreferencesData dp = EditorPreferencesData.CreateDefault();
+                dp.Density = (EditorDensityPreset)d;
+                EditorTheme.Apply(in dp, displayDpiScale: 1.0f, isPlayModeActive: false);
+                densityFramePadY[d] = ImGui.GetStyle().FramePadding.Y;
+                densityItemSpaceY[d] = ImGui.GetStyle().ItemSpacing.Y;
+            }
+
+            if (!(densityFramePadY[0] < densityFramePadY[1] && densityFramePadY[1] < densityFramePadY[2]) ||
+                !(densityItemSpaceY[0] < densityItemSpaceY[1] && densityItemSpaceY[1] < densityItemSpaceY[2]))
+            {
+                throw new InvalidOperationException("EditorTheme density presets did not produce strictly increasing padding/spacing.");
+            }
+
+            float[] roundVals = new float[3];
+            for (int r = 0; r < 3; r++)
+            {
+                EditorPreferencesData rp = EditorPreferencesData.CreateDefault();
+                rp.Rounding = (EditorRoundingPreset)r;
+                EditorTheme.Apply(in rp, displayDpiScale: 1.0f, isPlayModeActive: false);
+                roundVals[r] = ImGui.GetStyle().FrameRounding;
+            }
+
+            if (!(roundVals[0] < roundVals[1] && roundVals[1] < roundVals[2]))
+            {
+                throw new InvalidOperationException("EditorTheme rounding presets did not produce strictly increasing FrameRounding.");
+            }
+
+            EditorPreferencesData playPrefs = EditorPreferencesData.CreateDefault();
+            playPrefs.PlaymodeTintEnabled = true;
+            EditorTheme.Apply(in playPrefs, displayDpiScale: 1.0f, isPlayModeActive: false);
+            Vector4 normalChrome = EditorTheme.BgChrome;
+            EditorTheme.Apply(in playPrefs, displayDpiScale: 1.0f, isPlayModeActive: true);
+            if (!EditorTheme.IsPlayModeTinted || Vector4.Distance(normalChrome, EditorTheme.BgChrome) < 1e-3f)
+            {
+                throw new InvalidOperationException("EditorTheme Playmode tint failed to tint chrome when active.");
+            }
+
+            // Repeated scale application: zero compounding of FramePadding / ItemSpacing / WindowPadding
+            EditorPreferencesData scalePrefs = EditorPreferencesData.CreateDefault();
+            scalePrefs.UiScale = 1.25f;
+            EditorTheme.Apply(in scalePrefs, displayDpiScale: 1.5f, isPlayModeActive: false);
+            Vector2 fpFirst = ImGui.GetStyle().FramePadding;
+            Vector2 isFirst = ImGui.GetStyle().ItemSpacing;
+            Vector2 wpFirst = ImGui.GetStyle().WindowPadding;
+            float fontScaleFirst = ImGui.GetStyle().FontScaleMain;
+
+            for (int iter = 0; iter < 10; iter++)
+            {
+                EditorTheme.Apply(in scalePrefs, displayDpiScale: 1.5f, isPlayModeActive: false);
+            }
+
+            if (Vector2.Distance(fpFirst, ImGui.GetStyle().FramePadding) > 1e-4f ||
+                Vector2.Distance(isFirst, ImGui.GetStyle().ItemSpacing) > 1e-4f ||
+                Vector2.Distance(wpFirst, ImGui.GetStyle().WindowPadding) > 1e-4f ||
+                MathF.Abs(fontScaleFirst - ImGui.GetStyle().FontScaleMain) > 1e-4f)
+            {
+                throw new InvalidOperationException("Repeated EditorTheme.Apply calls compounded ImGuiStyle metrics.");
+            }
+
+            // 4. EditorLayoutManager: preset labels, panel visibility, maximize/restore
+            HashSet<string> presetLabels = new(StringComparer.Ordinal);
+            for (int lp = 0; lp <= (int)EditorLayoutPreset.FocusedViewport; lp++)
+            {
+                string label = EditorLayoutManager.GetPresetDisplayName((EditorLayoutPreset)lp);
+                string desc = EditorLayoutManager.GetPresetDescription((EditorLayoutPreset)lp);
+                if (string.IsNullOrWhiteSpace(label) || string.IsNullOrWhiteSpace(desc) || !presetLabels.Add(label))
+                {
+                    throw new InvalidOperationException($"Invalid or duplicate layout preset metadata for {(EditorLayoutPreset)lp}.");
+                }
+            }
+
+            EditorLayoutState layState = EditorLayoutState.CreateDefault();
+            if (!EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Viewport, isPanelVisible: true) ||
+                EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Inspector, isPanelVisible: false))
+            {
+                throw new InvalidOperationException("EditorLayoutManager.ShouldRenderPanel visibility check failed.");
+            }
+
+            if (!EditorLayoutManager.ToggleMaximizePanel(ref layState, EditorPanels.Viewport) ||
+                !EditorLayoutManager.HasMaximizedPanel(in layState) ||
+                !EditorLayoutManager.IsPanelMaximized(in layState, EditorPanels.Viewport) ||
+                !EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Viewport, isPanelVisible: true) ||
+                EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Inspector, isPanelVisible: true))
+            {
+                throw new InvalidOperationException("EditorLayoutManager.ToggleMaximizePanel failed to isolate maximized panel.");
+            }
+
+            if (EditorLayoutManager.ToggleMaximizePanel(ref layState, EditorPanels.Viewport) ||
+                EditorLayoutManager.HasMaximizedPanel(in layState) ||
+                !EditorLayoutManager.ShouldRenderPanel(in layState, EditorPanels.Inspector, isPanelVisible: true))
+            {
+                throw new InvalidOperationException("EditorLayoutManager.ToggleMaximizePanel failed to restore panels.");
+            }
+
+            // 5. EditorCommandPalette.ComputeFuzzyScore ordering invariants
+            int scoreExact = EditorCommandPalette.ComputeFuzzyScore("Save", "Save", "File");
+            int scorePrefix = EditorCommandPalette.ComputeFuzzyScore("Sav", "Save", "File");
+            int scoreWordBoundary = EditorCommandPalette.ComputeFuzzyScore("Layout", "Save Layout", "Window");
+            int scoreAcronym = EditorCommandPalette.ComputeFuzzyScore("SL", "Save Layout", "Window");
+            int scoreSubstring = EditorCommandPalette.ComputeFuzzyScore("ave", "Save", "File");
+            int scoreSubseq = EditorCommandPalette.ComputeFuzzyScore("svly", "Save Layout", "Window");
+            int scoreMiss = EditorCommandPalette.ComputeFuzzyScore("zzz", "Save Layout", "Window");
+            int scoreMulti = EditorCommandPalette.ComputeFuzzyScore("light theme", "Light Studio", "Appearance Theme");
+
+            if (!(scoreExact > scorePrefix &&
+                  scorePrefix > scoreWordBoundary &&
+                  scoreWordBoundary > scoreSubstring &&
+                  scoreAcronym > scoreSubseq &&
+                  scoreSubseq > 0 &&
+                  scoreMiss == 0 &&
+                  scoreMulti > 0))
+            {
+                throw new InvalidOperationException(
+                    $"EditorCommandPalette.ComputeFuzzyScore ordering invariant violated (exact={scoreExact}, prefix={scorePrefix}, wb={scoreWordBoundary}, acronym={scoreAcronym}, sub={scoreSubstring}, seq={scoreSubseq}, miss={scoreMiss}, multi={scoreMulti}).");
+            }
+
+            // 6. EditorSelectionHistory: push, dedup, back/forward, branch truncation, 50-entry wraparound
+            EditorSelectionHistory history = EditorSelectionHistory.Create();
+            if (history.Count != 0 || history.CanGoBack || history.CanGoForward)
+            {
+                throw new InvalidOperationException("Fresh EditorSelectionHistory should be empty.");
+            }
+
+            history.Push("k0", "Obj 0", workspace: 1, kind: 1, index: 0, subIndex: 0);
+            history.Push("k0", "Obj 0", workspace: 1, kind: 1, index: 0, subIndex: 0);
+            if (history.Count != 1)
+            {
+                throw new InvalidOperationException("EditorSelectionHistory failed to deduplicate consecutive identical pushes.");
+            }
+
+            history.Push("k1", "Obj 1", workspace: 1, kind: 1, index: 1, subIndex: 0);
+            history.Push("k2", "Obj 2", workspace: 1, kind: 1, index: 2, subIndex: 0);
+            if (!history.CanGoBack || history.CanGoForward || !history.GoBack(out EditorSelectionHistoryEntry back1) || back1.Key != "k1")
+            {
+                throw new InvalidOperationException("EditorSelectionHistory.GoBack failed.");
+            }
+
+            if (!history.CanGoForward || !history.GoForward(out EditorSelectionHistoryEntry fwd1) || fwd1.Key != "k2")
+            {
+                throw new InvalidOperationException("EditorSelectionHistory.GoForward failed.");
+            }
+
+            // Branch truncation after GoBack + new Push
+            _ = history.GoBack(out _);
+            history.Push("k_branch", "Branch", workspace: 1, kind: 1, index: 99, subIndex: 0);
+            if (history.CanGoForward || history.Count != 3 || !history.TryGetCurrent(out EditorSelectionHistoryEntry curBranch) || curBranch.Key != "k_branch")
+            {
+                throw new InvalidOperationException("EditorSelectionHistory failed to truncate forward branch on new push.");
+            }
+
+            // 50-entry wraparound check
+            history.Clear();
+            for (int i = 0; i < 75; i++)
+            {
+                history.Push($"item_{i}", $"Item {i}", workspace: 1, kind: 1, index: i, subIndex: 0);
+            }
+
+            if (history.Count != EditorSelectionHistory.Capacity || history.CanGoForward)
+            {
+                throw new InvalidOperationException($"EditorSelectionHistory wraparound count mismatch (count={history.Count}).");
+            }
+
+            int backSteps = 0;
+            EditorSelectionHistoryEntry oldest = default;
+            while (history.GoBack(out EditorSelectionHistoryEntry stepEntry))
+            {
+                oldest = stepEntry;
+                backSteps++;
+            }
+
+            if (backSteps != EditorSelectionHistory.Capacity - 1 || oldest.Key != "item_25")
+            {
+                throw new InvalidOperationException($"EditorSelectionHistory wraparound oldest mismatch (steps={backSteps}, oldest={oldest.Key}).");
+            }
+
+            // 7. Wave 3 CLI QA & Style flag parsing
+            string[] cliArgs =
+            {
+                "--verify-render",
+                "--verify-width", "1600",
+                "--verify-height", "900",
+                "--verify-out-name", "../nested/level_shot.png",
+                "--theme", "light",
+                "--layout", "2by3",
+                "--ui-scale", "1.25",
+                "--density", "compact",
+                "--verify-shot", "inspector",
+            };
+            if (!Program.TryParseArgs(cliArgs, out EditorLaunchOptions parsedOpts, out string cliErr))
+            {
+                throw new InvalidOperationException($"Program.TryParseArgs failed on valid Wave 3 CLI flags: {cliErr}");
+            }
+
+            if (parsedOpts.VerifyWidth != 1600 ||
+                parsedOpts.VerifyHeight != 900 ||
+                parsedOpts.VerifyOutName != "level_shot.png" ||
+                !parsedOpts.HasThemeOverride || parsedOpts.ThemeOverride != EditorThemePreset.LightStudio ||
+                !parsedOpts.HasLayoutOverride || parsedOpts.LayoutOverride != EditorLayoutPreset.TwoByThree ||
+                !parsedOpts.HasUiScaleOverride || MathF.Abs(parsedOpts.UiScaleOverride - 1.25f) > 1e-4f ||
+                !parsedOpts.HasDensityOverride || parsedOpts.DensityOverride != EditorDensityPreset.Compact ||
+                parsedOpts.VerifyShot != EditorVerifyShotKind.Inspector)
+            {
+                throw new InvalidOperationException("Program.TryParseArgs produced unexpected values for Wave 3 CLI flags.");
+            }
+
+            string[] clampArgs = { "--verify-width", "100", "--verify-height", "9999", "--ui-scale", "4.0" };
+            if (!Program.TryParseArgs(clampArgs, out EditorLaunchOptions clampedOpts, out cliErr) ||
+                clampedOpts.VerifyWidth != EditorLaunchOptions.MinVerifyWidth ||
+                clampedOpts.VerifyHeight != EditorLaunchOptions.MaxVerifyHeight ||
+                MathF.Abs(clampedOpts.UiScaleOverride - EditorPreferencesData.MaxUiScale) > 1e-4f)
+            {
+                throw new InvalidOperationException("Program.TryParseArgs failed to clamp extreme QA dimensions/scale.");
+            }
+
+            if (Program.TryParseArgs(new[] { "--theme", "invalid-theme" }, out _, out _) ||
+                Program.TryParseArgs(new[] { "--layout", "invalid-layout" }, out _, out _) ||
+                Program.TryParseArgs(new[] { "--density", "invalid-density" }, out _, out _) ||
+                Program.TryParseArgs(new[] { "--verify-shot", "invalid-shot" }, out _, out _))
+            {
+                throw new InvalidOperationException("Program.TryParseArgs accepted invalid enum CLI values.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Unity 7 UI Overhaul self-test PASSED (Preferences, Themes/Scale non-compounding, LayoutManager, CommandPalette, SelectionHistory, CLI QA flags).");
+        }
+        finally
+        {
+            EditorPreferencesSystem.Initialize(persistToDisk: false);
+            if (createdCtx)
+            {
+                ImGui.SetCurrentContext(testCtx);
+                ImGui.DestroyContext(testCtx);
+                ImGui.SetCurrentContext(prevCtx);
+                EditorTheme.ResetFontRefs();
+            }
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunUnity7UiOverhaulSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

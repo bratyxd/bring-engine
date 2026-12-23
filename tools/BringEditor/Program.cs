@@ -1,7 +1,10 @@
 using System;
+using System.Globalization;
 using System.IO;
+using BringEditor.Core;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Memory;
+using BringEngine.Core.Storage;
 
 namespace BringEditor;
 
@@ -152,6 +155,128 @@ public static class Program
                 }
 
                 options.VerifyOutDir = args[++i];
+            }
+            else if (a == "--verify-width")
+            {
+                if (i + 1 >= args.Length || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int vw))
+                {
+                    error = "--verify-width requires an integer pixel width (640..3840).";
+                    return false;
+                }
+
+                options.VerifyWidth = Math.Clamp(vw, EditorLaunchOptions.MinVerifyWidth, EditorLaunchOptions.MaxVerifyWidth);
+            }
+            else if (a == "--verify-height")
+            {
+                if (i + 1 >= args.Length || !int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int vh))
+                {
+                    error = "--verify-height requires an integer pixel height (480..2160).";
+                    return false;
+                }
+
+                options.VerifyHeight = Math.Clamp(vh, EditorLaunchOptions.MinVerifyHeight, EditorLaunchOptions.MaxVerifyHeight);
+            }
+            else if (a == "--verify-out-name")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--verify-out-name requires a filename (e.g. editor_verify.png).";
+                    return false;
+                }
+
+                string rawName = args[++i];
+                if (string.IsNullOrWhiteSpace(rawName))
+                {
+                    error = "--verify-out-name cannot be empty.";
+                    return false;
+                }
+
+                options.VerifyOutName = SanitizeVerifyOutName(rawName);
+            }
+            else if (a == "--theme")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--theme requires one of: graphite, obsidian, midnight, light, high-contrast.";
+                    return false;
+                }
+
+                string themeToken = args[++i];
+                if (!EditorPreferencesSystem.TryParseThemePreset(themeToken, out EditorThemePreset parsedTheme))
+                {
+                    error = $"Unknown theme '{themeToken}' (expected graphite, obsidian, midnight, light, or high-contrast).";
+                    return false;
+                }
+
+                options.HasThemeOverride = true;
+                options.ThemeOverride = parsedTheme;
+            }
+            else if (a == "--layout")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--layout requires one of: default, 2by3, wide, tall, focused.";
+                    return false;
+                }
+
+                string layoutToken = args[++i];
+                if (!EditorPreferencesSystem.TryParseLayoutPreset(layoutToken, out EditorLayoutPreset parsedLayout))
+                {
+                    error = $"Unknown layout '{layoutToken}' (expected default, 2by3, wide, tall, or focused).";
+                    return false;
+                }
+
+                options.HasLayoutOverride = true;
+                options.LayoutOverride = parsedLayout;
+            }
+            else if (a == "--ui-scale")
+            {
+                if (i + 1 >= args.Length ||
+                    !float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedScale) ||
+                    !float.IsFinite(parsedScale) ||
+                    parsedScale <= 0f)
+                {
+                    error = "--ui-scale requires a positive floating-point scale (0.85..1.50).";
+                    return false;
+                }
+
+                options.HasUiScaleOverride = true;
+                options.UiScaleOverride = Math.Clamp(parsedScale, EditorPreferencesData.MinUiScale, EditorPreferencesData.MaxUiScale);
+            }
+            else if (a == "--density")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--density requires one of: compact, default, comfortable.";
+                    return false;
+                }
+
+                string densityToken = args[++i];
+                if (!EditorPreferencesSystem.TryParseDensityPreset(densityToken, out EditorDensityPreset parsedDensity))
+                {
+                    error = $"Unknown density '{densityToken}' (expected compact, default, or comfortable).";
+                    return false;
+                }
+
+                options.HasDensityOverride = true;
+                options.DensityOverride = parsedDensity;
+            }
+            else if (a == "--verify-shot")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    error = "--verify-shot requires one of: default, inspector, preferences, palette, overlays-menu.";
+                    return false;
+                }
+
+                string shotToken = args[++i];
+                if (!TryParseVerifyShot(shotToken, out EditorVerifyShotKind parsedShot))
+                {
+                    error = $"Unknown verify shot '{shotToken}' (expected default, inspector, preferences, palette, or overlays-menu).";
+                    return false;
+                }
+
+                options.VerifyShot = parsedShot;
             }
             else if (a.StartsWith("-", StringComparison.Ordinal))
             {
@@ -358,20 +483,97 @@ public static class Program
         _ => EditorWorkspaceKind.Level,
     };
 
+    internal static string SanitizeVerifyOutName(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return EditorLaunchOptions.DefaultVerifyOutName;
+        }
+
+        string trimmed = rawName.Trim();
+        int lastSep = trimmed.LastIndexOfAny(new[] { '/', '\\' });
+        string leaf = lastSep >= 0 ? trimmed.Substring(lastSep + 1) : trimmed;
+        if (string.IsNullOrWhiteSpace(leaf) || leaf == "." || leaf == "..")
+        {
+            return EditorLaunchOptions.DefaultVerifyOutName;
+        }
+
+        bool hasPngExt = leaf.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+        string stem = hasPngExt ? leaf.Substring(0, leaf.Length - 4) : leaf;
+        stem = stem.Replace("..", "_", StringComparison.Ordinal);
+        string safeStem = PlatformPaths.SanitizeSegment(stem.AsSpan(), "editor_verify");
+        safeStem = safeStem.Trim('.', ' ');
+        if (string.IsNullOrWhiteSpace(safeStem))
+        {
+            safeStem = "editor_verify";
+        }
+
+        return safeStem + ".png";
+    }
+
+    internal static bool TryParseVerifyShot(string? value, out EditorVerifyShotKind shot)
+    {
+        shot = EditorVerifyShotKind.Default;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        string norm = value.Trim().ToLowerInvariant();
+        switch (norm)
+        {
+            case "default":
+                shot = EditorVerifyShotKind.Default;
+                return true;
+
+            case "inspector":
+                shot = EditorVerifyShotKind.Inspector;
+                return true;
+
+            case "preferences":
+            case "prefs":
+                shot = EditorVerifyShotKind.Preferences;
+                return true;
+
+            case "palette":
+            case "command-palette":
+            case "commandpalette":
+                shot = EditorVerifyShotKind.Palette;
+                return true;
+
+            case "overlays-menu":
+            case "overlaysmenu":
+            case "overlays":
+                shot = EditorVerifyShotKind.OverlaysMenu;
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
     private static void PrintHelp()
     {
         Console.WriteLine("Bring Editor — Cross-Platform Visual Authoring Studio for Bring Engine");
         Console.WriteLine("Usage: BringEditor [<project.bproj | project-dir | authoring-file>] [options]");
-        Console.WriteLine("  <project.bproj>         Open a Bring Engine project manifest (.bproj)");
-        Console.WriteLine("  <project-dir>           Open a project directory (auto-detects *.bproj)");
-        Console.WriteLine("  --project <dir>         Project root directory to scan, auto-detect .bproj, and watch (default: cwd)");
-        Console.WriteLine("  --open <file>           Open .vfx.json, .look.json, .blevel.json, or .ui.json on startup");
-        Console.WriteLine("  --add-scene <file>      Open an additional .blevel.json scene additively (repeatable)");
-        Console.WriteLine("  --workspace <kind>      Initial workspace: level | vfx | ui (default: .bproj or level)");
-        Console.WriteLine("  --game-exe <path>       Optional target game executable for Play (F5) (selects Published Exe mode)");
-        Console.WriteLine("  --headless              Run deterministic non-GPU self-test across all 3 workspaces");
-        Console.WriteLine("  --verify-render         Render studio UI + live viewport offscreen and verify pixels");
-        Console.WriteLine("  --out <dir>             Output directory for --verify-render (writes editor_verify.png)");
-        Console.WriteLine("  -h, --help              Show this help message");
+        Console.WriteLine("  <project.bproj>             Open a Bring Engine project manifest (.bproj)");
+        Console.WriteLine("  <project-dir>               Open a project directory (auto-detects *.bproj)");
+        Console.WriteLine("  --project <dir>             Project root directory to scan, auto-detect .bproj, and watch (default: cwd)");
+        Console.WriteLine("  --open <file>               Open .vfx.json, .look.json, .blevel.json, or .ui.json on startup");
+        Console.WriteLine("  --add-scene <file>          Open an additional .blevel.json scene additively (repeatable)");
+        Console.WriteLine("  --workspace <kind>          Initial workspace: level | vfx | ui (default: .bproj or level)");
+        Console.WriteLine("  --game-exe <path>           Optional target game executable for Play (F5) (selects Published Exe mode)");
+        Console.WriteLine("  --theme <preset>            Override theme: graphite | obsidian | midnight | light | high-contrast");
+        Console.WriteLine("  --layout <preset>           Override layout: default | 2by3 | wide | tall | focused");
+        Console.WriteLine("  --ui-scale <float>          Override UI scale factor (0.85..1.50)");
+        Console.WriteLine("  --density <preset>          Override spacing density: compact | default | comfortable");
+        Console.WriteLine("  --headless                  Run deterministic non-GPU self-test across all 3 workspaces");
+        Console.WriteLine("  --verify-render             Render studio UI + live viewport offscreen and verify pixels");
+        Console.WriteLine("  --verify-width <int>        Offscreen capture width in pixels (default: 1280, range: 640..3840)");
+        Console.WriteLine("  --verify-height <int>       Offscreen capture height in pixels (default: 720, range: 480..2160)");
+        Console.WriteLine("  --verify-out-name <file>    Output PNG filename inside --out (default: editor_verify.png)");
+        Console.WriteLine("  --verify-shot <mode>        Capture scenario: default | inspector | preferences | palette | overlays-menu");
+        Console.WriteLine("  --out <dir>                 Output directory for --verify-render");
+        Console.WriteLine("  -h, --help                  Show this help message");
     }
 }
