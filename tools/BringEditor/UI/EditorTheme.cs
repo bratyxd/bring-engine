@@ -127,6 +127,13 @@ public static unsafe class EditorTheme
     public const float MonoFontSize = 13.0f;
     public const float IconFontSize = 14.5f;
 
+    // Lucide icons occupy y=[0..1000] above baseline (ascent=1000, descent=0) while Inter has
+    // ascent=1984 / descent=-494 / capHeight=1490 (cap center == FontSize * 0.5). Shifting merged
+    // Lucide glyphs downward by ~|primary descent| aligns icons linearly with text cap/optical center
+    // across every UI scale and dynamic PushFont size in ImGui 1.92.
+    public const float RegularIconOffsetY = 2.75f;
+    public const float MonoIconOffsetY = 2.75f;
+
     public const float BaseTopToolbarHeight = 34.0f;
     public const float BaseStatusBarHeight = 22.0f;
 
@@ -1228,7 +1235,7 @@ public static unsafe class EditorTheme
         ImGuiIOPtr io = ImGui.GetIO();
         io.Fonts.Clear();
 
-        FontRegular = AddFontWithOptionalIcons(io, interRegular, DefaultFontSize, lucideIcons, IconFontSize, iconOffsetY: 1.0f);
+        FontRegular = AddFontWithOptionalIcons(io, interRegular, DefaultFontSize, lucideIcons, IconFontSize, iconOffsetY: RegularIconOffsetY);
         if (FontRegular.Handle == null)
         {
             io.Fonts.AddFontDefault();
@@ -1237,7 +1244,7 @@ public static unsafe class EditorTheme
         }
 
         FontSemiBold = interSemiBold != null && interSemiBold.Length > 0
-            ? AddFontWithOptionalIcons(io, interSemiBold, SemiBoldFontSize, lucideIcons, IconFontSize, iconOffsetY: 1.0f)
+            ? AddFontWithOptionalIcons(io, interSemiBold, SemiBoldFontSize, lucideIcons, IconFontSize, iconOffsetY: RegularIconOffsetY)
             : FontRegular;
         if (FontSemiBold.Handle == null)
         {
@@ -1245,7 +1252,7 @@ public static unsafe class EditorTheme
         }
 
         FontMono = jbMono != null && jbMono.Length > 0
-            ? AddFontWithOptionalIcons(io, jbMono, MonoFontSize, lucideIcons, MonoFontSize, iconOffsetY: 0.5f)
+            ? AddFontWithOptionalIcons(io, jbMono, MonoFontSize, lucideIcons, MonoFontSize, iconOffsetY: MonoIconOffsetY)
             : FontRegular;
         if (FontMono.Handle == null)
         {

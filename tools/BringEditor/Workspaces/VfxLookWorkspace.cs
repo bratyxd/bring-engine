@@ -954,7 +954,7 @@ public sealed unsafe class VfxLookWorkspace
             : (hovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary);
         draw.PushClipRect(new Vector2(min.X + 3f, min.Y), new Vector2(max.X - 3f, max.Y), true);
         draw.AddText(
-            new Vector2(min.X + (width - txtSz.X) * 0.5f, min.Y + (height - txtSz.Y) * 0.5f + (active ? 0.5f : 0f)),
+            new Vector2(MathF.Round(min.X + (width - txtSz.X) * 0.5f), EditorUi.CenteredTextY(min.Y, height, txtSz.Y)),
             EditorTheme.ColorU32(textCol),
             display);
         draw.PopClipRect();

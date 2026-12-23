@@ -724,8 +724,9 @@ public static class EditorViewportOverlays
     private static bool DrawOverlayVisibilityRow(string id, string label, ref bool visible, ref EditorOverlayConfig overlays)
     {
         bool changed = false;
+        float rowH = MathF.Round(ImGui.GetFrameHeight());
         ImGui.PushID(id);
-        if (EditorUi.EyeToggleButton("##eye", ref visible))
+        if (EditorUi.EyeToggleButton("##eye", ref visible, rowH))
         {
             if (visible && !overlays.ShowOverlays)
             {
@@ -736,9 +737,8 @@ public static class EditorViewportOverlays
         }
 
         ImGui.SameLine(0f, 6f);
-        ImGui.AlignTextToFramePadding();
         ImGui.PushStyleColor(ImGuiCol.Text, visible && overlays.ShowOverlays ? EditorTheme.TextPrimary : EditorTheme.TextMuted);
-        if (ImGui.Selectable(label, false, ImGuiSelectableFlags.NoAutoClosePopups))
+        if (ImGui.Selectable(label, false, ImGuiSelectableFlags.NoAutoClosePopups, new Vector2(0f, rowH)))
         {
             visible = !visible;
             if (visible && !overlays.ShowOverlays)

@@ -285,7 +285,7 @@ public sealed class EditorConsoleLog
 
         ImGui.SameLine(0f, 6f);
         float searchW = MathF.Min(MathF.Round(240f * scale), MathF.Max(MathF.Round(90f * scale), ImGui.GetContentRegionAvail().X));
-        EditorUi.SearchInput("ConsoleSearch", "Filter logs...", ref _filterText, searchW);
+        EditorUi.SearchInput("ConsoleSearch", "Filter logs...", ref _filterText, searchW, height: toolbarH);
 
         ImGui.Dummy(new Vector2(0f, 3f));
 
@@ -409,7 +409,10 @@ public sealed class EditorConsoleLog
 
         // Col 0: Timestamp + full-row selectable
         ImGui.TableSetColumnIndex(0);
-        if (ImGui.Selectable("##logRow", selected, ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowOverlap))
+        float textH = ImGui.GetTextLineHeight();
+        float rowH = MathF.Round(textH + 4f);
+        float textOffsetY = MathF.Round((rowH - textH) * 0.5f);
+        if (ImGui.Selectable("##logRow", selected, ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowOverlap, new Vector2(0f, rowH)))
         {
             _selectedEntryIndex = entryIndex;
         }
@@ -431,6 +434,7 @@ public sealed class EditorConsoleLog
         }
 
         ImGui.SameLine(0f, 0f);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + textOffsetY);
         ImGui.PushStyleColor(ImGuiCol.Text, selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : EditorTheme.TextMuted);
         ImGui.TextUnformatted($"{entry.Timestamp:HH:mm:ss}");
         ImGui.PopStyleColor();
@@ -439,18 +443,20 @@ public sealed class EditorConsoleLog
         ImGui.TableSetColumnIndex(1);
         Vector2 badgeMin = ImGui.GetCursorScreenPos();
         Vector2 tagSz = ImGui.CalcTextSize(tag);
-        Vector2 badgeMax = new(badgeMin.X + tagSz.X + 10f, badgeMin.Y + tagSz.Y + 2f);
+        float badgeH = rowH;
+        Vector2 badgeMax = new(badgeMin.X + tagSz.X + 10f, badgeMin.Y + badgeH);
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
         float bgAlpha = EditorTheme.IsLightTheme ? 0.16f : 0.24f;
         draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(sevCol, bgAlpha), 3f);
         draw.AddText(
-            badgeMin + new Vector2(5f, 1f),
+            new Vector2(MathF.Round(badgeMin.X + 5f), EditorUi.CenteredTextY(badgeMin.Y, badgeH, tagSz.Y)),
             EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : sevCol),
             tag);
-        ImGui.Dummy(new Vector2(tagSz.X + 10f, tagSz.Y + 2f));
+        ImGui.Dummy(new Vector2(tagSz.X + 10f, badgeH));
 
         // Col 2: Wrapped message
         ImGui.TableSetColumnIndex(2);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + textOffsetY);
         ImGui.PushStyleColor(ImGuiCol.Text, selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : msgCol);
         ImGui.PushTextWrapPos(0f);
         ImGui.TextUnformatted(entry.Message);
@@ -465,13 +471,13 @@ public sealed class EditorConsoleLog
             Vector2 cMin = ImGui.GetCursorScreenPos();
             Vector2 cSz = ImGui.CalcTextSize(countText);
             float pillW = MathF.Max(22f, cSz.X + 10f);
-            float pillH = cSz.Y + 2f;
+            float pillH = rowH;
             Vector2 cMax = new(cMin.X + pillW, cMin.Y + pillH);
             Vector4 pillBg = repeatCount > 1 ? EditorTheme.BgButton : EditorTheme.BgPanelAlt;
             draw.AddRectFilled(cMin, cMax, EditorTheme.ColorU32(pillBg), pillH * 0.5f);
             draw.AddRect(cMin, cMax, EditorTheme.ColorU32(EditorTheme.BorderSubtle), pillH * 0.5f, ImDrawFlags.None, 1f);
             draw.AddText(
-                new Vector2(cMin.X + (pillW - cSz.X) * 0.5f, cMin.Y + 1f),
+                new Vector2(MathF.Round(cMin.X + (pillW - cSz.X) * 0.5f), EditorUi.CenteredTextY(cMin.Y, pillH, cSz.Y)),
                 EditorTheme.ColorU32(repeatCount > 1 ? EditorTheme.TextPrimary : EditorTheme.TextMuted),
                 countText);
             ImGui.Dummy(new Vector2(pillW, pillH));

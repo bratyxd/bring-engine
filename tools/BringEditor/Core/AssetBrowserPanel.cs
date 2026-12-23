@@ -1068,7 +1068,7 @@ public sealed class AssetBrowserPanel
         draw.AddRect(catMin, catMax, EditorTheme.ColorU32(catBorder), rounding, ImDrawFlags.None, 1f);
         Vector2 catLabelSz = ImGui.CalcTextSize(catBtnLabel);
         draw.AddText(
-            new Vector2(catMin.X + (catBtnW - catLabelSz.X) * 0.5f, catMin.Y + (toolbarH - catLabelSz.Y) * 0.5f),
+            new Vector2(MathF.Round(catMin.X + (catBtnW - catLabelSz.X) * 0.5f), EditorUi.CenteredTextY(catMin.Y, toolbarH, catLabelSz.Y)),
             EditorTheme.ColorU32(catText),
             catBtnLabel);
         EditorUi.Tooltip(isFiltered
@@ -1104,10 +1104,7 @@ public sealed class AssetBrowserPanel
         if (showSearch)
         {
             ImGui.SameLine(0f, Gap);
-            float framePadY = MathF.Max(1f, (toolbarH - ImGui.GetFontSize()) * 0.5f);
-            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, framePadY));
-            EditorUi.SearchInput("AssetSearch", "Search assets...", ref _searchFilter, searchW);
-            ImGui.PopStyleVar();
+            EditorUi.SearchInput("AssetSearch", "Search assets...", ref _searchFilter, searchW, height: toolbarH);
         }
 
         if (showBreadcrumbs)
@@ -1202,7 +1199,7 @@ public sealed class AssetBrowserPanel
                 bool clicked = ImGui.Selectable("##catOpt", active, ImGuiSelectableFlags.None, new Vector2(rowW, rowH));
                 Vector2 itemMin = ImGui.GetItemRectMin();
                 Vector2 itemMax = ImGui.GetItemRectMax();
-                float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+                float itemH = itemMax.Y - itemMin.Y;
 
                 ImDrawListPtr draw = ImGui.GetWindowDrawList();
                 Vector4 catCol = cat == AssetCategory.All ? EditorTheme.TextSecondary : CategoryColor(cat);
@@ -1213,18 +1210,18 @@ public sealed class AssetBrowserPanel
 
                 string icon = cat == AssetCategory.All ? EditorIcons.Folder : CategoryIcon(cat);
                 Vector2 iconSz = ImGui.CalcTextSize(icon);
-                draw.AddText(new Vector2(itemMin.X + 6f, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+                draw.AddText(new Vector2(MathF.Round(itemMin.X + 6f), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(iconCol), icon);
 
                 string label = CategoryDropdownLabel(cat);
                 Vector2 labelSz = ImGui.CalcTextSize(label);
-                draw.AddText(new Vector2(itemMin.X + 26f, midY - labelSz.Y * 0.5f), EditorTheme.ColorU32(textCol), label);
+                draw.AddText(new Vector2(MathF.Round(itemMin.X + 26f), EditorUi.CenteredTextY(itemMin.Y, itemH, labelSz.Y)), EditorTheme.ColorU32(textCol), label);
 
                 string countText = count.ToString();
                 Vector2 countSz = ImGui.CalcTextSize(countText);
                 Vector4 countCol = active && !EditorTheme.IsLightTheme
                     ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
                     : EditorTheme.TextMuted;
-                draw.AddText(new Vector2(itemMax.X - countSz.X - 6f, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(countCol), countText);
+                draw.AddText(new Vector2(MathF.Round(itemMax.X - countSz.X - 6f), EditorUi.CenteredTextY(itemMin.Y, itemH, countSz.Y)), EditorTheme.ColorU32(countCol), countText);
 
                 if (clicked)
                 {
@@ -1496,8 +1493,9 @@ public sealed class AssetBrowserPanel
         }
 
         ImGui.PushID(string.IsNullOrEmpty(node.RelativePath) ? "__root__" : node.RelativePath);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(3f, 2f));
-        float rowH = ImGui.GetFrameHeight();
+        float scale = EditorTheme.ActiveScale;
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(MathF.Round(3f * scale), MathF.Round(2f * scale)));
+        float rowH = MathF.Round(ImGui.GetFrameHeight());
         EditorUi.DrawZebraRowBackground(rowIndex, rowH, EditorPreferencesSystem.Current.AlternatingRows);
         rowIndex++;
 
@@ -1507,7 +1505,7 @@ public sealed class AssetBrowserPanel
 
         Vector2 itemMin = ImGui.GetItemRectMin();
         Vector2 itemMax = ImGui.GetItemRectMax();
-        float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+        float itemH = itemMax.Y - itemMin.Y;
 
         if (ImGui.IsItemClicked() && !ImGui.IsItemToggledOpen())
         {
@@ -1524,7 +1522,7 @@ public sealed class AssetBrowserPanel
         Vector4 countCol = selected && !EditorTheme.IsLightTheme
             ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
             : EditorTheme.TextMuted;
-        draw.AddText(new Vector2(countX, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(countCol), countStr);
+        draw.AddText(new Vector2(MathF.Round(countX), EditorUi.CenteredTextY(itemMin.Y, itemH, countSz.Y)), EditorTheme.ColorU32(countCol), countStr);
         EditorUi.PopFont(countFont);
 
         string icon = selected || (hasChildren && open) ? EditorIcons.FolderOpen : EditorIcons.Folder;
@@ -1532,16 +1530,16 @@ public sealed class AssetBrowserPanel
         Vector4 iconCol = selected
             ? (EditorTheme.IsLightTheme ? EditorTheme.AccentBright : EditorTheme.TextOnAccent)
             : (depth == 0 ? EditorTheme.AccentPrimary : EditorTheme.TextSecondary);
-        draw.AddText(new Vector2(labelStartX, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+        draw.AddText(new Vector2(MathF.Round(labelStartX), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(iconCol), icon);
 
-        float nameX = labelStartX + iconSz.X + 5f;
+        float nameX = labelStartX + iconSz.X + MathF.Round(5f * scale);
         float maxNameW = MathF.Max(14f, countX - nameX - 6f);
         string displayName = TruncateTextWithEllipsis(node.Name, maxNameW);
         Vector2 nameSz = ImGui.CalcTextSize(displayName);
         Vector4 nameCol = selected
             ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
             : EditorTheme.TextPrimary;
-        draw.AddText(new Vector2(nameX, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), displayName);
+        draw.AddText(new Vector2(MathF.Round(nameX), EditorUi.CenteredTextY(itemMin.Y, itemH, nameSz.Y)), EditorTheme.ColorU32(nameCol), displayName);
 
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
         {
@@ -1626,8 +1624,9 @@ public sealed class AssetBrowserPanel
         }
 
         ImGui.PushID(string.IsNullOrEmpty(node.RelativePath) ? "__onecol_root__" : $"onecol_{node.RelativePath}");
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(3f, 2f));
-        float rowH = ImGui.GetFrameHeight();
+        float scale = EditorTheme.ActiveScale;
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(MathF.Round(3f * scale), MathF.Round(2f * scale)));
+        float rowH = MathF.Round(ImGui.GetFrameHeight());
         EditorUi.DrawZebraRowBackground(rowIndex, rowH, EditorPreferencesSystem.Current.AlternatingRows);
         rowIndex++;
 
@@ -1637,7 +1636,7 @@ public sealed class AssetBrowserPanel
 
         Vector2 itemMin = ImGui.GetItemRectMin();
         Vector2 itemMax = ImGui.GetItemRectMax();
-        float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+        float itemH = itemMax.Y - itemMin.Y;
 
         if (ImGui.IsItemClicked() && !ImGui.IsItemToggledOpen())
         {
@@ -1651,19 +1650,19 @@ public sealed class AssetBrowserPanel
         bool countFont = EditorUi.PushFontSize(12.0f);
         Vector2 countSz = ImGui.CalcTextSize(countStr);
         float countX = itemMax.X - countSz.X - 6f;
-        draw.AddText(new Vector2(countX, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(EditorTheme.TextMuted), countStr);
+        draw.AddText(new Vector2(MathF.Round(countX), EditorUi.CenteredTextY(itemMin.Y, itemH, countSz.Y)), EditorTheme.ColorU32(EditorTheme.TextMuted), countStr);
         EditorUi.PopFont(countFont);
 
         string icon = open && hasChildren ? EditorIcons.FolderOpen : EditorIcons.Folder;
         Vector2 iconSz = ImGui.CalcTextSize(icon);
         Vector4 iconCol = depth == 0 ? EditorTheme.AccentPrimary : EditorTheme.TextSecondary;
-        draw.AddText(new Vector2(labelStartX, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+        draw.AddText(new Vector2(MathF.Round(labelStartX), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(iconCol), icon);
 
-        float nameX = labelStartX + iconSz.X + 5f;
+        float nameX = labelStartX + iconSz.X + MathF.Round(5f * scale);
         float maxNameW = MathF.Max(16f, countX - nameX - 6f);
         string displayName = TruncateTextWithEllipsis(node.Name, maxNameW);
         Vector2 nameSz = ImGui.CalcTextSize(displayName);
-        draw.AddText(new Vector2(nameX, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(EditorTheme.TextPrimary), displayName);
+        draw.AddText(new Vector2(MathF.Round(nameX), EditorUi.CenteredTextY(itemMin.Y, itemH, nameSz.Y)), EditorTheme.ColorU32(EditorTheme.TextPrimary), displayName);
 
         if (hasChildren && open)
         {
@@ -1734,6 +1733,7 @@ public sealed class AssetBrowserPanel
 
         Vector2 itemMin = ImGui.GetItemRectMin();
         Vector2 itemMax = ImGui.GetItemRectMax();
+        float itemH = itemMax.Y - itemMin.Y;
         float midY = (itemMin.Y + itemMax.Y) * 0.5f;
 
         bool isImage = item.Category == AssetCategory.Art2D && EditorThumbnailCache.IsSupportedImageFile(item.FullPath);
@@ -1770,7 +1770,7 @@ public sealed class AssetBrowserPanel
         Vector4 metaCol = selected && !EditorTheme.IsLightTheme
             ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
             : EditorTheme.TextMuted;
-        draw.AddText(new Vector2(rightCursorX, midY - sizeSz.Y * 0.5f), EditorTheme.ColorU32(metaCol), sizeStr);
+        draw.AddText(new Vector2(MathF.Round(rightCursorX), EditorUi.CenteredTextY(itemMin.Y, itemH, sizeSz.Y)), EditorTheme.ColorU32(metaCol), sizeStr);
         EditorUi.PopFont(mono);
 
         // Right-aligned compact category badge
@@ -1779,12 +1779,15 @@ public sealed class AssetBrowserPanel
         string shortTag = CategoryShortTag(item.Category);
         Vector2 tagSz = ImGui.CalcTextSize(shortTag);
         float pillW = tagSz.X + 8f;
-        float pillH = tagSz.Y + 2f;
+        float pillH = MathF.Round(tagSz.Y + 2f);
         rightCursorX -= pillW;
-        Vector2 pillMin = new(rightCursorX, midY - pillH * 0.5f);
+        Vector2 pillMin = new(MathF.Round(rightCursorX), MathF.Round(midY - pillH * 0.5f));
         Vector2 pillMax = pillMin + new Vector2(pillW, pillH);
         draw.AddRectFilled(pillMin, pillMax, EditorTheme.ColorU32(catCol, EditorTheme.IsLightTheme ? 0.16f : 0.22f), 3f);
-        draw.AddText(new Vector2(pillMin.X + 4f, pillMin.Y + 1f), EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol), shortTag);
+        draw.AddText(
+            new Vector2(MathF.Round(pillMin.X + 4f), EditorUi.CenteredTextY(pillMin.Y, pillH, tagSz.Y)),
+            EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol),
+            shortTag);
         EditorUi.PopFont(badgeFont);
 
         // Left: mini thumbnail or icon + filename
@@ -1792,7 +1795,7 @@ public sealed class AssetBrowserPanel
         if (hasThumb)
         {
             float boxSz = MathF.Min(16f * scale, rowH - 4f);
-            Vector2 bMin = new(x, midY - boxSz * 0.5f);
+            Vector2 bMin = new(MathF.Round(x), MathF.Round(midY - boxSz * 0.5f));
             Vector2 bMax = bMin + new Vector2(boxSz, boxSz);
             EditorThumbnailCache.DrawCheckerboard(draw, bMin, bMax, cellSize: 4f);
             EditorThumbnailCache.ComputeFitRect(bMin, bMax, thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
@@ -1803,7 +1806,7 @@ public sealed class AssetBrowserPanel
         {
             string icon = CategoryIcon(item.Category);
             Vector2 iconSz = ImGui.CalcTextSize(icon);
-            draw.AddText(new Vector2(x, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol), icon);
+            draw.AddText(new Vector2(MathF.Round(x), EditorUi.CenteredTextY(itemMin.Y, itemH, iconSz.Y)), EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol), icon);
             x += iconSz.X + 6f;
         }
 
@@ -1813,7 +1816,7 @@ public sealed class AssetBrowserPanel
         Vector4 nameCol = selected
             ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
             : EditorTheme.TextPrimary;
-        draw.AddText(new Vector2(x, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), displayName);
+        draw.AddText(new Vector2(MathF.Round(x), EditorUi.CenteredTextY(itemMin.Y, itemH, nameSz.Y)), EditorTheme.ColorU32(nameCol), displayName);
 
         ImGui.PopID();
         return pending;
@@ -2145,6 +2148,7 @@ public sealed class AssetBrowserPanel
 
                 Vector2 rowMin = ImGui.GetItemRectMin();
                 Vector2 rowMax = ImGui.GetItemRectMax();
+                float itemH = rowMax.Y - rowMin.Y;
                 float midY = (rowMin.Y + rowMax.Y) * 0.5f;
 
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
@@ -2170,7 +2174,7 @@ public sealed class AssetBrowserPanel
                 if (hasThumb)
                 {
                     float boxSz = MathF.Min(16f * scale, rowH - 4f);
-                    Vector2 p = new(x, midY - boxSz * 0.5f);
+                    Vector2 p = new(MathF.Round(x), MathF.Round(midY - boxSz * 0.5f));
                     Vector2 boxMax = p + new Vector2(boxSz, boxSz);
                     EditorThumbnailCache.DrawCheckerboard(draw, p, boxMax, cellSize: 4f);
                     EditorThumbnailCache.ComputeFitRect(p, boxMax, thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
@@ -2182,7 +2186,7 @@ public sealed class AssetBrowserPanel
                     string icon = CategoryIcon(item.Category);
                     Vector2 icSz = ImGui.CalcTextSize(icon);
                     draw.AddText(
-                        new Vector2(x, midY - icSz.Y * 0.5f),
+                        new Vector2(MathF.Round(x), EditorUi.CenteredTextY(rowMin.Y, itemH, icSz.Y)),
                         EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol),
                         icon);
                     x += icSz.X + 6f;
@@ -2194,7 +2198,7 @@ public sealed class AssetBrowserPanel
                 Vector4 nameCol = selected
                     ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
                     : EditorTheme.TextPrimary;
-                draw.AddText(new Vector2(x, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), clippedName);
+                draw.AddText(new Vector2(MathF.Round(x), EditorUi.CenteredTextY(rowMin.Y, itemH, nameSz.Y)), EditorTheme.ColorU32(nameCol), clippedName);
 
                 // Col 1: Compact category badge pill
                 ImGui.TableSetColumnIndex(1);
@@ -2203,12 +2207,12 @@ public sealed class AssetBrowserPanel
                 string shortTag = CategoryShortTag(item.Category);
                 Vector2 tagSz = ImGui.CalcTextSize(shortTag);
                 float pillW = tagSz.X + 8f;
-                float pillH = tagSz.Y + 2f;
-                Vector2 pillMin = new(badgeCellMin.X + 2f, midY - pillH * 0.5f);
+                float pillH = MathF.Round(tagSz.Y + 2f);
+                Vector2 pillMin = new(MathF.Round(badgeCellMin.X + 2f), MathF.Round(midY - pillH * 0.5f));
                 Vector2 pillMax = pillMin + new Vector2(pillW, pillH);
                 draw.AddRectFilled(pillMin, pillMax, EditorTheme.ColorU32(catCol, EditorTheme.IsLightTheme ? 0.16f : 0.22f), 3f);
                 draw.AddText(
-                    new Vector2(pillMin.X + 4f, pillMin.Y + 1f),
+                    new Vector2(MathF.Round(pillMin.X + 4f), EditorUi.CenteredTextY(pillMin.Y, pillH, tagSz.Y)),
                     EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol),
                     shortTag);
                 EditorUi.PopFont(badgeFont);
@@ -2225,7 +2229,7 @@ public sealed class AssetBrowserPanel
                     Vector4 dirCol = selected && !EditorTheme.IsLightTheme
                         ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
                         : EditorTheme.TextMuted;
-                    draw.AddText(new Vector2(dirPos.X, midY - dirSz.Y * 0.5f), EditorTheme.ColorU32(dirCol), clippedDir);
+                    draw.AddText(new Vector2(MathF.Round(dirPos.X), EditorUi.CenteredTextY(rowMin.Y, itemH, dirSz.Y)), EditorTheme.ColorU32(dirCol), clippedDir);
                 }
 
                 // Last Col: Monospace size metadata
@@ -2237,7 +2241,7 @@ public sealed class AssetBrowserPanel
                 Vector4 szCol = selected && !EditorTheme.IsLightTheme
                     ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
                     : EditorTheme.TextMuted;
-                draw.AddText(new Vector2(szPos.X, midY - sizeSz.Y * 0.5f), EditorTheme.ColorU32(szCol), sizeStr);
+                draw.AddText(new Vector2(MathF.Round(szPos.X), EditorUi.CenteredTextY(rowMin.Y, itemH, sizeSz.Y)), EditorTheme.ColorU32(szCol), sizeStr);
                 EditorUi.PopFont(mono);
 
                 ImGui.PopID();

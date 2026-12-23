@@ -3837,7 +3837,7 @@ public sealed unsafe class LevelWorkspace
 
         float rightBtnsW = hdrH * 2f + badgeW + 20f;
         float searchW = MathF.Max(64f, ImGui.GetContentRegionAvail().X - rightBtnsW);
-        EditorUi.SearchInput("HierSearch", "Search...", ref _hierarchySearch, searchW, 64u);
+        EditorUi.SearchInput("HierSearch", "Search...", ref _hierarchySearch, searchW, 64u, height: hdrH);
 
         ImGui.SameLine(0f, 4f);
         Vector4 badgeBg = hasSearch
@@ -3845,7 +3845,7 @@ public sealed unsafe class LevelWorkspace
             : EditorTheme.BgSubPanel;
         Vector4 badgeTxt = hasSearch ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary;
         bool smMatch = EditorUi.PushMono(11.0f);
-        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f);
+        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f, containerHeight: hdrH);
         EditorUi.PopFont(smMatch);
         EditorUi.Tooltip(hasSearch ? $"{matchedCount} of {totalCount} items match filter" : $"{totalCount} total scene items");
 
@@ -4111,10 +4111,12 @@ public sealed unsafe class LevelWorkspace
                     if (sceneOpen)
                     {
                         // Compact per-scene quick action strip with crisp readable counts
+                        float scale = EditorTheme.ActiveScale;
+                        float stripH = MathF.Round(MathF.Max(20f * scale, ImGui.GetFrameHeight()));
                         ImGui.Dummy(new Vector2(0f, 1f));
                         if (!isActiveScene)
                         {
-                            if (EditorUi.ToolbarButton("SetAct", EditorIcons.Check, "Active", "Set as active editing scene", height: 20f))
+                            if (EditorUi.ToolbarButton("SetAct", EditorIcons.Check, "Active", "Set as active editing scene", height: stripH))
                             {
                                 SetActiveScene(s);
                             }
@@ -4123,7 +4125,7 @@ public sealed unsafe class LevelWorkspace
                         }
 
                         bool sceneVis = slot.Visible;
-                        if (EditorUi.EyeToggleButton("##SceneVis", ref sceneVis))
+                        if (EditorUi.EyeToggleButton("##SceneVis", ref sceneVis, stripH))
                         {
                             SetSceneVisible(s, sceneVis);
                         }
@@ -4134,7 +4136,7 @@ public sealed unsafe class LevelWorkspace
                             EditorIcons.Save,
                             doc.IsDirty || string.IsNullOrEmpty(doc.FilePath) ? "Save*" : "Save",
                             "Save this scene",
-                            height: 20f))
+                            height: stripH))
                         {
                             pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.SaveScene, s);
                         }
@@ -4145,7 +4147,7 @@ public sealed unsafe class LevelWorkspace
                             EditorIcons.Trash,
                             null,
                             _scenes.Count > 1 ? "Unload additive scene" : "Clear scene contents",
-                            height: 20f))
+                            height: stripH))
                         {
                             pendingAction = new LevelHierarchyAction(LevelHierarchyActionKind.UnloadScene, s);
                         }
@@ -4161,10 +4163,13 @@ public sealed unsafe class LevelWorkspace
                             : (ImGui.CalcTextSize(compactStats).X <= statsAvailW
                                 ? compactStats
                                 : EditorUi.TruncateTextWithEllipsis(totalStats, MathF.Max(12f, statsAvailW)));
-                        ImGui.AlignTextToFramePadding();
-                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextSecondary);
-                        ImGui.TextUnformatted(shownStats);
-                        ImGui.PopStyleColor();
+                        Vector2 statsPos = ImGui.GetCursorScreenPos();
+                        Vector2 statsSz = ImGui.CalcTextSize(shownStats);
+                        ImGui.GetWindowDrawList().AddText(
+                            new Vector2(MathF.Round(statsPos.X), EditorUi.CenteredTextY(statsPos.Y, stripH, statsSz.Y)),
+                            EditorTheme.ColorU32(EditorTheme.TextSecondary),
+                            shownStats);
+                        ImGui.Dummy(new Vector2(statsSz.X, stripH));
                         if (!string.Equals(shownStats, fullStats, StringComparison.Ordinal))
                         {
                             EditorUi.Tooltip($"{doc.Objects.Count} Objects · {doc.Colliders.Count} Colliders · {doc.Markers.Count} Markers");
@@ -4174,13 +4179,22 @@ public sealed unsafe class LevelWorkspace
 
                         ImGui.Indent(6f);
 
+                        ImGuiTreeNodeFlags groupNodeFlags = ImGuiTreeNodeFlags.DefaultOpen |
+                                                            ImGuiTreeNodeFlags.SpanAvailWidth |
+                                                            ImGuiTreeNodeFlags.FramePadding;
+                        Vector2 groupPad = new(MathF.Round(3f * scale), MathF.Round(2f * scale));
+
                         if (_hierarchyExpandAllMode != 0)
                         {
                             ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
                         }
 
-                        if (ImGui.TreeNodeEx($"{EditorIcons.Boxes}  Objects ({doc.Objects.Count})###ObjectsNode", ImGuiTreeNodeFlags.DefaultOpen))
+                        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, groupPad);
+                        bool objectsOpen = ImGui.TreeNodeEx($"{EditorIcons.Boxes}  Objects ({doc.Objects.Count})###ObjectsNode", groupNodeFlags);
+                        ImGui.PopStyleVar();
+                        if (objectsOpen)
                         {
+                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Objects.Count; i++)
                             {
                                 if (doc.Objects[i].ParentIndex < 0)
@@ -4189,6 +4203,7 @@ public sealed unsafe class LevelWorkspace
                                 }
                             }
 
+                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 
@@ -4197,8 +4212,12 @@ public sealed unsafe class LevelWorkspace
                             ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
                         }
 
-                        if (ImGui.TreeNodeEx($"{EditorIcons.SquareDashed}  Colliders ({doc.Colliders.Count})###CollidersNode", ImGuiTreeNodeFlags.DefaultOpen))
+                        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, groupPad);
+                        bool collidersOpen = ImGui.TreeNodeEx($"{EditorIcons.SquareDashed}  Colliders ({doc.Colliders.Count})###CollidersNode", groupNodeFlags);
+                        ImGui.PopStyleVar();
+                        if (collidersOpen)
                         {
+                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Colliders.Count; i++)
                             {
                                 LevelColliderData c = doc.Colliders[i];
@@ -4209,27 +4228,33 @@ public sealed unsafe class LevelWorkspace
                                 }
 
                                 bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
-                                float rowH = ImGui.GetFrameHeight();
-                                EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
-
                                 ImGui.PushID(i);
-                                Vector2 rowPos = ImGui.GetCursorScreenPos();
-                                float rowAvailW = ImGui.GetContentRegionAvail().X;
-                                bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
+                                bool dummyVis = true;
+                                HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                                    _hierarchyRowCounter++,
+                                    depth: 0,
+                                    EditorIcons.SquareDashed,
+                                    EditorTheme.KindCollider,
+                                    rawLabel,
+                                    selected,
+                                    muted: false,
+                                    showEye: false,
+                                    ref dummyVis,
+                                    showFocusButton: true,
+                                    contextPopupId: "ColRowCtx",
+                                    tooltip: $"Collider · {c.Kind}");
 
-                                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.KindCollider);
-                                ImGui.AlignTextToFramePadding();
-                                ImGui.TextUnformatted(EditorIcons.SquareDashed);
-                                ImGui.PopStyleColor();
-                                ImGui.SameLine(0f, 6f);
-
-                                float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
-                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###col"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
+                                if (rowRes.SelectedClicked)
                                 {
                                     SetSelection(s, LevelSelectionKind.Collider, i);
                                 }
 
-                                if (ImGui.BeginPopupContextItem("ColRowCtx"))
+                                if (rowRes.FocusClicked)
+                                {
+                                    QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                }
+
+                                if (ImGui.BeginPopup("ColRowCtx"))
                                 {
                                     SetSelection(s, LevelSelectionKind.Collider, i);
                                     if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
@@ -4251,20 +4276,10 @@ public sealed unsafe class LevelWorkspace
                                     ImGui.EndPopup();
                                 }
 
-                                EditorUi.Tooltip($"Collider · {c.Kind}");
-
-                                if (rowMouseHover)
-                                {
-                                    ImGui.SameLine(0f, 2f);
-                                    if (DrawHierarchyRowFocusButton("##col_foc", rowH))
-                                    {
-                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
-                                    }
-                                }
-
                                 ImGui.PopID();
                             }
 
+                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 
@@ -4273,8 +4288,12 @@ public sealed unsafe class LevelWorkspace
                             ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
                         }
 
-                        if (ImGui.TreeNodeEx($"{EditorIcons.MapPin}  Markers ({doc.Markers.Count})###MarkersNode", ImGuiTreeNodeFlags.DefaultOpen))
+                        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, groupPad);
+                        bool markersOpen = ImGui.TreeNodeEx($"{EditorIcons.MapPin}  Markers ({doc.Markers.Count})###MarkersNode", groupNodeFlags);
+                        ImGui.PopStyleVar();
+                        if (markersOpen)
                         {
+                            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
                             for (int i = 0; i < doc.Markers.Count; i++)
                             {
                                 LevelMarkerData mk = doc.Markers[i];
@@ -4286,27 +4305,33 @@ public sealed unsafe class LevelWorkspace
 
                                 string rawKindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
                                 bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
-                                float rowH = ImGui.GetFrameHeight();
-                                EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
-
                                 ImGui.PushID(i);
-                                Vector2 rowPos = ImGui.GetCursorScreenPos();
-                                float rowAvailW = ImGui.GetContentRegionAvail().X;
-                                bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
+                                bool dummyVis = true;
+                                HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                                    _hierarchyRowCounter++,
+                                    depth: 0,
+                                    EditorIcons.MapPin,
+                                    EditorTheme.KindMarker,
+                                    rawLabel,
+                                    selected,
+                                    muted: false,
+                                    showEye: false,
+                                    ref dummyVis,
+                                    showFocusButton: true,
+                                    contextPopupId: "MkrRowCtx",
+                                    tooltip: $"Marker · {rawKindTxt}");
 
-                                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.KindMarker);
-                                ImGui.AlignTextToFramePadding();
-                                ImGui.TextUnformatted(EditorIcons.MapPin);
-                                ImGui.PopStyleColor();
-                                ImGui.SameLine(0f, 6f);
-
-                                float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
-                                if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###mkr"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
+                                if (rowRes.SelectedClicked)
                                 {
                                     SetSelection(s, LevelSelectionKind.Marker, i);
                                 }
 
-                                if (ImGui.BeginPopupContextItem("MkrRowCtx"))
+                                if (rowRes.FocusClicked)
+                                {
+                                    QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                }
+
+                                if (ImGui.BeginPopup("MkrRowCtx"))
                                 {
                                     SetSelection(s, LevelSelectionKind.Marker, i);
                                     if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
@@ -4328,20 +4353,10 @@ public sealed unsafe class LevelWorkspace
                                     ImGui.EndPopup();
                                 }
 
-                                EditorUi.Tooltip($"Marker · {rawKindTxt}");
-
-                                if (rowMouseHover)
-                                {
-                                    ImGui.SameLine(0f, 2f);
-                                    if (DrawHierarchyRowFocusButton("##mkr_foc", rowH))
-                                    {
-                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
-                                    }
-                                }
-
                                 ImGui.PopID();
                             }
 
+                            ImGui.PopStyleVar();
                             ImGui.TreePop();
                         }
 
@@ -4485,7 +4500,7 @@ public sealed unsafe class LevelWorkspace
                 // Owning scene breadcrumb row + right-aligned Unity 7 Inspector Lock padlock
                 bool isActiveScene = inspectedSceneIdx == _activeSceneIndex;
                 string dirtyMark = inspectedDoc.IsDirty ? "*" : string.Empty;
-                float lockBtnSize = MathF.Max(20f, ImGui.GetFrameHeight());
+                float lockBtnSize = MathF.Round(MathF.Max(20f * EditorTheme.ActiveScale, ImGui.GetFrameHeight()));
 
                 ImGui.AlignTextToFramePadding();
                 ImGui.PushStyleColor(ImGuiCol.Text, isActiveScene ? EditorTheme.AccentBright : EditorTheme.TextSecondary);
@@ -4501,12 +4516,13 @@ public sealed unsafe class LevelWorkspace
                     isActiveScene ? EditorTheme.SelectionBg : EditorTheme.BgElevated,
                     isActiveScene ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary,
                     padX: 6f,
-                    padY: 1f);
+                    padY: 1f,
+                    containerHeight: lockBtnSize);
 
                 if (!inspectedSlot.Visible)
                 {
                     ImGui.SameLine(0f, 5f);
-                    EditorUi.DrawPillBadge("Hidden", EditorTheme.WarningFill, EditorTheme.TextOnAccent, padX: 6f, padY: 1f);
+                    EditorUi.DrawPillBadge("Hidden", EditorTheme.WarningFill, EditorTheme.TextOnAccent, padX: 6f, padY: 1f, containerHeight: lockBtnSize);
                 }
 
                 float lockRightX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - lockBtnSize;
@@ -5293,20 +5309,23 @@ public sealed unsafe class LevelWorkspace
         ImGui.PushID(index);
         try
         {
-            float rowH = ImGui.GetFrameHeight();
-            EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
-
-            if (depth > 0)
-            {
-                ImGui.Indent(14f);
-            }
-
-            Vector2 rowPos = ImGui.GetCursorScreenPos();
-            float rowAvailW = ImGui.GetContentRegionAvail().X;
-            bool rowMouseHover = IsHierarchyRowBandHovered(rowPos, rowAvailW, rowH);
-
             bool vis = obj.Visible != 0;
-            if (EditorUi.EyeToggleButton("##vis", ref vis))
+            bool selected = _selectedSceneIndex == sceneIdx && _selectionKind == LevelSelectionKind.Object && _selectionIndex == index;
+            HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                _hierarchyRowCounter++,
+                depth,
+                GetObjectKindIcon(obj.Kind),
+                GetObjectKindColor(obj.Kind),
+                rawLabel,
+                selected,
+                muted: !vis,
+                showEye: true,
+                ref vis,
+                showFocusButton: true,
+                contextPopupId: "ObjRowCtx",
+                tooltip: $"{obj.Kind} · #{index}");
+
+            if (rowRes.VisibilityToggled)
             {
                 obj.Visible = (byte)(vis ? 1 : 0);
                 doc.Objects[index] = obj;
@@ -5314,32 +5333,17 @@ public sealed unsafe class LevelWorkspace
                 _sceneDirty = true;
             }
 
-            ImGui.SameLine(0f, 5f);
-            Vector4 kindCol = GetObjectKindColor(obj.Kind);
-            ImGui.PushStyleColor(ImGuiCol.Text, vis ? kindCol : EditorTheme.TextMuted);
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(GetObjectKindIcon(obj.Kind));
-            ImGui.PopStyleColor();
-
-            ImGui.SameLine(0f, 6f);
-            bool selected = _selectedSceneIndex == sceneIdx && _selectionKind == LevelSelectionKind.Object && _selectionIndex == index;
-            if (!vis)
-            {
-                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
-            }
-
-            float selW = rowMouseHover ? MathF.Max(40f, ImGui.GetContentRegionAvail().X - 24f) : 0f;
-            if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(rawLabel, "###obj"), selected, ImGuiSelectableFlags.None, new Vector2(selW, rowH)))
+            if (rowRes.SelectedClicked)
             {
                 SetSelection(sceneIdx, LevelSelectionKind.Object, index);
             }
 
-            if (!vis)
+            if (rowRes.FocusClicked)
             {
-                ImGui.PopStyleColor();
+                QueueFocusFromHierarchy(sceneIdx, LevelSelectionKind.Object, index);
             }
 
-            if (ImGui.BeginPopupContextItem("ObjRowCtx"))
+            if (ImGui.BeginPopup("ObjRowCtx"))
             {
                 SetSelection(sceneIdx, LevelSelectionKind.Object, index);
                 if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
@@ -5375,17 +5379,6 @@ public sealed unsafe class LevelWorkspace
                 ImGui.EndPopup();
             }
 
-            EditorUi.Tooltip($"{obj.Kind} · #{index}");
-
-            if (rowMouseHover)
-            {
-                ImGui.SameLine(0f, 2f);
-                if (DrawHierarchyRowFocusButton("##obj_foc", rowH))
-                {
-                    QueueFocusFromHierarchy(sceneIdx, LevelSelectionKind.Object, index);
-                }
-            }
-
             if (hasChildren)
             {
                 for (int i = 0; i < doc.Objects.Count; i++)
@@ -5395,11 +5388,6 @@ public sealed unsafe class LevelWorkspace
                         DrawObjectTreeNode(sceneIdx, i, depth + 1, log);
                     }
                 }
-            }
-
-            if (depth > 0)
-            {
-                ImGui.Unindent(14f);
             }
         }
         finally
@@ -7679,47 +7667,6 @@ public sealed unsafe class LevelWorkspace
         _pendingFocusScene = sceneIndex;
         _pendingFocusKind = kind;
         _pendingFocusIndex = index;
-    }
-
-    private static bool IsHierarchyRowBandHovered(Vector2 rowStart, float availWidth, float rowHeight)
-    {
-        if (!ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
-        {
-            return false;
-        }
-
-        Vector2 mouse = ImGui.GetMousePos();
-        Vector2 winPos = ImGui.GetWindowPos();
-        float x0 = winPos.X;
-        float x1 = MathF.Max(rowStart.X + availWidth + 8f, winPos.X + ImGui.GetWindowWidth());
-        return mouse.X >= x0 && mouse.X <= x1 && mouse.Y >= rowStart.Y && mouse.Y < rowStart.Y + rowHeight;
-    }
-
-    private static bool DrawHierarchyRowFocusButton(string id, float rowHeight)
-    {
-        float btnW = 20f;
-        Vector2 min = ImGui.GetCursorScreenPos();
-        Vector2 max = new(min.X + btnW, min.Y + rowHeight);
-
-        ImGui.PushID(id);
-        bool clicked = ImGui.InvisibleButton("##hfoc", new Vector2(btnW, rowHeight));
-        bool hovered = ImGui.IsItemHovered();
-        ImGui.PopID();
-        EditorUi.Tooltip("Focus / Frame in Viewport (F)");
-
-        ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        if (hovered)
-        {
-            draw.AddRectFilled(min, max, EditorTheme.ColorU32(EditorTheme.BgButtonHover, 0.85f), 3f);
-        }
-
-        Vector2 icSz = ImGui.CalcTextSize(EditorIcons.Focus);
-        draw.AddText(
-            new Vector2(min.X + (btnW - icSz.X) * 0.5f, min.Y + (rowHeight - icSz.Y) * 0.5f),
-            EditorTheme.ColorU32(hovered ? EditorTheme.AccentBright : EditorTheme.TextSecondary),
-            EditorIcons.Focus);
-
-        return clicked;
     }
 
     private static void DrawModifiedPropertyRowAccent(bool modified)

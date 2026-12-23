@@ -357,12 +357,13 @@ public static class EditorPreferencesWindow
             ? EditorTheme.TextOnAccent
             : (matches ? EditorTheme.TextPrimary : EditorTheme.TextMuted);
 
-        float textY = min.Y + (height - ImGui.GetTextLineHeight()) * 0.5f;
-        draw.AddText(new Vector2(min.X + MathF.Round(9f * scale), textY), EditorTheme.ColorU32(iconCol), icon);
+        float textY = EditorUi.CenteredTextY(min.Y, height, ImGui.GetTextLineHeight());
+        draw.AddText(new Vector2(MathF.Round(min.X + 9f * scale), textY), EditorTheme.ColorU32(iconCol), icon);
 
         bool bold = active && EditorUi.PushSemiBold();
+        float labelY = EditorUi.CenteredTextY(min.Y, height, ImGui.GetTextLineHeight());
         draw.PushClipRect(new Vector2(min.X + MathF.Round(28f * scale), min.Y), new Vector2(max.X - 6f, max.Y), true);
-        draw.AddText(new Vector2(min.X + MathF.Round(28f * scale), textY), EditorTheme.ColorU32(textCol), label);
+        draw.AddText(new Vector2(MathF.Round(min.X + 28f * scale), labelY), EditorTheme.ColorU32(textCol), label);
         draw.PopClipRect();
         EditorUi.PopFont(bold);
 
@@ -681,15 +682,16 @@ public static class EditorPreferencesWindow
                         EditorUi.Tooltip(userName);
                     }
 
+                    float layoutRowBtnH = MathF.Round(ImGui.GetFrameHeight());
                     ImGui.SameLine(rightBtnsX);
-                    if (EditorUi.ToolbarButton("LoadUsr", EditorIcons.FolderOpen, "Load", "Load this saved layout", height: MathF.Round(22f * scale)))
+                    if (EditorUi.ToolbarButton("LoadUsr", EditorIcons.FolderOpen, "Load", "Load this saved layout", height: layoutRowBtnH))
                     {
                         loadUserLayoutRequested = userName;
                         state.DirtyFlag = true;
                     }
 
                     ImGui.SameLine(0f, btnGapX);
-                    if (EditorUi.ToolbarButton("DelUsr", EditorIcons.Trash, null, $"Delete saved layout '{userName}'", height: MathF.Round(22f * scale)))
+                    if (EditorUi.ToolbarButton("DelUsr", EditorIcons.Trash, null, $"Delete saved layout '{userName}'", height: layoutRowBtnH))
                     {
                         EditorLayoutManager.DeleteNamedLayout(ref layout, ref prefs, userName);
                         state.DirtyFlag = true;
@@ -1237,7 +1239,7 @@ public static class EditorPreferencesWindow
         {
             Vector2 chkSz = ImGui.CalcTextSize(EditorIcons.Check);
             draw.AddText(
-                new Vector2(max.X - chkSz.X - MathF.Round(9f * scale), min.Y + (height - chkSz.Y) * 0.5f),
+                new Vector2(MathF.Round(max.X - chkSz.X - 9f * scale), EditorUi.CenteredTextY(min.Y, height, chkSz.Y)),
                 EditorTheme.ColorU32(EditorTheme.AccentBright),
                 EditorIcons.Check);
         }
@@ -1313,7 +1315,7 @@ public static class EditorPreferencesWindow
 
         Vector2 sz = ImGui.CalcTextSize(label);
         draw.AddText(
-            new Vector2(min.X + (availW - sz.X) * 0.5f, min.Y + (height - sz.Y) * 0.5f),
+            new Vector2(MathF.Round(min.X + (availW - sz.X) * 0.5f), EditorUi.CenteredTextY(min.Y, height, sz.Y)),
             EditorTheme.ColorU32(textCol),
             label);
 

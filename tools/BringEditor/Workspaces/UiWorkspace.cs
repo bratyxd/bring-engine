@@ -980,7 +980,7 @@ public sealed unsafe class UiWorkspace
 
         float rightBtnsW = hdrH + badgeW + 14f;
         float searchW = MathF.Max(68f, ImGui.GetContentRegionAvail().X - rightBtnsW);
-        EditorUi.SearchInput("UiHierSearch", "Search widgets...", ref _hierarchySearch, searchW, 64u);
+        EditorUi.SearchInput("UiHierSearch", "Search widgets...", ref _hierarchySearch, searchW, 64u, height: hdrH);
 
         ImGui.SameLine(0f, 4f);
         Vector4 badgeBg = hasSearch
@@ -988,7 +988,7 @@ public sealed unsafe class UiWorkspace
             : EditorTheme.BgSubPanel;
         Vector4 badgeTxt = hasSearch ? EditorTheme.TextOnAccent : EditorTheme.TextSecondary;
         bool smMatch = EditorUi.PushMono(11.0f);
-        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f);
+        EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f, containerHeight: hdrH);
         EditorUi.PopFont(smMatch);
         EditorUi.Tooltip(hasSearch ? $"{matchedCount} of {totalCount} widgets match filter" : $"{totalCount} total UI widgets");
 
@@ -1045,7 +1045,8 @@ public sealed unsafe class UiWorkspace
         ImGui.Dummy(new Vector2(0f, 3f));
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 6f));
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 4f));
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
         if (ImGui.BeginChild("UiHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
             _hierarchyRowCounter = 0;
@@ -1059,7 +1060,7 @@ public sealed unsafe class UiWorkspace
         }
 
         ImGui.EndChild();
-        ImGui.PopStyleVar();
+        ImGui.PopStyleVar(2);
         ImGui.PopStyleColor();
         ImGui.End();
     }
@@ -2602,16 +2603,23 @@ public sealed unsafe class UiWorkspace
         }
 
         ImGui.PushID(index);
-        float rowH = ImGui.GetFrameHeight();
-        EditorUi.DrawZebraRowBackground(_hierarchyRowCounter++, rowH, EditorPreferencesSystem.Current.AlternatingRows);
-
-        if (depth > 0)
-        {
-            ImGui.Indent(14f);
-        }
-
         bool vis = node.Visible != 0;
-        if (EditorUi.EyeToggleButton("##uvis", ref vis))
+        bool selected = _selectedNodeIndex == index;
+        HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+            _hierarchyRowCounter++,
+            depth,
+            GetUiKindIcon(node.Kind),
+            GetUiKindColor(node.Kind),
+            label,
+            selected,
+            muted: !vis,
+            showEye: true,
+            ref vis,
+            showFocusButton: false,
+            contextPopupId: "UiNodeRowCtx",
+            tooltip: $"{node.Kind} · id: {node.IdText}");
+
+        if (rowRes.VisibilityToggled)
         {
             node.Visible = (byte)(vis ? 1 : 0);
             Doc.Nodes[index] = node;
@@ -2619,31 +2627,12 @@ public sealed unsafe class UiWorkspace
             _layoutDirty = true;
         }
 
-        ImGui.SameLine(0f, 5f);
-        Vector4 kindCol = GetUiKindColor(node.Kind);
-        ImGui.PushStyleColor(ImGuiCol.Text, vis ? kindCol : EditorTheme.TextMuted);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(GetUiKindIcon(node.Kind));
-        ImGui.PopStyleColor();
-
-        ImGui.SameLine(0f, 6f);
-        bool selected = _selectedNodeIndex == index;
-        if (!vis)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
-        }
-
-        if (ImGui.Selectable(ImGuiFieldHelpers.AppendId(label, "##unode"), selected, ImGuiSelectableFlags.None, new Vector2(0f, rowH)))
+        if (rowRes.SelectedClicked)
         {
             _selectedNodeIndex = index;
         }
 
-        if (!vis)
-        {
-            ImGui.PopStyleColor();
-        }
-
-        if (ImGui.BeginPopupContextItem("UiNodeRowCtx"))
+        if (ImGui.BeginPopup("UiNodeRowCtx"))
         {
             _selectedNodeIndex = index;
             if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
@@ -2683,19 +2672,12 @@ public sealed unsafe class UiWorkspace
             ImGui.EndPopup();
         }
 
-        EditorUi.Tooltip($"{node.Kind} · id: {node.IdText}");
-
         for (int i = 0; i < Doc.Nodes.Count; i++)
         {
             if (Doc.Nodes[i].ParentIndex == index)
             {
                 DrawUiTreeNode(i, depth + 1, log);
             }
-        }
-
-        if (depth > 0)
-        {
-            ImGui.Unindent(14f);
         }
 
         ImGui.PopID();

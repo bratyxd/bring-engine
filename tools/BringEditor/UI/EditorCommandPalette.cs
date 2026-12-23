@@ -511,7 +511,7 @@ public static class EditorCommandPalette
         // Magnifying glass leading icon
         Vector2 iconSz = ImGui.CalcTextSize(EditorIcons.Search);
         ImGui.GetWindowDrawList().AddText(
-            new Vector2(startPos.X + MathF.Round(9f * scale), startPos.Y + (frameH - iconSz.Y) * 0.5f),
+            new Vector2(MathF.Round(startPos.X + 9f * scale), EditorUi.CenteredTextY(startPos.Y, frameH, iconSz.Y)),
             EditorTheme.ColorU32(EditorTheme.AccentPrimary),
             EditorIcons.Search);
 
@@ -581,7 +581,7 @@ public static class EditorCommandPalette
         draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
         draw.AddRect(min, max, EditorTheme.ColorU32(border), rounding, ImDrawFlags.None, 1f);
         draw.AddText(
-            new Vector2(min.X + (w - textSz.X) * 0.5f, min.Y + (height - textSz.Y) * 0.5f),
+            new Vector2(MathF.Round(min.X + (w - textSz.X) * 0.5f), EditorUi.CenteredTextY(min.Y, height, textSz.Y)),
             EditorTheme.ColorU32(textCol),
             label);
 
@@ -633,8 +633,8 @@ public static class EditorCommandPalette
             bool mono = EditorUi.PushMono(11.5f);
             Vector2 scSz = ImGui.CalcTextSize(item.Shortcut);
             float chipW = scSz.X + MathF.Round(10f * scale);
-            float chipH = MathF.Min(rowHeight - 8f, scSz.Y + 4f);
-            Vector2 chipMin = new(rightLimitX - chipW, min.Y + (rowHeight - chipH) * 0.5f);
+            float chipH = MathF.Round(MathF.Min(rowHeight - 8f, scSz.Y + 4f));
+            Vector2 chipMin = new(rightLimitX - chipW, MathF.Round(min.Y + (rowHeight - chipH) * 0.5f));
             Vector2 chipMax = chipMin + new Vector2(chipW, chipH);
 
             Vector4 chipBg = isSelected
@@ -648,7 +648,7 @@ public static class EditorCommandPalette
             draw.AddRectFilled(chipMin, chipMax, EditorTheme.ColorU32(chipBg), 3f);
             draw.AddRect(chipMin, chipMax, EditorTheme.ColorU32(chipBorder), 3f, ImDrawFlags.None, 1f);
             draw.AddText(
-                new Vector2(chipMin.X + MathF.Round(5f * scale), chipMin.Y + (chipH - scSz.Y) * 0.5f),
+                new Vector2(MathF.Round(chipMin.X + 5f * scale), EditorUi.CenteredTextY(chipMin.Y, chipH, scSz.Y)),
                 EditorTheme.ColorU32(chipText),
                 item.Shortcut);
 
@@ -662,7 +662,7 @@ public static class EditorCommandPalette
         float iconX = min.X + MathF.Round(10f * scale);
         Vector4 iconCol = isSelected ? EditorTheme.TextOnAccent : GetCategoryColor(item.Category);
         draw.AddText(
-            new Vector2(iconX, min.Y + (rowHeight - iconSz.Y) * 0.5f),
+            new Vector2(MathF.Round(iconX), EditorUi.CenteredTextY(min.Y, rowHeight, iconSz.Y)),
             EditorTheme.ColorU32(iconCol),
             icon);
 
@@ -675,7 +675,7 @@ public static class EditorCommandPalette
         Vector2 titleSz = ImGui.CalcTextSize(item.Title);
         Vector4 titleCol = isSelected ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary;
         draw.AddText(
-            new Vector2(textX, min.Y + (rowHeight - titleSz.Y) * 0.5f),
+            new Vector2(MathF.Round(textX), EditorUi.CenteredTextY(min.Y, rowHeight, titleSz.Y)),
             EditorTheme.ColorU32(titleCol),
             item.Title);
         EditorUi.PopFont(bold);
@@ -691,7 +691,7 @@ public static class EditorCommandPalette
                     ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
                     : EditorTheme.TextMuted;
                 draw.AddText(
-                    new Vector2(subX, min.Y + (rowHeight - subSz.Y) * 0.5f),
+                    new Vector2(MathF.Round(subX), EditorUi.CenteredTextY(min.Y, rowHeight, subSz.Y)),
                     EditorTheme.ColorU32(subCol),
                     item.Subtitle);
                 EditorUi.PopFont(small);

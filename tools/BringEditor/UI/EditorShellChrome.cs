@@ -1660,7 +1660,7 @@ public static class EditorShellChrome
 
         Vector2 sz = ImGui.CalcTextSize(icon);
         draw.AddText(
-            new Vector2(min.X + (width - sz.X) * 0.5f, min.Y + (height - sz.Y) * 0.5f),
+            new Vector2(MathF.Round(min.X + (width - sz.X) * 0.5f), EditorUi.CenteredTextY(min.Y, height, sz.Y)),
             EditorTheme.ColorU32(iconCol),
             icon);
 
@@ -1692,9 +1692,9 @@ public static class EditorShellChrome
         draw.AddRectFilled(min, max, EditorTheme.ColorU32(bg), rounding);
         draw.AddRect(min, max, EditorTheme.ColorU32(border), rounding, ImDrawFlags.None, 1f);
 
-        float textY = min.Y + (height - ImGui.GetTextLineHeight()) * 0.5f;
+        float textY = EditorUi.CenteredTextY(min.Y, height, ImGui.GetTextLineHeight());
         draw.AddText(
-            new Vector2(min.X + 7f, textY),
+            new Vector2(MathF.Round(min.X + 7f), textY),
             EditorTheme.ColorU32(hovered ? EditorTheme.TextPrimary : EditorTheme.TextMuted),
             EditorIcons.Search);
 
@@ -1702,7 +1702,7 @@ public static class EditorShellChrome
         if (!compact)
         {
             draw.AddText(
-                new Vector2(min.X + 7f + iconW + 5f, textY),
+                new Vector2(MathF.Round(min.X + 7f + iconW + 5f), textY),
                 EditorTheme.ColorU32(hovered ? EditorTheme.TextSecondary : EditorTheme.TextMuted),
                 "Search...");
         }
@@ -1712,12 +1712,12 @@ public static class EditorShellChrome
         const string KeyHint = "Ctrl+K";
         Vector2 hintSz = ImGui.CalcTextSize(KeyHint);
         float chipW = hintSz.X + 8f;
-        float chipH = MathF.Min(height - 6f, hintSz.Y + 4f);
-        Vector2 chipMin = new(max.X - chipW - 4f, min.Y + (height - chipH) * 0.5f);
+        float chipH = MathF.Round(MathF.Min(height - 6f, hintSz.Y + 4f));
+        Vector2 chipMin = new(max.X - chipW - 4f, MathF.Round(min.Y + (height - chipH) * 0.5f));
         Vector2 chipMax = chipMin + new Vector2(chipW, chipH);
         draw.AddRectFilled(chipMin, chipMax, EditorTheme.ColorU32(EditorTheme.BgButton, 0.65f), 3f);
         draw.AddText(
-            new Vector2(chipMin.X + 4f, chipMin.Y + (chipH - hintSz.Y) * 0.5f),
+            new Vector2(MathF.Round(chipMin.X + 4f), EditorUi.CenteredTextY(chipMin.Y, chipH, hintSz.Y)),
             EditorTheme.ColorU32(EditorTheme.TextSecondary),
             KeyHint);
         EditorUi.PopFont(mono);
@@ -1753,7 +1753,7 @@ public static class EditorShellChrome
 
         Vector2 sz = ImGui.CalcTextSize(text);
         draw.AddText(
-            new Vector2(min.X + (width - sz.X) * 0.5f, min.Y + (height - sz.Y) * 0.5f),
+            new Vector2(MathF.Round(min.X + (width - sz.X) * 0.5f), EditorUi.CenteredTextY(min.Y, height, sz.Y)),
             EditorTheme.ColorU32(hovered ? EditorTheme.TextPrimary : textColor),
             text);
 
