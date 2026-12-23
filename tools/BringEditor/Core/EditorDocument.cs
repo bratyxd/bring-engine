@@ -35,30 +35,98 @@ public readonly struct EditorLogEntry
 }
 
 /// <summary>
-/// Bounded ring log displayed in the Bring Editor Console panel.
+/// Grouped console entry returned by <see cref="EditorConsoleLog.BuildCollapsedSnapshot"/>
+/// when Console "Collapse Duplicates" mode is active.
+/// </summary>
+public readonly struct CollapsedConsoleEntry
+{
+    public readonly int SampleEntryIndex;
+    public readonly EditorLogEntry Sample;
+    public readonly int RepeatCount;
+
+    public CollapsedConsoleEntry(int sampleEntryIndex, EditorLogEntry sample, int repeatCount)
+    {
+        SampleEntryIndex = sampleEntryIndex;
+        Sample = sample;
+        RepeatCount = repeatCount;
+    }
+}
+
+/// <summary>
+/// Bounded ring log displayed in the Bring Editor Console panel, with live severity counts,
+/// latest-entry preview accessor for the Unity 7 Status Bar, duplicate collapse grouping,
+/// and closable panel rendering.
 /// </summary>
 public sealed class EditorConsoleLog
 {
     public const int MaxEntries = 512;
 
     private readonly List<EditorLogEntry> _entries = new(128);
+    private readonly List<CollapsedConsoleEntry> _collapsedScratch = new(64);
+    private readonly Dictionary<(EditorLogLevel Level, string Message), int> _collapseMapScratch = new(64);
     private bool _autoScroll = true;
     private bool _scrollToBottom;
+    private bool _collapseDuplicates;
     private bool _showInfo = true;
     private bool _showWarn = true;
     private bool _showError = true;
     private string _filterText = string.Empty;
+    private int _selectedEntryIndex = -1;
     private int _infoCount;
     private int _warnCount;
     private int _errorCount;
 
     public IReadOnlyList<EditorLogEntry> Entries => _entries;
 
+    public int Count => _entries.Count;
+
     public int InfoCount => _infoCount;
 
     public int WarnCount => _warnCount;
 
     public int ErrorCount => _errorCount;
+
+    public bool CollapseDuplicates
+    {
+        get => _collapseDuplicates;
+        set => _collapseDuplicates = value;
+    }
+
+    public bool AutoScroll
+    {
+        get => _autoScroll;
+        set => _autoScroll = value;
+    }
+
+    public bool ShowInfo
+    {
+        get => _showInfo;
+        set => _showInfo = value;
+    }
+
+    public bool ShowWarn
+    {
+        get => _showWarn;
+        set => _showWarn = value;
+    }
+
+    public bool ShowError
+    {
+        get => _showError;
+        set => _showError = value;
+    }
+
+    public string FilterText
+    {
+        get => _filterText;
+        set => _filterText = value ?? string.Empty;
+    }
+
+    public int SelectedEntryIndex
+    {
+        get => _selectedEntryIndex;
+        set => _selectedEntryIndex = (value >= 0 && value < _entries.Count) ? value : -1;
+    }
 
     public void Info(string message) => Add(EditorLogLevel.Info, message);
 
@@ -72,9 +140,17 @@ public sealed class EditorConsoleLog
         {
             DecrementCount(_entries[0].Level);
             _entries.RemoveAt(0);
+            if (_selectedEntryIndex == 0)
+            {
+                _selectedEntryIndex = -1;
+            }
+            else if (_selectedEntryIndex > 0)
+            {
+                _selectedEntryIndex--;
+            }
         }
 
-        _entries.Add(new EditorLogEntry(DateTime.Now, level, message));
+        _entries.Add(new EditorLogEntry(DateTime.Now, level, message ?? string.Empty));
         IncrementCount(level);
         if (_autoScroll)
         {
@@ -85,125 +161,203 @@ public sealed class EditorConsoleLog
     public void Clear()
     {
         _entries.Clear();
+        _selectedEntryIndex = -1;
         _infoCount = 0;
         _warnCount = 0;
         _errorCount = 0;
     }
 
+    public bool TryGetLatestEntry(out EditorLogEntry entry)
+    {
+        if (_entries.Count == 0)
+        {
+            entry = default;
+            return false;
+        }
+
+        entry = _entries[_entries.Count - 1];
+        return true;
+    }
+
+    public bool TryGetSelectedEntry(out EditorLogEntry entry)
+    {
+        if (_selectedEntryIndex >= 0 && _selectedEntryIndex < _entries.Count)
+        {
+            entry = _entries[_selectedEntryIndex];
+            return true;
+        }
+
+        entry = default;
+        return false;
+    }
+
+    public int BuildCollapsedSnapshot(List<CollapsedConsoleEntry> destination, bool applyActiveFilters = false)
+    {
+        if (destination == null)
+        {
+            return 0;
+        }
+
+        destination.Clear();
+        _collapseMapScratch.Clear();
+
+        bool hasFilter = applyActiveFilters && !string.IsNullOrWhiteSpace(_filterText);
+        for (int i = 0; i < _entries.Count; i++)
+        {
+            EditorLogEntry entry = _entries[i];
+            if (applyActiveFilters && !MatchesFilters(in entry, hasFilter))
+            {
+                continue;
+            }
+
+            (EditorLogLevel, string) key = (entry.Level, entry.Message);
+            if (_collapseMapScratch.TryGetValue(key, out int groupIdx))
+            {
+                CollapsedConsoleEntry existing = destination[groupIdx];
+                destination[groupIdx] = new CollapsedConsoleEntry(i, entry, existing.RepeatCount + 1);
+            }
+            else
+            {
+                _collapseMapScratch[key] = destination.Count;
+                destination.Add(new CollapsedConsoleEntry(i, entry, 1));
+            }
+        }
+
+        return destination.Count;
+    }
+
     public void DrawPanel()
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
-        bool open = ImGui.Begin(EditorPanels.Console);
+        bool open = true;
+        DrawPanelCore(closable: false, ref open, ImGuiWindowFlags.None);
+    }
+
+    public void DrawPanel(ref bool isOpen, ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return;
+        }
+
+        DrawPanelCore(closable: true, ref isOpen, extraWindowFlags);
+    }
+
+    private void DrawPanelCore(bool closable, ref bool isOpen, ImGuiWindowFlags extraWindowFlags)
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 5f));
+        bool visible = closable
+            ? ImGui.Begin(EditorPanels.Console, ref isOpen, extraWindowFlags)
+            : ImGui.Begin(EditorPanels.Console, extraWindowFlags);
         ImGui.PopStyleVar();
-        if (!open)
+        if (!visible)
         {
             ImGui.End();
             return;
         }
 
-        // Compact studio toolbar row
-        if (EditorUi.ToolbarButton("ConsoleClear", EditorIcons.Trash, "Clear", "Clear console entries", enabled: _entries.Count > 0, height: 22f))
+        float scale = EditorTheme.ActiveScale;
+        float toolbarH = MathF.Round(22f * scale);
+
+        // Unity 7 single-row console toolbar
+        if (EditorUi.ToolbarButton("ConsoleClear", EditorIcons.Trash, "Clear", "Clear console entries", enabled: _entries.Count > 0, height: toolbarH))
         {
             Clear();
         }
 
-        ImGui.SameLine();
-        EditorUi.IconTogglePill("ConsoleAutoScroll", EditorIcons.ArrowDown, "Follow", ref _autoScroll, "Auto-scroll to latest entry", height: 22f);
-
-        ImGui.SameLine();
-        EditorUi.VerticalSeparator(16f, 3f);
-        ImGui.SameLine();
-
-        // Severity filter pills with live counts
-        EditorUi.IconTogglePill("FilterInf", EditorIcons.Info, _infoCount.ToString(), ref _showInfo, "Toggle Info messages", new Vector4(0.16f, 0.27f, 0.42f, 0.92f), height: 22f);
         ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("FilterWrn", EditorIcons.AlertTriangle, _warnCount.ToString(), ref _showWarn, "Toggle Warnings", new Vector4(0.46f, 0.31f, 0.09f, 0.92f), height: 22f);
-        ImGui.SameLine(0f, 4f);
-        EditorUi.IconTogglePill("FilterErr", EditorIcons.CircleX, _errorCount.ToString(), ref _showError, "Toggle Errors", new Vector4(0.48f, 0.14f, 0.16f, 0.92f), height: 22f);
+        EditorUi.IconTogglePill("ConsoleCollapse", EditorIcons.Copy, "Collapse", ref _collapseDuplicates, "Collapse identical console messages with repeat counts", height: toolbarH, padX: 7f);
 
-        ImGui.SameLine();
-        float searchW = MathF.Min(260f, MathF.Max(110f, ImGui.GetContentRegionAvail().X));
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("ConsoleAutoScroll", EditorIcons.ArrowDown, "Follow", ref _autoScroll, "Auto-scroll to latest entry", height: toolbarH, padX: 7f);
+
+        ImGui.SameLine(0f, 4f);
+        EditorUi.VerticalSeparator(MathF.Round(16f * scale), 3f);
+        ImGui.SameLine(0f, 4f);
+
+        // Severity filter pills with live counts (theme-aware)
+        EditorUi.IconTogglePill("FilterInf", EditorIcons.Info, _infoCount.ToString(), ref _showInfo, "Toggle Info messages", EditorTheme.SelectionBg, height: toolbarH, padX: 7f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("FilterWrn", EditorIcons.AlertTriangle, _warnCount.ToString(), ref _showWarn, "Toggle Warnings", EditorTheme.WarningFill, height: toolbarH, padX: 7f);
+        ImGui.SameLine(0f, 4f);
+        EditorUi.IconTogglePill("FilterErr", EditorIcons.CircleX, _errorCount.ToString(), ref _showError, "Toggle Errors", EditorTheme.DangerFill, height: toolbarH, padX: 7f);
+
+        ImGui.SameLine(0f, 6f);
+        float searchW = MathF.Min(MathF.Round(240f * scale), MathF.Max(MathF.Round(90f * scale), ImGui.GetContentRegionAvail().X));
         EditorUi.SearchInput("ConsoleSearch", "Filter logs...", ref _filterText, searchW);
 
-        ImGui.Dummy(new Vector2(0f, 2f));
+        ImGui.Dummy(new Vector2(0f, 3f));
 
-        // Recessed monochrome log surface
+        bool hasSelected = TryGetSelectedEntry(out EditorLogEntry selectedEntry);
+        float availH = ImGui.GetContentRegionAvail().Y;
+        bool showDetails = hasSelected && availH >= MathF.Round(115f * scale);
+        float detailsH = showDetails ? MathF.Round(42f * scale) : 0f;
+        float scrollH = showDetails ? MathF.Max(48f, availH - detailsH - 4f) : 0f;
+
+        // Recessed log surface
         ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 4f));
-        if (ImGui.BeginChild("ConsoleScrollRegion", Vector2.Zero, ImGuiChildFlags.Borders, ImGuiWindowFlags.None))
+        if (ImGui.BeginChild("ConsoleScrollRegion", new Vector2(0f, scrollH), ImGuiChildFlags.Borders, ImGuiWindowFlags.None))
         {
             bool mono = EditorUi.PushMono();
             bool hasFilter = !string.IsNullOrWhiteSpace(_filterText);
             int shown = 0;
 
-            if (ImGui.BeginTable("ConsoleLogTable", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings))
+            ImGuiTableFlags tableFlags = ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings;
+            if (EditorPreferencesSystem.Current.AlternatingRows)
             {
-                ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, 68f);
-                ImGui.TableSetupColumn("Level", ImGuiTableColumnFlags.WidthFixed, 44f);
+                tableFlags |= ImGuiTableFlags.RowBg;
+            }
+
+            int colCount = _collapseDuplicates ? 4 : 3;
+            if (ImGui.BeginTable("ConsoleLogTable", colCount, tableFlags))
+            {
+                ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthFixed, MathF.Round(64f * scale));
+                ImGui.TableSetupColumn("Level", ImGuiTableColumnFlags.WidthFixed, MathF.Round(44f * scale));
                 ImGui.TableSetupColumn("Message", ImGuiTableColumnFlags.WidthStretch);
-
-                for (int i = 0; i < _entries.Count; i++)
+                if (_collapseDuplicates)
                 {
-                    EditorLogEntry e = _entries[i];
-                    if ((e.Level == EditorLogLevel.Info && !_showInfo) ||
-                        (e.Level == EditorLogLevel.Warn && !_showWarn) ||
-                        (e.Level == EditorLogLevel.Error && !_showError))
+                    ImGui.TableSetupColumn("Count", ImGuiTableColumnFlags.WidthFixed, MathF.Round(46f * scale));
+                }
+
+                if (_collapseDuplicates)
+                {
+                    int groupCount = BuildCollapsedSnapshot(_collapsedScratch, applyActiveFilters: true);
+                    for (int g = 0; g < groupCount; g++)
                     {
-                        continue;
+                        CollapsedConsoleEntry group = _collapsedScratch[g];
+                        shown++;
+                        DrawConsoleTableRow(g, group.SampleEntryIndex, in group.Sample, group.RepeatCount, showCountColumn: true);
                     }
-
-                    if (hasFilter && !e.Message.Contains(_filterText, StringComparison.OrdinalIgnoreCase))
+                }
+                else
+                {
+                    for (int i = 0; i < _entries.Count; i++)
                     {
-                        continue;
+                        EditorLogEntry entry = _entries[i];
+                        if (!MatchesFilters(in entry, hasFilter))
+                        {
+                            continue;
+                        }
+
+                        shown++;
+                        DrawConsoleTableRow(i, i, in entry, repeatCount: 1, showCountColumn: false);
                     }
-
-                    shown++;
-                    ImGui.TableNextRow();
-
-                    // Timestamp
-                    ImGui.TableSetColumnIndex(0);
-                    ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
-                    ImGui.TextUnformatted($"{e.Timestamp:HH:mm:ss}");
-                    ImGui.PopStyleColor();
-
-                    // Severity badge pill
-                    ImGui.TableSetColumnIndex(1);
-                    (string tag, Vector4 badgeBg, Vector4 badgeText, Vector4 msgCol) = e.Level switch
-                    {
-                        EditorLogLevel.Error => ("ERR", new Vector4(0.45f, 0.13f, 0.15f, 0.90f), EditorTheme.Danger, new Vector4(1.00f, 0.62f, 0.62f, 1f)),
-                        EditorLogLevel.Warn => ("WRN", new Vector4(0.44f, 0.30f, 0.08f, 0.90f), EditorTheme.Warning, new Vector4(1.00f, 0.86f, 0.52f, 1f)),
-                        _ => ("INF", new Vector4(0.14f, 0.24f, 0.38f, 0.85f), EditorTheme.AccentBright, EditorTheme.TextPrimary),
-                    };
-
-                    Vector2 badgeMin = ImGui.GetCursorScreenPos();
-                    Vector2 tagSz = ImGui.CalcTextSize(tag);
-                    Vector2 badgeMax = new(badgeMin.X + tagSz.X + 10f, badgeMin.Y + tagSz.Y + 2f);
-                    ImDrawListPtr draw = ImGui.GetWindowDrawList();
-                    draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(badgeBg), 3f);
-                    draw.AddText(badgeMin + new Vector2(5f, 1f), EditorTheme.ColorU32(badgeText), tag);
-                    ImGui.Dummy(new Vector2(tagSz.X + 10f, tagSz.Y + 2f));
-
-                    // Wrapped message (no clipped text or ugly horizontal scrollbar!)
-                    ImGui.TableSetColumnIndex(2);
-                    ImGui.PushStyleColor(ImGuiCol.Text, msgCol);
-                    ImGui.PushTextWrapPos(0f);
-                    ImGui.TextUnformatted(e.Message);
-                    ImGui.PopTextWrapPos();
-                    ImGui.PopStyleColor();
                 }
 
                 ImGui.EndTable();
             }
 
+            EditorUi.PopFont(mono);
+
             if (shown == 0)
             {
-                ImGui.Spacing();
-                ImGuiFieldHelpers.TextDisabledUnformatted(_entries.Count == 0
-                    ? "No console output yet."
-                    : "No log entries match the active filters.");
+                EditorUi.DrawWrappedEmptyState(
+                    EditorIcons.Terminal,
+                    _entries.Count == 0 ? "Console is clear" : "No matching console entries",
+                    _entries.Count == 0
+                        ? "Editor events, asset warnings, and build diagnostics will appear here."
+                        : "Adjust the severity toggles or search filter above to view hidden messages.");
             }
-
-            EditorUi.PopFont(mono);
 
             if (_scrollToBottom)
             {
@@ -215,7 +369,177 @@ public sealed class EditorConsoleLog
         ImGui.EndChild();
         ImGui.PopStyleVar();
         ImGui.PopStyleColor();
+
+        if (showDetails)
+        {
+            ImGui.Dummy(new Vector2(0f, 3f));
+            DrawSelectedEntryDetailBar(in selectedEntry, detailsH, scale);
+        }
+
         ImGui.End();
+    }
+
+    private void DrawConsoleTableRow(int rowId, int entryIndex, in EditorLogEntry entry, int repeatCount, bool showCountColumn)
+    {
+        ImGui.TableNextRow();
+        ImGui.PushID(rowId);
+
+        bool selected = _selectedEntryIndex == entryIndex;
+        (string tag, Vector4 sevCol, Vector4 msgCol) = GetSeverityColors(entry.Level);
+
+        // Col 0: Timestamp + full-row selectable
+        ImGui.TableSetColumnIndex(0);
+        if (ImGui.Selectable("##logRow", selected, ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowOverlap))
+        {
+            _selectedEntryIndex = entryIndex;
+        }
+
+        if (ImGui.BeginPopupContextItem("##logRowCtx"))
+        {
+            _selectedEntryIndex = entryIndex;
+            if (ImGui.MenuItem(EditorIcons.Copy + " Copy Message"))
+            {
+                ImGui.SetClipboardText(entry.Message);
+            }
+
+            if (ImGui.MenuItem(EditorIcons.Trash + " Clear Console"))
+            {
+                Clear();
+            }
+
+            ImGui.EndPopup();
+        }
+
+        ImGui.SameLine(0f, 0f);
+        ImGui.PushStyleColor(ImGuiCol.Text, selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : EditorTheme.TextMuted);
+        ImGui.TextUnformatted($"{entry.Timestamp:HH:mm:ss}");
+        ImGui.PopStyleColor();
+
+        // Col 1: Severity badge pill
+        ImGui.TableSetColumnIndex(1);
+        Vector2 badgeMin = ImGui.GetCursorScreenPos();
+        Vector2 tagSz = ImGui.CalcTextSize(tag);
+        Vector2 badgeMax = new(badgeMin.X + tagSz.X + 10f, badgeMin.Y + tagSz.Y + 2f);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        float bgAlpha = EditorTheme.IsLightTheme ? 0.16f : 0.24f;
+        draw.AddRectFilled(badgeMin, badgeMax, EditorTheme.ColorU32(sevCol, bgAlpha), 3f);
+        draw.AddText(
+            badgeMin + new Vector2(5f, 1f),
+            EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : sevCol),
+            tag);
+        ImGui.Dummy(new Vector2(tagSz.X + 10f, tagSz.Y + 2f));
+
+        // Col 2: Wrapped message
+        ImGui.TableSetColumnIndex(2);
+        ImGui.PushStyleColor(ImGuiCol.Text, selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : msgCol);
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextUnformatted(entry.Message);
+        ImGui.PopTextWrapPos();
+        ImGui.PopStyleColor();
+
+        // Col 3 (optional): Collapse repeat count pill
+        if (showCountColumn)
+        {
+            ImGui.TableSetColumnIndex(3);
+            string countText = repeatCount > 999 ? "999+" : repeatCount.ToString();
+            Vector2 cMin = ImGui.GetCursorScreenPos();
+            Vector2 cSz = ImGui.CalcTextSize(countText);
+            float pillW = MathF.Max(22f, cSz.X + 10f);
+            float pillH = cSz.Y + 2f;
+            Vector2 cMax = new(cMin.X + pillW, cMin.Y + pillH);
+            Vector4 pillBg = repeatCount > 1 ? EditorTheme.BgButton : EditorTheme.BgPanelAlt;
+            draw.AddRectFilled(cMin, cMax, EditorTheme.ColorU32(pillBg), pillH * 0.5f);
+            draw.AddRect(cMin, cMax, EditorTheme.ColorU32(EditorTheme.BorderSubtle), pillH * 0.5f, ImDrawFlags.None, 1f);
+            draw.AddText(
+                new Vector2(cMin.X + (pillW - cSz.X) * 0.5f, cMin.Y + 1f),
+                EditorTheme.ColorU32(repeatCount > 1 ? EditorTheme.TextPrimary : EditorTheme.TextMuted),
+                countText);
+            ImGui.Dummy(new Vector2(pillW, pillH));
+        }
+
+        ImGui.PopID();
+    }
+
+    private void DrawSelectedEntryDetailBar(in EditorLogEntry entry, float height, float scale)
+    {
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgPanelAlt);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 4f));
+        if (ImGui.BeginChild("ConsoleDetailBar", new Vector2(0f, height), ImGuiChildFlags.Borders))
+        {
+            (string tag, Vector4 sevCol, _) = GetSeverityColors(entry.Level);
+            bool mono = EditorUi.PushMono(12.0f);
+
+            ImGui.PushStyleColor(ImGuiCol.Text, sevCol);
+            ImGui.TextUnformatted($"[{entry.Timestamp:HH:mm:ss}] [{tag}]");
+            ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 8f);
+
+            float rightButtonsW = MathF.Round(74f * scale);
+            float msgW = MathF.Max(40f, ImGui.GetContentRegionAvail().X - rightButtonsW);
+            ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + msgW);
+            ImGui.TextUnformatted(entry.Message);
+            ImGui.PopTextWrapPos();
+            EditorUi.PopFont(mono);
+
+            float btnY = 4f;
+            float availW = ImGui.GetWindowWidth();
+            ImGui.SetCursorPos(new Vector2(MathF.Max(8f, availW - rightButtonsW), btnY));
+            if (EditorUi.ToolbarButton("ConsoleCopySel", EditorIcons.Copy, null, "Copy selected message", height: MathF.Round(20f * scale)))
+            {
+                ImGui.SetClipboardText(entry.Message);
+            }
+
+            ImGui.SameLine(0f, 4f);
+            if (EditorUi.ToolbarButton("ConsoleCloseSel", EditorIcons.Close, null, "Close details", height: MathF.Round(20f * scale)))
+            {
+                _selectedEntryIndex = -1;
+            }
+        }
+
+        ImGui.EndChild();
+        ImGui.PopStyleVar();
+        ImGui.PopStyleColor();
+    }
+
+    private bool MatchesFilters(in EditorLogEntry entry, bool hasFilter)
+    {
+        if ((entry.Level == EditorLogLevel.Info && !_showInfo) ||
+            (entry.Level == EditorLogLevel.Warn && !_showWarn) ||
+            (entry.Level == EditorLogLevel.Error && !_showError))
+        {
+            return false;
+        }
+
+        if (hasFilter && !entry.Message.Contains(_filterText, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static (string Tag, Vector4 SeverityColor, Vector4 MessageColor) GetSeverityColors(EditorLogLevel level)
+    {
+        switch (level)
+        {
+            case EditorLogLevel.Error:
+                return (
+                    "ERR",
+                    EditorTheme.Danger,
+                    EditorTheme.IsLightTheme ? EditorTheme.Danger : new Vector4(1.00f, 0.66f, 0.66f, 1.0f));
+
+            case EditorLogLevel.Warn:
+                return (
+                    "WRN",
+                    EditorTheme.Warning,
+                    EditorTheme.IsLightTheme ? EditorTheme.Warning : new Vector4(1.00f, 0.86f, 0.52f, 1.0f));
+
+            default:
+                return (
+                    "INF",
+                    EditorTheme.AccentBright,
+                    EditorTheme.TextPrimary);
+        }
     }
 
     private void IncrementCount(EditorLogLevel level)

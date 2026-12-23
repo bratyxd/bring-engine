@@ -116,6 +116,38 @@ public readonly struct AssetBrowserAction
 }
 
 /// <summary>
+/// Read-only asset metadata record exposed for Wave 3 Command Palette (<c>Ctrl+K</c>) search &amp; jump integration.
+/// </summary>
+public readonly struct SearchableAssetInfo
+{
+    public readonly string RelativePath;
+    public readonly string FileName;
+    public readonly string CanonicalKey;
+    public readonly AssetCategory Category;
+    public readonly string Icon;
+    public readonly string CategoryLabel;
+    public readonly int ItemIndex;
+
+    public SearchableAssetInfo(
+        string relativePath,
+        string fileName,
+        string canonicalKey,
+        AssetCategory category,
+        string icon,
+        string categoryLabel,
+        int itemIndex)
+    {
+        RelativePath = relativePath;
+        FileName = fileName;
+        CanonicalKey = canonicalKey;
+        Category = category;
+        Icon = icon;
+        CategoryLabel = categoryLabel;
+        ItemIndex = itemIndex;
+    }
+}
+
+/// <summary>
 /// Two-pane studio Asset Browser scoped strictly to canonical <c>assets/</c> and <c>raw_assets/</c>
 /// content roots (Unreal Content-directory model), with collapsible folder tree, clickable breadcrumbs,
 /// category filters, lazy GPU 2D image thumbnails, and Grid/List views. Top-level compiled <c>bundles/</c>
@@ -123,6 +155,11 @@ public readonly struct AssetBrowserAction
 /// </summary>
 public sealed class AssetBrowserPanel
 {
+    public const float ListModeThresholdPx = 52.0f;
+    private const float DefaultFolderTreeWidth = 185.0f;
+    private const float MinFolderTreeWidth = 130.0f;
+    private const float MaxFolderTreeWidth = 320.0f;
+
     private static readonly StringComparison s_pathComparison = OperatingSystem.IsLinux()
         ? StringComparison.Ordinal
         : StringComparison.OrdinalIgnoreCase;
@@ -133,21 +170,22 @@ public sealed class AssetBrowserPanel
 
     private static readonly string[] s_ignoredDirs = { "bin", "obj", ".git", ".vs", "dist", "node_modules" };
 
-    private static readonly string[] s_categoryLabels =
+    private static readonly AssetCategory[] s_dropdownCategoryOrder =
     {
-        "All",
-        "Levels",
-        "VFX",
-        "Look",
-        "UI",
-        "3D",
-        "2D",
-        "Tiles",
-        "Fonts",
-        "Shaders",
+        AssetCategory.All,
+        AssetCategory.Levels,
+        AssetCategory.Ui,
+        AssetCategory.Vfx,
+        AssetCategory.Look,
+        AssetCategory.Models3D,
+        AssetCategory.Art2D,
+        AssetCategory.Tilemaps,
+        AssetCategory.Fonts,
+        AssetCategory.Shaders,
     };
 
     private readonly List<ProjectAssetItem> _items = new(128);
+    private readonly Dictionary<string, List<int>> _directItemsByFolder = new(s_pathComparer);
     private readonly List<ProjectAssetItem> _modelAssets = new(32);
     private readonly List<ProjectAssetItem> _spriteRegionAssets = new(64);
     private readonly List<ProjectAssetItem> _standaloneTextureAssets = new(16);
@@ -182,6 +220,12 @@ public sealed class AssetBrowserPanel
     private bool _hasAssetsDir;
     private bool _hasRawAssetsDir;
     private bool _manualRefreshTriggered;
+    private float _folderTreeWidth = DefaultFolderTreeWidth;
+    private float _lastGridThumbnailSize = EditorPreferencesData.DefaultThumbnailSize;
+    private float _lastSyncedPrefThumbSize = float.NaN;
+    private bool _scrollToSelected;
+    private string _scrollRevealFolderRel = string.Empty;
+    private int _lastVisibleCount;
 
     public string ProjectRoot => _projectRoot;
 
@@ -239,10 +283,172 @@ public sealed class AssetBrowserPanel
         set => _includeSubfolders = value;
     }
 
+    public AssetCategory SelectedCategory
+    {
+        get => _selectedCategory;
+        set => _selectedCategory = value;
+    }
+
+    public string SearchFilter
+    {
+        get => _searchFilter;
+        set => _searchFilter = value ?? string.Empty;
+    }
+
+    public float FolderTreeWidth
+    {
+        get => _folderTreeWidth;
+        set => _folderTreeWidth = float.IsFinite(value)
+            ? Math.Clamp(value, MinFolderTreeWidth, MaxFolderTreeWidth)
+            : DefaultFolderTreeWidth;
+    }
+
     internal bool GridView
     {
         get => _gridView;
         set => _gridView = value;
+    }
+
+    public bool TryGetSelectedAsset(out ProjectAssetItem item)
+    {
+        if (_selectedIndex >= 0 && _selectedIndex < _items.Count)
+        {
+            item = _items[_selectedIndex];
+            return true;
+        }
+
+        item = default;
+        return false;
+    }
+
+    public void CollectSearchableAssets(List<SearchableAssetInfo> destination)
+    {
+        if (destination == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ProjectAssetItem item = _items[i];
+            destination.Add(new SearchableAssetInfo(
+                item.RelativePath,
+                item.FileName,
+                item.CanonicalKey,
+                item.Category,
+                CategoryIcon(item.Category),
+                GetCategoryLabel(item.Category),
+                i));
+        }
+    }
+
+    public bool TrySelectAssetByPath(string relativeOrFullPath)
+    {
+        return TrySelectAssetByPath(relativeOrFullPath, out _);
+    }
+
+    public bool TrySelectAssetByPath(string relativeOrFullPath, out ProjectAssetItem selectedItem)
+    {
+        selectedItem = default;
+        if (string.IsNullOrWhiteSpace(relativeOrFullPath) || _items.Count == 0)
+        {
+            return false;
+        }
+
+        string trimmed = relativeOrFullPath.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        string normalizedRel = trimmed.Replace('\\', '/');
+        while (normalizedRel.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalizedRel = normalizedRel.Substring(2);
+        }
+
+        string? normalizedFull = null;
+        try
+        {
+            string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+                ? trimmed.Replace('\\', '/')
+                : trimmed;
+
+            if (Path.IsPathRooted(osPath))
+            {
+                if (Path.IsPathFullyQualified(osPath))
+                {
+                    normalizedFull = Path.GetFullPath(osPath);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(_projectRoot))
+            {
+                normalizedFull = Path.GetFullPath(Path.Combine(_projectRoot, osPath));
+            }
+        }
+        catch
+        {
+            normalizedFull = null;
+        }
+
+        int matchedIndex = -1;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ProjectAssetItem candidate = _items[i];
+            if (string.Equals(candidate.RelativePath, normalizedRel, s_pathComparison) ||
+                (!string.IsNullOrEmpty(normalizedFull) && string.Equals(candidate.FullPath, normalizedFull, s_pathComparison)))
+            {
+                matchedIndex = i;
+                break;
+            }
+        }
+
+        if (matchedIndex < 0)
+        {
+            for (int i = 0; i < _items.Count; i++)
+            {
+                ProjectAssetItem candidate = _items[i];
+                if (string.Equals(candidate.CanonicalKey, normalizedRel, s_pathComparison))
+                {
+                    matchedIndex = i;
+                    break;
+                }
+            }
+        }
+
+        if (matchedIndex < 0)
+        {
+            return false;
+        }
+
+        ProjectAssetItem matched = _items[matchedIndex];
+        _selectedIndex = matchedIndex;
+        _selectedFolderRel = matched.RelativeDir;
+        if (_selectedCategory != AssetCategory.All && _selectedCategory != matched.Category)
+        {
+            _selectedCategory = AssetCategory.All;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_searchFilter) &&
+            !matched.RelativePath.Contains(_searchFilter, StringComparison.OrdinalIgnoreCase))
+        {
+            _searchFilter = string.Empty;
+        }
+
+        _scrollToSelected = true;
+        _scrollRevealFolderRel = matched.RelativeDir;
+        selectedItem = matched;
+        return true;
+    }
+
+    public static string GetCategoryIcon(AssetCategory category)
+    {
+        return CategoryIcon(category);
+    }
+
+    public static string GetCategoryLabel(AssetCategory category)
+    {
+        return CategoryDropdownLabel(category);
     }
 
     public bool ConsumeManualRefreshSignal()
@@ -650,110 +856,150 @@ public sealed class AssetBrowserPanel
 
     public AssetBrowserAction DrawPanel(EditorThumbnailCache? thumbnails = null, ImGuiSdl3GpuRenderer? renderer = null)
     {
+        bool open = true;
+        return DrawPanelCore(closable: false, ref open, thumbnails, renderer, ImGuiWindowFlags.None);
+    }
+
+    public AssetBrowserAction DrawPanel(
+        ref bool isOpen,
+        EditorThumbnailCache? thumbnails = null,
+        ImGuiSdl3GpuRenderer? renderer = null,
+        ImGuiWindowFlags extraWindowFlags = ImGuiWindowFlags.None)
+    {
+        if (!isOpen)
+        {
+            return default;
+        }
+
+        return DrawPanelCore(closable: true, ref isOpen, thumbnails, renderer, extraWindowFlags);
+    }
+
+    private AssetBrowserAction DrawPanelCore(
+        bool closable,
+        ref bool isOpen,
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        ImGuiWindowFlags extraWindowFlags)
+    {
         AssetBrowserAction pending = default;
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
-        bool open = ImGui.Begin(EditorPanels.AssetBrowser);
+        ImGuiWindowFlags panelFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse | extraWindowFlags;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 4f));
+        bool visible = closable
+            ? ImGui.Begin(EditorPanels.AssetBrowser, ref isOpen, panelFlags)
+            : ImGui.Begin(EditorPanels.AssetBrowser, panelFlags);
         ImGui.PopStyleVar();
-        if (!open)
+        if (!visible)
         {
             ImGui.End();
             return pending;
         }
 
-        float totalW = MathF.Max(260f, ImGui.GetContentRegionAvail().X);
-        float treeW = Math.Clamp(totalW * 0.22f, 144f, 210f);
+        float scale = EditorTheme.ActiveScale;
+        ref EditorPreferencesData prefs = ref EditorPreferencesSystem.Current;
+        float prefThumbSize = float.IsFinite(prefs.AssetThumbnailSize)
+            ? Math.Clamp(prefs.AssetThumbnailSize, EditorPreferencesData.MinThumbnailSize, EditorPreferencesData.MaxThumbnailSize)
+            : EditorPreferencesData.DefaultThumbnailSize;
 
-        // Left pane: collapsible project folder tree
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(5f, 5f));
-        if (ImGui.BeginChild("AssetFolderTreePane", new Vector2(treeW, 0f), ImGuiChildFlags.Borders))
+        if (!float.IsFinite(_lastSyncedPrefThumbSize) || MathF.Abs(prefThumbSize - _lastSyncedPrefThumbSize) > 0.01f)
         {
-            DrawFolderTreeNode(_rootFolder, depth: 0);
+            _lastSyncedPrefThumbSize = prefThumbSize;
+            _gridView = prefThumbSize > ListModeThresholdPx;
+            if (prefThumbSize > ListModeThresholdPx)
+            {
+                _lastGridThumbnailSize = prefThumbSize;
+            }
         }
 
-        ImGui.EndChild();
-        ImGui.PopStyleVar();
-        ImGui.PopStyleColor();
+        bool isOneColumn = prefs.AssetBrowserMode == AssetBrowserColumnMode.OneColumn;
+        bool useDenseList = !_gridView || prefThumbSize <= ListModeThresholdPx;
 
-        ImGui.SameLine(0f, 6f);
+        float panelOriginX = ImGui.GetCursorPosX();
+        float totalAvailW = MathF.Max(180f, ImGui.GetContentRegionAvail().X);
+        float footerH = MathF.Round(22f * scale);
+        const float SectionGap = 4f;
 
-        // Right pane: toolbar, breadcrumbs, category pills & Grid/List content
-        if (ImGui.BeginChild("AssetBrowserMainPane", Vector2.Zero, ImGuiChildFlags.None, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+        // 1. Unity 7 single-row top toolbar (guaranteed non-wrapping at any dock width)
+        DrawSingleRowTopToolbar(thumbnails, scale, isOneColumn);
+
+        // 2. Main content area stretching cleanly between top toolbar and bottom footer
+        float contentStartY = ImGui.GetCursorPosY() + SectionGap;
+        ImGui.SetCursorPos(new Vector2(panelOriginX, contentStartY));
+        float contentH = MathF.Max(48f, ImGui.GetContentRegionAvail().Y - footerH - SectionGap);
+
+        if (isOneColumn)
         {
-            if (EditorUi.ToolbarButton("AssetRefresh", EditorIcons.Refresh, null, "Rescan project assets and refresh thumbnails", height: 22f))
-            {
-                Refresh();
-                thumbnails?.InvalidateAll();
-                _manualRefreshTriggered = true;
-            }
-
-            ImGui.SameLine(0f, 5f);
-            EditorUi.SearchInput("AssetSearch", "Filter assets...", ref _searchFilter, 175f);
-
-            ImGui.SameLine(0f, 6f);
-            EditorUi.IconTogglePill("AssetSubfolders", EditorIcons.FolderTree, "Sub", ref _includeSubfolders, "Include assets inside subfolders", height: 22f);
-
-            ImGui.SameLine(0f, 6f);
-            if (EditorUi.SegmentedButton("AssetViewGrid", EditorIcons.LayoutGrid, _gridView, first: true, last: false, minWidth: 26f, height: 22f, tooltip: "Grid card view with 2D image thumbnails"))
-            {
-                _gridView = true;
-            }
-
-            if (EditorUi.SegmentedButton("AssetViewList", EditorIcons.List, !_gridView, first: false, last: true, minWidth: 26f, height: 22f, tooltip: "List table view"))
-            {
-                _gridView = false;
-            }
-
-            ImGui.SameLine(0f, 8f);
-            DrawFolderBreadcrumbs();
-
-            // Category filter strip (wraps cleanly onto a second row on narrow docks)
-            const float PillPadX = 6.5f;
-            const float PillGap = 3f;
-            float rowMaxW = MathF.Max(120f, ImGui.GetContentRegionAvail().X);
-            float rowUsedW = 0f;
-            for (int i = 0; i < s_categoryLabels.Length; i++)
-            {
-                AssetCategory cat = (AssetCategory)i;
-                string catIcon = CategoryIcon(cat);
-                string catLabel = s_categoryLabels[i];
-                float pillW = ImGui.CalcTextSize($"{catIcon} {catLabel}").X + PillPadX * 2f;
-
-                if (i > 0)
-                {
-                    if (rowUsedW + PillGap + pillW <= rowMaxW)
-                    {
-                        ImGui.SameLine(0f, PillGap);
-                        rowUsedW += PillGap + pillW;
-                    }
-                    else
-                    {
-                        rowUsedW = pillW;
-                    }
-                }
-                else
-                {
-                    rowUsedW = pillW;
-                }
-
-                bool active = _selectedCategory == cat;
-                Vector4? catAccent = i == 0 ? null : new Vector4(CategoryColor(cat).X * 0.42f, CategoryColor(cat).Y * 0.42f, CategoryColor(cat).Z * 0.42f, 0.92f);
-                bool toggled = active;
-                if (EditorUi.IconTogglePill($"Cat_{i}", catIcon, catLabel, ref toggled, null, catAccent, height: 21f, padX: PillPadX))
-                {
-                    _selectedCategory = cat;
-                }
-            }
-
-            ImGui.Dummy(new Vector2(0f, 2f));
-
             ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 6f));
-            if (ImGui.BeginChild("AssetBrowserContent", Vector2.Zero, ImGuiChildFlags.Borders))
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 3f));
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
+            if (ImGui.BeginChild("AssetBrowserOneCol", new Vector2(totalAvailW, contentH), ImGuiChildFlags.Borders))
             {
-                pending = _gridView
-                    ? DrawGridView(thumbnails, renderer)
-                    : DrawListView(thumbnails, renderer);
+                pending = DrawOneColumnView(thumbnails, renderer, out _lastVisibleCount);
+            }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor();
+        }
+        else
+        {
+            const float SplitterW = 5f;
+            float minTreePx = MathF.Round(MinFolderTreeWidth * scale);
+            float maxTreePx = MathF.Min(MathF.Round(MaxFolderTreeWidth * scale), MathF.Max(minTreePx, totalAvailW - MathF.Round(170f * scale)));
+            float treePx = Math.Clamp(MathF.Round(_folderTreeWidth * scale), minTreePx, maxTreePx);
+
+            // Left pane: collapsible project folder tree with seamless zebra rows & clean ellipsis
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 3f));
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 0f));
+            if (ImGui.BeginChild("AssetFolderTreePane", new Vector2(treePx, contentH), ImGuiChildFlags.Borders))
+            {
+                int rowIndex = 0;
+                DrawFolderTreeNode(_rootFolder, depth: 0, ref rowIndex);
+            }
+
+            ImGui.EndChild();
+            ImGui.PopStyleVar(2);
+            ImGui.PopStyleColor();
+
+            // Resizable vertical drag splitter
+            ImGui.SameLine(0f, 0f);
+            Vector2 splitMin = ImGui.GetCursorScreenPos();
+            Vector2 splitMax = new(splitMin.X + SplitterW, splitMin.Y + contentH);
+            ImGui.InvisibleButton("##AssetFolderSplitter", new Vector2(SplitterW, contentH));
+            bool splitHovered = ImGui.IsItemHovered();
+            bool splitActive = ImGui.IsItemActive();
+            if (splitHovered || splitActive)
+            {
+                ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEw);
+            }
+
+            if (splitActive)
+            {
+                float deltaUnscaled = ImGui.GetIO().MouseDelta.X / MathF.Max(0.5f, scale);
+                _folderTreeWidth = Math.Clamp(_folderTreeWidth + deltaUnscaled, MinFolderTreeWidth, MaxFolderTreeWidth);
+            }
+
+            float lineX = MathF.Round((splitMin.X + splitMax.X) * 0.5f);
+            Vector4 splitCol = splitActive
+                ? EditorTheme.FocusBorder
+                : (splitHovered ? EditorTheme.BorderLight : EditorTheme.BorderSubtle);
+            ImGui.GetWindowDrawList().AddLine(
+                new Vector2(lineX, splitMin.Y + 2f),
+                new Vector2(lineX, splitMax.Y - 2f),
+                EditorTheme.ColorU32(splitCol, splitHovered || splitActive ? 0.95f : 0.45f),
+                splitHovered || splitActive ? 2f : 1f);
+
+            ImGui.SameLine(0f, 0f);
+
+            // Right pane: proportional thumbnail cards OR dense 1-column list view
+            float rightW = MathF.Max(80f, totalAvailW - treePx - SplitterW);
+            ImGui.PushStyleColor(ImGuiCol.ChildBg, EditorTheme.BgSubPanel);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 4f));
+            if (ImGui.BeginChild("AssetBrowserContent", new Vector2(rightW, contentH), ImGuiChildFlags.Borders))
+            {
+                pending = useDenseList
+                    ? DrawListView(thumbnails, renderer, out _lastVisibleCount)
+                    : DrawGridView(thumbnails, renderer, prefThumbSize, out _lastVisibleCount);
             }
 
             ImGui.EndChild();
@@ -761,18 +1007,253 @@ public sealed class AssetBrowserPanel
             ImGui.PopStyleColor();
         }
 
-        ImGui.EndChild();
+        _scrollToSelected = false;
+        _scrollRevealFolderRel = string.Empty;
+
+        // 3. Unity 7 bottom footer bar (selected asset path + count + thumbnail size slider)
+        ImGui.SetCursorPos(new Vector2(panelOriginX, contentStartY + contentH + SectionGap));
+        DrawFooterBar(totalAvailW, footerH, scale, isOneColumn, useDenseList, ref prefs);
+
         ImGui.End();
         return pending;
     }
 
-    private void DrawFolderBreadcrumbs()
+    private void DrawSingleRowTopToolbar(EditorThumbnailCache? thumbnails, float scale, bool isOneColumn)
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(5f, 2f));
+        float toolbarH = MathF.Round(24f * scale);
+        float availW = MathF.Max(180f, ImGui.GetContentRegionAvail().X);
+        float startX = ImGui.GetCursorPosX();
+        float startY = ImGui.GetCursorPosY();
+        const float Gap = 5f;
+
+        // Compute exact right-pinned group width matching EditorUi.ToolbarButton & SegmentedButton padding
+        float refreshBtnW = ImGui.CalcTextSize(EditorIcons.Refresh).X + 14f;
+        float modeMinW = MathF.Round(26f * scale);
+        float twoColBtnW = MathF.Max(modeMinW, ImGui.CalcTextSize(EditorIcons.Columns2).X + 18f);
+        float oneColBtnW = MathF.Max(modeMinW, ImGui.CalcTextSize(EditorIcons.List).X + 18f);
+        float modeGroupW = twoColBtnW + oneColBtnW - 1f;
+        float rightGroupW = refreshBtnW + 4f + modeGroupW;
+
+        // Left: Compact Category filter dropdown button
+        bool isFiltered = _selectedCategory != AssetCategory.All;
+        int activeCategoryCount = isFiltered ? CountItemsInCategory(_selectedCategory, respectFolder: !isOneColumn) : _items.Count;
+        string catShort = CategoryShortLabel(_selectedCategory);
+        string catBtnLabel = isFiltered
+            ? $"{CategoryIcon(_selectedCategory)} {catShort} ({activeCategoryCount}) {EditorIcons.ChevronDown}"
+            : $"{EditorIcons.SlidersHorizontal} All {EditorIcons.ChevronDown}";
+        float catBtnW = MathF.Ceiling(ImGui.CalcTextSize(catBtnLabel).X + 14f * scale);
+
+        Vector2 catMin = ImGui.GetCursorScreenPos();
+        Vector2 catMax = new(catMin.X + catBtnW, catMin.Y + toolbarH);
+        ImGui.PushID("AssetCategoryDropdown");
+        bool catClicked = ImGui.InvisibleButton("##catBtn", new Vector2(catBtnW, toolbarH));
+        bool catHovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+
+        if (catClicked)
+        {
+            ImGui.OpenPopup("##AssetCategoryPopup");
+        }
+
+        Vector4 catBg = isFiltered
+            ? (catHovered ? EditorTheme.AccentSoftHover : EditorTheme.SelectionBg)
+            : (catHovered ? EditorTheme.BgButtonHover : EditorTheme.BgButton);
+        Vector4 catBorder = isFiltered ? EditorTheme.FocusBorder : EditorTheme.BorderSubtle;
+        Vector4 catText = isFiltered
+            ? EditorTheme.TextOnAccent
+            : (catHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary);
+        float rounding = MathF.Max(2f, ImGui.GetStyle().FrameRounding);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(catMin, catMax, EditorTheme.ColorU32(catBg), rounding);
+        draw.AddRect(catMin, catMax, EditorTheme.ColorU32(catBorder), rounding, ImDrawFlags.None, 1f);
+        Vector2 catLabelSz = ImGui.CalcTextSize(catBtnLabel);
+        draw.AddText(
+            new Vector2(catMin.X + (catBtnW - catLabelSz.X) * 0.5f, catMin.Y + (toolbarH - catLabelSz.Y) * 0.5f),
+            EditorTheme.ColorU32(catText),
+            catBtnLabel);
+        EditorUi.Tooltip(isFiltered
+            ? $"Category filter: {CategoryDropdownLabel(_selectedCategory)} ({activeCategoryCount} items)\nClick to switch or reset to All"
+            : "Filter assets by category (All)");
+
+        DrawCategoryFilterPopup(catMin, catMax, respectFolder: !isOneColumn);
+
+        // Compact Subfolders icon toggle (Two Column mode only)
+        float usedLeftW = catBtnW;
+        if (!isOneColumn)
+        {
+            ImGui.SameLine(0f, Gap);
+            EditorUi.IconTogglePill(
+                "AssetSubfolders",
+                EditorIcons.FolderTree,
+                null,
+                ref _includeSubfolders,
+                _includeSubfolders ? "Including assets from subfolders (Click for direct folder only)" : "Direct folder only (Click to include subfolders)",
+                height: toolbarH,
+                padX: 6f);
+            usedLeftW += Gap + ImGui.GetItemRectSize().X;
+        }
+
+        // Flexible middle budget for Search input + optional Breadcrumb trail
+        float middleAvailW = MathF.Max(64f * scale, availW - usedLeftW - rightGroupW - Gap * 2f);
+        bool showBreadcrumbs = !isOneColumn && middleAvailW >= 255f * scale;
+        float searchW = showBreadcrumbs
+            ? Math.Clamp(middleAvailW * 0.48f, 130f * scale, 220f * scale)
+            : middleAvailW;
+
+        ImGui.SameLine(0f, Gap);
+        float framePadY = MathF.Max(1f, (toolbarH - ImGui.GetFontSize()) * 0.5f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, framePadY));
+        EditorUi.SearchInput("AssetSearch", "Search assets...", ref _searchFilter, searchW);
+        ImGui.PopStyleVar();
+
+        if (showBreadcrumbs)
+        {
+            float crumbMaxW = middleAvailW - searchW - Gap * 2f;
+            if (crumbMaxW >= 72f * scale)
+            {
+                ImGui.SameLine(0f, Gap + 2f);
+                DrawFolderBreadcrumbs(crumbMaxW, toolbarH);
+            }
+        }
+
+        // Right-aligned group: Refresh + Two Column / One Column layout toggle
+        float rightStartX = startX + MathF.Max(usedLeftW + searchW + Gap * 2f, availW - rightGroupW);
+        ImGui.SetCursorPos(new Vector2(rightStartX, startY));
+        if (EditorUi.ToolbarButton("AssetRefresh", EditorIcons.Refresh, null, "Rescan project assets and refresh thumbnails", height: toolbarH))
+        {
+            Refresh();
+            thumbnails?.InvalidateAll();
+            _manualRefreshTriggered = true;
+        }
+
+        ImGui.SameLine(0f, 4f);
+        ref EditorPreferencesData prefs = ref EditorPreferencesSystem.Current;
+        if (EditorUi.SegmentedButton(
+            "AssetLayoutTwoCol",
+            EditorIcons.Columns2,
+            prefs.AssetBrowserMode == AssetBrowserColumnMode.TwoColumn,
+            first: true,
+            last: false,
+            minWidth: modeMinW,
+            height: toolbarH,
+            tooltip: "Two Column Layout (Folder tree + cards/list)"))
+        {
+            if (prefs.AssetBrowserMode != AssetBrowserColumnMode.TwoColumn)
+            {
+                prefs.AssetBrowserMode = AssetBrowserColumnMode.TwoColumn;
+                if (EditorPreferencesSystem.PersistToDisk)
+                {
+                    EditorPreferencesSystem.Save();
+                }
+            }
+        }
+
+        if (EditorUi.SegmentedButton(
+            "AssetLayoutOneCol",
+            EditorIcons.List,
+            prefs.AssetBrowserMode == AssetBrowserColumnMode.OneColumn,
+            first: false,
+            last: true,
+            minWidth: modeMinW,
+            height: toolbarH,
+            tooltip: "One Column Layout (Unified folder tree & asset list)"))
+        {
+            if (prefs.AssetBrowserMode != AssetBrowserColumnMode.OneColumn)
+            {
+                prefs.AssetBrowserMode = AssetBrowserColumnMode.OneColumn;
+                if (EditorPreferencesSystem.PersistToDisk)
+                {
+                    EditorPreferencesSystem.Save();
+                }
+            }
+        }
+
+        // Ensure cursor advances cleanly below the exact single-row toolbar height
+        ImGui.SetCursorPos(new Vector2(startX, startY + toolbarH));
+    }
+
+    private void DrawCategoryFilterPopup(Vector2 buttonMin, Vector2 buttonMax, bool respectFolder)
+    {
+        ImGui.SetNextWindowPos(new Vector2(buttonMin.X, buttonMax.Y + 2f), ImGuiCond.Appearing);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(6f, 6f));
+        if (ImGui.BeginPopup("##AssetCategoryPopup"))
+        {
+            float scale = EditorTheme.ActiveScale;
+            float popupMinW = MathF.Round(186f * scale);
+            ImGui.Dummy(new Vector2(popupMinW, 0f));
+
+            for (int i = 0; i < s_dropdownCategoryOrder.Length; i++)
+            {
+                AssetCategory cat = s_dropdownCategoryOrder[i];
+                int count = cat == AssetCategory.All
+                    ? CountItemsInFolderScope(respectFolder)
+                    : CountItemsInCategory(cat, respectFolder);
+                bool active = _selectedCategory == cat;
+
+                ImGui.PushID((int)cat);
+                Vector2 rowMin = ImGui.GetCursorScreenPos();
+                float rowH = MathF.Max(20f * scale, ImGui.GetFrameHeight());
+                float rowW = MathF.Max(popupMinW, ImGui.GetContentRegionAvail().X);
+                bool clicked = ImGui.Selectable("##catOpt", active, ImGuiSelectableFlags.None, new Vector2(rowW, rowH));
+                Vector2 itemMin = ImGui.GetItemRectMin();
+                Vector2 itemMax = ImGui.GetItemRectMax();
+                float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+
+                ImDrawListPtr draw = ImGui.GetWindowDrawList();
+                Vector4 catCol = cat == AssetCategory.All ? EditorTheme.TextSecondary : CategoryColor(cat);
+                Vector4 textCol = active
+                    ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
+                    : EditorTheme.TextPrimary;
+                Vector4 iconCol = active && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol;
+
+                string icon = cat == AssetCategory.All ? EditorIcons.Folder : CategoryIcon(cat);
+                Vector2 iconSz = ImGui.CalcTextSize(icon);
+                draw.AddText(new Vector2(itemMin.X + 6f, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+
+                string label = CategoryDropdownLabel(cat);
+                Vector2 labelSz = ImGui.CalcTextSize(label);
+                draw.AddText(new Vector2(itemMin.X + 26f, midY - labelSz.Y * 0.5f), EditorTheme.ColorU32(textCol), label);
+
+                string countText = count.ToString();
+                Vector2 countSz = ImGui.CalcTextSize(countText);
+                Vector4 countCol = active && !EditorTheme.IsLightTheme
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
+                    : EditorTheme.TextMuted;
+                draw.AddText(new Vector2(itemMax.X - countSz.X - 6f, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(countCol), countText);
+
+                if (clicked)
+                {
+                    _selectedCategory = cat;
+                    ImGui.CloseCurrentPopup();
+                }
+
+                ImGui.PopID();
+
+                if (i == 0)
+                {
+                    ImGui.Separator();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        ImGui.PopStyleVar();
+    }
+
+    private void DrawFolderBreadcrumbs(float maxWidth, float height)
+    {
+        Vector2 areaMin = ImGui.GetCursorScreenPos();
+        Vector2 areaMax = new(areaMin.X + maxWidth, areaMin.Y + height);
+
+        ImGui.PushClipRect(areaMin, areaMax, true);
+        ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(5f, MathF.Max(1f, (height - ImGui.GetFontSize()) * 0.5f)));
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0f, 0f, 0f, 0f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, EditorTheme.BgButtonHover);
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, EditorTheme.BgButtonActive);
 
-        if (ImGui.SmallButton(ImGuiFieldHelpers.AppendId(_rootFolder.Name, "##BcRoot")))
+        if (ImGui.Button(ImGuiFieldHelpers.AppendId(_rootFolder.Name, "##BcRoot"), new Vector2(0f, height)))
         {
             _selectedFolderRel = string.Empty;
         }
@@ -785,27 +1266,210 @@ public sealed class AssetBrowserPanel
             {
                 accum = i == 0 ? parts[i] : $"{accum}/{parts[i]}";
                 ImGui.SameLine(0f, 2f);
+                ImGui.AlignTextToFramePadding();
                 ImGuiFieldHelpers.TextDisabledUnformatted("/");
                 ImGui.SameLine(0f, 2f);
-                if (ImGui.SmallButton(ImGuiFieldHelpers.AppendId(parts[i], $"##Bc_{i}")))
+                if (ImGui.Button(ImGuiFieldHelpers.AppendId(parts[i], $"##Bc_{i}"), new Vector2(0f, height)))
                 {
                     _selectedFolderRel = accum;
                 }
             }
         }
 
-        ImGui.PopStyleColor(2);
-        ImGui.PopStyleVar();
+        ImGui.PopStyleColor(3);
+        ImGui.PopStyleVar(2);
+        ImGui.PopClipRect();
     }
 
-    private void DrawFolderTreeNode(AssetFolderNode node, int depth)
+    private void DrawFooterBar(
+        float totalWidth,
+        float footerH,
+        float scale,
+        bool isOneColumn,
+        bool useDenseList,
+        ref EditorPreferencesData prefs)
+    {
+        Vector2 barMin = ImGui.GetCursorScreenPos();
+        Vector2 barMax = new(barMin.X + totalWidth, barMin.Y + footerH);
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+
+        draw.AddRectFilled(barMin, barMax, EditorTheme.ColorU32(EditorTheme.BgPanelAlt));
+        draw.AddLine(barMin, new Vector2(barMax.X, barMin.Y), EditorTheme.ColorU32(EditorTheme.BorderSubtle), 1f);
+
+        float sliderW = MathF.Round(86f * scale);
+        float iconBtnW = MathF.Round(20f * scale);
+        float rightPadding = 4f;
+        float rightControlsW = iconBtnW + 5f + sliderW + rightPadding;
+        float leftMaxX = MathF.Max(barMin.X + 40f, barMax.X - rightControlsW - 8f);
+        float midY = (barMin.Y + barMax.Y) * 0.5f;
+
+        // Left: Selected asset icon + full relative path + item count
+        bool hasSelected = TryGetSelectedAsset(out ProjectAssetItem selectedItem);
+        string leftIcon;
+        Vector4 leftIconCol;
+        string leftPrimary;
+        string leftMeta;
+        string fullTooltip;
+
+        if (hasSelected)
+        {
+            leftIcon = CategoryIcon(selectedItem.Category);
+            leftIconCol = CategoryColor(selectedItem.Category);
+            leftPrimary = selectedItem.RelativePath;
+            leftMeta = $"  ·  {FormatBytes(selectedItem.SizeBytes)}  ·  {_lastVisibleCount} {(_lastVisibleCount == 1 ? "item" : "items")}";
+            fullTooltip = $"{selectedItem.RelativePath}\n{CategoryDropdownLabel(selectedItem.Category)}  ·  {FormatBytes(selectedItem.SizeBytes)}";
+        }
+        else
+        {
+            leftIcon = EditorIcons.FolderOpen;
+            leftIconCol = EditorTheme.TextSecondary;
+            leftPrimary = string.IsNullOrEmpty(_selectedFolderRel) ? _rootFolder.Name : _selectedFolderRel;
+            leftMeta = _lastVisibleCount == _items.Count
+                ? $"  ·  {_lastVisibleCount} {(_lastVisibleCount == 1 ? "item" : "items")}"
+                : $"  ·  {_lastVisibleCount} / {_items.Count} items";
+            fullTooltip = string.IsNullOrEmpty(_selectedFolderRel)
+                ? $"{_rootFolder.Name} ({_lastVisibleCount} visible of {_items.Count} assets)"
+                : $"{_selectedFolderRel} ({_lastVisibleCount} visible assets)";
+        }
+
+        bool smallFont = EditorUi.PushFontSize(12.0f);
+        draw.PushClipRect(new Vector2(barMin.X + 4f, barMin.Y), new Vector2(leftMaxX, barMax.Y), true);
+
+        Vector2 iconSz = ImGui.CalcTextSize(leftIcon);
+        float textX = barMin.X + 6f;
+        draw.AddText(new Vector2(textX, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(leftIconCol), leftIcon);
+        textX += iconSz.X + 6f;
+
+        Vector2 metaSz = ImGui.CalcTextSize(leftMeta);
+        float availForPrimary = MathF.Max(20f, leftMaxX - textX - 4f);
+        bool drawMeta = availForPrimary > metaSz.X + 60f * scale;
+        float primaryBudget = drawMeta ? availForPrimary - metaSz.X : availForPrimary;
+        string clippedPrimary = TruncateTextWithEllipsis(leftPrimary, primaryBudget);
+        Vector2 primSz = ImGui.CalcTextSize(clippedPrimary);
+        draw.AddText(
+            new Vector2(textX, midY - primSz.Y * 0.5f),
+            EditorTheme.ColorU32(hasSelected ? EditorTheme.TextPrimary : EditorTheme.TextSecondary),
+            clippedPrimary);
+
+        if (drawMeta)
+        {
+            draw.AddText(
+                new Vector2(textX + primSz.X, midY - metaSz.Y * 0.5f),
+                EditorTheme.ColorU32(EditorTheme.TextMuted),
+                leftMeta);
+        }
+
+        draw.PopClipRect();
+        EditorUi.PopFont(smallFont);
+
+        // Hover target for full untruncated path tooltip
+        ImGui.SetCursorScreenPos(barMin);
+        ImGui.InvisibleButton("##AssetFooterPathHit", new Vector2(MathF.Max(16f, leftMaxX - barMin.X), footerH));
+        EditorUi.Tooltip(fullTooltip);
+
+        // Right: Grid/List quick toggle icon + Thumbnail Size Slider (48..140px)
+        float rightStartX = barMax.X - rightControlsW;
+        float ctrlH = MathF.Max(16f, footerH - 4f);
+        float ctrlY = barMin.Y + (footerH - ctrlH) * 0.5f;
+
+        ImGui.SetCursorScreenPos(new Vector2(rightStartX, ctrlY));
+        Vector2 toggleMin = ImGui.GetCursorScreenPos();
+        Vector2 toggleMax = new(toggleMin.X + iconBtnW, toggleMin.Y + ctrlH);
+        ImGui.PushID("AssetFooterModeBtn");
+        bool toggleClicked = ImGui.InvisibleButton("##modeIcon", new Vector2(iconBtnW, ctrlH));
+        bool toggleHovered = ImGui.IsItemHovered();
+        ImGui.PopID();
+
+        if (toggleHovered)
+        {
+            draw.AddRectFilled(toggleMin, toggleMax, EditorTheme.ColorU32(EditorTheme.BgButtonHover), 3f);
+        }
+
+        string modeIcon = (isOneColumn || useDenseList) ? EditorIcons.List : EditorIcons.LayoutGrid;
+        Vector2 mIconSz = ImGui.CalcTextSize(modeIcon);
+        draw.AddText(
+            new Vector2(toggleMin.X + (iconBtnW - mIconSz.X) * 0.5f, toggleMin.Y + (ctrlH - mIconSz.Y) * 0.5f),
+            EditorTheme.ColorU32(toggleHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary),
+            modeIcon);
+        EditorUi.Tooltip(useDenseList
+            ? "Switch to Thumbnail Grid view"
+            : "Switch to Dense 1-Column List view");
+
+        if (toggleClicked)
+        {
+            if (isOneColumn)
+            {
+                prefs.AssetBrowserMode = AssetBrowserColumnMode.TwoColumn;
+            }
+
+            if (useDenseList)
+            {
+                float restoreSize = Math.Clamp(_lastGridThumbnailSize, ListModeThresholdPx + 12f, EditorPreferencesData.MaxThumbnailSize);
+                prefs.AssetThumbnailSize = restoreSize;
+                _lastSyncedPrefThumbSize = restoreSize;
+                _gridView = true;
+            }
+            else
+            {
+                prefs.AssetThumbnailSize = EditorPreferencesData.MinThumbnailSize;
+                _lastSyncedPrefThumbSize = EditorPreferencesData.MinThumbnailSize;
+                _gridView = false;
+            }
+
+            if (EditorPreferencesSystem.PersistToDisk)
+            {
+                EditorPreferencesSystem.Save();
+            }
+        }
+
+        // Compact Unity 7 thumbnail zoom slider
+        ImGui.SetCursorScreenPos(new Vector2(rightStartX + iconBtnW + 5f, ctrlY));
+        float sliderVal = Math.Clamp(prefs.AssetThumbnailSize, EditorPreferencesData.MinThumbnailSize, EditorPreferencesData.MaxThumbnailSize);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(2f, MathF.Max(0f, (ctrlH - ImGui.GetFontSize()) * 0.5f)));
+        ImGui.PushStyleVar(ImGuiStyleVar.GrabMinSize, MathF.Round(9f * scale));
+        ImGui.SetNextItemWidth(sliderW);
+        if (ImGui.SliderFloat("##AssetThumbSlider", ref sliderVal, EditorPreferencesData.MinThumbnailSize, EditorPreferencesData.MaxThumbnailSize, string.Empty, ImGuiSliderFlags.AlwaysClamp))
+        {
+            float clamped = Math.Clamp(sliderVal, EditorPreferencesData.MinThumbnailSize, EditorPreferencesData.MaxThumbnailSize);
+            prefs.AssetThumbnailSize = clamped;
+            _lastSyncedPrefThumbSize = clamped;
+            if (isOneColumn && clamped > ListModeThresholdPx)
+            {
+                prefs.AssetBrowserMode = AssetBrowserColumnMode.TwoColumn;
+            }
+
+            if (clamped > ListModeThresholdPx)
+            {
+                _lastGridThumbnailSize = clamped;
+                _gridView = true;
+            }
+            else
+            {
+                _gridView = false;
+            }
+        }
+
+        if (ImGui.IsItemDeactivatedAfterEdit() && EditorPreferencesSystem.PersistToDisk)
+        {
+            EditorPreferencesSystem.Save();
+        }
+
+        EditorUi.Tooltip(sliderVal <= ListModeThresholdPx
+            ? "Thumbnail Size: List View (drag right for thumbnail cards)"
+            : $"Thumbnail Size: {sliderVal:F0}px (drag left for dense list view)");
+
+        ImGui.PopStyleVar(2);
+    }
+
+    private void DrawFolderTreeNode(AssetFolderNode node, int depth, ref int rowIndex)
     {
         bool selected = string.Equals(_selectedFolderRel, node.RelativePath, s_pathComparison);
         bool hasChildren = node.Children.Count > 0;
 
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags.OpenOnArrow |
                                    ImGuiTreeNodeFlags.OpenOnDoubleClick |
-                                   ImGuiTreeNodeFlags.SpanAvailWidth;
+                                   ImGuiTreeNodeFlags.SpanAvailWidth |
+                                   ImGuiTreeNodeFlags.FramePadding;
         if (!hasChildren)
         {
             flags |= ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen;
@@ -821,21 +1485,70 @@ public sealed class AssetBrowserPanel
             flags |= ImGuiTreeNodeFlags.Selected;
         }
 
+        if (_scrollToSelected && IsAncestorOrSameFolder(node.RelativePath, _scrollRevealFolderRel) && hasChildren)
+        {
+            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+        }
+
         ImGui.PushID(string.IsNullOrEmpty(node.RelativePath) ? "__root__" : node.RelativePath);
-        string icon = selected || (hasChildren && depth == 0) ? EditorIcons.FolderOpen : EditorIcons.Folder;
-        string cleanName = ImGuiFieldHelpers.SanitizeImGuiLabel(node.Name);
-        bool open = ImGui.TreeNodeEx($"{icon} {cleanName} ({node.RecursiveAssetCount})###DirNode", flags);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(3f, 2f));
+        float rowH = ImGui.GetFrameHeight();
+        EditorUi.DrawZebraRowBackground(rowIndex, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+        rowIndex++;
+
+        float rowStartX = ImGui.GetCursorScreenPos().X;
+        bool open = ImGui.TreeNodeEx("###DirNode", flags);
+        ImGui.PopStyleVar();
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float midY = (itemMin.Y + itemMax.Y) * 0.5f;
 
         if (ImGui.IsItemClicked() && !ImGui.IsItemToggledOpen())
         {
             _selectedFolderRel = node.RelativePath;
         }
 
+        // Draw folder icon, cleanly ellipsized folder name, and right-aligned asset count
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        float labelStartX = rowStartX + ImGui.GetTreeNodeToLabelSpacing();
+        string countStr = node.RecursiveAssetCount.ToString();
+        bool countFont = EditorUi.PushFontSize(12.0f);
+        Vector2 countSz = ImGui.CalcTextSize(countStr);
+        float countX = itemMax.X - countSz.X - 6f;
+        Vector4 countCol = selected && !EditorTheme.IsLightTheme
+            ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
+            : EditorTheme.TextMuted;
+        draw.AddText(new Vector2(countX, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(countCol), countStr);
+        EditorUi.PopFont(countFont);
+
+        string icon = selected || (hasChildren && open) ? EditorIcons.FolderOpen : EditorIcons.Folder;
+        Vector2 iconSz = ImGui.CalcTextSize(icon);
+        Vector4 iconCol = selected
+            ? (EditorTheme.IsLightTheme ? EditorTheme.AccentBright : EditorTheme.TextOnAccent)
+            : (depth == 0 ? EditorTheme.AccentPrimary : EditorTheme.TextSecondary);
+        draw.AddText(new Vector2(labelStartX, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+
+        float nameX = labelStartX + iconSz.X + 5f;
+        float maxNameW = MathF.Max(14f, countX - nameX - 6f);
+        string displayName = TruncateTextWithEllipsis(node.Name, maxNameW);
+        Vector2 nameSz = ImGui.CalcTextSize(displayName);
+        Vector4 nameCol = selected
+            ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
+            : EditorTheme.TextPrimary;
+        draw.AddText(new Vector2(nameX, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), displayName);
+
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
+        {
+            string folderPath = string.IsNullOrEmpty(node.RelativePath) ? "(Project Root)" : node.RelativePath;
+            EditorUi.Tooltip($"{node.Name}\n{folderPath}\n{node.RecursiveAssetCount} assets ({node.DirectAssetCount} direct)");
+        }
+
         if (hasChildren && open)
         {
             for (int i = 0; i < node.Children.Count; i++)
             {
-                DrawFolderTreeNode(node.Children[i], depth + 1);
+                DrawFolderTreeNode(node.Children[i], depth + 1, ref rowIndex);
             }
 
             ImGui.TreePop();
@@ -844,16 +1557,303 @@ public sealed class AssetBrowserPanel
         ImGui.PopID();
     }
 
-    private AssetBrowserAction DrawGridView(EditorThumbnailCache? thumbnails, ImGuiSdl3GpuRenderer? renderer)
+    private AssetBrowserAction DrawOneColumnView(
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        out int visibleCount)
     {
         AssetBrowserAction pending = default;
-        float availW = MathF.Max(100f, ImGui.GetContentRegionAvail().X);
-        const float CardW = 104f;
-        const float CardH = 68f;
-        const float Gap = 8f;
-        int cols = Math.Max(1, (int)((availW + Gap) / (CardW + Gap)));
+        visibleCount = 0;
+        bool hasQueryOrCat = _selectedCategory != AssetCategory.All || !string.IsNullOrWhiteSpace(_searchFilter);
+        int rowIndex = 0;
+        DrawOneColumnNode(_rootFolder, depth: 0, hasQueryOrCat, thumbnails, renderer, ref rowIndex, ref visibleCount, ref pending);
+
+        if (visibleCount == 0)
+        {
+            DrawEmptyStateMessage();
+        }
+
+        return pending;
+    }
+
+    private void DrawOneColumnNode(
+        AssetFolderNode node,
+        int depth,
+        bool hasQueryOrCat,
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        ref int rowIndex,
+        ref int visibleCount,
+        ref AssetBrowserAction pending)
+    {
+        int subtreeMatches = hasQueryOrCat ? CountMatchingItemsInSubtree(node) : node.RecursiveAssetCount;
+        if (hasQueryOrCat && depth > 0 && subtreeMatches == 0)
+        {
+            return;
+        }
+
+        bool folderSelected = string.Equals(_selectedFolderRel, node.RelativePath, s_pathComparison);
+        bool hasDirectItems = _directItemsByFolder.TryGetValue(node.RelativePath, out List<int>? directIndices) && directIndices.Count > 0;
+        bool hasChildren = node.Children.Count > 0 || hasDirectItems;
+
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags.OpenOnArrow |
+                                   ImGuiTreeNodeFlags.OpenOnDoubleClick |
+                                   ImGuiTreeNodeFlags.SpanAvailWidth |
+                                   ImGuiTreeNodeFlags.FramePadding;
+        if (!hasChildren)
+        {
+            flags |= ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen;
+        }
+
+        if (depth <= 1)
+        {
+            flags |= ImGuiTreeNodeFlags.DefaultOpen;
+        }
+
+        if (folderSelected && _selectedIndex < 0)
+        {
+            flags |= ImGuiTreeNodeFlags.Selected;
+        }
+
+        if (hasChildren && (hasQueryOrCat || (_scrollToSelected && IsAncestorOrSameFolder(node.RelativePath, _scrollRevealFolderRel))))
+        {
+            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
+        }
+
+        ImGui.PushID(string.IsNullOrEmpty(node.RelativePath) ? "__onecol_root__" : $"onecol_{node.RelativePath}");
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(3f, 2f));
+        float rowH = ImGui.GetFrameHeight();
+        EditorUi.DrawZebraRowBackground(rowIndex, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+        rowIndex++;
+
+        float rowStartX = ImGui.GetCursorScreenPos().X;
+        bool open = ImGui.TreeNodeEx("###OneColDir", flags);
+        ImGui.PopStyleVar();
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+
+        if (ImGui.IsItemClicked() && !ImGui.IsItemToggledOpen())
+        {
+            _selectedFolderRel = node.RelativePath;
+            _selectedIndex = -1;
+        }
+
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        float labelStartX = rowStartX + ImGui.GetTreeNodeToLabelSpacing();
+        string countStr = subtreeMatches.ToString();
+        bool countFont = EditorUi.PushFontSize(12.0f);
+        Vector2 countSz = ImGui.CalcTextSize(countStr);
+        float countX = itemMax.X - countSz.X - 6f;
+        draw.AddText(new Vector2(countX, midY - countSz.Y * 0.5f), EditorTheme.ColorU32(EditorTheme.TextMuted), countStr);
+        EditorUi.PopFont(countFont);
+
+        string icon = open && hasChildren ? EditorIcons.FolderOpen : EditorIcons.Folder;
+        Vector2 iconSz = ImGui.CalcTextSize(icon);
+        Vector4 iconCol = depth == 0 ? EditorTheme.AccentPrimary : EditorTheme.TextSecondary;
+        draw.AddText(new Vector2(labelStartX, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(iconCol), icon);
+
+        float nameX = labelStartX + iconSz.X + 5f;
+        float maxNameW = MathF.Max(16f, countX - nameX - 6f);
+        string displayName = TruncateTextWithEllipsis(node.Name, maxNameW);
+        Vector2 nameSz = ImGui.CalcTextSize(displayName);
+        draw.AddText(new Vector2(nameX, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(EditorTheme.TextPrimary), displayName);
+
+        if (hasChildren && open)
+        {
+            for (int c = 0; c < node.Children.Count; c++)
+            {
+                DrawOneColumnNode(node.Children[c], depth + 1, hasQueryOrCat, thumbnails, renderer, ref rowIndex, ref visibleCount, ref pending);
+            }
+
+            if (directIndices != null)
+            {
+                for (int d = 0; d < directIndices.Count; d++)
+                {
+                    int idx = directIndices[d];
+                    ProjectAssetItem item = _items[idx];
+                    if (!MatchesCategoryAndSearch(in item))
+                    {
+                        continue;
+                    }
+
+                    visibleCount++;
+                    AssetBrowserAction rowAct = DrawOneColumnAssetRow(idx, in item, thumbnails, renderer, ref rowIndex);
+                    if (rowAct.Kind != AssetBrowserActionKind.None)
+                    {
+                        pending = rowAct;
+                    }
+                }
+            }
+
+            ImGui.TreePop();
+        }
+
+        ImGui.PopID();
+    }
+
+    private AssetBrowserAction DrawOneColumnAssetRow(
+        int itemIndex,
+        in ProjectAssetItem item,
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        ref int rowIndex)
+    {
+        AssetBrowserAction pending = default;
+        float scale = EditorTheme.ActiveScale;
+        float rowH = MathF.Max(MathF.Round(21f * scale), ImGui.GetFrameHeight());
+
+        ImGui.PushID(itemIndex);
+        EditorUi.DrawZebraRowBackground(rowIndex, rowH, EditorPreferencesSystem.Current.AlternatingRows);
+        rowIndex++;
+
+        bool selected = _selectedIndex == itemIndex;
+        float rowStartX = ImGui.GetCursorScreenPos().X;
+        float availW = MathF.Max(80f, ImGui.GetContentRegionAvail().X);
+
+        if (ImGui.Selectable("##oneColAsset", selected, ImGuiSelectableFlags.AllowDoubleClick, new Vector2(availW, rowH)))
+        {
+            _selectedIndex = itemIndex;
+            _selectedFolderRel = item.RelativeDir;
+            if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                pending = DefaultActionFor(item);
+            }
+        }
+
+        if (_scrollToSelected && selected)
+        {
+            ImGui.SetScrollHereY(0.5f);
+        }
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float midY = (itemMin.Y + itemMax.Y) * 0.5f;
+
+        bool isImage = item.Category == AssetCategory.Art2D && EditorThumbnailCache.IsSupportedImageFile(item.FullPath);
+        EditorThumbnailInfo thumbInfo = default;
+        bool hasThumb = isImage && thumbnails != null && renderer != null && thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
+
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
+        {
+            DrawAssetHoverTooltip(in item, hasThumb, in thumbInfo);
+        }
+
+        if (ImGui.BeginPopupContextItem("##oneColCtx"))
+        {
+            _selectedIndex = itemIndex;
+            _selectedFolderRel = item.RelativeDir;
+            AssetBrowserAction ctxAct = DrawItemContextMenu(in item);
+            if (ctxAct.Kind != AssetBrowserActionKind.None)
+            {
+                pending = ctxAct;
+            }
+
+            ImGui.EndPopup();
+        }
+
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        Vector4 catCol = CategoryColor(item.Category);
+        float rightCursorX = itemMax.X - 6f;
+
+        // Right-aligned size readout
+        bool mono = EditorUi.PushMono(11.5f);
+        string sizeStr = FormatBytes(item.SizeBytes);
+        Vector2 sizeSz = ImGui.CalcTextSize(sizeStr);
+        rightCursorX -= sizeSz.X;
+        Vector4 metaCol = selected && !EditorTheme.IsLightTheme
+            ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
+            : EditorTheme.TextMuted;
+        draw.AddText(new Vector2(rightCursorX, midY - sizeSz.Y * 0.5f), EditorTheme.ColorU32(metaCol), sizeStr);
+        EditorUi.PopFont(mono);
+
+        // Right-aligned compact category badge
+        rightCursorX -= 8f;
+        bool badgeFont = EditorUi.PushFontSize(10.5f);
+        string shortTag = CategoryShortTag(item.Category);
+        Vector2 tagSz = ImGui.CalcTextSize(shortTag);
+        float pillW = tagSz.X + 8f;
+        float pillH = tagSz.Y + 2f;
+        rightCursorX -= pillW;
+        Vector2 pillMin = new(rightCursorX, midY - pillH * 0.5f);
+        Vector2 pillMax = pillMin + new Vector2(pillW, pillH);
+        draw.AddRectFilled(pillMin, pillMax, EditorTheme.ColorU32(catCol, EditorTheme.IsLightTheme ? 0.16f : 0.22f), 3f);
+        draw.AddText(new Vector2(pillMin.X + 4f, pillMin.Y + 1f), EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol), shortTag);
+        EditorUi.PopFont(badgeFont);
+
+        // Left: mini thumbnail or icon + filename
+        float x = rowStartX + 4f;
+        if (hasThumb)
+        {
+            float boxSz = MathF.Min(16f * scale, rowH - 4f);
+            Vector2 bMin = new(x, midY - boxSz * 0.5f);
+            Vector2 bMax = bMin + new Vector2(boxSz, boxSz);
+            EditorThumbnailCache.DrawCheckerboard(draw, bMin, bMax, cellSize: 4f);
+            EditorThumbnailCache.ComputeFitRect(bMin, bMax, thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
+            draw.AddImage(ImGuiSdl3GpuRenderer.MakeTextureRef(thumbInfo.TextureId), fMin, fMax);
+            x += boxSz + 6f;
+        }
+        else
+        {
+            string icon = CategoryIcon(item.Category);
+            Vector2 iconSz = ImGui.CalcTextSize(icon);
+            draw.AddText(new Vector2(x, midY - iconSz.Y * 0.5f), EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol), icon);
+            x += iconSz.X + 6f;
+        }
+
+        float nameBudget = MathF.Max(20f, rightCursorX - x - 8f);
+        string displayName = TruncateTextWithEllipsis(item.FileName, nameBudget);
+        Vector2 nameSz = ImGui.CalcTextSize(displayName);
+        Vector4 nameCol = selected
+            ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
+            : EditorTheme.TextPrimary;
+        draw.AddText(new Vector2(x, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), displayName);
+
+        ImGui.PopID();
+        return pending;
+    }
+
+    private AssetBrowserAction DrawGridView(
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        float thumbnailSize,
+        out int visibleCount)
+    {
+        AssetBrowserAction pending = default;
+        float scale = EditorTheme.ActiveScale;
+        float availW = MathF.Max(90f, ImGui.GetContentRegionAvail().X);
+
+        // Proportional Unity 7 card sizing:
+        // - At default 84px -> ~106x70px so a full card row (preview + readable filename + metadata) fits cleanly inside 1280x720 with zero clipping!
+        // - Smoothly scales up to ~156x128px at max slider 140px.
+        float clampedThumb = Math.Clamp(thumbnailSize, ListModeThresholdPx + 1f, EditorPreferencesData.MaxThumbnailSize);
+        float cardWUnscaled;
+        float cardHUnscaled;
+        if (clampedThumb <= EditorPreferencesData.DefaultThumbnailSize)
+        {
+            float t = (clampedThumb - ListModeThresholdPx) / (EditorPreferencesData.DefaultThumbnailSize - ListModeThresholdPx);
+            cardWUnscaled = 78f + t * 28f; // 78..106
+            cardHUnscaled = 58f + t * 12f; // 58..70
+        }
+        else
+        {
+            float t = (clampedThumb - EditorPreferencesData.DefaultThumbnailSize) / (EditorPreferencesData.MaxThumbnailSize - EditorPreferencesData.DefaultThumbnailSize);
+            cardWUnscaled = 106f + t * 50f; // 106..156
+            cardHUnscaled = 70f + t * 58f;  // 70..128
+        }
+
+        float cardW = MathF.Round(cardWUnscaled * scale);
+        float cardH = MathF.Round(cardHUnscaled * scale);
+        float gap = MathF.Round(7f * scale);
+        bool showMetaLine = cardHUnscaled >= 64f;
+        float textAreaH = MathF.Round((showMetaLine ? 29f : 18f) * scale);
+
+        int cols = Math.Max(1, (int)((availW + gap) / (cardW + gap)));
         int col = 0;
-        int visibleCount = 0;
+        visibleCount = 0;
+
+        float rounding = MathF.Max(3f, ImGui.GetStyle().ChildRounding);
 
         for (int i = 0; i < _items.Count; i++)
         {
@@ -866,16 +1866,21 @@ public sealed class AssetBrowserPanel
             visibleCount++;
             if (col > 0)
             {
-                ImGui.SameLine(0f, Gap);
+                ImGui.SameLine(0f, gap);
             }
 
             ImGui.PushID(i);
             bool selected = _selectedIndex == i;
             Vector2 min = ImGui.GetCursorScreenPos();
-            Vector2 max = min + new Vector2(CardW, CardH);
-            bool clicked = ImGui.InvisibleButton("##card", new Vector2(CardW, CardH));
+            Vector2 max = min + new Vector2(cardW, cardH);
+            bool clicked = ImGui.InvisibleButton("##card", new Vector2(cardW, cardH));
             bool hovered = ImGui.IsItemHovered();
             bool cardDelayHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort);
+
+            if (_scrollToSelected && selected)
+            {
+                ImGui.SetScrollHereY(0.5f);
+            }
 
             if (clicked)
             {
@@ -902,22 +1907,22 @@ public sealed class AssetBrowserPanel
 
             Vector4 catCol = CategoryColor(item.Category);
             Vector4 cardBg = selected
-                ? new Vector4(0.145f, 0.240f, 0.375f, 0.95f)
+                ? EditorTheme.SelectionBg
                 : (hovered ? EditorTheme.BgCardHover : EditorTheme.BgCard);
             Vector4 borderCol = selected
-                ? EditorTheme.AccentPrimary
-                : (hovered ? new Vector4(catCol.X, catCol.Y, catCol.Z, 0.65f) : EditorTheme.BorderSubtle);
+                ? EditorTheme.FocusBorder
+                : (hovered ? new Vector4(catCol.X, catCol.Y, catCol.Z, 0.72f) : EditorTheme.BorderSubtle);
 
             ImDrawListPtr draw = ImGui.GetWindowDrawList();
-            draw.AddRectFilled(min, max, EditorTheme.ColorU32(cardBg), 6f);
-            draw.AddRect(min, max, EditorTheme.ColorU32(borderCol), 6f, ImDrawFlags.None, selected ? 1.5f : 1f);
+            draw.AddRectFilled(min, max, EditorTheme.ColorU32(cardBg), rounding);
+            draw.AddRect(min, max, EditorTheme.ColorU32(borderCol), rounding, ImDrawFlags.None, selected ? 1.5f : 1f);
 
-            // Top category accent bar
+            // Crisp top category accent bar
             draw.AddRectFilled(
                 new Vector2(min.X + 1f, min.Y + 1f),
-                new Vector2(max.X - 1f, min.Y + 4f),
-                EditorTheme.ColorU32(catCol, 0.85f),
-                6f,
+                new Vector2(max.X - 1f, min.Y + 3.5f),
+                EditorTheme.ColorU32(catCol, 0.90f),
+                rounding,
                 ImDrawFlags.RoundCornersTop);
 
             bool hasThumb = false;
@@ -930,10 +1935,14 @@ public sealed class AssetBrowserPanel
                 hasThumb = thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
             }
 
+            float previewTop = min.Y + 5f;
+            float previewBottom = MathF.Max(previewTop + 16f, max.Y - textAreaH - 2f);
+            float previewH = previewBottom - previewTop;
+
             if (hasThumb)
             {
-                Vector2 boxMin = new(min.X + 6f, min.Y + 6f);
-                Vector2 boxMax = new(max.X - 6f, min.Y + 37f);
+                Vector2 boxMin = new(min.X + 5f, previewTop);
+                Vector2 boxMax = new(max.X - 5f, previewBottom);
                 EditorThumbnailCache.DrawCheckerboard(draw, boxMin, boxMax, cellSize: 6f);
                 EditorThumbnailCache.ComputeFitRect(
                     boxMin + new Vector2(1f, 1f),
@@ -947,41 +1956,61 @@ public sealed class AssetBrowserPanel
             }
             else
             {
-                // Large centered category icon
+                // Centered category icon scaled proportionally to preview height
                 string icon = CategoryIcon(item.Category);
-                bool bigIcon = EditorUi.PushFontSize(20f);
+                float iconFontPx = Math.Clamp(previewH * 0.56f, 16f, 34f);
+                bool bigIcon = EditorUi.PushFontSize(iconFontPx);
                 Vector2 iconSz = ImGui.CalcTextSize(icon);
+                Vector4 iconCol = selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol;
                 draw.AddText(
-                    new Vector2(min.X + (CardW - iconSz.X) * 0.5f, min.Y + 9f),
-                    EditorTheme.ColorU32(catCol),
+                    new Vector2(min.X + (cardW - iconSz.X) * 0.5f, previewTop + (previewH - iconSz.Y) * 0.5f),
+                    EditorTheme.ColorU32(iconCol),
                     icon);
                 EditorUi.PopFont(bigIcon);
 
-                // Category micro-tag top-right
-                bool microFont = EditorUi.PushFontSize(10.0f);
+                // Compact category micro-tag top-right
+                bool microFont = EditorUi.PushFontSize(9.5f);
                 string shortTag = CategoryShortTag(item.Category);
                 Vector2 tagSz = ImGui.CalcTextSize(shortTag);
+                Vector4 tagCol = selected
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
+                    : EditorTheme.TextMuted;
                 draw.AddText(
-                    new Vector2(max.X - tagSz.X - 6f, min.Y + 6f),
-                    EditorTheme.ColorU32(EditorTheme.TextMuted),
+                    new Vector2(max.X - tagSz.X - 5f, previewTop + 1f),
+                    EditorTheme.ColorU32(tagCol),
                     shortTag);
                 EditorUi.PopFont(microFont);
             }
 
-            // File name & size at bottom (clipped cleanly)
-            bool labelFont = EditorUi.PushFontSize(11.5f);
-            draw.PushClipRect(new Vector2(min.X + 5f, min.Y + 38f), new Vector2(max.X - 5f, max.Y - 2f), true);
-            Vector2 nameSz = ImGui.CalcTextSize(item.FileName);
-            float nameX = nameSz.X <= (CardW - 10f) ? min.X + (CardW - nameSz.X) * 0.5f : min.X + 6f;
-            draw.AddText(new Vector2(nameX, min.Y + 39f), EditorTheme.ColorU32(EditorTheme.TextPrimary), item.FileName);
+            // Readable ellipsized filename & optional metadata line at card bottom
+            Vector4 nameColor = selected ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary;
+            Vector4 metaColor = selected
+                ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.78f)
+                : EditorTheme.TextMuted;
 
-            string metaStr = hasThumb
-                ? $"{thumbInfo.SourceWidth}×{thumbInfo.SourceHeight}"
-                : FormatBytes(item.SizeBytes);
-            Vector2 szDim = ImGui.CalcTextSize(metaStr);
-            draw.AddText(new Vector2(min.X + (CardW - szDim.X) * 0.5f, min.Y + 52f), EditorTheme.ColorU32(EditorTheme.TextMuted), metaStr);
-            draw.PopClipRect();
+            float textTop = previewBottom + 2f;
+            float maxTextW = MathF.Max(20f, cardW - 10f);
+            bool labelFont = EditorUi.PushFontSize(11.5f);
+            string displayName = TruncateTextWithEllipsis(item.FileName, maxTextW);
+            Vector2 nameSz = ImGui.CalcTextSize(displayName);
+            float nameX = min.X + (cardW - nameSz.X) * 0.5f;
+            draw.AddText(new Vector2(nameX, textTop), EditorTheme.ColorU32(nameColor), displayName);
             EditorUi.PopFont(labelFont);
+
+            if (showMetaLine)
+            {
+                bool metaFont = EditorUi.PushFontSize(10.5f);
+                string metaStr = hasThumb
+                    ? $"{thumbInfo.SourceWidth}×{thumbInfo.SourceHeight}"
+                    : FormatBytes(item.SizeBytes);
+                string clippedMeta = TruncateTextWithEllipsis(metaStr, maxTextW);
+                Vector2 szDim = ImGui.CalcTextSize(clippedMeta);
+                draw.AddText(
+                    new Vector2(min.X + (cardW - szDim.X) * 0.5f, textTop + nameSz.Y + 1f),
+                    EditorTheme.ColorU32(metaColor),
+                    clippedMeta);
+                EditorUi.PopFont(metaFont);
+            }
 
             if (cardDelayHovered)
             {
@@ -1009,28 +2038,59 @@ public sealed class AssetBrowserPanel
     {
         if (!_hasAssetsDir && !_hasRawAssetsDir)
         {
-            ImGuiFieldHelpers.TextDisabledUnformatted("No canonical 'assets/' or 'raw_assets/' content folders found in this project.");
+            EditorUi.DrawWrappedEmptyState(
+                EditorIcons.FolderOpen,
+                "No content folders found",
+                "Expected canonical 'assets/' or 'raw_assets/' content folders in this project.");
         }
         else if (_items.Count == 0)
         {
-            ImGuiFieldHelpers.TextDisabledUnformatted("No assets yet in 'assets/' or 'raw_assets/'. Place scenes/UI/VFX/looks in 'assets/' and raw art/3D in 'raw_assets/<bundle>/'.");
+            EditorUi.DrawWrappedEmptyState(
+                EditorIcons.FolderOpen,
+                "No project assets yet",
+                "Place scenes, UI, VFX, and looks in 'assets/' and raw art or 3D models in 'raw_assets/<bundle>/'.");
         }
         else
         {
-            ImGuiFieldHelpers.TextDisabledUnformatted("No matching assets in this folder.");
+            EditorUi.DrawWrappedEmptyState(
+                EditorIcons.Search,
+                "No matching assets",
+                "Try clearing the search query, switching the category filter back to All, or selecting another folder.");
         }
     }
 
-    private AssetBrowserAction DrawListView(EditorThumbnailCache? thumbnails, ImGuiSdl3GpuRenderer? renderer)
+    private AssetBrowserAction DrawListView(
+        EditorThumbnailCache? thumbnails,
+        ImGuiSdl3GpuRenderer? renderer,
+        out int visibleCount)
     {
         AssetBrowserAction pending = default;
-        int visibleCount = 0;
-        if (ImGui.BeginTable("AssetBrowserTable", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable | ImGuiTableFlags.NoSavedSettings))
+        visibleCount = 0;
+        float scale = EditorTheme.ActiveScale;
+        float availW = MathF.Max(140f, ImGui.GetContentRegionAvail().X);
+        bool showFolderCol = availW >= 340f * scale;
+        int colCount = showFolderCol ? 4 : 3;
+
+        ImGuiTableFlags tableFlags = ImGuiTableFlags.BordersInnerV |
+                                     ImGuiTableFlags.Resizable |
+                                     ImGuiTableFlags.NoSavedSettings |
+                                     ImGuiTableFlags.ScrollY;
+        if (EditorPreferencesSystem.Current.AlternatingRows)
         {
-            ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 82f);
-            ImGui.TableSetupColumn("Asset Path", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, 76f);
-            ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, 236f);
+            tableFlags |= ImGuiTableFlags.RowBg;
+        }
+
+        if (ImGui.BeginTable("AssetBrowserTable", colCount, tableFlags))
+        {
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch, 1.35f);
+            ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, MathF.Round(58f * scale));
+            if (showFolderCol)
+            {
+                ImGui.TableSetupColumn("Folder", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+            }
+
+            ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, MathF.Round(66f * scale));
             ImGui.TableHeadersRow();
 
             for (int i = 0; i < _items.Count; i++)
@@ -1048,28 +2108,14 @@ public sealed class AssetBrowserPanel
                 bool isImage = item.Category == AssetCategory.Art2D && EditorThumbnailCache.IsSupportedImageFile(item.FullPath);
                 EditorThumbnailInfo thumbInfo = default;
                 bool hasThumb = isImage && thumbnails != null && renderer != null && thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
-
-                ImGui.TableSetColumnIndex(0);
-                if (hasThumb)
-                {
-                    Vector2 p = ImGui.GetCursorScreenPos();
-                    Vector2 boxMax = p + new Vector2(18f, 18f);
-                    EditorThumbnailCache.DrawCheckerboard(ImGui.GetWindowDrawList(), p, boxMax, cellSize: 4f);
-                    EditorThumbnailCache.ComputeFitRect(p, boxMax, thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
-                    ImGui.GetWindowDrawList().AddImage(ImGuiSdl3GpuRenderer.MakeTextureRef(thumbInfo.TextureId), fMin, fMax);
-                    ImGui.Dummy(new Vector2(18f, 18f));
-                    ImGui.SameLine(0f, 6f);
-                    ImGui.TextColored(CategoryColor(item.Category), CategoryShortTag(item.Category));
-                }
-                else
-                {
-                    Vector4 catCol = CategoryColor(item.Category);
-                    ImGui.TextColored(catCol, $"{CategoryIcon(item.Category)} {CategoryShortTag(item.Category)}");
-                }
-
-                ImGui.TableSetColumnIndex(1);
                 bool selected = _selectedIndex == i;
-                if (ImGui.Selectable(ImGuiFieldHelpers.SanitizeImGuiLabel(item.RelativePath), selected, ImGuiSelectableFlags.AllowDoubleClick))
+                Vector4 catCol = CategoryColor(item.Category);
+
+                // Col 0: Type icon/thumbnail + filename (full-row selectable)
+                ImGui.TableSetColumnIndex(0);
+                float rowH = MathF.Max(MathF.Round(20f * scale), ImGui.GetFrameHeight());
+                float cellStartX = ImGui.GetCursorScreenPos().X;
+                if (ImGui.Selectable("##listRow", selected, ImGuiSelectableFlags.SpanAllColumns | ImGuiSelectableFlags.AllowDoubleClick, new Vector2(0f, rowH)))
                 {
                     _selectedIndex = i;
                     if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
@@ -1077,6 +2123,15 @@ public sealed class AssetBrowserPanel
                         pending = DefaultActionFor(item);
                     }
                 }
+
+                if (_scrollToSelected && selected)
+                {
+                    ImGui.SetScrollHereY(0.5f);
+                }
+
+                Vector2 rowMin = ImGui.GetItemRectMin();
+                Vector2 rowMax = ImGui.GetItemRectMax();
+                float midY = (rowMin.Y + rowMax.Y) * 0.5f;
 
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
                 {
@@ -1095,110 +2150,81 @@ public sealed class AssetBrowserPanel
                     ImGui.EndPopup();
                 }
 
-                ImGui.TableSetColumnIndex(2);
-                bool mono = EditorUi.PushMono();
-                ImGuiFieldHelpers.TextDisabledUnformatted(FormatBytes(item.SizeBytes));
-                EditorUi.PopFont(mono);
-
-                ImGui.TableSetColumnIndex(3);
-                if (item.Category is AssetCategory.Levels or AssetCategory.Vfx or AssetCategory.Look or AssetCategory.Ui)
+                ImDrawListPtr draw = ImGui.GetWindowDrawList();
+                float x = cellStartX + 2f;
+                float col0Right = cellStartX + ImGui.GetColumnWidth() - 4f;
+                if (hasThumb)
                 {
-                    if (ImGui.SmallButton("Open"))
-                    {
-                        pending = new AssetBrowserAction(AssetBrowserActionKind.OpenDocument, item);
-                    }
-
-                    if (item.Category == AssetCategory.Levels)
-                    {
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("+Additive"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.OpenDocumentAdditive, item);
-                        }
-                    }
-                    else if (item.Category == AssetCategory.Vfx)
-                    {
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("+Level"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
-                        }
-                    }
-                    else if (item.Category == AssetCategory.Look)
-                    {
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("Set Look"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.AssignLookToLevel, item);
-                        }
-                    }
-                }
-                else if (item.Category == AssetCategory.Tilemaps)
-                {
-                    if (ImGui.SmallButton("Import to Level"))
-                    {
-                        pending = new AssetBrowserAction(AssetBrowserActionKind.ImportTilemap, item);
-                    }
-                }
-                else if (item.Category is AssetCategory.Models3D or AssetCategory.Art2D)
-                {
-                    if (ImGui.SmallButton("+Level"))
-                    {
-                        pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
-                    }
-
-                    if (isImage)
-                    {
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("9-Slice"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.EditSpriteSlice, item);
-                        }
-
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("VFX"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToVfx, item);
-                        }
-
-                        if (item.IsPackIndexed && !item.IsStandaloneTexture && !item.IsGltfExternalTexture)
-                        {
-                            ImGui.SameLine();
-                            if (ImGui.SmallButton("UI"))
-                            {
-                                pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
-                            }
-                        }
-                    }
-                }
-                else if (item.Category == AssetCategory.Fonts)
-                {
-                    if (item.IsPackIndexed)
-                    {
-                        if (ImGui.SmallButton("UI"))
-                        {
-                            pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
-                        }
-
-                        ImGui.SameLine();
-                    }
-
-                    if (ImGui.SmallButton("+Level"))
-                    {
-                        pending = new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item);
-                    }
-                }
-                else if (item.Category == AssetCategory.Shaders)
-                {
-                    if (ImGui.SmallButton("UI"))
-                    {
-                        pending = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
-                    }
+                    float boxSz = MathF.Min(16f * scale, rowH - 4f);
+                    Vector2 p = new(x, midY - boxSz * 0.5f);
+                    Vector2 boxMax = p + new Vector2(boxSz, boxSz);
+                    EditorThumbnailCache.DrawCheckerboard(draw, p, boxMax, cellSize: 4f);
+                    EditorThumbnailCache.ComputeFitRect(p, boxMax, thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
+                    draw.AddImage(ImGuiSdl3GpuRenderer.MakeTextureRef(thumbInfo.TextureId), fMin, fMax);
+                    x += boxSz + 6f;
                 }
                 else
                 {
-                    ImGuiFieldHelpers.TextDisabledUnformatted("-");
+                    string icon = CategoryIcon(item.Category);
+                    Vector2 icSz = ImGui.CalcTextSize(icon);
+                    draw.AddText(
+                        new Vector2(x, midY - icSz.Y * 0.5f),
+                        EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol),
+                        icon);
+                    x += icSz.X + 6f;
                 }
+
+                float nameBudget = MathF.Max(20f, col0Right - x);
+                string clippedName = TruncateTextWithEllipsis(item.FileName, nameBudget);
+                Vector2 nameSz = ImGui.CalcTextSize(clippedName);
+                Vector4 nameCol = selected
+                    ? (EditorTheme.IsLightTheme ? EditorTheme.TextPrimary : EditorTheme.TextOnAccent)
+                    : EditorTheme.TextPrimary;
+                draw.AddText(new Vector2(x, midY - nameSz.Y * 0.5f), EditorTheme.ColorU32(nameCol), clippedName);
+
+                // Col 1: Compact category badge pill
+                ImGui.TableSetColumnIndex(1);
+                Vector2 badgeCellMin = ImGui.GetCursorScreenPos();
+                bool badgeFont = EditorUi.PushFontSize(10.5f);
+                string shortTag = CategoryShortTag(item.Category);
+                Vector2 tagSz = ImGui.CalcTextSize(shortTag);
+                float pillW = tagSz.X + 8f;
+                float pillH = tagSz.Y + 2f;
+                Vector2 pillMin = new(badgeCellMin.X + 2f, midY - pillH * 0.5f);
+                Vector2 pillMax = pillMin + new Vector2(pillW, pillH);
+                draw.AddRectFilled(pillMin, pillMax, EditorTheme.ColorU32(catCol, EditorTheme.IsLightTheme ? 0.16f : 0.22f), 3f);
+                draw.AddText(
+                    new Vector2(pillMin.X + 4f, pillMin.Y + 1f),
+                    EditorTheme.ColorU32(selected && !EditorTheme.IsLightTheme ? EditorTheme.TextOnAccent : catCol),
+                    shortTag);
+                EditorUi.PopFont(badgeFont);
+
+                // Col 2 (optional): Relative folder path
+                if (showFolderCol)
+                {
+                    ImGui.TableSetColumnIndex(2);
+                    Vector2 dirPos = ImGui.GetCursorScreenPos();
+                    float dirBudget = MathF.Max(20f, ImGui.GetColumnWidth() - 6f);
+                    string dirText = string.IsNullOrEmpty(item.RelativeDir) ? "/" : item.RelativeDir;
+                    string clippedDir = TruncateTextWithEllipsis(dirText, dirBudget);
+                    Vector2 dirSz = ImGui.CalcTextSize(clippedDir);
+                    Vector4 dirCol = selected && !EditorTheme.IsLightTheme
+                        ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
+                        : EditorTheme.TextMuted;
+                    draw.AddText(new Vector2(dirPos.X, midY - dirSz.Y * 0.5f), EditorTheme.ColorU32(dirCol), clippedDir);
+                }
+
+                // Last Col: Monospace size metadata
+                ImGui.TableSetColumnIndex(showFolderCol ? 3 : 2);
+                bool mono = EditorUi.PushMono(11.5f);
+                Vector2 szPos = ImGui.GetCursorScreenPos();
+                string sizeStr = FormatBytes(item.SizeBytes);
+                Vector2 sizeSz = ImGui.CalcTextSize(sizeStr);
+                Vector4 szCol = selected && !EditorTheme.IsLightTheme
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.80f)
+                    : EditorTheme.TextMuted;
+                draw.AddText(new Vector2(szPos.X, midY - sizeSz.Y * 0.5f), EditorTheme.ColorU32(szCol), sizeStr);
+                EditorUi.PopFont(mono);
 
                 ImGui.PopID();
             }
@@ -1349,31 +2375,8 @@ public sealed class AssetBrowserPanel
         return act;
     }
 
-    private bool MatchesFilter(in ProjectAssetItem item)
+    private bool MatchesCategoryAndSearch(in ProjectAssetItem item)
     {
-        if (!string.IsNullOrEmpty(_selectedFolderRel))
-        {
-            if (_includeSubfolders)
-            {
-                bool exact = string.Equals(item.RelativeDir, _selectedFolderRel, s_pathComparison);
-                bool under = item.RelativeDir.Length > _selectedFolderRel.Length &&
-                             item.RelativeDir.StartsWith(_selectedFolderRel, s_pathComparison) &&
-                             item.RelativeDir[_selectedFolderRel.Length] == '/';
-                if (!exact && !under)
-                {
-                    return false;
-                }
-            }
-            else if (!string.Equals(item.RelativeDir, _selectedFolderRel, s_pathComparison))
-            {
-                return false;
-            }
-        }
-        else if (!_includeSubfolders && !string.IsNullOrEmpty(item.RelativeDir))
-        {
-            return false;
-        }
-
         if (_selectedCategory != AssetCategory.All && item.Category != _selectedCategory)
         {
             return false;
@@ -1388,11 +2391,164 @@ public sealed class AssetBrowserPanel
         return true;
     }
 
+    private bool MatchesFolderScope(in ProjectAssetItem item)
+    {
+        if (!string.IsNullOrEmpty(_selectedFolderRel))
+        {
+            if (_includeSubfolders)
+            {
+                bool exact = string.Equals(item.RelativeDir, _selectedFolderRel, s_pathComparison);
+                bool under = item.RelativeDir.Length > _selectedFolderRel.Length &&
+                             item.RelativeDir.StartsWith(_selectedFolderRel, s_pathComparison) &&
+                             item.RelativeDir[_selectedFolderRel.Length] == '/';
+                return exact || under;
+            }
+
+            return string.Equals(item.RelativeDir, _selectedFolderRel, s_pathComparison);
+        }
+
+        return _includeSubfolders || string.IsNullOrEmpty(item.RelativeDir);
+    }
+
+    private bool MatchesFilter(in ProjectAssetItem item)
+    {
+        return MatchesFolderScope(in item) && MatchesCategoryAndSearch(in item);
+    }
+
+    private int CountItemsInFolderScope(bool respectFolder)
+    {
+        if (!respectFolder)
+        {
+            return _items.Count;
+        }
+
+        int count = 0;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ProjectAssetItem item = _items[i];
+            if (MatchesFolderScope(in item))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private int CountItemsInCategory(AssetCategory category, bool respectFolder)
+    {
+        int count = 0;
+        for (int i = 0; i < _items.Count; i++)
+        {
+            ProjectAssetItem item = _items[i];
+            if (respectFolder && !MatchesFolderScope(in item))
+            {
+                continue;
+            }
+
+            if (category == AssetCategory.All || item.Category == category)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private int CountMatchingItemsInSubtree(AssetFolderNode node)
+    {
+        int count = 0;
+        if (_directItemsByFolder.TryGetValue(node.RelativePath, out List<int>? direct))
+        {
+            for (int i = 0; i < direct.Count; i++)
+            {
+                ProjectAssetItem item = _items[direct[i]];
+                if (MatchesCategoryAndSearch(in item))
+                {
+                    count++;
+                }
+            }
+        }
+
+        for (int c = 0; c < node.Children.Count; c++)
+        {
+            count += CountMatchingItemsInSubtree(node.Children[c]);
+        }
+
+        return count;
+    }
+
+    private static bool IsAncestorOrSameFolder(string candidateRel, string targetRel)
+    {
+        if (string.IsNullOrEmpty(candidateRel))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrEmpty(targetRel))
+        {
+            return false;
+        }
+
+        if (string.Equals(candidateRel, targetRel, s_pathComparison))
+        {
+            return true;
+        }
+
+        return targetRel.Length > candidateRel.Length &&
+               targetRel.StartsWith(candidateRel, s_pathComparison) &&
+               targetRel[candidateRel.Length] == '/';
+    }
+
+    private static string TruncateTextWithEllipsis(string text, float maxWidth)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0f)
+        {
+            return string.Empty;
+        }
+
+        if (ImGui.CalcTextSize(text).X <= maxWidth)
+        {
+            return text;
+        }
+
+        const string Ellipsis = "...";
+        float ellipsisW = ImGui.CalcTextSize(Ellipsis).X;
+        if (maxWidth <= ellipsisW)
+        {
+            return Ellipsis;
+        }
+
+        float targetW = maxWidth - ellipsisW;
+        int lo = 0;
+        int hi = text.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >> 1;
+            if (ImGui.CalcTextSize(text.Substring(0, mid)).X <= targetW)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        if (lo > 0 && char.IsHighSurrogate(text[lo - 1]))
+        {
+            lo--;
+        }
+
+        return lo <= 0 ? Ellipsis : string.Concat(text.AsSpan(0, lo), Ellipsis);
+    }
+
     private void RebuildFolderTree()
     {
         _rootFolder.Children.Clear();
         _rootFolder.DirectAssetCount = 0;
         _rootFolder.RecursiveAssetCount = 0;
+        _directItemsByFolder.Clear();
 
         if (_hasAssetsDir)
         {
@@ -1407,6 +2563,14 @@ public sealed class AssetBrowserPanel
         for (int i = 0; i < _items.Count; i++)
         {
             ProjectAssetItem item = _items[i];
+            if (!_directItemsByFolder.TryGetValue(item.RelativeDir, out List<int>? directList))
+            {
+                directList = new List<int>(8);
+                _directItemsByFolder[item.RelativeDir] = directList;
+            }
+
+            directList.Add(i);
+
             _rootFolder.RecursiveAssetCount++;
             if (string.IsNullOrEmpty(item.RelativeDir))
             {
@@ -1754,6 +2918,34 @@ public sealed class AssetBrowserPanel
         bundleRel = string.Empty;
         return false;
     }
+
+    private static string CategoryShortLabel(AssetCategory cat) => cat switch
+    {
+        AssetCategory.Levels => "Scenes",
+        AssetCategory.Vfx => "VFX",
+        AssetCategory.Look => "Looks",
+        AssetCategory.Ui => "UI",
+        AssetCategory.Models3D => "Models",
+        AssetCategory.Art2D => "Textures",
+        AssetCategory.Tilemaps => "Tiles",
+        AssetCategory.Fonts => "Fonts",
+        AssetCategory.Shaders => "Shaders",
+        _ => "All",
+    };
+
+    private static string CategoryDropdownLabel(AssetCategory cat) => cat switch
+    {
+        AssetCategory.Levels => "Scenes / Levels",
+        AssetCategory.Vfx => "VFX Presets",
+        AssetCategory.Look => "Look Presets",
+        AssetCategory.Ui => "UI Layouts",
+        AssetCategory.Models3D => "3D Models",
+        AssetCategory.Art2D => "2D Art & Textures",
+        AssetCategory.Tilemaps => "Tilemaps",
+        AssetCategory.Fonts => "Fonts",
+        AssetCategory.Shaders => "Shaders",
+        _ => "All Assets",
+    };
 
     private static string CategoryShortTag(AssetCategory cat) => cat switch
     {
