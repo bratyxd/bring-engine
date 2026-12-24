@@ -110,6 +110,9 @@ public static unsafe class EditorNumericInputTests
             stdout.Contains("Hierarchy parent collapse/expand self-test PASSED", StringComparison.Ordinal),
             "BringEditor --headless executed and passed Hierarchy parent collapse/expand self-tests");
         Assert.True(
+            stdout.Contains("Hierarchical show/hide visibility self-test PASSED", StringComparison.Ordinal),
+            "BringEditor --headless executed and passed Hierarchical show/hide visibility self-tests");
+        Assert.True(
             stdout.Contains("NativeMemoryTracker.LiveBytes == 0 (0 leaks).", StringComparison.Ordinal),
             "BringEditor --headless reported 0 native memory leaks");
     }

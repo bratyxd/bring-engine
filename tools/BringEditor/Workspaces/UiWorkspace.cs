@@ -381,6 +381,13 @@ public sealed unsafe class UiWorkspace
         return true;
     }
 
+    internal bool IsNodeHiddenByAncestor(int nodeIndex, int parentIndex)
+    {
+        return (uint)parentIndex < (uint)Doc.Nodes.Count &&
+               parentIndex != nodeIndex &&
+               !IsNodeEffectivelyVisible(parentIndex);
+    }
+
     public bool SetNodeVisible(int nodeIndex, bool visible)
     {
         if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
@@ -1947,7 +1954,7 @@ public sealed unsafe class UiWorkspace
                 commit = true;
             }
 
-            if (node.Visible != 0 && node.ParentIndex >= 0 && !IsNodeEffectivelyVisible(node.ParentIndex))
+            if (node.Visible != 0 && IsNodeHiddenByAncestor(inspectedIndex, node.ParentIndex))
             {
                 ImGui.SameLine(0f, 8f);
                 ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);

@@ -18785,19 +18785,30 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Re-showing scene 0 did not restore IndependentMesh[10] effective visibility.");
             }
 
-            // 5. Cycle safety on LevelWorkspace.IsObjectEffectivelyVisible
+            // 5. Cycle safety & out-of-range ParentIndex guard (B1) on LevelWorkspace
             var cyclicObjs = new List<LevelObjectData>
             {
                 MakeObj("CycA", 1, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
                 MakeObj("CycB", 0, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
+                MakeObj("MalformedOutOfRange", 99, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
+                MakeObj("MalformedSelfParent", 3, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
             };
             _ = LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 0);
+            if (!LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 2) ||
+                LevelWorkspace.IsObjectHiddenByAncestor(cyclicObjs, 2, cyclicObjs[2].ParentIndex) ||
+                !LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 3) ||
+                LevelWorkspace.IsObjectHiddenByAncestor(cyclicObjs, 3, cyclicObjs[3].ParentIndex))
+            {
+                throw new InvalidOperationException("B1: Out-of-range or self-parent LevelObjectData must not report hidden-by-parent.");
+            }
+
             LevelObjectData cycHidden = cyclicObjs[1];
             cycHidden.Visible = 0;
             cyclicObjs[1] = cycHidden;
-            if (LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 0))
+            if (LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 0) ||
+                !LevelWorkspace.IsObjectHiddenByAncestor(cyclicObjs, 0, cyclicObjs[0].ParentIndex))
             {
-                throw new InvalidOperationException("Cyclic parent chain with hidden node must return false.");
+                throw new InvalidOperationException("Cyclic parent chain with hidden node must return false and report hidden-by-parent.");
             }
 
             // 6. Verify-shot helper hides a representative parent cleanly
@@ -18964,9 +18975,18 @@ public sealed unsafe class EditorApp
             // Verify-shot helper hides nested parent VitalsRow[1] cleanly
             uiWs.HideRepresentativeParentForVerify();
             uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
-            if (uiWs.IsNodeEffectivelyVisible(1) || uiWs.IsNodeEffectivelyVisible(3) || uiWs.TryGetNodeCanvasCenter("hp_label", out _))
+            if (uiWs.IsNodeEffectivelyVisible(1) ||
+                uiWs.IsNodeEffectivelyVisible(3) ||
+                !uiWs.IsNodeHiddenByAncestor(2, uiWs.Doc.Nodes[2].ParentIndex) ||
+                uiWs.TryGetNodeCanvasCenter("hp_label", out _))
             {
                 throw new InvalidOperationException("UiWorkspace.HideRepresentativeParentForVerify did not hide nested parent & descendants.");
+            }
+
+            // B1: Out-of-range and self-parent UI node must not report hidden-by-parent
+            if (uiWs.IsNodeHiddenByAncestor(0, 999) || uiWs.IsNodeHiddenByAncestor(0, 0))
+            {
+                throw new InvalidOperationException("B1: Out-of-range or self-parent UI node falsely reported hidden-by-parent.");
             }
 
             Console.WriteLine("[BringEditor --headless] Hierarchical show/hide visibility self-test PASSED (Level + UI recursive effective visibility, all object kinds, lights, picking, local-hidden preservation, undo/redo, cycle safety, 0 leaks).");

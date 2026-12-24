@@ -974,6 +974,13 @@ public sealed unsafe class LevelWorkspace
         return true;
     }
 
+    internal static bool IsObjectHiddenByAncestor(List<LevelObjectData> objects, int objectIndex, int parentIndex)
+    {
+        return (uint)parentIndex < (uint)objects.Count &&
+               parentIndex != objectIndex &&
+               !IsObjectEffectivelyVisible(objects, parentIndex);
+    }
+
     public bool SetObjectVisible(int sceneIndex, int objectIndex, bool visible)
     {
         if ((uint)sceneIndex >= (uint)_scenes.Count)
@@ -4911,7 +4918,7 @@ public sealed unsafe class LevelWorkspace
                                             EditorTheme.KindCollider,
                                             rawLabel,
                                             selected,
-                                            muted: false,
+                                            muted: !slot.Visible,
                                             showEye: false,
                                             ref dummyVis,
                                             showFocusButton: true,
@@ -5013,7 +5020,7 @@ public sealed unsafe class LevelWorkspace
                                             EditorTheme.KindMarker,
                                             rawLabel,
                                             selected,
-                                            muted: false,
+                                            muted: !slot.Visible,
                                             showEye: false,
                                             ref dummyVis,
                                             showFocusButton: true,
@@ -6737,7 +6744,7 @@ public sealed unsafe class LevelWorkspace
 
                     if (obj.Visible != 0)
                     {
-                        bool hiddenByParent = obj.ParentIndex >= 0 && !IsObjectEffectivelyVisible(doc.Objects, obj.ParentIndex);
+                        bool hiddenByParent = IsObjectHiddenByAncestor(doc.Objects, idx, obj.ParentIndex);
                         if (hiddenByParent || !slot.Visible)
                         {
                             ImGui.SameLine(0f, 8f);
