@@ -53,6 +53,7 @@ public enum EditorVerifyShotKind : byte
     Palette = 3,
     OverlaysMenu = 4,
     HierarchyCollapsed = 5,
+    HierarchyHidden = 6,
 }
 
 public sealed class EditorLaunchOptions
@@ -677,6 +678,18 @@ public sealed unsafe class EditorApp
                 else if (_activeWorkspace == EditorWorkspaceKind.Ui)
                 {
                     _uiWorkspace.CollapseRepresentativeHierarchyForVerify();
+                }
+
+                break;
+
+            case EditorVerifyShotKind.HierarchyHidden:
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.HideRepresentativeParentForVerify();
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    _uiWorkspace.HideRepresentativeParentForVerify();
                 }
 
                 break;
@@ -17417,7 +17430,14 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Program.TryParseArgs failed to parse '--verify-shot hierarchy-collapsed'.");
             }
 
+            if (!Program.TryParseArgs(new[] { "--verify-shot", "hierarchy-hidden" }, out EditorLaunchOptions hiddenShotOpts, out _) ||
+                hiddenShotOpts.VerifyShot != EditorVerifyShotKind.HierarchyHidden)
+            {
+                throw new InvalidOperationException("Program.TryParseArgs failed to parse '--verify-shot hierarchy-hidden'.");
+            }
+
             RunHierarchyParentCollapseSelfTests(tempRoot);
+            RunHierarchicalVisibilitySelfTests(tempRoot);
 
             Console.WriteLine("[BringEditor --headless] Unity 7 UI Overhaul self-test PASSED (Preferences, Themes/Scale non-compounding, LayoutManager, CommandPalette, SelectionHistory, CLI QA flags, InspectorLock, VfxPlayStep).");
         }
@@ -17461,6 +17481,7 @@ public sealed unsafe class EditorApp
 
             // A. LevelWorkspace Inspector Lock across DeleteSelected (before/after/at), MoveObjectToScene, and UnloadScene (B2)
             levelWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            levelWs.SetActive(ref world, true);
             levelWs.ResetToSingleNewScene(withStarterContent: false);
             LevelDocument sc0 = levelWs.Scenes[0].Doc;
             for (int i = 0; i < 4; i++)
@@ -18434,6 +18455,538 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunHierarchyParentCollapseSelfTests leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunHierarchicalVisibilitySelfTests(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 1 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var levelWs = new LevelWorkspace();
+        var uiWs = new UiWorkspace();
+        var console = new EditorConsoleLog();
+
+        ImGuiContextPtr prevCtx = ImGui.GetCurrentContext();
+        ImGuiContextPtr visCtx = ImGui.CreateContext();
+        ImGui.SetCurrentContext(visCtx);
+        ImGuiSdl3Input.ConfigureContext();
+        ImGuiIOPtr io = ImGui.GetIO();
+        io.IniFilename = null;
+        EditorPreferencesData defaultPrefs = EditorPreferencesData.CreateDefault();
+        EditorTheme.Apply(in defaultPrefs, displayDpiScale: 1.0f, isPlayModeActive: false);
+
+        void DrawLevelPanelsFrame()
+        {
+            io.DisplaySize = new Vector2(1280f, 720f);
+            io.DeltaTime = 1f / 60f;
+            ImGui.NewFrame();
+            ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(280f, 520f), ImGuiCond.Always);
+            _ = levelWs.DrawHierarchyPanel(console);
+            ImGui.SetNextWindowPos(new Vector2(320f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(320f, 520f), ImGuiCond.Always);
+            _ = levelWs.DrawInspectorPanel(ref world, console);
+            ImGui.Render();
+        }
+
+        void DrawUiPanelsFrame()
+        {
+            io.DisplaySize = new Vector2(1280f, 720f);
+            io.DeltaTime = 1f / 60f;
+            ImGui.NewFrame();
+            ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(280f, 520f), ImGuiCond.Always);
+            uiWs.DrawHierarchyPanel(console);
+            ImGui.SetNextWindowPos(new Vector2(320f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(320f, 520f), ImGuiCond.Always);
+            uiWs.DrawInspectorPanel(in world);
+            ImGui.Render();
+        }
+
+        int CountVisibleMeshesForParentOrSelf(in EngineWorld w, EntityId rootEnt)
+        {
+            int visCount = 0;
+            for (int m = 0; m < w.RenderComponents.MeshRendererCount; m++)
+            {
+                ref readonly MeshRendererData mr = ref w.RenderComponents.MeshRenderers[m];
+                if (mr.Visible == 0)
+                {
+                    continue;
+                }
+
+                EntityId cur = mr.Entity;
+                int guard = 16;
+                while (cur.IsValid && guard-- > 0)
+                {
+                    if (cur == rootEnt)
+                    {
+                        visCount++;
+                        break;
+                    }
+
+                    int td = TransformSystem.GetDenseIndex(in w.Transforms, cur);
+                    cur = td >= 0 ? w.Transforms.Parent[td] : EntityId.Invalid;
+                }
+            }
+
+            return visCount;
+        }
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 1024);
+            stageAssets.Initialize(ref world, ref alloc);
+
+            // =========================================================================
+            // A. LevelWorkspace hierarchical effective visibility (multi-level + all kinds + picking + lights + undo)
+            // =========================================================================
+            levelWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            levelWs.SetActive(ref world, true);
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            LevelDocument lvDoc = levelWs.Scenes[0].Doc;
+
+            LevelObjectData MakeObj(string name, int parentIndex, LevelObjectKind kind, Vec3 pos, byte visible = 1)
+            {
+                LevelObjectData o = LevelObjectData.Default;
+                o.Id = StringId.Hash(name);
+                o.Name = FixedString64.From(name);
+                o.ParentIndex = parentIndex;
+                o.Kind = kind;
+                o.Position = pos;
+                o.Visible = visible;
+                if (kind == LevelObjectKind.PointLight)
+                {
+                    o.LightRadius = 10f;
+                    o.LightIntensity = 2.5f;
+                    o.Color = new ColorF(1f, 0.5f, 0.2f, 1f);
+                }
+                else if (kind == LevelObjectKind.Text)
+                {
+                    o.TextContent = FixedString256.From("ChildText");
+                }
+
+                return o;
+            }
+
+            // [0] GroupRoot -> [1] SubGroup -> [2..9] diverse children ([9] locally hidden)
+            // [10] IndependentMesh (root sibling, must remain unaffected)
+            lvDoc.Objects.Add(MakeObj("GroupRoot", -1, LevelObjectKind.Empty, Vec3.Zero));
+            lvDoc.Objects.Add(MakeObj("SubGroup", 0, LevelObjectKind.Empty, Vec3.Zero));
+            lvDoc.Objects.Add(MakeObj("ChildMesh", 1, LevelObjectKind.GltfModel, new Vec3(14f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildSprite", 1, LevelObjectKind.Sprite, new Vec3(2f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildLight", 1, LevelObjectKind.PointLight, new Vec3(0f, 3f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildVfx", 1, LevelObjectKind.ParticleEmitter, new Vec3(4f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildText", 1, LevelObjectKind.Text, new Vec3(6f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildTilemap", 1, LevelObjectKind.Tilemap, new Vec3(8f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("ChildRigFallback", 1, LevelObjectKind.Rig2D, new Vec3(10f, 0f, 0f)));
+            lvDoc.Objects.Add(MakeObj("LocalHiddenSibling", 1, LevelObjectKind.GltfModel, new Vec3(12f, 0f, 0f), visible: 0));
+            lvDoc.Objects.Add(MakeObj("IndependentMesh", -1, LevelObjectKind.GltfModel, new Vec3(-6f, 0f, 0f)));
+            lvDoc.CommitUndo();
+            levelWs.MarkSceneDirty();
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+
+            for (int i = 0; i <= 8; i++)
+            {
+                if (!levelWs.IsObjectEffectivelyVisible(0, i))
+                {
+                    throw new InvalidOperationException($"Expected initial object[{i}] effectively visible.");
+                }
+            }
+
+            if (levelWs.IsObjectEffectivelyVisible(0, 9) || !levelWs.IsObjectEffectivelyVisible(0, 10))
+            {
+                throw new InvalidOperationException("Initial local-hidden sibling / independent mesh effective visibility mismatch.");
+            }
+
+            levelWs.GetActiveLightingAndPostFx(out SceneLighting initialLight, out _);
+            if (initialLight.PointLightColor0.W <= 0f)
+            {
+                throw new InvalidOperationException("Expected visible child PointLight to populate SceneLighting.PointLightColor0.");
+            }
+
+            if (!levelWs.PickByRay(in world, new Vec3(14f, 0f, 5f), new Vec3(0f, 0f, -1f)) ||
+                levelWs.SelectionKind != LevelSelectionKind.Object ||
+                levelWs.SelectionIndex != 2)
+            {
+                throw new InvalidOperationException("Expected initial ray to pick visible ChildMesh (index 2).");
+            }
+
+            // 1. Hide GroupRoot (index 0): all descendants [1..9] become effectively hidden while [10] stays visible
+            if (!levelWs.SetObjectVisible(0, 0, false))
+            {
+                throw new InvalidOperationException("SetObjectVisible(0, 0, false) failed.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+
+            for (int i = 0; i <= 9; i++)
+            {
+                if (levelWs.IsObjectEffectivelyVisible(0, i))
+                {
+                    throw new InvalidOperationException($"Hiding GroupRoot must hide descendant[{i}] effectively.");
+                }
+            }
+
+            if (!levelWs.IsObjectEffectivelyVisible(0, 10))
+            {
+                throw new InvalidOperationException("Hiding GroupRoot must not hide IndependentMesh[10].");
+            }
+
+            // Verify non-destructive local flags preserved
+            if (lvDoc.Objects[1].Visible != 1 || lvDoc.Objects[2].Visible != 1 || lvDoc.Objects[9].Visible != 0)
+            {
+                throw new InvalidOperationException("Hiding parent must preserve each child's local Visible flag.");
+            }
+
+            // Verify EngineWorld spawned components for children are all hidden while IndependentMesh[10] stays visible
+            LevelSceneSlot slot0 = levelWs.Scenes[0];
+            if (CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[2]) != 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[4]) != 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[7]) != 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[8]) != 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[9]) != 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[10]) == 0)
+            {
+                throw new InvalidOperationException("EngineWorld MeshRenderer effective visibility mismatch after hiding GroupRoot.");
+            }
+
+            for (int sp = 0; sp < world.RenderComponents.SpriteCount; sp++)
+            {
+                if (world.RenderComponents.Sprites[sp].Entity == slot0.ObjectEntities[3] &&
+                    world.RenderComponents.Sprites[sp].Visible != 0)
+                {
+                    throw new InvalidOperationException("Hidden parent's ChildSprite remained Visible != 0.");
+                }
+            }
+
+            for (int t = 0; t < world.RenderComponents.TextCount; t++)
+            {
+                if (world.RenderComponents.Texts[t].Entity == slot0.ObjectEntities[6] &&
+                    world.RenderComponents.Texts[t].Visible != 0)
+                {
+                    throw new InvalidOperationException("Hidden parent's ChildText remained Visible != 0.");
+                }
+            }
+
+            for (int em = 0; em < world.Particles.EmitterCapacity; em++)
+            {
+                if (world.Particles.EmitterAlive[em] != 0 &&
+                    world.Particles.Emitters[em].FollowEntity == slot0.ObjectEntities[5] &&
+                    world.Particles.Emitters[em].Enabled != 0)
+                {
+                    throw new InvalidOperationException("Hidden parent's ChildVfx emitter remained Enabled != 0.");
+                }
+            }
+
+            levelWs.GetActiveLightingAndPostFx(out SceneLighting hiddenLight, out _);
+            if (hiddenLight.PointLightColor0.W > 0f)
+            {
+                throw new InvalidOperationException("Hiding GroupRoot did not extinguish child PointLight in SceneLighting.");
+            }
+
+            // Picking must skip hidden ChildMesh[2] while still picking visible IndependentMesh[10]
+            if (levelWs.PickByRay(in world, new Vec3(14f, 0f, 5f), new Vec3(0f, 0f, -1f)))
+            {
+                throw new InvalidOperationException("PickByRay hit ChildMesh even though its ancestor GroupRoot is hidden.");
+            }
+
+            if (!levelWs.PickByRay(in world, new Vec3(-6f, 0f, 5f), new Vec3(0f, 0f, -1f)) ||
+                levelWs.SelectionIndex != 10)
+            {
+                throw new InvalidOperationException("PickByRay failed to pick visible IndependentMesh[10] while GroupRoot was hidden.");
+            }
+
+            // Exercise Level Hierarchy + Inspector UI rendering with hidden parent & selected child
+            levelWs.Select(LevelSelectionKind.Object, 2);
+            DrawLevelPanelsFrame();
+
+            // 2. Show GroupRoot while collapsed -> restores [0..8] while preserving LocalHiddenSibling[9]
+            levelWs.SetObjectCollapsed(0, 0, true);
+            if (!levelWs.SetObjectVisible(0, 0, true))
+            {
+                throw new InvalidOperationException("SetObjectVisible(0, 0, true) failed.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+            if (!levelWs.IsObjectEffectivelyVisible(0, 2) ||
+                !levelWs.IsObjectEffectivelyVisible(0, 4) ||
+                levelWs.IsObjectEffectivelyVisible(0, 9))
+            {
+                throw new InvalidOperationException("Re-showing GroupRoot must restore visible descendants and preserve LocalHiddenSibling[9].");
+            }
+
+            if (CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[2]) == 0 ||
+                CountVisibleMeshesForParentOrSelf(in world, slot0.ObjectEntities[9]) != 0)
+            {
+                throw new InvalidOperationException("Re-showing GroupRoot did not restore ChildMesh / keep LocalHiddenSibling hidden.");
+            }
+
+            levelWs.GetActiveLightingAndPostFx(out SceneLighting restoredLight, out _);
+            if (restoredLight.PointLightColor0.W <= 0f)
+            {
+                throw new InvalidOperationException("Re-showing GroupRoot did not restore child PointLight.");
+            }
+
+            if (!levelWs.PickByRay(in world, new Vec3(14f, 0f, 5f), new Vec3(0f, 0f, -1f)) ||
+                levelWs.SelectionIndex != 2)
+            {
+                throw new InvalidOperationException("Re-showing GroupRoot did not restore ray picking on ChildMesh[2].");
+            }
+
+            // 3. Hide collapsed SubGroup[1] -> children hidden even when collapsed; Undo/Redo round-trip
+            levelWs.SetObjectCollapsed(0, 0, false);
+            levelWs.SetObjectCollapsed(0, 1, true);
+            levelWs.SetObjectVisible(0, 1, false);
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+            if (levelWs.IsObjectEffectivelyVisible(0, 2) || levelWs.PickByRay(in world, new Vec3(14f, 0f, 5f), new Vec3(0f, 0f, -1f)))
+            {
+                throw new InvalidOperationException("Hiding collapsed SubGroup[1] must hide ChildMesh[2].");
+            }
+
+            if (!levelWs.TryUndoScene(0))
+            {
+                throw new InvalidOperationException("TryUndoScene(0) failed after hiding SubGroup.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+            if (!levelWs.IsObjectEffectivelyVisible(0, 2) || levelWs.IsObjectEffectivelyVisible(0, 9))
+            {
+                throw new InvalidOperationException("Undo after hiding SubGroup did not restore ChildMesh[2] while keeping LocalHiddenSibling[9] hidden.");
+            }
+
+            if (!levelWs.TryRedoScene(0))
+            {
+                throw new InvalidOperationException("TryRedoScene(0) failed.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, tempRoot);
+            if (levelWs.IsObjectEffectivelyVisible(0, 2))
+            {
+                throw new InvalidOperationException("Redo after hiding SubGroup did not re-hide ChildMesh[2].");
+            }
+
+            // 4. Whole-scene hide reflects through IsObjectEffectivelyVisible + Hierarchy draw
+            levelWs.SetSceneVisible(0, false);
+            if (levelWs.IsObjectEffectivelyVisible(0, 10))
+            {
+                throw new InvalidOperationException("Hiding scene 0 must report IsObjectEffectivelyVisible == false for all objects.");
+            }
+
+            DrawLevelPanelsFrame();
+            levelWs.SetSceneVisible(0, true);
+            if (!levelWs.IsObjectEffectivelyVisible(0, 10))
+            {
+                throw new InvalidOperationException("Re-showing scene 0 did not restore IndependentMesh[10] effective visibility.");
+            }
+
+            // 5. Cycle safety on LevelWorkspace.IsObjectEffectivelyVisible
+            var cyclicObjs = new List<LevelObjectData>
+            {
+                MakeObj("CycA", 1, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
+                MakeObj("CycB", 0, LevelObjectKind.Empty, Vec3.Zero, visible: 1),
+            };
+            _ = LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 0);
+            LevelObjectData cycHidden = cyclicObjs[1];
+            cycHidden.Visible = 0;
+            cyclicObjs[1] = cycHidden;
+            if (LevelWorkspace.IsObjectEffectivelyVisible(cyclicObjs, 0))
+            {
+                throw new InvalidOperationException("Cyclic parent chain with hidden node must return false.");
+            }
+
+            // 6. Verify-shot helper hides a representative parent cleanly
+            levelWs.TryUndoScene(0);
+            levelWs.HideRepresentativeParentForVerify();
+            if (levelWs.IsObjectEffectivelyVisible(0, 0) || levelWs.IsObjectEffectivelyVisible(0, 2))
+            {
+                throw new InvalidOperationException("LevelWorkspace.HideRepresentativeParentForVerify did not hide parent & descendants.");
+            }
+
+            // =========================================================================
+            // B. UiWorkspace hierarchical effective visibility (multi-level + layout/picking + undo)
+            // =========================================================================
+            levelWs.SetActive(ref world, false);
+            uiWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            uiWs.SetActive(ref world, true);
+            uiWs.SetCanvasSizeForTest(1280, 720);
+            uiWs.Doc.Nodes.Clear();
+
+            UiStyle dockStyle = UiStyle.DefaultPanel();
+            dockStyle.Direction = UiLayoutDirection.Column;
+            dockStyle.Width = UiSize.Fixed(520f);
+            dockStyle.Height = UiSize.Fixed(360f);
+            dockStyle.Padding = UiEdges.All(10f);
+            dockStyle.Gap = 8f;
+            dockStyle.Anchor = UiAnchor.TopLeft;
+
+            UiStyle rowStyle = UiStyle.DefaultPanel();
+            rowStyle.Direction = UiLayoutDirection.Row;
+            rowStyle.Width = UiSize.Fixed(480f);
+            rowStyle.Height = UiSize.Fixed(120f);
+            rowStyle.Padding = UiEdges.All(8f);
+            rowStyle.Gap = 8f;
+
+            UiStyle hpPanelStyle = UiStyle.DefaultPanel();
+            hpPanelStyle.Direction = UiLayoutDirection.Column;
+            hpPanelStyle.Width = UiSize.Fixed(220f);
+            hpPanelStyle.Height = UiSize.Fixed(90f);
+            hpPanelStyle.Padding = UiEdges.All(6f);
+
+            UiStyle lblStyle = UiStyle.DefaultLabel(FontHandle.Invalid);
+            lblStyle.Width = UiSize.Fixed(180f);
+            lblStyle.Height = UiSize.Fixed(30f);
+
+            UiStyle btnStyle = UiStyle.DefaultButton(FontHandle.Invalid);
+            btnStyle.Width = UiSize.Fixed(180f);
+            btnStyle.Height = UiSize.Fixed(40f);
+
+            UiLayoutNodeData MakeUi(string id, string name, int parent, UiNodeKind kind, UiStyle style, byte visible = 1)
+            {
+                return new UiLayoutNodeData
+                {
+                    Id = StringId.Hash(id),
+                    IdText = FixedString64.From(id),
+                    Name = FixedString64.From(name),
+                    ParentIndex = parent,
+                    Kind = kind,
+                    Text = FixedString256.From(name),
+                    Style = style,
+                    Visible = visible,
+                };
+            }
+
+            // [0] RootDock -> [1] VitalsRow -> [2] HpPanel -> [3] HpLabel, [4] HiddenBadge (visible=0)
+            //              -> [5] SiblingBtn
+            uiWs.Doc.Nodes.Add(MakeUi("root_dock", "RootDock", -1, UiNodeKind.Container, dockStyle));
+            uiWs.Doc.Nodes.Add(MakeUi("vitals_row", "VitalsRow", 0, UiNodeKind.Container, rowStyle));
+            uiWs.Doc.Nodes.Add(MakeUi("hp_panel", "HpPanel", 1, UiNodeKind.Container, hpPanelStyle));
+            uiWs.Doc.Nodes.Add(MakeUi("hp_label", "HpLabel", 2, UiNodeKind.Label, lblStyle));
+            uiWs.Doc.Nodes.Add(MakeUi("hidden_badge", "HiddenBadge", 2, UiNodeKind.Label, lblStyle, visible: 0));
+            uiWs.Doc.Nodes.Add(MakeUi("sibling_btn", "SiblingBtn", 0, UiNodeKind.Button, btnStyle));
+            uiWs.Doc.CommitUndo();
+            uiWs.MarkLayoutDirty();
+
+            InputState emptyInput = default;
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+
+            if (!uiWs.IsNodeEffectivelyVisible(3) || uiWs.IsNodeEffectivelyVisible(4) || !uiWs.IsNodeEffectivelyVisible(5))
+            {
+                throw new InvalidOperationException("Initial UI effective visibility mismatch.");
+            }
+
+            if (!uiWs.TryGetNodeCanvasCenter("hp_label", out Vec2 hpCenter) ||
+                uiWs.PickNodeAtCanvasPoint(hpCenter.X, hpCenter.Y) != 3 ||
+                uiWs.TryGetNodeCanvasCenter("hidden_badge", out _) ||
+                !uiWs.TryGetNodeCanvasCenter("sibling_btn", out _))
+            {
+                throw new InvalidOperationException("Initial UI layout/picking mismatch before hiding parent.");
+            }
+
+            // Hide VitalsRow[1] -> HpPanel[2] and HpLabel[3] vanish from layout & picking, SiblingBtn[5] stays live
+            if (!uiWs.SetNodeVisible(1, false))
+            {
+                throw new InvalidOperationException("UiWorkspace.SetNodeVisible(1, false) failed.");
+            }
+
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+
+            if (uiWs.IsNodeEffectivelyVisible(1) ||
+                uiWs.IsNodeEffectivelyVisible(2) ||
+                uiWs.IsNodeEffectivelyVisible(3) ||
+                uiWs.IsNodeEffectivelyVisible(4) ||
+                !uiWs.IsNodeEffectivelyVisible(0) ||
+                !uiWs.IsNodeEffectivelyVisible(5))
+            {
+                throw new InvalidOperationException("Hiding UI VitalsRow[1] did not propagate effective visibility to nested descendants.");
+            }
+
+            if (uiWs.Doc.Nodes[2].Visible != 1 || uiWs.Doc.Nodes[3].Visible != 1 || uiWs.Doc.Nodes[4].Visible != 0)
+            {
+                throw new InvalidOperationException("Hiding UI parent must preserve child local Visible flags.");
+            }
+
+            if (uiWs.TryGetNodeCanvasCenter("hp_panel", out _) ||
+                uiWs.TryGetNodeCanvasCenter("hp_label", out _) ||
+                uiWs.PickNodeAtCanvasPoint(hpCenter.X, hpCenter.Y) == 3 ||
+                !uiWs.TryGetNodeCanvasCenter("sibling_btn", out _))
+            {
+                throw new InvalidOperationException("Hidden UI parent's descendants must not render or pick in UiWorkspace.");
+            }
+
+            // Exercise UI Hierarchy + Inspector rendering on hidden-by-parent child (HpPanel[2])
+            uiWs.SelectNodeForTest(2);
+            DrawUiPanelsFrame();
+
+            // Re-show VitalsRow[1] -> restores HpPanel/HpLabel while preserving HiddenBadge[4]
+            if (!uiWs.SetNodeVisible(1, true))
+            {
+                throw new InvalidOperationException("UiWorkspace.SetNodeVisible(1, true) failed.");
+            }
+
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            if (!uiWs.IsNodeEffectivelyVisible(3) ||
+                uiWs.IsNodeEffectivelyVisible(4) ||
+                !uiWs.TryGetNodeCanvasCenter("hp_label", out _) ||
+                uiWs.TryGetNodeCanvasCenter("hidden_badge", out _))
+            {
+                throw new InvalidOperationException("Re-showing UI parent did not restore visible descendants while preserving local-hidden HiddenBadge.");
+            }
+
+            // Undo / Redo on UI parent visibility
+            if (!uiWs.TryUndo())
+            {
+                throw new InvalidOperationException("UiWorkspace.TryUndo failed.");
+            }
+
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            if (uiWs.IsNodeEffectivelyVisible(3) || uiWs.TryGetNodeCanvasCenter("hp_label", out _))
+            {
+                throw new InvalidOperationException("UI Undo did not re-hide VitalsRow descendants.");
+            }
+
+            if (!uiWs.TryRedo())
+            {
+                throw new InvalidOperationException("UiWorkspace.TryRedo failed.");
+            }
+
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            if (!uiWs.IsNodeEffectivelyVisible(3) || uiWs.IsNodeEffectivelyVisible(4))
+            {
+                throw new InvalidOperationException("UI Redo did not restore VitalsRow descendants while preserving HiddenBadge.");
+            }
+
+            // Verify-shot helper hides nested parent VitalsRow[1] cleanly
+            uiWs.HideRepresentativeParentForVerify();
+            uiWs.StepHeadlessLayout(ref world, in emptyInput, 1f / 60f);
+            if (uiWs.IsNodeEffectivelyVisible(1) || uiWs.IsNodeEffectivelyVisible(3) || uiWs.TryGetNodeCanvasCenter("hp_label", out _))
+            {
+                throw new InvalidOperationException("UiWorkspace.HideRepresentativeParentForVerify did not hide nested parent & descendants.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Hierarchical show/hide visibility self-test PASSED (Level + UI recursive effective visibility, all object kinds, lights, picking, local-hidden preservation, undo/redo, cycle safety, 0 leaks).");
+        }
+        finally
+        {
+            uiWs.Dispose();
+            levelWs.Dispose(ref world, ref alloc);
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+            ImGui.SetCurrentContext(visCtx);
+            ImGui.DestroyContext(visCtx);
+            ImGui.SetCurrentContext(prevCtx);
+            EditorTheme.ResetFontRefs();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunHierarchicalVisibilitySelfTests leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 

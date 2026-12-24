@@ -645,7 +645,8 @@ public static unsafe class EditorUi
         bool isExpanded = true,
         bool reserveDisclosureSlot = false,
         int hiddenDescendantCount = 0,
-        bool disclosureLocked = false)
+        bool disclosureLocked = false,
+        bool hiddenByAncestor = false)
     {
         float scale = EditorTheme.ActiveScale;
         float rowH = MathF.Round(ImGui.GetFrameHeight());
@@ -777,7 +778,23 @@ public static unsafe class EditorUi
         }
         else if (eyeTooltipHovered)
         {
-            DrawTooltipBody(visible ? "Hide in viewport" : "Show in viewport");
+            string eyeTip;
+            if (hiddenByAncestor)
+            {
+                eyeTip = visible
+                    ? "Hidden by parent (local: Visible — click to also hide locally)"
+                    : "Hidden (and parent is hidden — click to show when parent is visible)";
+            }
+            else if (hasChildren)
+            {
+                eyeTip = visible ? "Hide item & children in viewport" : "Show item & children in viewport";
+            }
+            else
+            {
+                eyeTip = visible ? "Hide in viewport" : "Show in viewport";
+            }
+
+            DrawTooltipBody(eyeTip);
         }
         else if (focusTooltipHovered)
         {
@@ -887,11 +904,37 @@ public static unsafe class EditorUi
                     3f);
             }
 
-            string eyeIcon = visible ? EditorIcons.Eye : EditorIcons.EyeOff;
+            bool effectivelyVisible = visible && !hiddenByAncestor;
+            string eyeIcon = effectivelyVisible ? EditorIcons.Eye : EditorIcons.EyeOff;
             Vector2 eyeSz = ImGui.CalcTextSize(eyeIcon);
-            Vector4 eyeCol = visible
-                ? (darkSelected ? EditorTheme.TextOnAccent : (eyeHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary))
-                : (eyeHovered ? EditorTheme.Warning : EditorTheme.TextMuted);
+            Vector4 eyeCol;
+            if (effectivelyVisible)
+            {
+                eyeCol = darkSelected
+                    ? EditorTheme.TextOnAccent
+                    : (eyeHovered ? EditorTheme.TextPrimary : EditorTheme.TextSecondary);
+            }
+            else if (eyeHovered)
+            {
+                eyeCol = EditorTheme.Warning;
+            }
+            else if (visible && hiddenByAncestor)
+            {
+                eyeCol = darkSelected
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.58f)
+                    : new Vector4(
+                        EditorTheme.TextMuted.X,
+                        EditorTheme.TextMuted.Y,
+                        EditorTheme.TextMuted.Z,
+                        EditorTheme.IsLightTheme ? 0.62f : 0.56f);
+            }
+            else
+            {
+                eyeCol = darkSelected
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.72f)
+                    : EditorTheme.TextMuted;
+            }
+
             draw.PushClipRect(eyeMin, eyeMax, true);
             draw.AddText(
                 new Vector2(MathF.Round(eyeMin.X + (clampedEyeW - eyeSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, eyeSz.Y)),
@@ -903,7 +946,11 @@ public static unsafe class EditorUi
         // 4. Object / widget type icon
         if (iconX < rowRightX)
         {
-            Vector4 resolvedIconCol = muted ? EditorTheme.TextMuted : iconColor;
+            Vector4 resolvedIconCol = muted
+                ? (darkSelected
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.68f)
+                    : EditorTheme.TextMuted)
+                : iconColor;
             draw.PushClipRect(new Vector2(rowStart.X, rowStart.Y), new Vector2(rowRightX, rowStart.Y + rowH), true);
             draw.AddText(
                 new Vector2(MathF.Round(iconX), CenteredTextY(rowStart.Y, rowH, iconSz.Y)),
@@ -944,7 +991,9 @@ public static unsafe class EditorUi
             string clippedName = TruncateTextWithEllipsis(label, nameMaxW);
             Vector2 nameSz = ImGui.CalcTextSize(clippedName);
             Vector4 nameCol = muted
-                ? EditorTheme.TextMuted
+                ? (darkSelected
+                    ? new Vector4(EditorTheme.TextOnAccent.X, EditorTheme.TextOnAccent.Y, EditorTheme.TextOnAccent.Z, 0.72f)
+                    : EditorTheme.TextMuted)
                 : (darkSelected ? EditorTheme.TextOnAccent : EditorTheme.TextPrimary);
             draw.PushClipRect(new Vector2(nameX, rowStart.Y), new Vector2(nameRightEdge, rowStart.Y + rowH), true);
             draw.AddText(

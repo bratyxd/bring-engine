@@ -933,6 +933,124 @@ public sealed unsafe class LevelWorkspace
         UpdateHierarchyAllExpandedFlag();
     }
 
+    public bool IsObjectEffectivelyVisible(int sceneIndex, int objectIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        return slot.Visible && IsObjectEffectivelyVisible(slot.Doc.Objects, objectIndex);
+    }
+
+    internal static bool IsObjectEffectivelyVisible(List<LevelObjectData> objects, int objectIndex)
+    {
+        int count = objects.Count;
+        if ((uint)objectIndex >= (uint)count)
+        {
+            return false;
+        }
+
+        int cur = objectIndex;
+        int guard = count;
+        while ((uint)cur < (uint)count && guard-- > 0)
+        {
+            LevelObjectData curObj = objects[cur];
+            if (curObj.Visible == 0)
+            {
+                return false;
+            }
+
+            int p = curObj.ParentIndex;
+            if (p < 0 || p == cur)
+            {
+                break;
+            }
+
+            cur = p;
+        }
+
+        return true;
+    }
+
+    public bool SetObjectVisible(int sceneIndex, int objectIndex, bool visible)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelDocument doc = _scenes[sceneIndex].Doc;
+        if ((uint)objectIndex >= (uint)doc.Objects.Count)
+        {
+            return false;
+        }
+
+        byte target = (byte)(visible ? 1 : 0);
+        LevelObjectData obj = doc.Objects[objectIndex];
+        if (obj.Visible == target)
+        {
+            return false;
+        }
+
+        obj.Visible = target;
+        doc.Objects[objectIndex] = obj;
+        doc.CommitUndo();
+        _sceneDirty = true;
+        return true;
+    }
+
+    public void HideRepresentativeParentForVerify()
+    {
+        if ((uint)_activeSceneIndex >= (uint)_scenes.Count)
+        {
+            return;
+        }
+
+        LevelSceneSlot slot = _scenes[_activeSceneIndex];
+        LevelDocument doc = slot.Doc;
+        EnsureSceneCollapseSynced(slot);
+        slot.SceneCollapsed = false;
+        slot.ObjectsSectionCollapsed = false;
+        slot.CollapsedObjectIndices.Clear();
+        RebuildObjectTreeScratch(doc);
+
+        int firstVisibleRootParent = -1;
+        int targetParent = -1;
+        for (int i = 0; i < doc.Objects.Count; i++)
+        {
+            if (_objectTreeScratch.IsRoot(i) && _objectTreeScratch.HasChildren(i) && doc.Objects[i].Visible != 0)
+            {
+                if (firstVisibleRootParent < 0)
+                {
+                    firstVisibleRootParent = i;
+                }
+                else
+                {
+                    targetParent = i;
+                    break;
+                }
+            }
+        }
+
+        if (targetParent < 0)
+        {
+            targetParent = firstVisibleRootParent;
+        }
+
+        if (targetParent >= 0)
+        {
+            LevelObjectData obj = doc.Objects[targetParent];
+            obj.Visible = 0;
+            doc.Objects[targetParent] = obj;
+            _sceneDirty = true;
+            SetSelection(_activeSceneIndex, LevelSelectionKind.Object, targetParent);
+        }
+
+        UpdateHierarchyAllExpandedFlag();
+    }
+
     public bool ReparentObject(int sceneIndex, int objectIndex, int newParentIndex)
     {
         if ((uint)sceneIndex >= (uint)_scenes.Count)
@@ -3332,6 +3450,7 @@ public sealed unsafe class LevelWorkspace
                 }
 
                 LevelObjectData obj = doc.Objects[i];
+                byte effectiveVisible = IsObjectEffectivelyVisible(doc.Objects, i) ? (byte)1 : (byte)0;
                 if (obj.Kind == LevelObjectKind.GltfModel)
                 {
                     bool hasAsset = obj.AssetName.Length > 0 && AssetSystem.FindGltf(in world.Assets, obj.AssetName.ToStringId()).IsValid;
@@ -3353,7 +3472,7 @@ public sealed unsafe class LevelWorkspace
                             TransformSystem.SetParent(ref world.Transforms, fallback, ent);
                             for (int m = meshBefore; m < world.RenderComponents.MeshRendererCount; m++)
                             {
-                                world.RenderComponents.MeshRenderers[m].Visible = obj.Visible;
+                                world.RenderComponents.MeshRenderers[m].Visible = effectiveVisible;
                                 world.RenderComponents.MeshRenderers[m].CastShadow = obj.CastShadow;
                             }
                         }
@@ -3380,7 +3499,7 @@ public sealed unsafe class LevelWorkspace
                             TransformSystem.SetParent(ref world.Transforms, fallback, ent);
                             for (int m = meshBefore; m < world.RenderComponents.MeshRendererCount; m++)
                             {
-                                world.RenderComponents.MeshRenderers[m].Visible = obj.Visible;
+                                world.RenderComponents.MeshRenderers[m].Visible = effectiveVisible;
                                 world.RenderComponents.MeshRenderers[m].CastShadow = obj.CastShadow;
                             }
                         }
@@ -3404,7 +3523,7 @@ public sealed unsafe class LevelWorkspace
                         TransformSystem.SetParent(ref world.Transforms, bulb, ent);
                         for (int m = meshBefore; m < world.RenderComponents.MeshRendererCount; m++)
                         {
-                            world.RenderComponents.MeshRenderers[m].Visible = obj.Visible;
+                            world.RenderComponents.MeshRenderers[m].Visible = effectiveVisible;
                             world.RenderComponents.MeshRenderers[m].CastShadow = 0;
                         }
                     }
@@ -3441,6 +3560,7 @@ public sealed unsafe class LevelWorkspace
                         runtimeScene,
                         ent,
                         in obj,
+                        effectiveVisible,
                         out bool hasBounds,
                         out Vec3 localMin,
                         out Vec3 localMax);
@@ -3871,6 +3991,12 @@ public sealed unsafe class LevelWorkspace
                 {
                     LevelObjectData obj = doc.Objects[i];
                     bool sel = isSelScene && _selectionKind == LevelSelectionKind.Object && _selectionIndex == i;
+                    bool effectiveVis = IsObjectEffectivelyVisible(doc.Objects, i);
+                    if (!effectiveVis && !sel)
+                    {
+                        continue;
+                    }
+
                     Vec3 worldPos = GetObjectWorldPos(in world, slot, i, obj.Position);
 
                     if (obj.Kind == LevelObjectKind.PointLight)
@@ -4164,7 +4290,7 @@ public sealed unsafe class LevelWorkspace
             for (int i = 0; i < doc.Objects.Count; i++)
             {
                 LevelObjectData obj = doc.Objects[i];
-                if (obj.Visible == 0)
+                if (!IsObjectEffectivelyVisible(doc.Objects, i))
                 {
                     continue;
                 }
@@ -4727,7 +4853,7 @@ public sealed unsafe class LevelWorkspace
                                 {
                                     if (_objectTreeScratch.IsRoot(i))
                                     {
-                                        DrawObjectTreeNode(s, i, 0, hasSearch, log, ref anyTreeMutated);
+                                        DrawObjectTreeNode(s, i, 0, hasSearch, ancestorHidden: !slot.Visible, log, ref anyTreeMutated);
                                     }
                                 }
                             }
@@ -6284,7 +6410,7 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
-    private void DrawObjectTreeNode(int sceneIdx, int index, int depth, bool hasSearch, EditorConsoleLog log, ref bool treeMutated)
+    private void DrawObjectTreeNode(int sceneIdx, int index, int depth, bool hasSearch, bool ancestorHidden, EditorConsoleLog log, ref bool treeMutated)
     {
         LevelSceneSlot slot = _scenes[sceneIdx];
         LevelDocument doc = slot.Doc;
@@ -6312,6 +6438,7 @@ public sealed unsafe class LevelWorkspace
         try
         {
             bool vis = obj.Visible != 0;
+            bool effectivelyVisible = vis && !ancestorHidden;
             bool selected = _selectedSceneIndex == sceneIdx && _selectionKind == LevelSelectionKind.Object && _selectionIndex == index;
             HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
                 _hierarchyRowCounter++,
@@ -6320,7 +6447,7 @@ public sealed unsafe class LevelWorkspace
                 GetObjectKindColor(obj.Kind),
                 rawLabel,
                 selected,
-                muted: !vis,
+                muted: !effectivelyVisible,
                 showEye: true,
                 ref vis,
                 showFocusButton: true,
@@ -6330,7 +6457,8 @@ public sealed unsafe class LevelWorkspace
                 isExpanded: effectiveExpanded,
                 reserveDisclosureSlot: true,
                 hiddenDescendantCount: descendantCount,
-                disclosureLocked: searchForcedOpen);
+                disclosureLocked: searchForcedOpen,
+                hiddenByAncestor: ancestorHidden);
 
             if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
             {
@@ -6412,13 +6540,34 @@ public sealed unsafe class LevelWorkspace
                     treeMutated = true;
                 }
 
-                if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Object" : EditorIcons.Eye + "  Show Object"))
+                string visMenuLabel;
+                if (ancestorHidden)
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Locally (Parent Hidden)"
+                        : EditorIcons.Eye + "  Mark Visible Locally (Parent Hidden)";
+                }
+                else if (hasChildren)
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Object & Children"
+                        : EditorIcons.Eye + "  Show Object & Children";
+                }
+                else
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Object"
+                        : EditorIcons.Eye + "  Show Object";
+                }
+
+                if (ImGui.MenuItem(visMenuLabel))
                 {
                     LevelObjectData curObj = doc.Objects[index];
                     curObj.Visible = (byte)(curObj.Visible != 0 ? 0 : 1);
                     doc.Objects[index] = curObj;
                     doc.CommitUndo();
                     _sceneDirty = true;
+                    vis = curObj.Visible != 0;
                 }
 
                 ImGui.Separator();
@@ -6431,12 +6580,13 @@ public sealed unsafe class LevelWorkspace
                 ImGui.EndPopup();
             }
 
+            bool childAncestorHidden = ancestorHidden || !vis;
             if (!treeMutated && hasChildren && effectiveExpanded)
             {
                 int child = _objectTreeScratch.GetFirstChild(index);
                 while (child >= 0 && !treeMutated)
                 {
-                    DrawObjectTreeNode(sceneIdx, child, depth + 1, hasSearch, log, ref treeMutated);
+                    DrawObjectTreeNode(sceneIdx, child, depth + 1, hasSearch, childAncestorHidden, log, ref treeMutated);
                     child = _objectTreeScratch.GetNextSibling(child);
                 }
             }
@@ -6583,6 +6733,18 @@ public sealed unsafe class LevelWorkspace
                     {
                         structChanged = true;
                         commit = true;
+                    }
+
+                    if (obj.Visible != 0)
+                    {
+                        bool hiddenByParent = obj.ParentIndex >= 0 && !IsObjectEffectivelyVisible(doc.Objects, obj.ParentIndex);
+                        if (hiddenByParent || !slot.Visible)
+                        {
+                            ImGui.SameLine(0f, 8f);
+                            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+                            ImGui.TextUnformatted(hiddenByParent ? "(hidden by parent)" : "(scene hidden)");
+                            ImGui.PopStyleColor();
+                        }
                     }
 
                     EditorUi.PropertyRow("Cast Shadow");
@@ -7760,6 +7922,7 @@ public sealed unsafe class LevelWorkspace
         SceneId runtimeScene,
         EntityId parentEntity,
         in LevelObjectData obj,
+        byte effectiveVisible,
         out bool hasBounds,
         out Vec3 localMin,
         out Vec3 localMax)
@@ -7832,7 +7995,7 @@ public sealed unsafe class LevelWorkspace
                                             localScale,
                                             tint,
                                             layerMask,
-                                            obj.Visible,
+                                            effectiveVisible,
                                             obj.CastShadow);
                                         AccumulateLocalBoxBounds(localPos, localScale, ref hasBounds, ref localMin, ref localMax);
                                         spawnedPreviewCount++;
@@ -7866,7 +8029,7 @@ public sealed unsafe class LevelWorkspace
                                                 localScale,
                                                 tint,
                                                 layerMask,
-                                                obj.Visible,
+                                                effectiveVisible,
                                                 obj.CastShadow);
                                             AccumulateLocalBoxBounds(localPos, localScale, ref hasBounds, ref localMin, ref localMax);
                                             spawnedPreviewCount++;
@@ -7901,7 +8064,7 @@ public sealed unsafe class LevelWorkspace
                 fallbackScale,
                 new ColorF(0.34f * obj.Color.R, 0.78f * obj.Color.G, 0.76f * obj.Color.B, obj.Color.A),
                 layerMask,
-                obj.Visible,
+                effectiveVisible,
                 castShadow: 0);
             AccumulateLocalBoxBounds(fallbackPos, fallbackScale, ref hasBounds, ref localMin, ref localMax);
         }
@@ -8244,7 +8407,7 @@ public sealed unsafe class LevelWorkspace
         for (int i = 0; i < doc.Objects.Count && lightSlot < 4; i++)
         {
             LevelObjectData obj = doc.Objects[i];
-            if (obj.Kind == LevelObjectKind.PointLight && obj.Visible != 0)
+            if (obj.Kind == LevelObjectKind.PointLight && IsObjectEffectivelyVisible(doc.Objects, i))
             {
                 Vec3 pos = GetObjectWorldPos(in world, sceneSlot, i, obj.Position);
                 _levelLighting.SetPointLight(lightSlot++, pos, Math.Max(0.1f, obj.LightRadius), obj.Color, Math.Max(0f, obj.LightIntensity));

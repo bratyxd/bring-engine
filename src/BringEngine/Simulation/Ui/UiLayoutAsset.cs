@@ -765,6 +765,39 @@ public static unsafe class UiLayoutSystem
         return true;
     }
 
+    /// <summary>
+    /// Returns true when <paramref name="nodeIndex"/> and every ancestor along its <c>ParentIndex</c> chain
+    /// has <c>Visible != 0</c>. Handles out-of-range parents and malformed cycles safely with 0 allocations.
+    /// </summary>
+    public static bool IsNodeEffectivelyVisible(in UiLayoutAsset asset, int nodeIndex)
+    {
+        if (asset.Nodes == null || (uint)nodeIndex >= (uint)asset.NodeCount)
+        {
+            return false;
+        }
+
+        int count = asset.NodeCount;
+        int cur = nodeIndex;
+        int guard = count;
+        while ((uint)cur < (uint)count && guard-- > 0)
+        {
+            if (asset.Nodes[cur].Visible == 0)
+            {
+                return false;
+            }
+
+            int p = asset.Nodes[cur].ParentIndex;
+            if (p < 0 || p == cur)
+            {
+                break;
+            }
+
+            cur = p;
+        }
+
+        return true;
+    }
+
     // =========================================================================
     // INTERNAL ZERO-GC RENDER TRAVERSAL HELPERS
     // =========================================================================

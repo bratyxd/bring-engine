@@ -265,14 +265,14 @@ public static class Program
             {
                 if (i + 1 >= args.Length)
                 {
-                    error = "--verify-shot requires one of: default, inspector, preferences, palette, overlays-menu, hierarchy-collapsed.";
+                    error = "--verify-shot requires one of: default, inspector, preferences, palette, overlays-menu, hierarchy-collapsed, hierarchy-hidden.";
                     return false;
                 }
 
                 string shotToken = args[++i];
                 if (!TryParseVerifyShot(shotToken, out EditorVerifyShotKind parsedShot))
                 {
-                    error = $"Unknown verify shot '{shotToken}' (expected default, inspector, preferences, palette, overlays-menu, or hierarchy-collapsed).";
+                    error = $"Unknown verify shot '{shotToken}' (expected default, inspector, preferences, palette, overlays-menu, hierarchy-collapsed, or hierarchy-hidden).";
                     return false;
                 }
 
@@ -562,6 +562,11 @@ public static class Program
                 shot = EditorVerifyShotKind.HierarchyCollapsed;
                 return true;
 
+            case "hierarchy-hidden":
+            case "hierarchyhidden":
+                shot = EditorVerifyShotKind.HierarchyHidden;
+                return true;
+
             default:
                 return false;
         }
@@ -587,7 +592,7 @@ public static class Program
         Console.WriteLine("  --verify-width <int>        Offscreen capture width in pixels (default: 1280, range: 640..3840)");
         Console.WriteLine("  --verify-height <int>       Offscreen capture height in pixels (default: 720, range: 480..2160)");
         Console.WriteLine("  --verify-out-name <file>    Output PNG filename inside --out (default: editor_verify.png)");
-        Console.WriteLine("  --verify-shot <mode>        Capture scenario: default | inspector | preferences | palette | overlays-menu | hierarchy-collapsed");
+        Console.WriteLine("  --verify-shot <mode>        Capture scenario: default | inspector | preferences | palette | overlays-menu | hierarchy-collapsed | hierarchy-hidden");
         Console.WriteLine("  --out <dir>                 Output directory for --verify-render");
         Console.WriteLine("  -h, --help                  Show this help message");
     }

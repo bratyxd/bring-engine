@@ -43,6 +43,7 @@ public static unsafe class AuthoringDataTests
         Assert.Run("LevelData_ShowcaseArenaEmptyParentGrouping", &TestShowcaseArenaEmptyParentGrouping);
         Assert.Run("LevelDataRegressions", &TestLevelDataRegressions);
         Assert.Run("UiLayoutRoundTripInteractionAndZeroGc", &TestUiLayoutRoundTripInteractionAndZeroGc);
+        Assert.Run("HierarchicalVisibility_LevelAndUiRuntimeAndZeroGc", &TestHierarchicalVisibilityLevelAndUi);
         Assert.Run("UiLayoutRegressions", &TestUiLayoutRegressions);
         Assert.Run("LdtkAndTiledImporters", &TestLdtkAndTiledImporters);
         Assert.Run("TilemapImporterRegressions", &TestTilemapImporterRegressions);
@@ -1343,6 +1344,345 @@ public static unsafe class AuthoringDataTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "UI Layout test zero native leaks");
+    }
+
+    private static void TestHierarchicalVisibilityLevelAndUi()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempDir("hier_vis");
+        var alloc = EngineAllocators.Create(6 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
+        var levelArena = LinearArena.Create(1 * 1024 * 1024);
+        var layoutArena = LinearArena.Create(1 * 1024 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 512, 64);
+        BundleId bundleId = BundleId.Create(9, 1);
+
+        try
+        {
+            var heroSpec = GlbBuilder.CreateHeroMechSpec(ColorF.Blue, ColorF.Cyan);
+            byte[] heroGlb = GlbBuilder.BuildGlb(in heroSpec, includeDemoAnimation: false);
+            GltfHandle heroGltf = GltfLoader.LoadFromMemory(
+                heroGlb,
+                null,
+                ref bundleArena,
+                ref alloc.Scratch,
+                ref world.Assets,
+                ref world.Animations,
+                bundleId,
+                StringId.Hash("vis_mech"));
+            Assert.True(heroGltf.IsValid, "Registered vis_mech glTF");
+
+            TextureHandle whiteTex = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("vis_white"));
+            Assert.True(whiteTex.IsValid, "Registered vis_white texture");
+
+            FontHandle font = SdfFontLoader.BakeSdfFromSystemOrFile(null, ref bundleArena, ref world.Assets, bundleId, StringId.Hash("vis_font"), 32f, 512, 6);
+            Assert.True(font.IsValid, "Registered vis_font SDF font");
+
+            VfxPresetData burstPreset = VfxPresetData.Default;
+            burstPreset.Name = FixedString64.From("burst_vfx");
+            burstPreset.EmitRate = 40f;
+            burstPreset.InitialBurst = 8;
+            VfxDataSystem.SaveToFile(Path.Combine(tempDir, "vfx", "burst.vfx.json"), in burstPreset);
+
+            // =========================================================================
+            // 1. LevelDataSystem hierarchical visibility (3 levels + all visual kinds + cycle safety)
+            // =========================================================================
+            const int ObjCount = 12;
+            LevelObjectData* objs = levelArena.Alloc<LevelObjectData>(ObjCount, 64);
+
+            // HiddenRoot[0] (Visible=0) -> HiddenSub[1] (Visible=1) -> children [2..7] (all local Visible=1)
+            objs[0] = LevelObjectData.Default;
+            objs[0].Name = FixedString64.From("HiddenRoot");
+            objs[0].Id = objs[0].Name.ToStringId();
+            objs[0].ParentIndex = -1;
+            objs[0].Kind = LevelObjectKind.Empty;
+            objs[0].Visible = 0;
+
+            objs[1] = LevelObjectData.Default;
+            objs[1].Name = FixedString64.From("HiddenSub");
+            objs[1].Id = objs[1].Name.ToStringId();
+            objs[1].ParentIndex = 0;
+            objs[1].Kind = LevelObjectKind.Empty;
+            objs[1].Visible = 1;
+
+            objs[2] = LevelObjectData.Default;
+            objs[2].Name = FixedString64.From("HiddenChildMesh");
+            objs[2].Id = objs[2].Name.ToStringId();
+            objs[2].ParentIndex = 1;
+            objs[2].Kind = LevelObjectKind.GltfModel;
+            objs[2].AssetName = FixedString256.From("vis_mech");
+            objs[2].Visible = 1;
+
+            objs[3] = LevelObjectData.Default;
+            objs[3].Name = FixedString64.From("HiddenChildSprite");
+            objs[3].Id = objs[3].Name.ToStringId();
+            objs[3].ParentIndex = 1;
+            objs[3].Kind = LevelObjectKind.Sprite;
+            objs[3].AssetName = FixedString256.From("vis_white");
+            objs[3].Visible = 1;
+
+            objs[4] = LevelObjectData.Default;
+            objs[4].Name = FixedString64.From("HiddenChildVfx");
+            objs[4].Id = objs[4].Name.ToStringId();
+            objs[4].ParentIndex = 1;
+            objs[4].Kind = LevelObjectKind.ParticleEmitter;
+            objs[4].AssetName = FixedString256.From("vfx/burst.vfx.json");
+            objs[4].Visible = 1;
+
+            objs[5] = LevelObjectData.Default;
+            objs[5].Name = FixedString64.From("HiddenChildLight");
+            objs[5].Id = objs[5].Name.ToStringId();
+            objs[5].ParentIndex = 1;
+            objs[5].Kind = LevelObjectKind.PointLight;
+            objs[5].Position = new Vec3(1f, 2f, 3f);
+            objs[5].LightRadius = 10f;
+            objs[5].LightIntensity = 3.0f;
+            objs[5].Visible = 1;
+
+            objs[6] = LevelObjectData.Default;
+            objs[6].Name = FixedString64.From("HiddenChildCam");
+            objs[6].Id = objs[6].Name.ToStringId();
+            objs[6].ParentIndex = 1;
+            objs[6].Kind = LevelObjectKind.Camera;
+            objs[6].Visible = 1;
+
+            objs[7] = LevelObjectData.Default;
+            objs[7].Name = FixedString64.From("HiddenChildText");
+            objs[7].Id = objs[7].Name.ToStringId();
+            objs[7].ParentIndex = 1;
+            objs[7].Kind = LevelObjectKind.Text;
+            objs[7].AssetName = FixedString256.From("vis_font");
+            objs[7].TextContent = FixedString256.From("Hidden");
+            objs[7].Visible = 1;
+
+            // VisibleRoot[8] -> VisibleMesh[9], VisibleLight[10], LocalHiddenMesh[11] (Visible=0)
+            objs[8] = LevelObjectData.Default;
+            objs[8].Name = FixedString64.From("VisibleRoot");
+            objs[8].Id = objs[8].Name.ToStringId();
+            objs[8].ParentIndex = -1;
+            objs[8].Kind = LevelObjectKind.Empty;
+            objs[8].Visible = 1;
+
+            objs[9] = LevelObjectData.Default;
+            objs[9].Name = FixedString64.From("VisibleMesh");
+            objs[9].Id = objs[9].Name.ToStringId();
+            objs[9].ParentIndex = 8;
+            objs[9].Kind = LevelObjectKind.GltfModel;
+            objs[9].AssetName = FixedString256.From("vis_mech");
+            objs[9].Position = new Vec3(5f, 0f, 0f);
+            objs[9].Visible = 1;
+
+            objs[10] = LevelObjectData.Default;
+            objs[10].Name = FixedString64.From("VisibleLight");
+            objs[10].Id = objs[10].Name.ToStringId();
+            objs[10].ParentIndex = 8;
+            objs[10].Kind = LevelObjectKind.PointLight;
+            objs[10].Position = new Vec3(8f, 4f, -2f);
+            objs[10].LightRadius = 12f;
+            objs[10].LightIntensity = 2.0f;
+            objs[10].Visible = 1;
+
+            objs[11] = LevelObjectData.Default;
+            objs[11].Name = FixedString64.From("LocalHiddenMesh");
+            objs[11].Id = objs[11].Name.ToStringId();
+            objs[11].ParentIndex = 8;
+            objs[11].Kind = LevelObjectKind.GltfModel;
+            objs[11].AssetName = FixedString256.From("vis_mech");
+            objs[11].Visible = 0;
+
+            LevelAssetData level = new LevelAssetData
+            {
+                SchemaVersion = LevelDataSystem.CurrentSchemaVersion,
+                Name = FixedString64.From("hier_vis_level"),
+                Objects = objs,
+                ObjectCount = ObjCount,
+            };
+
+            for (int i = 0; i <= 7; i++)
+            {
+                Assert.True(!LevelDataSystem.IsObjectEffectivelyVisible(in level, i), $"Hidden subtree obj[{i}] must be effectively hidden");
+            }
+
+            Assert.True(LevelDataSystem.IsObjectEffectivelyVisible(in level, 8), "VisibleRoot effectively visible");
+            Assert.True(LevelDataSystem.IsObjectEffectivelyVisible(in level, 9), "VisibleMesh effectively visible");
+            Assert.True(LevelDataSystem.IsObjectEffectivelyVisible(in level, 10), "VisibleLight effectively visible");
+            Assert.True(!LevelDataSystem.IsObjectEffectivelyVisible(in level, 11), "LocalHiddenMesh effectively hidden");
+            Assert.True(!LevelDataSystem.IsObjectEffectivelyVisible(in level, -1), "Out-of-range -1 returns false");
+            Assert.True(!LevelDataSystem.IsObjectEffectivelyVisible(in level, ObjCount), "Out-of-range count returns false");
+
+            SceneId levelScene = SceneId.Create(12, 1);
+            SceneLighting lighting = SceneLighting.Default;
+            EntityId* spawned = stackalloc EntityId[ObjCount];
+            LevelInstanceSummary summary = LevelDataSystem.InstantiateVisuals(
+                ref world,
+                in level,
+                levelScene,
+                ref lighting,
+                ref alloc.Scratch,
+                spawned,
+                ObjCount,
+                baseDir: tempDir);
+
+            Assert.Equal(1, summary.AppliedPointLights, "Only visible VisibleLight[10] applied (HiddenChildLight[5] excluded)");
+            AssertVec4Near(new Vec4(8f, 4f, -2f, 12f), lighting.PointLightPos0, 1e-3f, "Applied PointLight0 is VisibleLight[10]");
+            Assert.Near(0f, lighting.PointLightColor1.W, 1e-4f, "PointLight1 remains unused");
+
+            int visibleMeshCount = 0;
+            int hiddenMeshCount = 0;
+            for (int m = 0; m < world.RenderComponents.MeshRendererCount; m++)
+            {
+                ref readonly MeshRendererData mr = ref world.RenderComponents.MeshRenderers[m];
+                if (mr.OwnerScene != levelScene)
+                {
+                    continue;
+                }
+
+                if (mr.Visible != 0)
+                {
+                    visibleMeshCount++;
+                }
+                else
+                {
+                    hiddenMeshCount++;
+                }
+            }
+
+            Assert.True(visibleMeshCount > 0 && hiddenMeshCount > 0, "VisibleMesh rendered visible while HiddenChildMesh & LocalHiddenMesh stayed hidden");
+            Assert.Equal(1, world.RenderComponents.SpriteCount, "1 sprite spawned");
+            Assert.Equal((byte)0, world.RenderComponents.Sprites[0].Visible, "HiddenChildSprite has Visible == 0");
+            Assert.Equal(1, world.RenderComponents.TextCount, "1 world text spawned");
+            Assert.Equal((byte)0, world.RenderComponents.Texts[0].Visible, "HiddenChildText has Visible == 0");
+
+            bool checkedHiddenEmitter = false;
+            for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+            {
+                if (world.Particles.EmitterAlive[e] != 0 && world.Particles.Emitters[e].OwnerScene == levelScene)
+                {
+                    checkedHiddenEmitter = true;
+                    Assert.Equal((byte)0, world.Particles.Emitters[e].Enabled, "HiddenChildVfx emitter Enabled == 0");
+                    Assert.Equal(0, world.Particles.Emitters[e].PendingBurst, "HiddenChildVfx emitter suppresses InitialBurst (PendingBurst == 0)");
+                }
+            }
+
+            Assert.True(checkedHiddenEmitter, "Checked HiddenChildVfx emitter state");
+
+            bool checkedHiddenCam = false;
+            for (int c = 0; c < world.Cameras.Capacity; c++)
+            {
+                if (world.Cameras.Alive[c] != 0 && world.Cameras.Slots[c].OwnerScene == levelScene)
+                {
+                    checkedHiddenCam = true;
+                    Assert.Equal((byte)0, world.Cameras.Slots[c].Enabled, "HiddenChildCam Enabled == 0");
+                }
+            }
+
+            Assert.True(checkedHiddenCam, "Checked HiddenChildCam state");
+
+            EngineWorldSystem.DestroySceneObjects(ref world, levelScene, ref alloc.Scratch);
+
+            // Cycle safety for LevelDataSystem.IsObjectEffectivelyVisible
+            LevelObjectData* cycObjs = levelArena.Alloc<LevelObjectData>(2, 64);
+            cycObjs[0] = LevelObjectData.Default;
+            cycObjs[0].ParentIndex = 1;
+            cycObjs[0].Visible = 1;
+            cycObjs[1] = LevelObjectData.Default;
+            cycObjs[1].ParentIndex = 0;
+            cycObjs[1].Visible = 0;
+            LevelAssetData cycLevel = new LevelAssetData { Objects = cycObjs, ObjectCount = 2 };
+            Assert.True(!LevelDataSystem.IsObjectEffectivelyVisible(in cycLevel, 0), "Cyclic LevelAssetData terminates cleanly and detects hidden node");
+
+            // =========================================================================
+            // 2. UiLayoutSystem hierarchical visibility (3 levels + Render skip + cycle safety + 0 GC)
+            // =========================================================================
+            UiContext ui = UiContext.Create(ref alloc.Persistent, whiteTex, font);
+            UiLayoutNodeData* uiNodes = layoutArena.Alloc<UiLayoutNodeData>(5, 64);
+            UiStyle panelStyle = UiStyle.DefaultPanel();
+            panelStyle.Width = UiSize.Fixed(300f);
+            panelStyle.Height = UiSize.Fixed(200f);
+            UiStyle lblStyle = UiStyle.DefaultLabel(FontHandle.Invalid);
+            lblStyle.Width = UiSize.Fixed(200f);
+            lblStyle.Height = UiSize.Fixed(30f);
+
+            uiNodes[0] = new UiLayoutNodeData { Id = StringId.Hash("u_root"), IdText = FixedString64.From("u_root"), Name = FixedString64.From("Root"), ParentIndex = -1, Kind = UiNodeKind.Container, Style = panelStyle, Visible = 1 };
+            uiNodes[1] = new UiLayoutNodeData { Id = StringId.Hash("u_hidden_mid"), IdText = FixedString64.From("u_hidden_mid"), Name = FixedString64.From("HiddenMid"), ParentIndex = 0, Kind = UiNodeKind.Container, Style = panelStyle, Visible = 0 };
+            uiNodes[2] = new UiLayoutNodeData { Id = StringId.Hash("u_hidden_leaf"), IdText = FixedString64.From("u_hidden_leaf"), Name = FixedString64.From("HiddenLeaf"), ParentIndex = 1, Kind = UiNodeKind.Label, Text = FixedString256.From("Hidden"), Style = lblStyle, Visible = 1 };
+            uiNodes[3] = new UiLayoutNodeData { Id = StringId.Hash("u_vis_leaf"), IdText = FixedString64.From("u_vis_leaf"), Name = FixedString64.From("VisLeaf"), ParentIndex = 0, Kind = UiNodeKind.Label, Text = FixedString256.From("Visible"), Style = lblStyle, Visible = 1 };
+            uiNodes[4] = new UiLayoutNodeData { Id = StringId.Hash("u_cyc"), IdText = FixedString64.From("u_cyc"), Name = FixedString64.From("Cyc"), ParentIndex = 4, Kind = UiNodeKind.Label, Style = lblStyle, Visible = 1 };
+
+            UiLayoutAsset uiAsset = new UiLayoutAsset
+            {
+                SchemaVersion = UiLayoutAsset.CurrentSchemaVersion,
+                Name = FixedString64.From("hier_vis_ui"),
+                ReferenceWidth = 1280f,
+                ReferenceHeight = 720f,
+                ScaleMode = UiScaleMode.Expand,
+                ScaleMatch = 1f,
+                Nodes = uiNodes,
+                NodeCount = 5,
+            };
+
+            Assert.True(UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 0), "UI root effectively visible");
+            Assert.True(!UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 1), "UI HiddenMid effectively hidden");
+            Assert.True(!UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 2), "UI HiddenLeaf effectively hidden by parent");
+            Assert.True(UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 3), "UI VisLeaf effectively visible");
+            Assert.True(UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 4), "Self-parent visible node terminates cleanly");
+            Assert.True(!UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, -1), "UI out-of-range -1 returns false");
+            Assert.True(!UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 5), "UI out-of-range count returns false");
+
+            UiLayoutState uiState = UiLayoutSystem.CreateState(ref layoutArena, in uiAsset);
+            InputState uiInput = default;
+            UiSystem.BeginFrame(ref ui, in uiInput, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in uiAsset, ref uiState, in uiInput, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in uiInput);
+
+            bool foundHiddenLeaf = false;
+            bool foundVisLeaf = false;
+            StringId idHiddenLeaf = StringId.Hash("u_hidden_leaf");
+            StringId idVisLeaf = StringId.Hash("u_vis_leaf");
+            for (int n = 1; n < ui.NodeCount; n++)
+            {
+                if (ui.Nodes[n].Id == idHiddenLeaf)
+                {
+                    foundHiddenLeaf = true;
+                }
+                else if (ui.Nodes[n].Id == idVisLeaf)
+                {
+                    foundVisLeaf = true;
+                }
+            }
+
+            Assert.True(!foundHiddenLeaf, "UiLayoutSystem.Render skipped HiddenLeaf under HiddenMid");
+            Assert.True(foundVisLeaf, "UiLayoutSystem.Render rendered visible sibling VisLeaf");
+
+            // 3. 0-GC steady-state verification for both public effective-visibility queries
+            _ = LevelDataSystem.IsObjectEffectivelyVisible(in level, 2);
+            _ = UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 2);
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 64; iter++)
+            {
+                bool lvVis = LevelDataSystem.IsObjectEffectivelyVisible(in level, 2);
+                bool lvVis2 = LevelDataSystem.IsObjectEffectivelyVisible(in level, 9);
+                bool uiVis = UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 2);
+                bool uiVis2 = UiLayoutSystem.IsNodeEffectivelyVisible(in uiAsset, 3);
+                Assert.True(!lvVis && lvVis2 && !uiVis && uiVis2, "Steady-state hierarchical visibility queries exact");
+            }
+
+            long gcDelta = GC.GetAllocatedBytesForCurrentThread() - gcBefore;
+            Assert.Equal(0L, gcDelta, "IsObjectEffectivelyVisible & IsNodeEffectivelyVisible allocate 0 GC bytes");
+
+            UiSystem.ClearWorldPool(ref ui, ref world);
+        }
+        finally
+        {
+            AssetSystem.UnloadByBundle(ref world.Assets, bundleId);
+            bundleArena.Dispose();
+            layoutArena.Dispose();
+            levelArena.Dispose();
+            alloc.Dispose();
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Hierarchical visibility test zero native leaks");
     }
 
     // =========================================================================

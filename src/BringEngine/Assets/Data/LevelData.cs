@@ -526,13 +526,14 @@ public static unsafe class LevelDataSystem
 
             TransformSystem.PropagateHierarchy(ref world.Transforms);
 
-            // Pass 3: Attach kind-specific components
+            // Pass 3: Attach kind-specific components (using hierarchical effective visibility)
             int lightIdx = 0;
             for (int i = 0; i < objCount; i++)
             {
                 ref readonly LevelObjectData obj = ref level.Objects[i];
                 EntityId entity = objEntities[i];
                 uint layerMask = obj.LayerMask != 0u ? obj.LayerMask : 1u;
+                byte effectiveVisible = IsObjectEffectivelyVisible(level.Objects, objCount, i) ? (byte)1 : (byte)0;
 
                 switch (obj.Kind)
                 {
@@ -562,7 +563,7 @@ public static unsafe class LevelDataSystem
                                     TransformSystem.SetParent(ref world.Transforms, gltfRoot, entity);
                                     for (int m = meshBefore; m < world.RenderComponents.MeshRendererCount; m++)
                                     {
-                                        world.RenderComponents.MeshRenderers[m].Visible = obj.Visible;
+                                        world.RenderComponents.MeshRenderers[m].Visible = effectiveVisible;
                                         world.RenderComponents.MeshRenderers[m].CastShadow = obj.CastShadow;
                                     }
 
@@ -594,7 +595,7 @@ public static unsafe class LevelDataSystem
                                 sp.DrawMode = obj.SpriteDrawMode;
                             }
 
-                            sp.Visible = obj.Visible;
+                            sp.Visible = effectiveVisible;
                         }
                         else
                         {
@@ -615,7 +616,7 @@ public static unsafe class LevelDataSystem
                                 Billboard = obj.SpriteBillboard,
                                 BlendMode = obj.SpriteBlend,
                                 DrawMode = obj.SpriteDrawMode,
-                                Visible = obj.Visible,
+                                Visible = effectiveVisible,
                                 DepthTest = depthTest,
                             };
                         }
@@ -645,7 +646,7 @@ public static unsafe class LevelDataSystem
                                 if (inst != null)
                                 {
                                     inst->Tint = obj.Color;
-                                    inst->Visible = obj.Visible;
+                                    inst->Visible = effectiveVisible;
                                 }
 
                                 if (obj.SecondaryAssetName.Length > 0)
@@ -692,9 +693,10 @@ public static unsafe class LevelDataSystem
                                     File.Exists(safePath) &&
                                     VfxDataSystem.TryLoadFromFile(safePath, out VfxPresetData preset, out _))
                                 {
-                                    if (obj.Visible == 0)
+                                    if (effectiveVisible == 0)
                                     {
                                         preset.Enabled = 0;
+                                        preset.InitialBurst = 0;
                                     }
 
                                     if (obj.LayerMask != 0u)
@@ -713,7 +715,7 @@ public static unsafe class LevelDataSystem
                             ParticleEmitterData em = ParticleSystem.DefaultEmitter(worldPos);
                             em.FollowEntity = entity;
                             em.LayerMask = layerMask;
-                            em.Enabled = obj.Visible;
+                            em.Enabled = effectiveVisible;
                             em.StartColor = obj.Color;
 
                             if (obj.AssetName.Length > 0)
@@ -739,7 +741,7 @@ public static unsafe class LevelDataSystem
 
                     case LevelObjectKind.PointLight:
                     {
-                        if (obj.Visible != 0 && lightIdx < 4)
+                        if (effectiveVisible != 0 && lightIdx < 4)
                         {
                             Vec3 worldPos = TransformSystem.GetWorldPosition(in world.Transforms, entity);
                             float radius = obj.LightRadius > 0f ? obj.LightRadius : 8f;
@@ -792,7 +794,7 @@ public static unsafe class LevelDataSystem
                                 cam->OrthoHeight = orthoH;
                                 cam->NearPlane = near;
                                 cam->FarPlane = far;
-                                cam->Enabled = obj.Visible;
+                                cam->Enabled = effectiveVisible;
                                 cam->ClearColor = obj.Color;
                                 cam->ClearFlags = (layerMask & (1u << 31)) != 0u
                                     ? CameraClearFlags.None
@@ -810,7 +812,7 @@ public static unsafe class LevelDataSystem
                             {
                                 cam->Entity = entity;
                                 cam->Up = worldUp;
-                                cam->Enabled = obj.Visible;
+                                cam->Enabled = effectiveVisible;
                                 cam->ClearColor = obj.Color;
                             }
                         }
@@ -833,7 +835,7 @@ public static unsafe class LevelDataSystem
                         td.SecondaryColor = obj.Color;
                         td.LayerMask = layerMask;
                         td.Billboard = obj.SpriteBillboard;
-                        td.Visible = obj.Visible;
+                        td.Visible = effectiveVisible;
                         td.DepthTest = (byte)((layerMask & (1u << 31)) != 0u ? 0 : 1);
                         td.AnimFlags = TextAnimFlags.None;
                         RenderComponentSystem.AddText(ref world.RenderComponents, in td);
@@ -857,6 +859,43 @@ public static unsafe class LevelDataSystem
         {
             tempArena.Rollback(mark);
         }
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="objectIndex"/> and every ancestor along its <c>ParentIndex</c> chain
+    /// has <c>Visible != 0</c>. Handles out-of-range parents and malformed cycles safely with 0 allocations.
+    /// </summary>
+    public static bool IsObjectEffectivelyVisible(in LevelAssetData level, int objectIndex)
+    {
+        return IsObjectEffectivelyVisible(level.Objects, level.ObjectCount, objectIndex);
+    }
+
+    internal static bool IsObjectEffectivelyVisible(LevelObjectData* objects, int count, int objectIndex)
+    {
+        if (objects == null || (uint)objectIndex >= (uint)count)
+        {
+            return false;
+        }
+
+        int cur = objectIndex;
+        int guard = count;
+        while ((uint)cur < (uint)count && guard-- > 0)
+        {
+            if (objects[cur].Visible == 0)
+            {
+                return false;
+            }
+
+            int p = objects[cur].ParentIndex;
+            if (p < 0 || p == cur)
+            {
+                break;
+            }
+
+            cur = p;
+        }
+
+        return true;
     }
 
     // =========================================================================

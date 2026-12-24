@@ -350,6 +350,106 @@ public sealed unsafe class UiWorkspace
         UpdateHierarchyAllExpandedFlag();
     }
 
+    public bool IsNodeEffectivelyVisible(int nodeIndex)
+    {
+        List<UiLayoutNodeData> nodes = Doc.Nodes;
+        int count = nodes.Count;
+        if ((uint)nodeIndex >= (uint)count)
+        {
+            return false;
+        }
+
+        int cur = nodeIndex;
+        int guard = count;
+        while ((uint)cur < (uint)count && guard-- > 0)
+        {
+            UiLayoutNodeData curNode = nodes[cur];
+            if (curNode.Visible == 0)
+            {
+                return false;
+            }
+
+            int p = curNode.ParentIndex;
+            if (p < 0 || p == cur)
+            {
+                break;
+            }
+
+            cur = p;
+        }
+
+        return true;
+    }
+
+    public bool SetNodeVisible(int nodeIndex, bool visible)
+    {
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        byte target = (byte)(visible ? 1 : 0);
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        if (node.Visible == target)
+        {
+            return false;
+        }
+
+        node.Visible = target;
+        Doc.Nodes[nodeIndex] = node;
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        return true;
+    }
+
+    public void HideRepresentativeParentForVerify()
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        _collapsedNodeIndices.Clear();
+        RebuildUiTreeScratch();
+
+        int firstVisibleRootParent = -1;
+        int targetParent = -1;
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            if (!_uiTreeScratch.HasChildren(i) || !IsNodeEffectivelyVisible(i))
+            {
+                continue;
+            }
+
+            if (_uiTreeScratch.IsRoot(i))
+            {
+                if (firstVisibleRootParent < 0)
+                {
+                    firstVisibleRootParent = i;
+                }
+            }
+            else
+            {
+                targetParent = i;
+                break;
+            }
+        }
+
+        if (targetParent < 0)
+        {
+            targetParent = firstVisibleRootParent;
+        }
+
+        if (targetParent >= 0)
+        {
+            UiLayoutNodeData node = Doc.Nodes[targetParent];
+            node.Visible = 0;
+            Doc.Nodes[targetParent] = node;
+            _layoutDirty = true;
+
+            int firstChild = _uiTreeScratch.GetFirstChild(targetParent);
+            _selectedNodeIndex = firstChild >= 0 ? firstChild : targetParent;
+        }
+
+        UpdateHierarchyAllExpandedFlag();
+    }
+
     public bool ReparentNode(int nodeIndex, int newParentIndex)
     {
         EnsureCollapseStateSyncedWithDoc();
@@ -1344,7 +1444,7 @@ public sealed unsafe class UiWorkspace
             {
                 if (_uiTreeScratch.IsRoot(i))
                 {
-                    DrawUiTreeNode(i, 0, hasSearch, log, ref treeMutated);
+                    DrawUiTreeNode(i, 0, hasSearch, ancestorHidden: false, log, ref treeMutated);
                 }
             }
 
@@ -1845,6 +1945,14 @@ public sealed unsafe class UiWorkspace
             {
                 changed = true;
                 commit = true;
+            }
+
+            if (node.Visible != 0 && node.ParentIndex >= 0 && !IsNodeEffectivelyVisible(node.ParentIndex))
+            {
+                ImGui.SameLine(0f, 8f);
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.TextMuted);
+                ImGui.TextUnformatted("(hidden by parent)");
+                ImGui.PopStyleColor();
             }
 
             EditorUi.EndPropertyGrid();
@@ -3195,7 +3303,7 @@ public sealed unsafe class UiWorkspace
         }
     }
 
-    private void DrawUiTreeNode(int index, int depth, bool hasSearch, EditorConsoleLog log, ref bool treeMutated)
+    private void DrawUiTreeNode(int index, int depth, bool hasSearch, bool ancestorHidden, EditorConsoleLog log, ref bool treeMutated)
     {
         if (treeMutated || (uint)index >= (uint)Doc.Nodes.Count || depth > HierarchyTreeIndex.MaxDepth)
         {
@@ -3221,6 +3329,7 @@ public sealed unsafe class UiWorkspace
         try
         {
             bool vis = node.Visible != 0;
+            bool effectivelyVisible = vis && !ancestorHidden;
             bool selected = _selectedNodeIndex == index;
             HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
                 _hierarchyRowCounter++,
@@ -3229,7 +3338,7 @@ public sealed unsafe class UiWorkspace
                 GetUiKindColor(node.Kind),
                 label,
                 selected,
-                muted: !vis,
+                muted: !effectivelyVisible,
                 showEye: true,
                 ref vis,
                 showFocusButton: false,
@@ -3239,7 +3348,8 @@ public sealed unsafe class UiWorkspace
                 isExpanded: effectiveExpanded,
                 reserveDisclosureSlot: true,
                 hiddenDescendantCount: descendantCount,
-                disclosureLocked: searchForcedOpen);
+                disclosureLocked: searchForcedOpen,
+                hiddenByAncestor: ancestorHidden);
 
             if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
             {
@@ -3321,13 +3431,34 @@ public sealed unsafe class UiWorkspace
                     treeMutated = true;
                 }
 
-                if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Widget" : EditorIcons.Eye + "  Show Widget"))
+                string visMenuLabel;
+                if (ancestorHidden)
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Locally (Parent Hidden)"
+                        : EditorIcons.Eye + "  Mark Visible Locally (Parent Hidden)";
+                }
+                else if (hasChildren)
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Widget & Children"
+                        : EditorIcons.Eye + "  Show Widget & Children";
+                }
+                else
+                {
+                    visMenuLabel = vis
+                        ? EditorIcons.EyeOff + "  Hide Widget"
+                        : EditorIcons.Eye + "  Show Widget";
+                }
+
+                if (ImGui.MenuItem(visMenuLabel))
                 {
                     UiLayoutNodeData cur = Doc.Nodes[index];
                     cur.Visible = (byte)(cur.Visible != 0 ? 0 : 1);
                     Doc.Nodes[index] = cur;
                     Doc.CommitUndo();
                     _layoutDirty = true;
+                    vis = cur.Visible != 0;
                 }
 
                 ImGui.Separator();
@@ -3340,12 +3471,13 @@ public sealed unsafe class UiWorkspace
                 ImGui.EndPopup();
             }
 
+            bool childAncestorHidden = ancestorHidden || !vis;
             if (!treeMutated && hasChildren && effectiveExpanded)
             {
                 int child = _uiTreeScratch.GetFirstChild(index);
                 while (child >= 0 && !treeMutated)
                 {
-                    DrawUiTreeNode(child, depth + 1, hasSearch, log, ref treeMutated);
+                    DrawUiTreeNode(child, depth + 1, hasSearch, childAncestorHidden, log, ref treeMutated);
                     child = _uiTreeScratch.GetNextSibling(child);
                 }
             }
