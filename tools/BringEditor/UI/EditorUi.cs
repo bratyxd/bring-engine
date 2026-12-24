@@ -508,7 +508,8 @@ public static unsafe class EditorUi
         string title,
         int itemCount,
         bool isExpanded,
-        out bool toggled)
+        out bool toggled,
+        bool disclosureLocked = false)
     {
         float scale = EditorTheme.ActiveScale;
         float rowH = MathF.Round(MathF.Max(22f * scale, ImGui.GetFrameHeight()));
@@ -524,12 +525,19 @@ public static unsafe class EditorUi
         Vector2 bandMax = new(MathF.Max(bandMinX + 1f, bandMaxX), rowStart.Y + rowH);
 
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
-        toggled = ImGui.InvisibleButton(id, new Vector2(availW, rowH));
+        bool clicked = ImGui.InvisibleButton(id, new Vector2(availW, rowH));
         bool hovered = ImGui.IsItemHovered();
+        bool tooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
         ImGui.PopStyleVar();
 
+        toggled = !disclosureLocked && clicked;
+        if (tooltipHovered && disclosureLocked)
+        {
+            DrawTooltipBody("Expanded by active search filter");
+        }
+
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
-        if (hovered)
+        if (hovered && !disclosureLocked)
         {
             draw.AddRectFilled(bandMin, bandMax, EditorTheme.ColorU32(EditorTheme.RowHover));
         }
@@ -544,9 +552,11 @@ public static unsafe class EditorUi
         string chevIcon = isExpanded ? EditorIcons.ChevronDown : EditorIcons.ChevronRight;
         Vector2 chevSz = ImGui.CalcTextSize(chevIcon);
         Vector4 collapsedAccent = EditorTheme.IsLightTheme ? EditorTheme.AccentPrimary : EditorTheme.AccentBright;
-        Vector4 chevCol = hovered
-            ? EditorTheme.TextPrimary
-            : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent);
+        Vector4 chevCol = disclosureLocked
+            ? EditorTheme.TextMuted
+            : (hovered
+                ? EditorTheme.TextPrimary
+                : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent));
         draw.AddText(
             new Vector2(MathF.Round(rowStart.X + (chevW - chevSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, chevSz.Y)),
             EditorTheme.ColorU32(chevCol),
@@ -634,7 +644,8 @@ public static unsafe class EditorUi
         bool hasChildren = false,
         bool isExpanded = true,
         bool reserveDisclosureSlot = false,
-        int hiddenDescendantCount = 0)
+        int hiddenDescendantCount = 0,
+        bool disclosureLocked = false)
     {
         float scale = EditorTheme.ActiveScale;
         float rowH = MathF.Round(ImGui.GetFrameHeight());
@@ -708,7 +719,7 @@ public static unsafe class EditorUi
 
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
 
-        if (canShowChevron)
+        if (canShowChevron && !disclosureLocked)
         {
             ImGui.SetCursorScreenPos(chevMin);
             chevClicked = ImGui.InvisibleButton("##hchev", new Vector2(clampedChevW, rowH));
@@ -743,7 +754,17 @@ public static unsafe class EditorUi
 
         ImGui.PopStyleVar();
 
-        if (chevTooltipHovered)
+        bool lockedChevHovered = canShowChevron &&
+            disclosureLocked &&
+            rowTooltipHovered &&
+            mouse.X >= chevMin.X && mouse.X < chevMax.X &&
+            mouse.Y >= chevMin.Y && mouse.Y < chevMax.Y;
+
+        if (lockedChevHovered)
+        {
+            DrawTooltipBody("Expanded by active search filter");
+        }
+        else if (chevTooltipHovered)
         {
             string chevTip = isExpanded
                 ? (hiddenDescendantCount > 0
@@ -787,12 +808,13 @@ public static unsafe class EditorUi
         }
 
         bool rowDoubleClicked = hasChildren &&
+            !disclosureLocked &&
             rowHovered &&
             !chevHovered &&
             !eyeHovered &&
             !focusHovered &&
             ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
-        bool toggleExpandClicked = chevClicked || rowDoubleClicked;
+        bool toggleExpandClicked = !disclosureLocked && (chevClicked || rowDoubleClicked);
         bool selectedClicked = rowClicked && !chevClicked && !eyeClicked && !focusClicked;
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
@@ -826,7 +848,7 @@ public static unsafe class EditorUi
         // 2. Disclosure chevron for parent rows (matches top-level section chevrons)
         if (canShowChevron)
         {
-            if (chevHovered)
+            if (chevHovered && !disclosureLocked)
             {
                 draw.AddRectFilled(
                     new Vector2(chevMin.X + 1f, chevMin.Y + 1f),
@@ -840,9 +862,11 @@ public static unsafe class EditorUi
             Vector4 collapsedAccent = EditorTheme.IsLightTheme ? EditorTheme.AccentPrimary : EditorTheme.AccentBright;
             Vector4 chevCol = darkSelected
                 ? EditorTheme.TextOnAccent
-                : (chevHovered
-                    ? EditorTheme.TextPrimary
-                    : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent));
+                : (disclosureLocked
+                    ? EditorTheme.TextMuted
+                    : (chevHovered
+                        ? EditorTheme.TextPrimary
+                        : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent)));
             draw.PushClipRect(chevMin, chevMax, true);
             draw.AddText(
                 new Vector2(MathF.Round(chevMin.X + (clampedChevW - chevSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, chevSz.Y)),

@@ -166,6 +166,7 @@ public sealed unsafe class UiWorkspace
     private readonly HashSet<int> _collapsedNodeIndices = new();
     private readonly HierarchyTreeIndex _uiTreeScratch = new();
     private readonly List<int> _collapseRemapScratch = new(32);
+    private readonly List<HierarchyCollapsedIdentity> _undoCollapseIdentitiesScratch = new(32);
     private readonly List<int> _visibleHierarchyNodes = new(64);
     private byte[] _uiSearchMatchMask = Array.Empty<byte>();
     private int _lastObservedDocLoadRevision;
@@ -336,6 +337,7 @@ public sealed unsafe class UiWorkspace
     public void ResetHierarchyCollapseState()
     {
         _collapsedNodeIndices.Clear();
+        _visibleHierarchyNodes.Clear();
         _hierarchyAllExpanded = true;
         _lastObservedDocLoadRevision = Doc.LoadRevision;
     }
@@ -400,13 +402,10 @@ public sealed unsafe class UiWorkspace
         RebuildUiTreeAndPrune();
         bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
         ComputeUiSearchMatchMask(hasSearch);
-        if (_visibleHierarchyNodes.Count == 0 && Doc.Nodes.Count > 0)
-        {
-            CollectVisibleUiNodesIntoList(hasSearch);
-        }
 
         if (up || down)
         {
+            CollectVisibleUiNodesIntoList(hasSearch);
             if (_visibleHierarchyNodes.Count == 0)
             {
                 return false;
@@ -1352,10 +1351,14 @@ public sealed unsafe class UiWorkspace
             _lastVisibleHierarchyRowCount = _visibleHierarchyNodes.Count;
             _lastHierarchyContentHeight = MathF.Max(0f, ImGui.GetCursorPosY() - startCursorY);
 
+            ImGuiIOPtr navIo = ImGui.GetIO();
             if (!treeMutated &&
                 ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
-                !ImGui.GetIO().WantTextInput &&
-                !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId))
+                !navIo.WantTextInput &&
+                !navIo.KeyCtrl &&
+                !navIo.KeyAlt &&
+                !navIo.KeySuper &&
+                !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
             {
                 bool navUp = ImGui.IsKeyPressed(ImGuiKey.UpArrow);
                 bool navDown = ImGui.IsKeyPressed(ImGuiKey.DownArrow);
@@ -2386,7 +2389,13 @@ public sealed unsafe class UiWorkspace
         string name = Doc.Nodes[deletedIndex].Name.ToString();
         Doc.RemoveNodeSubtree(deletedIndex);
         PruneCollapsedNodes();
-        _selectedNodeIndex = Doc.Nodes.Count > 0 ? Math.Min(deletedIndex, Doc.Nodes.Count - 1) : -1;
+        int nextSel = Doc.Nodes.Count > 0 ? Math.Min(deletedIndex, Doc.Nodes.Count - 1) : -1;
+        if (nextSel >= 0)
+        {
+            nextSel = HierarchyCollapseSystem.ResolveHighestCollapsedAncestor(_collapsedNodeIndices, _uiTreeScratch, nextSel);
+        }
+
+        _selectedNodeIndex = nextSel;
         Doc.CommitUndo();
         _layoutDirty = true;
         log.Info($"Deleted UI widget '{name}'.");
@@ -2394,13 +2403,18 @@ public sealed unsafe class UiWorkspace
 
     public bool TryUndo()
     {
+        EnsureCollapseStateSyncedWithDoc();
+        CaptureCollapsedNodeIdentities(_undoCollapseIdentitiesScratch);
         if (!Doc.TryUndo())
         {
+            _undoCollapseIdentitiesScratch.Clear();
             return false;
         }
 
         UnlockInspector();
-        PruneCollapsedNodes();
+        RestoreCollapsedNodeIdentities(_undoCollapseIdentitiesScratch);
+        _undoCollapseIdentitiesScratch.Clear();
+        UpdateHierarchyAllExpandedFlag();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -2413,13 +2427,18 @@ public sealed unsafe class UiWorkspace
 
     public bool TryRedo()
     {
+        EnsureCollapseStateSyncedWithDoc();
+        CaptureCollapsedNodeIdentities(_undoCollapseIdentitiesScratch);
         if (!Doc.TryRedo())
         {
+            _undoCollapseIdentitiesScratch.Clear();
             return false;
         }
 
         UnlockInspector();
-        PruneCollapsedNodes();
+        RestoreCollapsedNodeIdentities(_undoCollapseIdentitiesScratch);
+        _undoCollapseIdentitiesScratch.Clear();
+        UpdateHierarchyAllExpandedFlag();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -2714,6 +2733,7 @@ public sealed unsafe class UiWorkspace
         _projectRoot = string.Empty;
         _collapsedNodeIndices.Clear();
         _collapseRemapScratch.Clear();
+        _undoCollapseIdentitiesScratch.Clear();
         _visibleHierarchyNodes.Clear();
         _assetsPreloadDirty = true;
         _initialized = false;
@@ -2923,11 +2943,93 @@ public sealed unsafe class UiWorkspace
         EditorUi.DrawModifiedAccentBar(new Vector2(leftX, itemMin.Y), new Vector2(leftX + 2f, itemMax.Y));
     }
 
+    private void CaptureCollapsedNodeIdentities(List<HierarchyCollapsedIdentity> dst)
+    {
+        dst.Clear();
+        if (_collapsedNodeIndices.Count == 0)
+        {
+            return;
+        }
+
+        List<UiLayoutNodeData> nodes = Doc.Nodes;
+        int count = nodes.Count;
+        foreach (int idx in _collapsedNodeIndices)
+        {
+            if ((uint)idx >= (uint)count)
+            {
+                continue;
+            }
+
+            UiLayoutNodeData target = nodes[idx];
+            StringId targetId = target.IdText.Length > 0 ? target.IdText.ToStringId() : target.Id;
+            int rank = 0;
+            for (int j = 0; j < idx; j++)
+            {
+                StringId otherId = nodes[j].IdText.Length > 0 ? nodes[j].IdText.ToStringId() : nodes[j].Id;
+                if (otherId == targetId && nodes[j].Name.Equals(target.Name))
+                {
+                    rank++;
+                }
+            }
+
+            dst.Add(new HierarchyCollapsedIdentity(targetId, target.Name, rank));
+        }
+    }
+
+    private void RestoreCollapsedNodeIdentities(List<HierarchyCollapsedIdentity> saved)
+    {
+        _collapsedNodeIndices.Clear();
+        if (saved.Count == 0)
+        {
+            return;
+        }
+
+        RebuildUiTreeScratch();
+        List<UiLayoutNodeData> nodes = Doc.Nodes;
+        int count = nodes.Count;
+        for (int s = 0; s < saved.Count; s++)
+        {
+            HierarchyCollapsedIdentity ident = saved[s];
+            int seen = 0;
+            int fallbackIdx = -1;
+            for (int i = 0; i < count; i++)
+            {
+                StringId nodeId = nodes[i].IdText.Length > 0 ? nodes[i].IdText.ToStringId() : nodes[i].Id;
+                if (nodeId == ident.Id && nodes[i].Name.Equals(ident.Name))
+                {
+                    if (seen == ident.OccurrenceRank)
+                    {
+                        if (_uiTreeScratch.HasChildren(i))
+                        {
+                            _collapsedNodeIndices.Add(i);
+                        }
+
+                        fallbackIdx = -1;
+                        break;
+                    }
+
+                    if (fallbackIdx < 0 && _uiTreeScratch.HasChildren(i) && !_collapsedNodeIndices.Contains(i))
+                    {
+                        fallbackIdx = i;
+                    }
+
+                    seen++;
+                }
+            }
+
+            if (fallbackIdx >= 0)
+            {
+                _collapsedNodeIndices.Add(fallbackIdx);
+            }
+        }
+    }
+
     private void EnsureCollapseStateSyncedWithDoc()
     {
         if (_lastObservedDocLoadRevision != Doc.LoadRevision)
         {
             _collapsedNodeIndices.Clear();
+            _visibleHierarchyNodes.Clear();
             _hierarchyAllExpanded = true;
             _lastObservedDocLoadRevision = Doc.LoadRevision;
         }
@@ -3021,15 +3123,18 @@ public sealed unsafe class UiWorkspace
         }
 
         bool anyDescendant = false;
-        int child = _uiTreeScratch.GetFirstChild(index);
-        while (child >= 0)
+        if (depth < HierarchyTreeIndex.MaxDepth)
         {
-            if (PropagateUiSearchMask(child, depth + 1))
+            int child = _uiTreeScratch.GetFirstChild(index);
+            while (child >= 0)
             {
-                anyDescendant = true;
-            }
+                if (PropagateUiSearchMask(child, depth + 1))
+                {
+                    anyDescendant = true;
+                }
 
-            child = _uiTreeScratch.GetNextSibling(child);
+                child = _uiTreeScratch.GetNextSibling(child);
+            }
         }
 
         if (anyDescendant)
@@ -3076,7 +3181,7 @@ public sealed unsafe class UiWorkspace
 
         _visibleHierarchyNodes.Add(index);
 
-        bool hasChildren = _uiTreeScratch.HasChildren(index);
+        bool hasChildren = depth < HierarchyTreeIndex.MaxDepth && _uiTreeScratch.HasChildren(index);
         bool isCollapsed = hasChildren && _collapsedNodeIndices.Contains(index);
         bool effectiveExpanded = !isCollapsed || (hasSearch && HasSearchMatchInDescendants(index));
         if (hasChildren && effectiveExpanded)
@@ -3104,7 +3209,7 @@ public sealed unsafe class UiWorkspace
 
         UiLayoutNodeData node = Doc.Nodes[index];
         string label = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
-        bool hasChildren = _uiTreeScratch.HasChildren(index);
+        bool hasChildren = depth < HierarchyTreeIndex.MaxDepth && _uiTreeScratch.HasChildren(index);
         int descendantCount = hasChildren ? _uiTreeScratch.GetDescendantCount(index) : 0;
         bool isCollapsed = hasChildren && _collapsedNodeIndices.Contains(index);
         bool searchForcedOpen = hasChildren && hasSearch && HasSearchMatchInDescendants(index);
@@ -3131,7 +3236,8 @@ public sealed unsafe class UiWorkspace
             hasChildren: hasChildren,
             isExpanded: effectiveExpanded,
             reserveDisclosureSlot: true,
-            hiddenDescendantCount: descendantCount);
+            hiddenDescendantCount: descendantCount,
+            disclosureLocked: searchForcedOpen);
 
         if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
         {

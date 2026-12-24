@@ -17847,13 +17847,72 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"Second Left arrow on collapsed SubProps should jump to parent SubRoom (1), got {levelWs.SelectionIndex}.");
             }
 
-            // Expand All / Collapse All
+            // Expand All / Collapse All (B1: also collapses SceneCollapsed explicitly; search reveals while preserving SceneCollapsed; keyboard nav skips collapsed scene)
             levelWs.SetAllHierarchyExpanded(false);
             DrawLevelHierarchyFrame();
-            if (levelWs.LastVisibleHierarchyRowCount != 0 || !levelWs.IsObjectCollapsed(0, 0) || !levelWs.IsObjectCollapsed(0, 5))
+            if (levelWs.LastVisibleHierarchyRowCount != 0 ||
+                !levelWs.IsSceneCollapsed(0) ||
+                levelWs.IsHierarchyAllExpandedForTest ||
+                !levelWs.IsObjectCollapsed(0, 0) ||
+                !levelWs.IsObjectCollapsed(0, 5))
             {
-                throw new InvalidOperationException("LevelWorkspace.SetAllHierarchyExpanded(false) did not collapse sections and all parent objects.");
+                throw new InvalidOperationException("LevelWorkspace.SetAllHierarchyExpanded(false) did not collapse scene, sections, and all parent objects.");
             }
+
+            // B1: Search while scene itself is collapsed must reveal RootEnv -> SubRoom -> SubProps -> Torch without clobbering SceneCollapsed!
+            levelWs.SetHierarchySearchForTest("Torch");
+            DrawLevelHierarchyFrame();
+            if (levelWs.LastVisibleHierarchyRowCount != 4)
+            {
+                throw new InvalidOperationException($"Search 'Torch' with SceneCollapsed expected 4 rows, got {levelWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            levelWs.SetHierarchySearchForTest(string.Empty);
+            if (!levelWs.IsSceneCollapsed(0) || !levelWs.IsObjectCollapsed(0, 0))
+            {
+                throw new InvalidOperationException("Search while SceneCollapsed overwrote SceneCollapsed or object collapsed state.");
+            }
+
+            // B1 + B3: Keyboard Down when scene is collapsed must skip collapsed scene (0 visible rows -> returns false)
+            if (levelWs.HandleHierarchyKeyboardStep(up: false, down: true, left: false, right: false))
+            {
+                throw new InvalidOperationException("HandleHierarchyKeyboardStep stepped into rows of a collapsed scene.");
+            }
+
+            // B1: RevealInHierarchy uncollapses SceneCollapsed + ObjectsSectionCollapsed + strict ancestors
+            levelWs.RevealInHierarchy(0, LevelSelectionKind.Object, 3); // Torch
+            if (levelWs.IsSceneCollapsed(0) ||
+                levelWs.IsSectionCollapsed(0, LevelSelectionKind.Object) ||
+                levelWs.IsObjectCollapsed(0, 0) ||
+                levelWs.IsObjectCollapsed(0, 1) ||
+                levelWs.IsObjectCollapsed(0, 2) ||
+                !levelWs.IsHierarchyAllExpandedForTest)
+            {
+                throw new InvalidOperationException("RevealInHierarchy failed to uncollapse scene, Objects section, and strict ancestors.");
+            }
+
+            // B6: DuplicateSelected on Collider & Marker reveals collapsed scene/section
+            levelWs.SetAllHierarchyExpanded(false);
+            levelWs.Select(0, LevelSelectionKind.Collider, 0);
+            levelWs.DuplicateSelected(console);
+            if (levelWs.IsSceneCollapsed(0) || levelWs.IsSectionCollapsed(0, LevelSelectionKind.Collider) || !levelWs.IsHierarchyAllExpandedForTest)
+            {
+                throw new InvalidOperationException("DuplicateSelected(Collider) did not uncollapse scene and Colliders section.");
+            }
+
+            levelWs.SetAllHierarchyExpanded(false);
+            levelWs.Select(0, LevelSelectionKind.Marker, 0);
+            levelWs.DuplicateSelected(console);
+            if (levelWs.IsSceneCollapsed(0) || levelWs.IsSectionCollapsed(0, LevelSelectionKind.Marker) || !levelWs.IsHierarchyAllExpandedForTest)
+            {
+                throw new InvalidOperationException("DuplicateSelected(Marker) did not uncollapse scene and Markers section.");
+            }
+
+            // Clean up duplicated collider & marker so counts return to 10
+            levelWs.Select(0, LevelSelectionKind.Collider, 1);
+            levelWs.DeleteSelected(console);
+            levelWs.Select(0, LevelSelectionKind.Marker, 1);
+            levelWs.DeleteSelected(console);
 
             levelWs.SetAllHierarchyExpanded(true);
             DrawLevelHierarchyFrame();
@@ -17861,6 +17920,17 @@ public sealed unsafe class EditorApp
             {
                 throw new InvalidOperationException("LevelWorkspace.SetAllHierarchyExpanded(true) did not expand all sections and parent objects.");
             }
+
+            // B3: Immediate keyboard Down right after collapsing SubRoom(1) WITHOUT an intervening DrawLevelHierarchyFrame MUST skip hidden SubProps(2)/Torch(3)!
+            levelWs.Select(0, LevelSelectionKind.Object, 1);
+            levelWs.SetObjectCollapsed(0, 1, true);
+            if (!levelWs.HandleHierarchyKeyboardStep(up: false, down: true, left: false, right: false) ||
+                levelWs.SelectionIndex != 4)
+            {
+                throw new InvalidOperationException($"B3: Down arrow right after SetObjectCollapsed without redraw landed on {levelWs.SelectionIndex} instead of Floor (4).");
+            }
+
+            levelWs.SetObjectCollapsed(0, 1, false);
 
             // Reparenting under collapsed parent auto-expands target parent, and losing last child prunes old parent!
             levelWs.SetObjectCollapsed(0, 5, true); // Collapse RootLighting (parent of KeyLight=6)
@@ -17888,17 +17958,47 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("TryGroupSelectedUnderEmpty did not remap collapsed index from 2 to 3.");
             }
 
-            // MoveObjectToScene preserves collapsed state in destination scene and remaps source scene cleanly
+            // B2: Undo/Redo after TryGroupSelectedUnderEmpty must keep SubProps collapsed at its restored index (2 -> undo -> 2, redo -> 3) instead of collapsing wrong object!
+            if (!levelWs.TryUndoScene(0) || !levelWs.IsObjectCollapsed(0, 2) || levelWs.IsObjectCollapsed(0, 3))
+            {
+                throw new InvalidOperationException("B2: LevelWorkspace.TryUndoScene after grouping collapsed the wrong object index.");
+            }
+
+            if (!levelWs.TryRedoScene(0) || levelWs.IsObjectCollapsed(0, 2) || !levelWs.IsObjectCollapsed(0, 3))
+            {
+                throw new InvalidOperationException("B2: LevelWorkspace.TryRedoScene after grouping did not restore SubProps collapsed at index 3.");
+            }
+
+            // MoveObjectToScene preserves collapsed state in destination scene and reveals collapsed destination scene (B1, B6)
             int scene1Idx = levelWs.AddNewAdditiveScene("sub_hier_move");
+            levelWs.SetSceneCollapsed(scene1Idx, true);
+            levelWs.SetSectionCollapsed(scene1Idx, LevelSelectionKind.Object, true);
             if (!levelWs.MoveObjectToScene(0, 1, scene1Idx, console))
             {
                 throw new InvalidOperationException("MoveObjectToScene failed for grouped subtree.");
             }
 
             // In scene 1, GroupedSub(0) -> SubRoom(1) -> SubProps(2) (SubProps was collapsed!)
-            if (!levelWs.IsObjectCollapsed(scene1Idx, 2) || levelWs.GetCollapsedObjectCountForTest(0) != 0)
+            if (levelWs.IsSceneCollapsed(scene1Idx) ||
+                levelWs.IsSectionCollapsed(scene1Idx, LevelSelectionKind.Object) ||
+                !levelWs.IsObjectCollapsed(scene1Idx, 2) ||
+                levelWs.GetCollapsedObjectCountForTest(0) != 0)
             {
-                throw new InvalidOperationException("MoveObjectToScene failed to transfer collapsed parent state to destination scene.");
+                throw new InvalidOperationException("MoveObjectToScene failed to reveal destination scene or transfer collapsed parent state.");
+            }
+
+            // B6: Deleting a collapsed parent (GroupedSub=0) promotes child SubRoom(1->0) and preserves nested collapsed SubProps(2->1), and Undo restores SubProps at 2!
+            levelWs.SetObjectCollapsed(scene1Idx, 0, true);
+            levelWs.Select(scene1Idx, LevelSelectionKind.Object, 0);
+            levelWs.DeleteSelected(console);
+            if (levelWs.IsObjectCollapsed(scene1Idx, 0) || !levelWs.IsObjectCollapsed(scene1Idx, 1))
+            {
+                throw new InvalidOperationException("Deleting collapsed parent did not preserve promoted child SubProps collapsed state at remapped index 1.");
+            }
+
+            if (!levelWs.TryUndoScene(scene1Idx) || !levelWs.IsObjectCollapsed(scene1Idx, 2) || levelWs.IsObjectCollapsed(scene1Idx, 1))
+            {
+                throw new InvalidOperationException("B2: LevelWorkspace.TryUndoScene after deleting parent collapsed the wrong index.");
             }
 
             // Delete child before collapsed parent remaps index cleanly; deleting last child prunes parent
@@ -17924,6 +18024,13 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("LevelWorkspace.TryUndoScene failed.");
             }
 
+            // B6: ResetToSingleNewScene after SetAllHierarchyExpanded(false) must restore _hierarchyAllExpanded == true
+            levelWs.SetAllHierarchyExpanded(false);
+            if (levelWs.IsHierarchyAllExpandedForTest)
+            {
+                throw new InvalidOperationException("Expected _hierarchyAllExpanded == false after SetAllHierarchyExpanded(false).");
+            }
+
             // Save & ReloadSceneAt resets collapse state cleanly
             string saveLvPath = Path.Combine(tempRoot, "hier_reload_test.blevel.json");
             if (!levelWs.Scenes[scene1Idx].Doc.SaveAs(saveLvPath, out string saveLvErr))
@@ -17932,9 +18039,18 @@ public sealed unsafe class EditorApp
             }
 
             levelWs.SetObjectCollapsed(scene1Idx, 0, true);
-            if (!levelWs.ReloadSceneAt(scene1Idx, out string reloadLvErr) || levelWs.GetCollapsedObjectCountForTest(scene1Idx) != 0)
+            if (!levelWs.ReloadSceneAt(scene1Idx, out string reloadLvErr) ||
+                levelWs.GetCollapsedObjectCountForTest(scene1Idx) != 0 ||
+                levelWs.IsSceneCollapsed(scene1Idx))
             {
                 throw new InvalidOperationException($"ReloadSceneAt failed to clear stale collapse state: {reloadLvErr}");
+            }
+
+            levelWs.SetAllHierarchyExpanded(false);
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            if (!levelWs.IsHierarchyAllExpandedForTest)
+            {
+                throw new InvalidOperationException("B6: ResetToSingleNewScene did not resync _hierarchyAllExpanded to true.");
             }
 
             // =========================================================================
@@ -18047,29 +18163,43 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"UI re-expanding RootDock expected 5 rows, got {uiWs.LastVisibleHierarchyRowCount}.");
             }
 
-            // Keyboard navigation: Down from SkillsRow (1, collapsed) jumps to HpRow (7), skipping all 5 hidden descendants!
+            // Keyboard navigation (B3): immediate Down after Left collapse WITHOUT redraw skips all 5 hidden descendants!
+            uiWs.SetNodeCollapsed(1, false);
+            DrawUiHierarchyFrame();
             uiWs.SelectNodeForTest(1);
+            if (!uiWs.HandleHierarchyKeyboardStep(up: false, down: false, left: true, right: false) || !uiWs.IsNodeCollapsed(1))
+            {
+                throw new InvalidOperationException("UI Left arrow failed to collapse SkillsRow (1).");
+            }
+
             if (!uiWs.HandleHierarchyKeyboardStep(up: false, down: true, left: false, right: false) || uiWs.SelectedNodeIndex != 7)
             {
-                throw new InvalidOperationException($"UI Down arrow from collapsed SkillsRow should select HpRow (7), got {uiWs.SelectedNodeIndex}.");
+                throw new InvalidOperationException($"B3: UI Down arrow immediately after Left collapse without redraw should select HpRow (7), got {uiWs.SelectedNodeIndex}.");
             }
 
             // MoveNodeSibling swaps collapsed state along with the moved parent (swap SkillsRow=1 and HpRow=7 -> SkillsRow becomes 7 and stays collapsed!)
             int movedSkillsIdx = uiWs.MoveNodeSibling(1, 1);
+            uiWs.Doc.CommitUndo();
             if (movedSkillsIdx != 7 || !uiWs.IsNodeCollapsed(7) || uiWs.IsNodeCollapsed(1))
             {
                 throw new InvalidOperationException($"UiWorkspace.MoveNodeSibling did not swap collapsed state with moved parent (newIdx={movedSkillsIdx}).");
             }
 
-            // DeleteSelected on HpRow (1, along with its HpBar child=8) remaps surviving collapsed SkillsRow (7 -> 5) cleanly!
-            uiWs.SelectNodeForTest(1);
-            uiWs.DeleteSelected(console);
-            if (!uiWs.IsNodeCollapsed(6) && !uiWs.IsNodeCollapsed(5))
+            // B2: Undo after MoveNodeSibling must restore SkillsRow(1) collapsed and keep HpRow(7) expanded (NOT collapse HpRow!)
+            if (!uiWs.TryUndo() || !uiWs.IsNodeCollapsed(1) || uiWs.IsNodeCollapsed(7))
             {
-                throw new InvalidOperationException("UiWorkspace.DeleteSelected lost collapsed state on surviving sibling SkillsRow.");
+                throw new InvalidOperationException("B2: UiWorkspace.TryUndo after MoveNodeSibling collapsed HpRow instead of restoring SkillsRow.");
             }
 
-            // Verify exact index of SkillsRow after removing HpRow(1) and HpBar(8): indices 0,2,3,4,5,6,7,9 -> SkillsRow is now index 6!
+            // B2: Redo puts SkillsRow back at index 7 collapsed and HpRow at index 1 expanded
+            if (!uiWs.TryRedo() || !uiWs.IsNodeCollapsed(7) || uiWs.IsNodeCollapsed(1))
+            {
+                throw new InvalidOperationException("B2: UiWorkspace.TryRedo after MoveNodeSibling did not restore SkillsRow collapsed at index 7.");
+            }
+
+            // DeleteSelected on HpRow (1, along with its HpBar child=8) removes 2 nodes and remaps surviving collapsed SkillsRow (7 -> 6) cleanly!
+            uiWs.SelectNodeForTest(1);
+            uiWs.DeleteSelected(console);
             int skillsIdxAfterDel = -1;
             for (int i = 0; i < uiWs.Doc.Nodes.Count; i++)
             {
@@ -18080,17 +18210,35 @@ public sealed unsafe class EditorApp
                 }
             }
 
-            if (skillsIdxAfterDel < 0 || !uiWs.IsNodeCollapsed(skillsIdxAfterDel))
+            if (skillsIdxAfterDel != 6 || !uiWs.IsNodeCollapsed(skillsIdxAfterDel))
             {
                 throw new InvalidOperationException($"UiWorkspace.DeleteSelected remapped SkillsRow to {skillsIdxAfterDel} without preserving its collapsed state.");
             }
 
+            // B6: Deleting a sibling right after a collapsed parent must NOT land selection on a hidden descendant inside the collapsed parent!
+            // Layout: Root(0) -> CollapsedGroup(1) -> HiddenChild(2), SiblingToDelete(3)
+            uiWs.Doc.Nodes.Clear();
+            uiWs.Doc.Nodes.Add(MakeUi("sel_root", "SelRoot", -1, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("sel_grp", "SelGrp", 0, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("sel_hidden", "SelHidden", 1, UiNodeKind.Label));
+            uiWs.Doc.Nodes.Add(MakeUi("sel_del", "SelDel", 0, UiNodeKind.Label));
+            uiWs.Doc.CommitUndo();
+            uiWs.ResetHierarchyCollapseState();
+            uiWs.SetNodeCollapsed(1, true);
+            uiWs.SelectNodeForTest(3);
+            uiWs.DeleteSelected(console);
+            if (uiWs.SelectedNodeIndex != 1 || !uiWs.IsNodeCollapsed(1))
+            {
+                throw new InvalidOperationException($"B6: UiWorkspace.DeleteSelected landed selection on hidden descendant {uiWs.SelectedNodeIndex} instead of visible collapsed parent 1.");
+            }
+
             // SetAllHierarchyExpanded(false) / (true)
+            uiWs.Doc.NewDefault();
             uiWs.SetAllHierarchyExpanded(false);
             DrawUiHierarchyFrame();
-            if (uiWs.LastVisibleHierarchyRowCount != 2)
+            if (uiWs.LastVisibleHierarchyRowCount != 1)
             {
-                throw new InvalidOperationException($"UiWorkspace.SetAllHierarchyExpanded(false) expected 2 root rows, got {uiWs.LastVisibleHierarchyRowCount}.");
+                throw new InvalidOperationException($"UiWorkspace.SetAllHierarchyExpanded(false) on default doc expected 1 root row, got {uiWs.LastVisibleHierarchyRowCount}.");
             }
 
             uiWs.SetAllHierarchyExpanded(true);
@@ -18121,7 +18269,100 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("UiWorkspace.CollapseRepresentativeHierarchyForVerify did not collapse any parent nodes.");
             }
 
-            Console.WriteLine("[BringEditor --headless] Hierarchy parent collapse/expand self-test PASSED (Level + UI multi-level trees, content height reduction, search reveal, mutations/undo/reload, keyboard nav, 0 leaks).");
+            // =========================================================================
+            // C. B4 Cycle-breaking forest, >MaxDepth safety, and 0-GC steady-state check
+            // =========================================================================
+            var cycleTree = new HierarchyTreeIndex();
+
+            // 2-node cycle: 0 -> 1 -> 0 must break into acyclic tree with 1 root and 2 reachable nodes
+            cycleTree.BeginBuild(2);
+            cycleTree.SetParent(0, 1);
+            cycleTree.SetParent(1, 0);
+            cycleTree.FinishBuild();
+            int roots2 = (cycleTree.IsRoot(0) ? 1 : 0) + (cycleTree.IsRoot(1) ? 1 : 0);
+            int rootIdx2 = cycleTree.IsRoot(0) ? 0 : 1;
+            if (roots2 != 1 || cycleTree.GetDescendantCount(rootIdx2) != 1)
+            {
+                throw new InvalidOperationException($"B4: 2-node cycle did not break into reachable 2-node tree (roots={roots2}, desc={cycleTree.GetDescendantCount(rootIdx2)}).");
+            }
+
+            // 3-node cycle with child: 0 -> 1 -> 2 -> 0, plus child 3 -> 1 must keep all 4 nodes reachable
+            cycleTree.BeginBuild(4);
+            cycleTree.SetParent(0, 1);
+            cycleTree.SetParent(1, 2);
+            cycleTree.SetParent(2, 0);
+            cycleTree.SetParent(3, 1);
+            cycleTree.FinishBuild();
+            int roots3 = 0;
+            int totalReachable3 = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                if (cycleTree.IsRoot(i))
+                {
+                    roots3++;
+                    totalReachable3 += 1 + cycleTree.GetDescendantCount(i);
+                }
+            }
+
+            if (roots3 != 1 || totalReachable3 != 4)
+            {
+                throw new InvalidOperationException($"B4: 3-node cycle + child dropped nodes (roots={roots3}, reachable={totalReachable3}).");
+            }
+
+            // >MaxDepth chain (depth 0 .. MaxDepth + 2): node at MaxDepth must report HasChildren == false and 0 descendants (no dead chevrons!)
+            int chainLen = HierarchyTreeIndex.MaxDepth + 3;
+            cycleTree.BeginBuild(chainLen);
+            cycleTree.SetParent(0, -1);
+            for (int i = 1; i < chainLen; i++)
+            {
+                cycleTree.SetParent(i, i - 1);
+            }
+
+            cycleTree.FinishBuild();
+            if (!cycleTree.HasChildren(HierarchyTreeIndex.MaxDepth - 1) ||
+                cycleTree.GetDescendantCount(HierarchyTreeIndex.MaxDepth - 1) != 1 ||
+                cycleTree.HasChildren(HierarchyTreeIndex.MaxDepth) ||
+                cycleTree.GetDescendantCount(HierarchyTreeIndex.MaxDepth) != 0 ||
+                cycleTree.GetDescendantCount(0) != HierarchyTreeIndex.MaxDepth)
+            {
+                throw new InvalidOperationException($"B4: >MaxDepth chain misreported children/descendants (atMaxHasChildren={cycleTree.HasChildren(HierarchyTreeIndex.MaxDepth)}, rootDesc={cycleTree.GetDescendantCount(0)}).");
+            }
+
+            // 0-GC steady-state check on HierarchyTreeIndex + HierarchyCollapseSystem.Prune + ExpandAncestors
+            var gcCollapsed = new HashSet<int>(8) { 0, 1 };
+            var gcScratch = new List<int>(8);
+            void RunSteadyStateTreeStep()
+            {
+                cycleTree.BeginBuild(8);
+                cycleTree.SetParent(0, -1);
+                cycleTree.SetParent(1, 0);
+                cycleTree.SetParent(2, 1);
+                cycleTree.SetParent(3, 2);
+                cycleTree.SetParent(4, 0);
+                cycleTree.SetParent(5, -1);
+                cycleTree.SetParent(6, 5);
+                cycleTree.SetParent(7, -1);
+                cycleTree.FinishBuild();
+                HierarchyCollapseSystem.Prune(gcCollapsed, cycleTree, gcScratch);
+                HierarchyCollapseSystem.ExpandAncestors(gcCollapsed, cycleTree, 3, includeSelf: false);
+                gcCollapsed.Add(0);
+                gcCollapsed.Add(1);
+            }
+
+            RunSteadyStateTreeStep(); // warm-up
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int iter = 0; iter < 64; iter++)
+            {
+                RunSteadyStateTreeStep();
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            if (gcAfter != gcBefore)
+            {
+                throw new InvalidOperationException($"Steady-state HierarchyTreeIndex + CollapseSystem allocated {gcAfter - gcBefore} bytes (expected 0).");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Hierarchy parent collapse/expand self-test PASSED (Level + UI multi-level trees, content height reduction, search reveal, mutations/undo/reload, cycles/MaxDepth, keyboard nav, 0 GC, 0 leaks).");
         }
         finally
         {

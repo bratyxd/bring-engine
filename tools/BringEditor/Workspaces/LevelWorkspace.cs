@@ -199,6 +199,7 @@ public sealed class LevelSceneSlot
     public readonly List<EntityId> ObjectEntities = new();
     public readonly List<(bool HasBounds, Vec3 Min, Vec3 Max)> ObjectLocalBounds = new();
     public readonly HashSet<int> CollapsedObjectIndices = new();
+    public bool SceneCollapsed;
     public bool ObjectsSectionCollapsed;
     public bool CollidersSectionCollapsed;
     public bool MarkersSectionCollapsed;
@@ -342,10 +343,10 @@ public sealed unsafe class LevelWorkspace
 
     private string _hierarchySearch = string.Empty;
     private int _hierarchyRowCounter;
-    private int _hierarchyExpandAllMode;
     private bool _hierarchyAllExpanded = true;
     private readonly HierarchyTreeIndex _objectTreeScratch = new();
     private readonly List<int> _collapseRemapScratch = new(32);
+    private readonly List<HierarchyCollapsedIdentity> _undoCollapseIdentitiesScratch = new(32);
     private readonly List<VisibleLevelHierarchyRow> _visibleHierarchyRows = new(64);
     private byte[] _objSearchMatchMask = Array.Empty<byte>();
     private int _lastVisibleHierarchyRowCount;
@@ -699,6 +700,7 @@ public sealed unsafe class LevelWorkspace
         LevelSceneSlot slot = _scenes[_selectedSceneIndex];
         EnsureSceneCollapseSynced(slot);
         HierarchyCollapseSystem.RemapForInsert(slot.CollapsedObjectIndices, insertIndex, _collapseRemapScratch);
+        slot.SceneCollapsed = false;
         slot.ObjectsSectionCollapsed = false;
         if (emptyParent.ParentIndex >= 0)
         {
@@ -766,6 +768,31 @@ public sealed unsafe class LevelWorkspace
     public bool ToggleObjectCollapsed(int sceneIndex, int objectIndex)
     {
         return SetObjectCollapsed(sceneIndex, objectIndex, !IsObjectCollapsed(sceneIndex, objectIndex));
+    }
+
+    public bool IsSceneCollapsed(int sceneIndex)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return false;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        EnsureSceneCollapseSynced(slot);
+        return slot.SceneCollapsed;
+    }
+
+    public void SetSceneCollapsed(int sceneIndex, bool collapsed)
+    {
+        if ((uint)sceneIndex >= (uint)_scenes.Count)
+        {
+            return;
+        }
+
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        EnsureSceneCollapseSynced(slot);
+        slot.SceneCollapsed = collapsed;
+        UpdateHierarchyAllExpandedFlag();
     }
 
     public bool IsSectionCollapsed(int sceneIndex, LevelSelectionKind sectionKind)
@@ -841,6 +868,7 @@ public sealed unsafe class LevelWorkspace
 
         LevelSceneSlot slot = _scenes[sceneIndex];
         EnsureSceneCollapseSynced(slot);
+        slot.SceneCollapsed = false;
         switch (kind)
         {
             case LevelSelectionKind.Object:
@@ -869,6 +897,7 @@ public sealed unsafe class LevelWorkspace
             RebuildObjectTreeScratch(slot.Doc);
             if (expanded)
             {
+                slot.SceneCollapsed = false;
                 slot.ObjectsSectionCollapsed = false;
                 slot.CollidersSectionCollapsed = false;
                 slot.MarkersSectionCollapsed = false;
@@ -876,6 +905,7 @@ public sealed unsafe class LevelWorkspace
             }
             else
             {
+                slot.SceneCollapsed = true;
                 slot.ObjectsSectionCollapsed = true;
                 slot.CollidersSectionCollapsed = true;
                 slot.MarkersSectionCollapsed = true;
@@ -884,7 +914,6 @@ public sealed unsafe class LevelWorkspace
         }
 
         _hierarchyAllExpanded = expanded;
-        _hierarchyExpandAllMode = expanded ? 1 : -1;
     }
 
     public void CollapseRepresentativeHierarchyForVerify()
@@ -893,6 +922,7 @@ public sealed unsafe class LevelWorkspace
         {
             LevelSceneSlot slot = _scenes[s];
             EnsureSceneCollapseSynced(slot);
+            slot.SceneCollapsed = false;
             slot.ObjectsSectionCollapsed = false;
             slot.CollidersSectionCollapsed = false;
             slot.MarkersSectionCollapsed = false;
@@ -940,6 +970,7 @@ public sealed unsafe class LevelWorkspace
 
         obj.ParentIndex = newParentIndex;
         doc.Objects[objectIndex] = obj;
+        slot.SceneCollapsed = false;
         if (newParentIndex >= 0)
         {
             slot.ObjectsSectionCollapsed = false;
@@ -960,13 +991,9 @@ public sealed unsafe class LevelWorkspace
         }
 
         bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
-        if (_visibleHierarchyRows.Count == 0)
-        {
-            CollectVisibleHierarchyRowsIntoList(hasSearch);
-        }
-
         if (up || down)
         {
+            CollectVisibleHierarchyRowsIntoList(hasSearch);
             if (_visibleHierarchyRows.Count == 0)
             {
                 return false;
@@ -1065,6 +1092,8 @@ public sealed unsafe class LevelWorkspace
     internal int LastVisibleHierarchyRowCount => _lastVisibleHierarchyRowCount;
 
     internal float LastHierarchyContentHeight => _lastHierarchyContentHeight;
+
+    internal bool IsHierarchyAllExpandedForTest => _hierarchyAllExpanded;
 
     internal void SetHierarchySearchForTest(string? search)
     {
@@ -1312,6 +1341,9 @@ public sealed unsafe class LevelWorkspace
     {
         _gizmoDrag = default;
         _isPanning2D = false;
+        _visibleHierarchyRows.Clear();
+        _undoCollapseIdentitiesScratch.Clear();
+        _collapseRemapScratch.Clear();
         InvalidateLookResolutionCache();
         if (world.Entities.Capacity <= 0)
         {
@@ -1409,9 +1441,11 @@ public sealed unsafe class LevelWorkspace
         _selectedSceneIndex = 0;
         _selectionKind = LevelSelectionKind.None;
         _selectionIndex = -1;
+        _visibleHierarchyRows.Clear();
         UnlockInspector();
         _gizmoDrag = default;
         _sceneDirty = true;
+        UpdateHierarchyAllExpandedFlag();
         InvalidateLookResolutionCache();
     }
 
@@ -1431,9 +1465,11 @@ public sealed unsafe class LevelWorkspace
         _selectedSceneIndex = 0;
         _selectionKind = LevelSelectionKind.None;
         _selectionIndex = -1;
+        _visibleHierarchyRows.Clear();
         UnlockInspector();
         _gizmoDrag = default;
         _sceneDirty = true;
+        UpdateHierarchyAllExpandedFlag();
         InvalidateLookResolutionCache();
         return true;
     }
@@ -1482,6 +1518,7 @@ public sealed unsafe class LevelWorkspace
         _activeSceneIndex = openedSceneIndex;
         _gizmoDrag = default;
         _sceneDirty = true;
+        UpdateHierarchyAllExpandedFlag();
         InvalidateLookResolutionCache();
         return true;
     }
@@ -1499,6 +1536,7 @@ public sealed unsafe class LevelWorkspace
         _activeSceneIndex = idx;
         _gizmoDrag = default;
         _sceneDirty = true;
+        UpdateHierarchyAllExpandedFlag();
         InvalidateLookResolutionCache();
         return idx;
     }
@@ -1520,6 +1558,7 @@ public sealed unsafe class LevelWorkspace
 
         slot.ObjectEntities.Clear();
         slot.ObjectLocalBounds.Clear();
+        _visibleHierarchyRows.Clear();
         _gizmoDrag = default;
 
         if (_scenes.Count == 1)
@@ -1533,6 +1572,7 @@ public sealed unsafe class LevelWorkspace
             _selectionIndex = -1;
             UnlockInspector();
             _sceneDirty = true;
+            UpdateHierarchyAllExpandedFlag();
             InvalidateLookResolutionCache();
             if (world.Entities.Capacity > 0)
             {
@@ -1577,6 +1617,7 @@ public sealed unsafe class LevelWorkspace
         }
 
         _sceneDirty = true;
+        UpdateHierarchyAllExpandedFlag();
         InvalidateLookResolutionCache();
         ValidateSelection();
         if (world.Entities.Capacity > 0)
@@ -1731,8 +1772,11 @@ public sealed unsafe class LevelWorkspace
             HierarchyCollapseSystem.RemapFromTable(srcSlot.CollapsedObjectIndices, srcRemap, _collapseRemapScratch);
         }
 
+        dstSlot.SceneCollapsed = false;
+        dstSlot.ObjectsSectionCollapsed = false;
         PruneCollapsedObjects(sourceSceneIndex);
         PruneCollapsedObjects(targetSceneIndex);
+        UpdateHierarchyAllExpandedFlag();
 
         srcDoc.CommitUndo();
         dstDoc.CommitUndo();
@@ -1850,10 +1894,12 @@ public sealed unsafe class LevelWorkspace
         }
 
         slot.CollapsedObjectIndices.Clear();
+        slot.SceneCollapsed = false;
         slot.ObjectsSectionCollapsed = false;
         slot.CollidersSectionCollapsed = false;
         slot.MarkersSectionCollapsed = false;
         slot.LastObservedDocLoadRevision = slot.Doc.LoadRevision;
+        _visibleHierarchyRows.Clear();
         UpdateHierarchyAllExpandedFlag();
 
         if (_selectedSceneIndex == sceneIndex)
@@ -4502,10 +4548,9 @@ public sealed unsafe class LevelWorkspace
                     string shortName = ImGuiFieldHelpers.SanitizeImGuiLabel(GetShortSceneLabel(doc.DisplayName));
                     string headerPrefix = $"{EditorIcons.Layers}  {shortName}{dirtyMark}{activeTag}{hiddenTag}";
                     string headerLabel = ImGuiFieldHelpers.AppendId(headerPrefix, "###SceneHeader");
-                    if (_hierarchyExpandAllMode != 0)
-                    {
-                        ImGui.SetNextItemOpen(_hierarchyExpandAllMode > 0, ImGuiCond.Always);
-                    }
+                    bool sceneSearchOpen = hasSearch && (hasAnyMatchingObj || hasAnyMatchingCol || hasAnyMatchingMkr);
+                    bool effectiveSceneOpen = !slot.SceneCollapsed || sceneSearchOpen;
+                    ImGui.SetNextItemOpen(effectiveSceneOpen, ImGuiCond.Always);
 
                     bool boldHdr = isActiveScene && EditorUi.PushSemiBold();
                     if (isActiveScene)
@@ -4521,6 +4566,24 @@ public sealed unsafe class LevelWorkspace
 
                     EditorUi.PopFont(boldHdr);
                     ImGui.PopStyleColor(3);
+
+                    if (sceneOpen != effectiveSceneOpen)
+                    {
+                        if (!sceneSearchOpen)
+                        {
+                            slot.SceneCollapsed = !sceneOpen;
+                            UpdateHierarchyAllExpandedFlag();
+                        }
+                        else
+                        {
+                            sceneOpen = true;
+                        }
+                    }
+
+                    if (sceneSearchOpen && ImGui.IsItemHovered(EditorUi.TooltipHoveredFlags))
+                    {
+                        EditorUi.Tooltip("Expanded by active search filter");
+                    }
 
                     // Right-click context menu on scene header
                     if (ImGui.BeginPopupContextItem("SceneContextMenu"))
@@ -4644,7 +4707,8 @@ public sealed unsafe class LevelWorkspace
                             "Objects",
                             doc.Objects.Count,
                             effectiveObjectsOpen,
-                            out bool objectsToggled);
+                            out bool objectsToggled,
+                            disclosureLocked: objectsSearchOpen);
                         if (objectsToggled && !objectsSearchOpen)
                         {
                             slot.ObjectsSectionCollapsed = !slot.ObjectsSectionCollapsed;
@@ -4676,7 +4740,8 @@ public sealed unsafe class LevelWorkspace
                             "Colliders",
                             doc.Colliders.Count,
                             effectiveCollidersOpen,
-                            out bool collidersToggled);
+                            out bool collidersToggled,
+                            disclosureLocked: collidersSearchOpen);
                         if (collidersToggled && !collidersSearchOpen)
                         {
                             slot.CollidersSectionCollapsed = !slot.CollidersSectionCollapsed;
@@ -4764,7 +4829,8 @@ public sealed unsafe class LevelWorkspace
                             "Markers",
                             doc.Markers.Count,
                             effectiveMarkersOpen,
-                            out bool markersToggled);
+                            out bool markersToggled,
+                            disclosureLocked: markersSearchOpen);
                         if (markersToggled && !markersSearchOpen)
                         {
                             slot.MarkersSectionCollapsed = !slot.MarkersSectionCollapsed;
@@ -4857,10 +4923,14 @@ public sealed unsafe class LevelWorkspace
             _lastVisibleHierarchyRowCount = _visibleHierarchyRows.Count;
             _lastHierarchyContentHeight = MathF.Max(0f, ImGui.GetCursorPosY() - startCursorY);
 
+            ImGuiIOPtr navIo = ImGui.GetIO();
             if (!anyTreeMutated &&
                 ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
-                !ImGui.GetIO().WantTextInput &&
-                !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId))
+                !navIo.WantTextInput &&
+                !navIo.KeyCtrl &&
+                !navIo.KeyAlt &&
+                !navIo.KeySuper &&
+                !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
             {
                 bool navUp = ImGui.IsKeyPressed(ImGuiKey.UpArrow);
                 bool navDown = ImGui.IsKeyPressed(ImGuiKey.DownArrow);
@@ -4871,8 +4941,6 @@ public sealed unsafe class LevelWorkspace
                     HandleHierarchyKeyboardStep(navUp, navDown, navLeft, navRight);
                 }
             }
-
-            _hierarchyExpandAllMode = 0;
         }
 
         ImGui.EndChild();
@@ -5495,7 +5563,9 @@ public sealed unsafe class LevelWorkspace
                 }
             }
 
+            ActiveScene.SceneCollapsed = false;
             ActiveScene.ObjectsSectionCollapsed = false;
+            UpdateHierarchyAllExpandedFlag();
             SetSelection(_activeSceneIndex, LevelSelectionKind.Object, tilemapRootIndex);
             if (commitUndo)
             {
@@ -5533,12 +5603,14 @@ public sealed unsafe class LevelWorkspace
             copy.Position += new Vec3(0.75f, 0f, 0f);
             doc.Objects.Add(copy);
             _selectionIndex = doc.Objects.Count - 1;
+            SelectedScene.SceneCollapsed = false;
             SelectedScene.ObjectsSectionCollapsed = false;
             if (copy.ParentIndex >= 0)
             {
                 ExpandObjectAncestors(_selectedSceneIndex, copy.ParentIndex, includeSelf: true);
             }
 
+            UpdateHierarchyAllExpandedFlag();
             doc.CommitUndo();
             _sceneDirty = true;
             log.Info($"Duplicated object '{newName}' in '{doc.DisplayName}'.");
@@ -5552,6 +5624,9 @@ public sealed unsafe class LevelWorkspace
             copy.Center += new Vec3(0.75f, 0f, 0f);
             doc.Colliders.Add(copy);
             _selectionIndex = doc.Colliders.Count - 1;
+            SelectedScene.SceneCollapsed = false;
+            SelectedScene.CollidersSectionCollapsed = false;
+            UpdateHierarchyAllExpandedFlag();
             doc.CommitUndo();
             log.Info($"Duplicated collider '{newName}' in '{doc.DisplayName}'.");
         }
@@ -5578,6 +5653,9 @@ public sealed unsafe class LevelWorkspace
 
             doc.Markers.Add(copy);
             _selectionIndex = doc.Markers.Count - 1;
+            SelectedScene.SceneCollapsed = false;
+            SelectedScene.MarkersSectionCollapsed = false;
+            UpdateHierarchyAllExpandedFlag();
             doc.CommitUndo();
             log.Info($"Duplicated marker '{newName}' in '{doc.DisplayName}'.");
         }
@@ -5665,8 +5743,12 @@ public sealed unsafe class LevelWorkspace
         }
 
         _gizmoDrag = default;
-        if (!_scenes[sceneIndex].Doc.TryUndo())
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        EnsureSceneCollapseSynced(slot);
+        CaptureCollapsedObjectIdentities(slot, _undoCollapseIdentitiesScratch);
+        if (!slot.Doc.TryUndo())
         {
+            _undoCollapseIdentitiesScratch.Clear();
             return false;
         }
 
@@ -5675,7 +5757,9 @@ public sealed unsafe class LevelWorkspace
             UnlockInspector();
         }
 
-        PruneCollapsedObjects(sceneIndex);
+        RestoreCollapsedObjectIdentities(slot, _undoCollapseIdentitiesScratch);
+        _undoCollapseIdentitiesScratch.Clear();
+        UpdateHierarchyAllExpandedFlag();
         _sceneDirty = true;
         InvalidateLookResolutionCache();
         ValidateSelection();
@@ -5690,8 +5774,12 @@ public sealed unsafe class LevelWorkspace
         }
 
         _gizmoDrag = default;
-        if (!_scenes[sceneIndex].Doc.TryRedo())
+        LevelSceneSlot slot = _scenes[sceneIndex];
+        EnsureSceneCollapseSynced(slot);
+        CaptureCollapsedObjectIdentities(slot, _undoCollapseIdentitiesScratch);
+        if (!slot.Doc.TryRedo())
         {
+            _undoCollapseIdentitiesScratch.Clear();
             return false;
         }
 
@@ -5700,7 +5788,9 @@ public sealed unsafe class LevelWorkspace
             UnlockInspector();
         }
 
-        PruneCollapsedObjects(sceneIndex);
+        RestoreCollapsedObjectIdentities(slot, _undoCollapseIdentitiesScratch);
+        _undoCollapseIdentitiesScratch.Clear();
+        UpdateHierarchyAllExpandedFlag();
         _sceneDirty = true;
         InvalidateLookResolutionCache();
         ValidateSelection();
@@ -5748,12 +5838,14 @@ public sealed unsafe class LevelWorkspace
         }
 
         doc.Objects.Add(obj);
+        ActiveScene.SceneCollapsed = false;
         ActiveScene.ObjectsSectionCollapsed = false;
         if (obj.ParentIndex >= 0)
         {
             ExpandObjectAncestors(_activeSceneIndex, obj.ParentIndex, includeSelf: true);
         }
 
+        UpdateHierarchyAllExpandedFlag();
         SetSelection(_activeSceneIndex, LevelSelectionKind.Object, doc.Objects.Count - 1);
         doc.CommitUndo();
         _sceneDirty = true;
@@ -5776,7 +5868,9 @@ public sealed unsafe class LevelWorkspace
             LayerMask = 1u,
             IsTrigger = 0,
         });
+        ActiveScene.SceneCollapsed = false;
         ActiveScene.CollidersSectionCollapsed = false;
+        UpdateHierarchyAllExpandedFlag();
         SetSelection(_activeSceneIndex, LevelSelectionKind.Collider, doc.Colliders.Count - 1);
         doc.CommitUndo();
     }
@@ -5799,9 +5893,89 @@ public sealed unsafe class LevelWorkspace
             PropertyStart = 0,
             PropertyCount = 0,
         });
+        ActiveScene.SceneCollapsed = false;
         ActiveScene.MarkersSectionCollapsed = false;
+        UpdateHierarchyAllExpandedFlag();
         SetSelection(_activeSceneIndex, LevelSelectionKind.Marker, doc.Markers.Count - 1);
         doc.CommitUndo();
+    }
+
+    private static void CaptureCollapsedObjectIdentities(LevelSceneSlot slot, List<HierarchyCollapsedIdentity> dst)
+    {
+        dst.Clear();
+        if (slot.CollapsedObjectIndices.Count == 0)
+        {
+            return;
+        }
+
+        List<LevelObjectData> objs = slot.Doc.Objects;
+        int count = objs.Count;
+        foreach (int idx in slot.CollapsedObjectIndices)
+        {
+            if ((uint)idx >= (uint)count)
+            {
+                continue;
+            }
+
+            LevelObjectData target = objs[idx];
+            int rank = 0;
+            for (int j = 0; j < idx; j++)
+            {
+                if (objs[j].Id == target.Id && objs[j].Name.Equals(target.Name))
+                {
+                    rank++;
+                }
+            }
+
+            dst.Add(new HierarchyCollapsedIdentity(target.Id, target.Name, rank));
+        }
+    }
+
+    private void RestoreCollapsedObjectIdentities(LevelSceneSlot slot, List<HierarchyCollapsedIdentity> saved)
+    {
+        slot.CollapsedObjectIndices.Clear();
+        if (saved.Count == 0)
+        {
+            return;
+        }
+
+        RebuildObjectTreeScratch(slot.Doc);
+        List<LevelObjectData> objs = slot.Doc.Objects;
+        int count = objs.Count;
+        for (int s = 0; s < saved.Count; s++)
+        {
+            HierarchyCollapsedIdentity ident = saved[s];
+            int seen = 0;
+            int fallbackIdx = -1;
+            for (int i = 0; i < count; i++)
+            {
+                if (objs[i].Id == ident.Id && objs[i].Name.Equals(ident.Name))
+                {
+                    if (seen == ident.OccurrenceRank)
+                    {
+                        if (_objectTreeScratch.HasChildren(i))
+                        {
+                            slot.CollapsedObjectIndices.Add(i);
+                        }
+
+                        fallbackIdx = -1;
+                        break;
+                    }
+
+                    if (fallbackIdx < 0 && _objectTreeScratch.HasChildren(i) && !slot.CollapsedObjectIndices.Contains(i))
+                    {
+                        fallbackIdx = i;
+                    }
+
+                    seen++;
+                }
+            }
+
+            if (fallbackIdx >= 0)
+            {
+                slot.CollapsedObjectIndices.Add(fallbackIdx);
+            }
+        }
     }
 
     private void EnsureSceneCollapseSynced(LevelSceneSlot slot)
@@ -5809,10 +5983,13 @@ public sealed unsafe class LevelWorkspace
         if (slot.LastObservedDocLoadRevision != slot.Doc.LoadRevision)
         {
             slot.CollapsedObjectIndices.Clear();
+            slot.SceneCollapsed = false;
             slot.ObjectsSectionCollapsed = false;
             slot.CollidersSectionCollapsed = false;
             slot.MarkersSectionCollapsed = false;
             slot.LastObservedDocLoadRevision = slot.Doc.LoadRevision;
+            _visibleHierarchyRows.Clear();
+            UpdateHierarchyAllExpandedFlag();
         }
     }
 
@@ -5853,8 +6030,18 @@ public sealed unsafe class LevelWorkspace
         for (int s = 0; s < _scenes.Count; s++)
         {
             LevelSceneSlot slot = _scenes[s];
-            EnsureSceneCollapseSynced(slot);
-            if (!slot.ObjectsSectionCollapsed || !slot.CollidersSectionCollapsed || !slot.MarkersSectionCollapsed)
+            if (slot.LastObservedDocLoadRevision != slot.Doc.LoadRevision)
+            {
+                slot.CollapsedObjectIndices.Clear();
+                slot.SceneCollapsed = false;
+                slot.ObjectsSectionCollapsed = false;
+                slot.CollidersSectionCollapsed = false;
+                slot.MarkersSectionCollapsed = false;
+                slot.LastObservedDocLoadRevision = slot.Doc.LoadRevision;
+            }
+
+            if (!slot.SceneCollapsed &&
+                (!slot.ObjectsSectionCollapsed || !slot.CollidersSectionCollapsed || !slot.MarkersSectionCollapsed))
             {
                 anyExpanded = true;
                 break;
@@ -5905,15 +6092,18 @@ public sealed unsafe class LevelWorkspace
         }
 
         bool anyDescendant = false;
-        int child = _objectTreeScratch.GetFirstChild(index);
-        while (child >= 0)
+        if (depth < HierarchyTreeIndex.MaxDepth)
         {
-            if (PropagateObjSearchMask(child, depth + 1))
+            int child = _objectTreeScratch.GetFirstChild(index);
+            while (child >= 0)
             {
-                anyDescendant = true;
-            }
+                if (PropagateObjSearchMask(child, depth + 1))
+                {
+                    anyDescendant = true;
+                }
 
-            child = _objectTreeScratch.GetNextSibling(child);
+                child = _objectTreeScratch.GetNextSibling(child);
+            }
         }
 
         if (anyDescendant)
@@ -5986,7 +6176,16 @@ public sealed unsafe class LevelWorkspace
             RebuildObjectTreeAndPrune(slot);
             ComputeObjectSearchMatchMask(doc, hasSearch);
 
-            bool effectiveObjectsOpen = !slot.ObjectsSectionCollapsed || (hasSearch && HasAnyMatchingObjectInMask(doc.Objects.Count));
+            bool hasAnyMatchingObj = !hasSearch || HasAnyMatchingObjectInMask(doc.Objects.Count);
+            bool hasAnyMatchingCol = !hasSearch || HasAnyMatchingCollider(doc);
+            bool hasAnyMatchingMkr = !hasSearch || HasAnyMatchingMarker(doc);
+            bool sceneSearchOpen = hasSearch && (hasAnyMatchingObj || hasAnyMatchingCol || hasAnyMatchingMkr);
+            if (slot.SceneCollapsed && !sceneSearchOpen)
+            {
+                continue;
+            }
+
+            bool effectiveObjectsOpen = !slot.ObjectsSectionCollapsed || (hasSearch && hasAnyMatchingObj);
             if (effectiveObjectsOpen)
             {
                 for (int i = 0; i < doc.Objects.Count; i++)
@@ -5998,7 +6197,7 @@ public sealed unsafe class LevelWorkspace
                 }
             }
 
-            bool effectiveCollidersOpen = !slot.CollidersSectionCollapsed || (hasSearch && HasAnyMatchingCollider(doc));
+            bool effectiveCollidersOpen = !slot.CollidersSectionCollapsed || (hasSearch && hasAnyMatchingCol);
             if (effectiveCollidersOpen)
             {
                 for (int i = 0; i < doc.Colliders.Count; i++)
@@ -6011,7 +6210,7 @@ public sealed unsafe class LevelWorkspace
                 }
             }
 
-            bool effectiveMarkersOpen = !slot.MarkersSectionCollapsed || (hasSearch && HasAnyMatchingMarker(doc));
+            bool effectiveMarkersOpen = !slot.MarkersSectionCollapsed || (hasSearch && hasAnyMatchingMkr);
             if (effectiveMarkersOpen)
             {
                 for (int i = 0; i < doc.Markers.Count; i++)
@@ -6040,7 +6239,7 @@ public sealed unsafe class LevelWorkspace
 
         _visibleHierarchyRows.Add(new VisibleLevelHierarchyRow(sceneIdx, LevelSelectionKind.Object, index));
 
-        bool hasChildren = _objectTreeScratch.HasChildren(index);
+        bool hasChildren = depth < HierarchyTreeIndex.MaxDepth && _objectTreeScratch.HasChildren(index);
         bool isCollapsed = hasChildren && slot.CollapsedObjectIndices.Contains(index);
         bool effectiveExpanded = !isCollapsed || (hasSearch && HasObjSearchMatchInDescendants(index));
         if (hasChildren && effectiveExpanded)
@@ -6070,7 +6269,7 @@ public sealed unsafe class LevelWorkspace
 
         LevelObjectData obj = doc.Objects[index];
         string rawLabel = obj.Name.Length > 0 ? obj.Name.ToString() : $"Object_{index}";
-        bool hasChildren = _objectTreeScratch.HasChildren(index);
+        bool hasChildren = depth < HierarchyTreeIndex.MaxDepth && _objectTreeScratch.HasChildren(index);
         int descendantCount = hasChildren ? _objectTreeScratch.GetDescendantCount(index) : 0;
         bool isCollapsed = hasChildren && slot.CollapsedObjectIndices.Contains(index);
         bool searchForcedOpen = hasChildren && hasSearch && HasObjSearchMatchInDescendants(index);
@@ -6099,7 +6298,8 @@ public sealed unsafe class LevelWorkspace
                 hasChildren: hasChildren,
                 isExpanded: effectiveExpanded,
                 reserveDisclosureSlot: true,
-                hiddenDescendantCount: descendantCount);
+                hiddenDescendantCount: descendantCount,
+                disclosureLocked: searchForcedOpen);
 
             if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
             {
@@ -6655,6 +6855,7 @@ public sealed unsafe class LevelWorkspace
             doc.Objects[idx] = obj;
             if (parentChanged)
             {
+                slot.SceneCollapsed = false;
                 if (newParentIndex >= 0)
                 {
                     slot.ObjectsSectionCollapsed = false;
@@ -7481,7 +7682,9 @@ public sealed unsafe class LevelWorkspace
 
         doc.Objects.Add(obj);
         doc.TilemapPath = string.Empty;
+        _scenes[sceneIndex].SceneCollapsed = false;
         _scenes[sceneIndex].ObjectsSectionCollapsed = false;
+        UpdateHierarchyAllExpandedFlag();
         SetSelection(sceneIndex, LevelSelectionKind.Object, doc.Objects.Count - 1);
         doc.CommitUndo();
         _sceneDirty = true;
