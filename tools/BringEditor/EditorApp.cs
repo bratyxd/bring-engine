@@ -18031,17 +18031,71 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Expected _hierarchyAllExpanded == false after SetAllHierarchyExpanded(false).");
             }
 
+            // Regression: collapsing a parent object and hovering/scrolling across Objects, Colliders, and Markers
+            // with overlapping 0-based indices MUST NOT trigger Dear ImGui's duplicate-ID conflict error (##Tooltip_Error)!
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            LevelDocument idDoc = levelWs.Scenes[0].Doc;
+            idDoc.Objects.Add(MakeObj("Environment", -1));
+            for (int c = 0; c < 5; c++)
+            {
+                idDoc.Objects.Add(MakeObj($"env_{c}", 0, LevelObjectKind.GltfModel));
+            }
+
+            idDoc.Objects.Add(MakeObj("Props", -1)); // index 6 — matches Colliders[6] and Markers[6]!
+            for (int c = 0; c < 4; c++)
+            {
+                idDoc.Objects.Add(MakeObj($"prop_{c}", 6, LevelObjectKind.GltfModel));
+            }
+
+            for (int c = 0; c < 8; c++)
+            {
+                idDoc.Colliders.Add(new LevelColliderData { Id = StringId.Hash($"col_{c}"), Name = FixedString64.From($"col_{c}"), Kind = LevelColliderKind.Box3D });
+                idDoc.Markers.Add(new LevelMarkerData { Id = StringId.Hash($"mk_{c}"), Name = FixedString64.From($"mk_{c}"), Kind = StringId.Hash("Spawn"), KindText = FixedString64.From("Spawn") });
+            }
+
+            idDoc.CommitUndo();
+            levelWs.SetObjectCollapsed(0, 6, true); // Collapse Props (index 6)
+            for (float scanY = 110f; scanY <= 580f; scanY += 16f)
+            {
+                io.AddMousePosEvent(130f, scanY);
+                if (MathF.Abs(scanY - 254f) < 1f)
+                {
+                    io.AddMouseWheelEvent(0f, -1f);
+                }
+
+                DrawLevelHierarchyFrame();
+                DrawLevelHierarchyFrame();
+                if (hierCtx.Handle->HoveredIdPreviousFrameItemCount > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"LevelHierarchy ImGui ID conflict detected at y={scanY} (HoveredId=0x{hierCtx.Handle->HoveredIdPreviousFrame:X8}, ItemCount={hierCtx.Handle->HoveredIdPreviousFrameItemCount}).");
+                }
+            }
+
+            io.AddMousePosEvent(-1000f, -1000f);
+            DrawLevelHierarchyFrame();
+            ImGuiWindowPtr errTooltipWin = ImGuiP.FindWindowByName("##Tooltip_Error");
+            if (errTooltipWin.Handle != null && errTooltipWin.Active)
+            {
+                throw new InvalidOperationException("LevelHierarchy triggered Dear ImGui ##Tooltip_Error on collapsed parent hover/scroll.");
+            }
+
             // Save & ReloadSceneAt resets collapse state cleanly
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            LevelDocument reloadDoc = levelWs.Scenes[0].Doc;
+            reloadDoc.Objects.Add(MakeObj("ReloadRoot", -1));
+            reloadDoc.Objects.Add(MakeObj("ReloadChild", 0, LevelObjectKind.GltfModel));
+            reloadDoc.CommitUndo();
             string saveLvPath = Path.Combine(tempRoot, "hier_reload_test.blevel.json");
-            if (!levelWs.Scenes[scene1Idx].Doc.SaveAs(saveLvPath, out string saveLvErr))
+            if (!reloadDoc.SaveAs(saveLvPath, out string saveLvErr))
             {
                 throw new InvalidOperationException($"Failed to save test level: {saveLvErr}");
             }
 
-            levelWs.SetObjectCollapsed(scene1Idx, 0, true);
-            if (!levelWs.ReloadSceneAt(scene1Idx, out string reloadLvErr) ||
-                levelWs.GetCollapsedObjectCountForTest(scene1Idx) != 0 ||
-                levelWs.IsSceneCollapsed(scene1Idx))
+            levelWs.SetObjectCollapsed(0, 0, true);
+            if (!levelWs.ReloadSceneAt(0, out string reloadLvErr) ||
+                levelWs.GetCollapsedObjectCountForTest(0) != 0 ||
+                levelWs.IsSceneCollapsed(0))
             {
                 throw new InvalidOperationException($"ReloadSceneAt failed to clear stale collapse state: {reloadLvErr}");
             }

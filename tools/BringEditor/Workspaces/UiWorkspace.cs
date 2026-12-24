@@ -3218,137 +3218,142 @@ public sealed unsafe class UiWorkspace
         _visibleHierarchyNodes.Add(index);
 
         ImGui.PushID(index);
-        bool vis = node.Visible != 0;
-        bool selected = _selectedNodeIndex == index;
-        HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
-            _hierarchyRowCounter++,
-            depth,
-            GetUiKindIcon(node.Kind),
-            GetUiKindColor(node.Kind),
-            label,
-            selected,
-            muted: !vis,
-            showEye: true,
-            ref vis,
-            showFocusButton: false,
-            contextPopupId: "UiNodeRowCtx",
-            tooltip: $"{node.Kind} · id: {node.IdText}",
-            hasChildren: hasChildren,
-            isExpanded: effectiveExpanded,
-            reserveDisclosureSlot: true,
-            hiddenDescendantCount: descendantCount,
-            disclosureLocked: searchForcedOpen);
-
-        if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
+        try
         {
-            if (isCollapsed)
+            bool vis = node.Visible != 0;
+            bool selected = _selectedNodeIndex == index;
+            HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                _hierarchyRowCounter++,
+                depth,
+                GetUiKindIcon(node.Kind),
+                GetUiKindColor(node.Kind),
+                label,
+                selected,
+                muted: !vis,
+                showEye: true,
+                ref vis,
+                showFocusButton: false,
+                contextPopupId: "UiNodeRowCtx",
+                tooltip: $"{node.Kind} · id: {node.IdText}",
+                hasChildren: hasChildren,
+                isExpanded: effectiveExpanded,
+                reserveDisclosureSlot: true,
+                hiddenDescendantCount: descendantCount,
+                disclosureLocked: searchForcedOpen);
+
+            if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
             {
-                _collapsedNodeIndices.Remove(index);
-                isCollapsed = false;
-            }
-            else
-            {
-                _collapsedNodeIndices.Add(index);
-                isCollapsed = true;
-            }
-
-            effectiveExpanded = !isCollapsed;
-            UpdateHierarchyAllExpandedFlag();
-        }
-
-        if (rowRes.VisibilityToggled)
-        {
-            node.Visible = (byte)(vis ? 1 : 0);
-            Doc.Nodes[index] = node;
-            Doc.CommitUndo();
-            _layoutDirty = true;
-        }
-
-        if (rowRes.SelectedClicked)
-        {
-            _selectedNodeIndex = index;
-        }
-
-        if (ImGui.BeginPopup("UiNodeRowCtx"))
-        {
-            _selectedNodeIndex = index;
-            if (hasChildren && !searchForcedOpen)
-            {
-                string toggleLabel = isCollapsed
-                    ? $"{EditorIcons.ChevronRight}  Expand ({descendantCount})"
-                    : $"{EditorIcons.ChevronDown}  Collapse ({descendantCount})";
-                if (ImGui.MenuItem(toggleLabel))
+                if (isCollapsed)
                 {
-                    if (isCollapsed)
+                    _collapsedNodeIndices.Remove(index);
+                    isCollapsed = false;
+                }
+                else
+                {
+                    _collapsedNodeIndices.Add(index);
+                    isCollapsed = true;
+                }
+
+                effectiveExpanded = !isCollapsed;
+                UpdateHierarchyAllExpandedFlag();
+            }
+
+            if (rowRes.VisibilityToggled)
+            {
+                node.Visible = (byte)(vis ? 1 : 0);
+                Doc.Nodes[index] = node;
+                Doc.CommitUndo();
+                _layoutDirty = true;
+            }
+
+            if (rowRes.SelectedClicked)
+            {
+                _selectedNodeIndex = index;
+            }
+
+            if (ImGui.BeginPopup("UiNodeRowCtx"))
+            {
+                _selectedNodeIndex = index;
+                if (hasChildren && !searchForcedOpen)
+                {
+                    string toggleLabel = isCollapsed
+                        ? $"{EditorIcons.ChevronRight}  Expand ({descendantCount})"
+                        : $"{EditorIcons.ChevronDown}  Collapse ({descendantCount})";
+                    if (ImGui.MenuItem(toggleLabel))
                     {
-                        _collapsedNodeIndices.Remove(index);
-                        isCollapsed = false;
-                    }
-                    else
-                    {
-                        _collapsedNodeIndices.Add(index);
-                        isCollapsed = true;
+                        if (isCollapsed)
+                        {
+                            _collapsedNodeIndices.Remove(index);
+                            isCollapsed = false;
+                        }
+                        else
+                        {
+                            _collapsedNodeIndices.Add(index);
+                            isCollapsed = true;
+                        }
+
+                        effectiveExpanded = !isCollapsed;
+                        UpdateHierarchyAllExpandedFlag();
                     }
 
-                    effectiveExpanded = !isCollapsed;
-                    UpdateHierarchyAllExpandedFlag();
+                    ImGui.Separator();
+                }
+
+                if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                {
+                    DuplicateSelected(log);
+                    treeMutated = true;
+                }
+
+                if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Up"))
+                {
+                    _selectedNodeIndex = MoveNodeSibling(index, -1);
+                    Doc.CommitUndo();
+                    _layoutDirty = true;
+                    treeMutated = true;
+                }
+
+                if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Down"))
+                {
+                    _selectedNodeIndex = MoveNodeSibling(index, 1);
+                    Doc.CommitUndo();
+                    _layoutDirty = true;
+                    treeMutated = true;
+                }
+
+                if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Widget" : EditorIcons.Eye + "  Show Widget"))
+                {
+                    UiLayoutNodeData cur = Doc.Nodes[index];
+                    cur.Visible = (byte)(cur.Visible != 0 ? 0 : 1);
+                    Doc.Nodes[index] = cur;
+                    Doc.CommitUndo();
+                    _layoutDirty = true;
                 }
 
                 ImGui.Separator();
+                if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                {
+                    DeleteSelected(log);
+                    treeMutated = true;
+                }
+
+                ImGui.EndPopup();
             }
 
-            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+            if (!treeMutated && hasChildren && effectiveExpanded)
             {
-                DuplicateSelected(log);
-                treeMutated = true;
+                int child = _uiTreeScratch.GetFirstChild(index);
+                while (child >= 0 && !treeMutated)
+                {
+                    DrawUiTreeNode(child, depth + 1, hasSearch, log, ref treeMutated);
+                    child = _uiTreeScratch.GetNextSibling(child);
+                }
             }
-
-            if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Up"))
-            {
-                _selectedNodeIndex = MoveNodeSibling(index, -1);
-                Doc.CommitUndo();
-                _layoutDirty = true;
-                treeMutated = true;
-            }
-
-            if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Down"))
-            {
-                _selectedNodeIndex = MoveNodeSibling(index, 1);
-                Doc.CommitUndo();
-                _layoutDirty = true;
-                treeMutated = true;
-            }
-
-            if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Widget" : EditorIcons.Eye + "  Show Widget"))
-            {
-                UiLayoutNodeData cur = Doc.Nodes[index];
-                cur.Visible = (byte)(cur.Visible != 0 ? 0 : 1);
-                Doc.Nodes[index] = cur;
-                Doc.CommitUndo();
-                _layoutDirty = true;
-            }
-
-            ImGui.Separator();
-            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
-            {
-                DeleteSelected(log);
-                treeMutated = true;
-            }
-
-            ImGui.EndPopup();
         }
-
-        if (!treeMutated && hasChildren && effectiveExpanded)
+        finally
         {
-            int child = _uiTreeScratch.GetFirstChild(index);
-            while (child >= 0 && !treeMutated)
-            {
-                DrawUiTreeNode(child, depth + 1, hasSearch, log, ref treeMutated);
-                child = _uiTreeScratch.GetNextSibling(child);
-            }
+            ImGui.PopID();
         }
-
-        ImGui.PopID();
     }
 
     private static string GetUiKindIcon(UiNodeKind kind) => kind switch

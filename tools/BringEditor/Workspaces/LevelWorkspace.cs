@@ -4719,16 +4719,23 @@ public sealed unsafe class LevelWorkspace
                         if (effectiveObjectsOpen)
                         {
                             _hierarchyRowCounter = 0;
+                            ImGui.PushID((int)LevelSelectionKind.Object);
                             ImGui.Indent(objIndent);
-                            for (int i = 0; i < doc.Objects.Count && !anyTreeMutated; i++)
+                            try
                             {
-                                if (_objectTreeScratch.IsRoot(i))
+                                for (int i = 0; i < doc.Objects.Count && !anyTreeMutated; i++)
                                 {
-                                    DrawObjectTreeNode(s, i, 0, hasSearch, log, ref anyTreeMutated);
+                                    if (_objectTreeScratch.IsRoot(i))
+                                    {
+                                        DrawObjectTreeNode(s, i, 0, hasSearch, log, ref anyTreeMutated);
+                                    }
                                 }
                             }
-
-                            ImGui.Unindent(objIndent);
+                            finally
+                            {
+                                ImGui.Unindent(objIndent);
+                                ImGui.PopID();
+                            }
                         }
 
                         bool collidersSearchOpen = hasSearch && hasAnyMatchingCol;
@@ -4752,72 +4759,84 @@ public sealed unsafe class LevelWorkspace
                         if (effectiveCollidersOpen)
                         {
                             _hierarchyRowCounter = 0;
+                            ImGui.PushID((int)LevelSelectionKind.Collider);
                             ImGui.Indent(flatIndent);
-                            for (int i = 0; i < doc.Colliders.Count && !anyTreeMutated; i++)
+                            try
                             {
-                                LevelColliderData c = doc.Colliders[i];
-                                string rawLabel = c.Name.Length > 0 ? c.Name.ToString() : $"Collider_{i}";
-                                if (!MatchesSearch(rawLabel))
+                                for (int i = 0; i < doc.Colliders.Count && !anyTreeMutated; i++)
                                 {
-                                    continue;
-                                }
-
-                                _visibleHierarchyRows.Add(new VisibleLevelHierarchyRow(s, LevelSelectionKind.Collider, i));
-                                bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
-                                ImGui.PushID(i);
-                                bool dummyVis = true;
-                                HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
-                                    _hierarchyRowCounter++,
-                                    depth: 0,
-                                    EditorIcons.SquareDashed,
-                                    EditorTheme.KindCollider,
-                                    rawLabel,
-                                    selected,
-                                    muted: false,
-                                    showEye: false,
-                                    ref dummyVis,
-                                    showFocusButton: true,
-                                    contextPopupId: "ColRowCtx",
-                                    tooltip: $"Collider · {c.Kind}");
-
-                                if (rowRes.SelectedClicked)
-                                {
-                                    SetSelection(s, LevelSelectionKind.Collider, i);
-                                }
-
-                                if (rowRes.FocusClicked)
-                                {
-                                    QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
-                                }
-
-                                if (ImGui.BeginPopup("ColRowCtx"))
-                                {
-                                    SetSelection(s, LevelSelectionKind.Collider, i);
-                                    if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                    LevelColliderData c = doc.Colliders[i];
+                                    string rawLabel = c.Name.Length > 0 ? c.Name.ToString() : $"Collider_{i}";
+                                    if (!MatchesSearch(rawLabel))
                                     {
-                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                        continue;
                                     }
 
-                                    if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                    _visibleHierarchyRows.Add(new VisibleLevelHierarchyRow(s, LevelSelectionKind.Collider, i));
+                                    bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Collider && _selectionIndex == i;
+                                    ImGui.PushID(i);
+                                    try
                                     {
-                                        DuplicateSelected(log);
-                                        anyTreeMutated = true;
-                                    }
+                                        bool dummyVis = true;
+                                        HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                                            _hierarchyRowCounter++,
+                                            depth: 0,
+                                            EditorIcons.SquareDashed,
+                                            EditorTheme.KindCollider,
+                                            rawLabel,
+                                            selected,
+                                            muted: false,
+                                            showEye: false,
+                                            ref dummyVis,
+                                            showFocusButton: true,
+                                            contextPopupId: "ColRowCtx",
+                                            tooltip: $"Collider · {c.Kind}");
 
-                                    ImGui.Separator();
-                                    if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                        if (rowRes.SelectedClicked)
+                                        {
+                                            SetSelection(s, LevelSelectionKind.Collider, i);
+                                        }
+
+                                        if (rowRes.FocusClicked)
+                                        {
+                                            QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                        }
+
+                                        if (ImGui.BeginPopup("ColRowCtx"))
+                                        {
+                                            SetSelection(s, LevelSelectionKind.Collider, i);
+                                            if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                            {
+                                                QueueFocusFromHierarchy(s, LevelSelectionKind.Collider, i);
+                                            }
+
+                                            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                            {
+                                                DuplicateSelected(log);
+                                                anyTreeMutated = true;
+                                            }
+
+                                            ImGui.Separator();
+                                            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                            {
+                                                DeleteSelected(log);
+                                                anyTreeMutated = true;
+                                            }
+
+                                            ImGui.EndPopup();
+                                        }
+                                    }
+                                    finally
                                     {
-                                        DeleteSelected(log);
-                                        anyTreeMutated = true;
+                                        ImGui.PopID();
                                     }
-
-                                    ImGui.EndPopup();
                                 }
-
+                            }
+                            finally
+                            {
+                                ImGui.Unindent(flatIndent);
                                 ImGui.PopID();
                             }
-
-                            ImGui.Unindent(flatIndent);
                         }
 
                         bool markersSearchOpen = hasSearch && hasAnyMatchingMkr;
@@ -4841,73 +4860,85 @@ public sealed unsafe class LevelWorkspace
                         if (effectiveMarkersOpen)
                         {
                             _hierarchyRowCounter = 0;
+                            ImGui.PushID((int)LevelSelectionKind.Marker);
                             ImGui.Indent(flatIndent);
-                            for (int i = 0; i < doc.Markers.Count && !anyTreeMutated; i++)
+                            try
                             {
-                                LevelMarkerData mk = doc.Markers[i];
-                                string rawLabel = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{i}";
-                                if (!MatchesSearch(rawLabel))
+                                for (int i = 0; i < doc.Markers.Count && !anyTreeMutated; i++)
                                 {
-                                    continue;
-                                }
-
-                                _visibleHierarchyRows.Add(new VisibleLevelHierarchyRow(s, LevelSelectionKind.Marker, i));
-                                string rawKindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
-                                bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
-                                ImGui.PushID(i);
-                                bool dummyVis = true;
-                                HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
-                                    _hierarchyRowCounter++,
-                                    depth: 0,
-                                    EditorIcons.MapPin,
-                                    EditorTheme.KindMarker,
-                                    rawLabel,
-                                    selected,
-                                    muted: false,
-                                    showEye: false,
-                                    ref dummyVis,
-                                    showFocusButton: true,
-                                    contextPopupId: "MkrRowCtx",
-                                    tooltip: $"Marker · {rawKindTxt}");
-
-                                if (rowRes.SelectedClicked)
-                                {
-                                    SetSelection(s, LevelSelectionKind.Marker, i);
-                                }
-
-                                if (rowRes.FocusClicked)
-                                {
-                                    QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
-                                }
-
-                                if (ImGui.BeginPopup("MkrRowCtx"))
-                                {
-                                    SetSelection(s, LevelSelectionKind.Marker, i);
-                                    if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                    LevelMarkerData mk = doc.Markers[i];
+                                    string rawLabel = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{i}";
+                                    if (!MatchesSearch(rawLabel))
                                     {
-                                        QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                        continue;
                                     }
 
-                                    if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                    _visibleHierarchyRows.Add(new VisibleLevelHierarchyRow(s, LevelSelectionKind.Marker, i));
+                                    string rawKindTxt = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
+                                    bool selected = _selectedSceneIndex == s && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == i;
+                                    ImGui.PushID(i);
+                                    try
                                     {
-                                        DuplicateSelected(log);
-                                        anyTreeMutated = true;
-                                    }
+                                        bool dummyVis = true;
+                                        HierarchyRowResult rowRes = EditorUi.DrawHierarchyRow(
+                                            _hierarchyRowCounter++,
+                                            depth: 0,
+                                            EditorIcons.MapPin,
+                                            EditorTheme.KindMarker,
+                                            rawLabel,
+                                            selected,
+                                            muted: false,
+                                            showEye: false,
+                                            ref dummyVis,
+                                            showFocusButton: true,
+                                            contextPopupId: "MkrRowCtx",
+                                            tooltip: $"Marker · {rawKindTxt}");
 
-                                    ImGui.Separator();
-                                    if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                        if (rowRes.SelectedClicked)
+                                        {
+                                            SetSelection(s, LevelSelectionKind.Marker, i);
+                                        }
+
+                                        if (rowRes.FocusClicked)
+                                        {
+                                            QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                        }
+
+                                        if (ImGui.BeginPopup("MkrRowCtx"))
+                                        {
+                                            SetSelection(s, LevelSelectionKind.Marker, i);
+                                            if (ImGui.MenuItem(EditorIcons.Focus + "  Focus / Frame", "F"))
+                                            {
+                                                QueueFocusFromHierarchy(s, LevelSelectionKind.Marker, i);
+                                            }
+
+                                            if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
+                                            {
+                                                DuplicateSelected(log);
+                                                anyTreeMutated = true;
+                                            }
+
+                                            ImGui.Separator();
+                                            if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
+                                            {
+                                                DeleteSelected(log);
+                                                anyTreeMutated = true;
+                                            }
+
+                                            ImGui.EndPopup();
+                                        }
+                                    }
+                                    finally
                                     {
-                                        DeleteSelected(log);
-                                        anyTreeMutated = true;
+                                        ImGui.PopID();
                                     }
-
-                                    ImGui.EndPopup();
                                 }
-
+                            }
+                            finally
+                            {
+                                ImGui.Unindent(flatIndent);
                                 ImGui.PopID();
                             }
-
-                            ImGui.Unindent(flatIndent);
                         }
 
                         ImGui.Unindent(6f);
