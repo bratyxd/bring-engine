@@ -162,12 +162,26 @@ public sealed unsafe class UiWorkspace
     private float _viewportZoomPercent = 100f;
     private string _hierarchySearch = string.Empty;
     private int _hierarchyRowCounter;
+    private bool _hierarchyAllExpanded = true;
+    private readonly HashSet<int> _collapsedNodeIndices = new();
+    private readonly HierarchyTreeIndex _uiTreeScratch = new();
+    private readonly List<int> _collapseRemapScratch = new(32);
+    private readonly List<int> _visibleHierarchyNodes = new(64);
+    private byte[] _uiSearchMatchMask = Array.Empty<byte>();
+    private int _lastObservedDocLoadRevision;
+    private int _lastVisibleHierarchyRowCount;
+    private float _lastHierarchyContentHeight;
     private bool _inspectorLocked;
     private int _lockedNodeIndex = -1;
     private string _lastInteractionNote = "Design mode (click widgets to select)";
     private AssetPickerOption[] _cachedUiShaderOptions = s_builtInUiShaderOptions;
     private AssetBrowserPanel? _cachedUiShaderBrowser;
     private int _cachedUiShaderBrowserRevision = -1;
+
+    public UiWorkspace()
+    {
+        _lastObservedDocLoadRevision = Doc.LoadRevision;
+    }
 
     public int CanvasWidth => _canvasWidth;
 
@@ -227,20 +241,273 @@ public sealed unsafe class UiWorkspace
 
     public int MoveNodeSibling(int index, int delta)
     {
+        EnsureCollapseStateSyncedWithDoc();
         int newIdx = Doc.MoveNodeSibling(index, delta);
-        if (newIdx != index && _inspectorLocked)
+        if (newIdx != index)
         {
-            if (_lockedNodeIndex == index)
+            HierarchyCollapseSystem.SwapIndices(_collapsedNodeIndices, index, newIdx);
+            if (_inspectorLocked)
             {
-                _lockedNodeIndex = newIdx;
-            }
-            else if (_lockedNodeIndex == newIdx)
-            {
-                _lockedNodeIndex = index;
+                if (_lockedNodeIndex == index)
+                {
+                    _lockedNodeIndex = newIdx;
+                }
+                else if (_lockedNodeIndex == newIdx)
+                {
+                    _lockedNodeIndex = index;
+                }
             }
         }
 
         return newIdx;
+    }
+
+    public bool IsNodeCollapsed(int nodeIndex)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        return _collapsedNodeIndices.Contains(nodeIndex);
+    }
+
+    public bool SetNodeCollapsed(int nodeIndex, bool collapsed)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        RebuildUiTreeAndPrune();
+        if (collapsed)
+        {
+            if (!_uiTreeScratch.HasChildren(nodeIndex))
+            {
+                return false;
+            }
+
+            bool added = _collapsedNodeIndices.Add(nodeIndex);
+            UpdateHierarchyAllExpandedFlag();
+            return added;
+        }
+
+        bool removed = _collapsedNodeIndices.Remove(nodeIndex);
+        UpdateHierarchyAllExpandedFlag();
+        return removed;
+    }
+
+    public bool ToggleNodeCollapsed(int nodeIndex)
+    {
+        return SetNodeCollapsed(nodeIndex, !IsNodeCollapsed(nodeIndex));
+    }
+
+    public void ExpandNodeAncestors(int nodeIndex, bool includeSelf = false)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count || _collapsedNodeIndices.Count == 0)
+        {
+            return;
+        }
+
+        RebuildUiTreeScratch();
+        HierarchyCollapseSystem.ExpandAncestors(_collapsedNodeIndices, _uiTreeScratch, nodeIndex, includeSelf);
+        UpdateHierarchyAllExpandedFlag();
+    }
+
+    public void SetAllHierarchyExpanded(bool expanded)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        RebuildUiTreeScratch();
+        if (expanded)
+        {
+            HierarchyCollapseSystem.ExpandAll(_collapsedNodeIndices);
+        }
+        else
+        {
+            HierarchyCollapseSystem.CollapseAllParents(_collapsedNodeIndices, _uiTreeScratch);
+        }
+
+        _hierarchyAllExpanded = expanded;
+    }
+
+    public void ResetHierarchyCollapseState()
+    {
+        _collapsedNodeIndices.Clear();
+        _hierarchyAllExpanded = true;
+        _lastObservedDocLoadRevision = Doc.LoadRevision;
+    }
+
+    public void CollapseRepresentativeHierarchyForVerify()
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        RebuildUiTreeScratch();
+        HierarchyCollapseSystem.ApplyRepresentativeCollapsedPreset(_collapsedNodeIndices, _uiTreeScratch);
+        UpdateHierarchyAllExpandedFlag();
+    }
+
+    public bool ReparentNode(int nodeIndex, int newParentIndex)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        if ((uint)nodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        if (newParentIndex >= 0)
+        {
+            if ((uint)newParentIndex >= (uint)Doc.Nodes.Count ||
+                newParentIndex == nodeIndex ||
+                Doc.WouldCreateCycle(nodeIndex, newParentIndex))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            newParentIndex = -1;
+        }
+
+        UiLayoutNodeData node = Doc.Nodes[nodeIndex];
+        if (node.ParentIndex == newParentIndex)
+        {
+            return false;
+        }
+
+        node.ParentIndex = newParentIndex;
+        Doc.Nodes[nodeIndex] = node;
+        if (newParentIndex >= 0)
+        {
+            ExpandNodeAncestors(newParentIndex, includeSelf: true);
+        }
+
+        PruneCollapsedNodes();
+        Doc.CommitUndo();
+        _layoutDirty = true;
+        return true;
+    }
+
+    public bool HandleHierarchyKeyboardStep(bool up, bool down, bool left, bool right)
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        if (!up && !down && !left && !right)
+        {
+            return false;
+        }
+
+        RebuildUiTreeAndPrune();
+        bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
+        ComputeUiSearchMatchMask(hasSearch);
+        if (_visibleHierarchyNodes.Count == 0 && Doc.Nodes.Count > 0)
+        {
+            CollectVisibleUiNodesIntoList(hasSearch);
+        }
+
+        if (up || down)
+        {
+            if (_visibleHierarchyNodes.Count == 0)
+            {
+                return false;
+            }
+
+            int pos = _visibleHierarchyNodes.IndexOf(_selectedNodeIndex);
+            if (up)
+            {
+                _selectedNodeIndex = pos > 0
+                    ? _visibleHierarchyNodes[pos - 1]
+                    : (pos < 0 ? _visibleHierarchyNodes[_visibleHierarchyNodes.Count - 1] : _visibleHierarchyNodes[0]);
+            }
+            else
+            {
+                _selectedNodeIndex = (pos >= 0 && pos + 1 < _visibleHierarchyNodes.Count)
+                    ? _visibleHierarchyNodes[pos + 1]
+                    : (pos < 0 ? _visibleHierarchyNodes[0] : _visibleHierarchyNodes[_visibleHierarchyNodes.Count - 1]);
+            }
+
+            return true;
+        }
+
+        if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
+        {
+            return false;
+        }
+
+        if (left)
+        {
+            bool hasChildren = _uiTreeScratch.HasChildren(_selectedNodeIndex);
+            bool searchForced = hasSearch && HasSearchMatchInDescendants(_selectedNodeIndex);
+            if (hasChildren && !_collapsedNodeIndices.Contains(_selectedNodeIndex) && !searchForced)
+            {
+                _collapsedNodeIndices.Add(_selectedNodeIndex);
+                UpdateHierarchyAllExpandedFlag();
+                return true;
+            }
+
+            int parent = _uiTreeScratch.GetParent(_selectedNodeIndex);
+            if (parent >= 0)
+            {
+                _selectedNodeIndex = parent;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (right && _uiTreeScratch.HasChildren(_selectedNodeIndex))
+        {
+            if (_collapsedNodeIndices.Contains(_selectedNodeIndex))
+            {
+                _collapsedNodeIndices.Remove(_selectedNodeIndex);
+                UpdateHierarchyAllExpandedFlag();
+                return true;
+            }
+
+            int child = _uiTreeScratch.GetFirstChild(_selectedNodeIndex);
+            while (child >= 0)
+            {
+                if (!hasSearch || HasSearchMatchInSelfOrDescendants(child))
+                {
+                    _selectedNodeIndex = child;
+                    return true;
+                }
+
+                child = _uiTreeScratch.GetNextSibling(child);
+            }
+        }
+
+        return false;
+    }
+
+    internal int LastVisibleHierarchyRowCount => _lastVisibleHierarchyRowCount;
+
+    internal float LastHierarchyContentHeight => _lastHierarchyContentHeight;
+
+    internal int CollapsedNodeCountForTest
+    {
+        get
+        {
+            EnsureCollapseStateSyncedWithDoc();
+            return _collapsedNodeIndices.Count;
+        }
+    }
+
+    internal IReadOnlyList<int> VisibleHierarchyNodesForTest => _visibleHierarchyNodes;
+
+    internal void SetHierarchySearchForTest(string? search)
+    {
+        _hierarchySearch = search ?? string.Empty;
+    }
+
+    internal void RebuildVisibleHierarchySnapshotForTest()
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        RebuildUiTreeAndPrune();
+        bool hasSearch = !string.IsNullOrWhiteSpace(_hierarchySearch);
+        ComputeUiSearchMatchMask(hasSearch);
+        CollectVisibleUiNodesIntoList(hasSearch);
+        _lastVisibleHierarchyRowCount = _visibleHierarchyNodes.Count;
     }
 
     public void CollectHierarchySearchItems(List<UiHierarchySearchItem> results)
@@ -267,6 +534,7 @@ public sealed unsafe class UiWorkspace
         }
 
         _selectedNodeIndex = entry.Index;
+        ExpandNodeAncestors(entry.Index, includeSelf: false);
         return true;
     }
 
@@ -831,6 +1099,10 @@ public sealed unsafe class UiWorkspace
             float uiX = ((mouse.X - vpMin.X) / vpSize.X) * overlayVirtualW;
             float uiY = (1f - (mouse.Y - vpMin.Y) / vpSize.Y) * overlayVirtualH;
             _selectedNodeIndex = PickNodeAtCanvasPoint(uiX, uiY);
+            if (_selectedNodeIndex >= 0)
+            {
+                ExpandNodeAncestors(_selectedNodeIndex, includeSelf: false);
+            }
         }
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
@@ -966,7 +1238,7 @@ public sealed unsafe class UiWorkspace
         bool hasSel = (uint)_selectedNodeIndex < (uint)Doc.Nodes.Count;
         float hdrH = MathF.Round(24f * EditorTheme.ActiveScale);
 
-        // Clean single-row Unity 7 UI Hierarchy header: [+] [Search + match badge] [⋮ Actions]
+        // Clean single-row Unity 7 UI Hierarchy header: [+] [Search + match badge] [Expand/Collapse] [⋮ Actions]
         if (EditorUi.ToolbarButton("UiAddWidget", EditorIcons.Plus, null, "Add new UI widget", height: hdrH))
         {
             ImGui.OpenPopup("AddUiWidgetPopup");
@@ -978,8 +1250,8 @@ public sealed unsafe class UiWorkspace
         float badgeW = ImGui.CalcTextSize(matchText).X + 12f;
         EditorUi.PopFont(smBadge);
 
-        float rightBtnsW = hdrH + badgeW + 14f;
-        float searchW = MathF.Max(68f, ImGui.GetContentRegionAvail().X - rightBtnsW);
+        float rightBtnsW = hdrH * 2f + badgeW + 20f;
+        float searchW = MathF.Max(64f, ImGui.GetContentRegionAvail().X - rightBtnsW);
         EditorUi.SearchInput("UiHierSearch", "Search widgets...", ref _hierarchySearch, searchW, 64u, height: hdrH);
 
         ImGui.SameLine(0f, 4f);
@@ -991,6 +1263,18 @@ public sealed unsafe class UiWorkspace
         EditorUi.DrawPillBadge(matchText, badgeBg, badgeTxt, padX: 6f, padY: 2f, containerHeight: hdrH);
         EditorUi.PopFont(smMatch);
         EditorUi.Tooltip(hasSearch ? $"{matchedCount} of {totalCount} widgets match filter" : $"{totalCount} total UI widgets");
+
+        ImGui.SameLine(0f, 4f);
+        string toggleExpIcon = _hierarchyAllExpanded ? EditorIcons.Minimize2 : EditorIcons.Maximize2;
+        if (EditorUi.ToolbarButton(
+            "UiExpToggle",
+            toggleExpIcon,
+            null,
+            _hierarchyAllExpanded ? "Collapse all parent widgets" : "Expand all parent widgets",
+            height: hdrH))
+        {
+            SetAllHierarchyExpanded(!_hierarchyAllExpanded);
+        }
 
         ImGui.SameLine(0f, 4f);
         if (EditorUi.ToolbarButton("UiHierMore", EditorIcons.MoreVertical, null, "Widget actions (Duplicate, Reorder, Delete)", height: hdrH))
@@ -1048,12 +1332,38 @@ public sealed unsafe class UiWorkspace
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(4f, 4f));
         if (ImGui.BeginChild("UiHierarchyTree", Vector2.Zero, ImGuiChildFlags.Borders))
         {
+            EnsureCollapseStateSyncedWithDoc();
+            RebuildUiTreeAndPrune();
+            ComputeUiSearchMatchMask(hasSearch);
+
             _hierarchyRowCounter = 0;
-            for (int i = 0; i < Doc.Nodes.Count; i++)
+            _visibleHierarchyNodes.Clear();
+            float startCursorY = ImGui.GetCursorPosY();
+            bool treeMutated = false;
+
+            for (int i = 0; i < Doc.Nodes.Count && !treeMutated; i++)
             {
-                if (Doc.Nodes[i].ParentIndex < 0)
+                if (_uiTreeScratch.IsRoot(i))
                 {
-                    DrawUiTreeNode(i, 0, log);
+                    DrawUiTreeNode(i, 0, hasSearch, log, ref treeMutated);
+                }
+            }
+
+            _lastVisibleHierarchyRowCount = _visibleHierarchyNodes.Count;
+            _lastHierarchyContentHeight = MathF.Max(0f, ImGui.GetCursorPosY() - startCursorY);
+
+            if (!treeMutated &&
+                ImGui.IsWindowFocused(ImGuiFocusedFlags.ChildWindows) &&
+                !ImGui.GetIO().WantTextInput &&
+                !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopupId))
+            {
+                bool navUp = ImGui.IsKeyPressed(ImGuiKey.UpArrow);
+                bool navDown = ImGui.IsKeyPressed(ImGuiKey.DownArrow);
+                bool navLeft = ImGui.IsKeyPressed(ImGuiKey.LeftArrow);
+                bool navRight = ImGui.IsKeyPressed(ImGuiKey.RightArrow);
+                if (navUp || navDown || navLeft || navRight)
+                {
+                    HandleHierarchyKeyboardStep(navUp, navDown, navLeft, navRight);
                 }
             }
         }
@@ -1450,6 +1760,8 @@ public sealed unsafe class UiWorkspace
         UiLayoutNodeData node = Doc.Nodes[inspectedIndex];
         bool changed = false;
         bool commit = false;
+        bool parentChanged = false;
+        int newParentIndex = node.ParentIndex;
 
         string widgetTitle = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
         Vector4 kindCol = GetUiKindColor(node.Kind);
@@ -1491,6 +1803,8 @@ public sealed unsafe class UiWorkspace
                 if (ImGui.Selectable("<Canvas Root>", node.ParentIndex < 0))
                 {
                     node.ParentIndex = -1;
+                    parentChanged = true;
+                    newParentIndex = -1;
                     changed = true;
                     commit = true;
                 }
@@ -1512,6 +1826,8 @@ public sealed unsafe class UiWorkspace
                     if (ImGui.Selectable(pLabel, node.ParentIndex == p))
                     {
                         node.ParentIndex = p;
+                        parentChanged = true;
+                        newParentIndex = p;
                         changed = true;
                         commit = true;
                     }
@@ -1944,6 +2260,16 @@ public sealed unsafe class UiWorkspace
         if (changed)
         {
             Doc.Nodes[inspectedIndex] = node;
+            if (parentChanged)
+            {
+                if (newParentIndex >= 0)
+                {
+                    ExpandNodeAncestors(newParentIndex, includeSelf: true);
+                }
+
+                PruneCollapsedNodes();
+            }
+
             Doc.IsDirty = true;
             _layoutDirty = true;
             _assetsPreloadDirty = true;
@@ -1972,6 +2298,11 @@ public sealed unsafe class UiWorkspace
         copy.Name = FixedString64.From(newName);
         Doc.Nodes.Add(copy);
         _selectedNodeIndex = Doc.Nodes.Count - 1;
+        if (copy.ParentIndex >= 0)
+        {
+            ExpandNodeAncestors(copy.ParentIndex, includeSelf: true);
+        }
+
         Doc.CommitUndo();
         _layoutDirty = true;
         log.Info($"Duplicated UI widget '{newName}'.");
@@ -1979,15 +2310,17 @@ public sealed unsafe class UiWorkspace
 
     public void DeleteSelected(EditorConsoleLog log)
     {
+        EnsureCollapseStateSyncedWithDoc();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             return;
         }
 
         int deletedIndex = _selectedNodeIndex;
-        if (_inspectorLocked && (uint)_lockedNodeIndex < (uint)Doc.Nodes.Count)
+        int count = Doc.Nodes.Count;
+        bool needMask = (_inspectorLocked && (uint)_lockedNodeIndex < (uint)count) || _collapsedNodeIndices.Count > 0;
+        if (needMask)
         {
-            int count = Doc.Nodes.Count;
             bool[] removeMask = new bool[count];
             removeMask[deletedIndex] = true;
             bool expanded = true;
@@ -2008,22 +2341,41 @@ public sealed unsafe class UiWorkspace
                 }
             }
 
-            if (removeMask[_lockedNodeIndex])
+            if (_inspectorLocked && (uint)_lockedNodeIndex < (uint)count)
+            {
+                if (removeMask[_lockedNodeIndex])
+                {
+                    UnlockInspector();
+                }
+                else
+                {
+                    int removedBefore = 0;
+                    for (int i = 0; i < _lockedNodeIndex; i++)
+                    {
+                        if (removeMask[i])
+                        {
+                            removedBefore++;
+                        }
+                    }
+
+                    _lockedNodeIndex -= removedBefore;
+                }
+            }
+            else if (_inspectorLocked)
             {
                 UnlockInspector();
             }
-            else
+
+            if (_collapsedNodeIndices.Count > 0)
             {
-                int removedBefore = 0;
-                for (int i = 0; i < _lockedNodeIndex; i++)
+                int[] remap = new int[count];
+                int nextIdx = 0;
+                for (int i = 0; i < count; i++)
                 {
-                    if (removeMask[i])
-                    {
-                        removedBefore++;
-                    }
+                    remap[i] = removeMask[i] ? -1 : nextIdx++;
                 }
 
-                _lockedNodeIndex -= removedBefore;
+                HierarchyCollapseSystem.RemapFromTable(_collapsedNodeIndices, remap, _collapseRemapScratch);
             }
         }
         else if (_inspectorLocked)
@@ -2033,6 +2385,7 @@ public sealed unsafe class UiWorkspace
 
         string name = Doc.Nodes[deletedIndex].Name.ToString();
         Doc.RemoveNodeSubtree(deletedIndex);
+        PruneCollapsedNodes();
         _selectedNodeIndex = Doc.Nodes.Count > 0 ? Math.Min(deletedIndex, Doc.Nodes.Count - 1) : -1;
         Doc.CommitUndo();
         _layoutDirty = true;
@@ -2047,6 +2400,7 @@ public sealed unsafe class UiWorkspace
         }
 
         UnlockInspector();
+        PruneCollapsedNodes();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -2065,6 +2419,7 @@ public sealed unsafe class UiWorkspace
         }
 
         UnlockInspector();
+        PruneCollapsedNodes();
         if ((uint)_selectedNodeIndex >= (uint)Doc.Nodes.Count)
         {
             _selectedNodeIndex = Doc.Nodes.Count > 0 ? 0 : -1;
@@ -2357,6 +2712,9 @@ public sealed unsafe class UiWorkspace
         _liveState = default;
         _stageAssets = null;
         _projectRoot = string.Empty;
+        _collapsedNodeIndices.Clear();
+        _collapseRemapScratch.Clear();
+        _visibleHierarchyNodes.Clear();
         _assetsPreloadDirty = true;
         _initialized = false;
     }
@@ -2414,6 +2772,11 @@ public sealed unsafe class UiWorkspace
         });
 
         _selectedNodeIndex = Doc.Nodes.Count - 1;
+        if (parent >= 0)
+        {
+            ExpandNodeAncestors(parent, includeSelf: true);
+        }
+
         Doc.CommitUndo();
         _layoutDirty = true;
     }
@@ -2531,32 +2894,6 @@ public sealed unsafe class UiWorkspace
                idText.Contains(_hierarchySearch, StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool HasMatchingUiDescendant(int parentIndex, int depth)
-    {
-        if (depth > 24 || string.IsNullOrWhiteSpace(_hierarchySearch))
-        {
-            return true;
-        }
-
-        for (int i = 0; i < Doc.Nodes.Count; i++)
-        {
-            if (Doc.Nodes[i].ParentIndex != parentIndex)
-            {
-                continue;
-            }
-
-            UiLayoutNodeData child = Doc.Nodes[i];
-            string name = child.Name.Length > 0 ? child.Name.ToString() : string.Empty;
-            string id = child.IdText.Length > 0 ? child.IdText.ToString() : string.Empty;
-            if (MatchesUiSearch(name, id) || HasMatchingUiDescendant(i, depth + 1))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private void CountUiSearchMatches(out int matched, out int total)
     {
         matched = 0;
@@ -2586,20 +2923,194 @@ public sealed unsafe class UiWorkspace
         EditorUi.DrawModifiedAccentBar(new Vector2(leftX, itemMin.Y), new Vector2(leftX + 2f, itemMax.Y));
     }
 
-    private void DrawUiTreeNode(int index, int depth, EditorConsoleLog log)
+    private void EnsureCollapseStateSyncedWithDoc()
     {
-        if ((uint)index >= (uint)Doc.Nodes.Count || depth > 24)
+        if (_lastObservedDocLoadRevision != Doc.LoadRevision)
+        {
+            _collapsedNodeIndices.Clear();
+            _hierarchyAllExpanded = true;
+            _lastObservedDocLoadRevision = Doc.LoadRevision;
+        }
+    }
+
+    private void RebuildUiTreeScratch()
+    {
+        int count = Doc.Nodes.Count;
+        _uiTreeScratch.BeginBuild(count);
+        for (int i = 0; i < count; i++)
+        {
+            _uiTreeScratch.SetParent(i, Doc.Nodes[i].ParentIndex);
+        }
+
+        _uiTreeScratch.FinishBuild();
+    }
+
+    private void RebuildUiTreeAndPrune()
+    {
+        RebuildUiTreeScratch();
+        HierarchyCollapseSystem.Prune(_collapsedNodeIndices, _uiTreeScratch, _collapseRemapScratch);
+        UpdateHierarchyAllExpandedFlag();
+    }
+
+    private void PruneCollapsedNodes()
+    {
+        EnsureCollapseStateSyncedWithDoc();
+        RebuildUiTreeAndPrune();
+    }
+
+    private void UpdateHierarchyAllExpandedFlag()
+    {
+        if (_collapsedNodeIndices.Count == 0)
+        {
+            _hierarchyAllExpanded = true;
+            return;
+        }
+
+        int parentCount = 0;
+        for (int i = 0; i < _uiTreeScratch.Count; i++)
+        {
+            if (_uiTreeScratch.HasChildren(i))
+            {
+                parentCount++;
+            }
+        }
+
+        _hierarchyAllExpanded = parentCount == 0 || _collapsedNodeIndices.Count < parentCount;
+    }
+
+    private void ComputeUiSearchMatchMask(bool hasSearch)
+    {
+        int count = Doc.Nodes.Count;
+        if (_uiSearchMatchMask.Length < count)
+        {
+            _uiSearchMatchMask = new byte[Math.Max(32, count * 2)];
+        }
+
+        if (!hasSearch)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                _uiSearchMatchMask[i] = 3;
+            }
+
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            UiLayoutNodeData node = Doc.Nodes[i];
+            string name = node.Name.Length > 0 ? node.Name.ToString() : string.Empty;
+            string id = node.IdText.Length > 0 ? node.IdText.ToString() : string.Empty;
+            _uiSearchMatchMask[i] = MatchesUiSearch(name, id) ? (byte)1 : (byte)0;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (_uiTreeScratch.IsRoot(i))
+            {
+                PropagateUiSearchMask(i, 0);
+            }
+        }
+    }
+
+    private bool PropagateUiSearchMask(int index, int depth)
+    {
+        if ((uint)index >= (uint)_uiTreeScratch.Count || depth > HierarchyTreeIndex.MaxDepth)
+        {
+            return false;
+        }
+
+        bool anyDescendant = false;
+        int child = _uiTreeScratch.GetFirstChild(index);
+        while (child >= 0)
+        {
+            if (PropagateUiSearchMask(child, depth + 1))
+            {
+                anyDescendant = true;
+            }
+
+            child = _uiTreeScratch.GetNextSibling(child);
+        }
+
+        if (anyDescendant)
+        {
+            _uiSearchMatchMask[index] |= 2;
+        }
+
+        return _uiSearchMatchMask[index] != 0;
+    }
+
+    private bool HasSearchMatchInSelfOrDescendants(int index)
+    {
+        return (uint)index < (uint)_uiSearchMatchMask.Length && _uiSearchMatchMask[index] != 0;
+    }
+
+    private bool HasSearchMatchInDescendants(int index)
+    {
+        return (uint)index < (uint)_uiSearchMatchMask.Length && (_uiSearchMatchMask[index] & 2) != 0;
+    }
+
+    private void CollectVisibleUiNodesIntoList(bool hasSearch)
+    {
+        _visibleHierarchyNodes.Clear();
+        for (int i = 0; i < Doc.Nodes.Count; i++)
+        {
+            if (_uiTreeScratch.IsRoot(i))
+            {
+                CollectVisibleUiSubtree(i, 0, hasSearch);
+            }
+        }
+    }
+
+    private void CollectVisibleUiSubtree(int index, int depth, bool hasSearch)
+    {
+        if ((uint)index >= (uint)Doc.Nodes.Count || depth > HierarchyTreeIndex.MaxDepth)
+        {
+            return;
+        }
+
+        if (hasSearch && !HasSearchMatchInSelfOrDescendants(index))
+        {
+            return;
+        }
+
+        _visibleHierarchyNodes.Add(index);
+
+        bool hasChildren = _uiTreeScratch.HasChildren(index);
+        bool isCollapsed = hasChildren && _collapsedNodeIndices.Contains(index);
+        bool effectiveExpanded = !isCollapsed || (hasSearch && HasSearchMatchInDescendants(index));
+        if (hasChildren && effectiveExpanded)
+        {
+            int child = _uiTreeScratch.GetFirstChild(index);
+            while (child >= 0)
+            {
+                CollectVisibleUiSubtree(child, depth + 1, hasSearch);
+                child = _uiTreeScratch.GetNextSibling(child);
+            }
+        }
+    }
+
+    private void DrawUiTreeNode(int index, int depth, bool hasSearch, EditorConsoleLog log, ref bool treeMutated)
+    {
+        if (treeMutated || (uint)index >= (uint)Doc.Nodes.Count || depth > HierarchyTreeIndex.MaxDepth)
+        {
+            return;
+        }
+
+        if (hasSearch && !HasSearchMatchInSelfOrDescendants(index))
         {
             return;
         }
 
         UiLayoutNodeData node = Doc.Nodes[index];
         string label = node.Name.Length > 0 ? node.Name.ToString() : node.IdText.ToString();
-        string idText = node.IdText.Length > 0 ? node.IdText.ToString() : string.Empty;
-        if (!MatchesUiSearch(label, idText) && !HasMatchingUiDescendant(index, depth))
-        {
-            return;
-        }
+        bool hasChildren = _uiTreeScratch.HasChildren(index);
+        int descendantCount = hasChildren ? _uiTreeScratch.GetDescendantCount(index) : 0;
+        bool isCollapsed = hasChildren && _collapsedNodeIndices.Contains(index);
+        bool searchForcedOpen = hasChildren && hasSearch && HasSearchMatchInDescendants(index);
+        bool effectiveExpanded = !isCollapsed || searchForcedOpen;
+
+        _visibleHierarchyNodes.Add(index);
 
         ImGui.PushID(index);
         bool vis = node.Visible != 0;
@@ -2616,7 +3127,28 @@ public sealed unsafe class UiWorkspace
             ref vis,
             showFocusButton: false,
             contextPopupId: "UiNodeRowCtx",
-            tooltip: $"{node.Kind} · id: {node.IdText}");
+            tooltip: $"{node.Kind} · id: {node.IdText}",
+            hasChildren: hasChildren,
+            isExpanded: effectiveExpanded,
+            reserveDisclosureSlot: true,
+            hiddenDescendantCount: descendantCount);
+
+        if (rowRes.ToggleExpandClicked && hasChildren && !searchForcedOpen)
+        {
+            if (isCollapsed)
+            {
+                _collapsedNodeIndices.Remove(index);
+                isCollapsed = false;
+            }
+            else
+            {
+                _collapsedNodeIndices.Add(index);
+                isCollapsed = true;
+            }
+
+            effectiveExpanded = !isCollapsed;
+            UpdateHierarchyAllExpandedFlag();
+        }
 
         if (rowRes.VisibilityToggled)
         {
@@ -2634,9 +3166,35 @@ public sealed unsafe class UiWorkspace
         if (ImGui.BeginPopup("UiNodeRowCtx"))
         {
             _selectedNodeIndex = index;
+            if (hasChildren && !searchForcedOpen)
+            {
+                string toggleLabel = isCollapsed
+                    ? $"{EditorIcons.ChevronRight}  Expand ({descendantCount})"
+                    : $"{EditorIcons.ChevronDown}  Collapse ({descendantCount})";
+                if (ImGui.MenuItem(toggleLabel))
+                {
+                    if (isCollapsed)
+                    {
+                        _collapsedNodeIndices.Remove(index);
+                        isCollapsed = false;
+                    }
+                    else
+                    {
+                        _collapsedNodeIndices.Add(index);
+                        isCollapsed = true;
+                    }
+
+                    effectiveExpanded = !isCollapsed;
+                    UpdateHierarchyAllExpandedFlag();
+                }
+
+                ImGui.Separator();
+            }
+
             if (ImGui.MenuItem(EditorIcons.Copy + "  Duplicate", "Ctrl+D"))
             {
                 DuplicateSelected(log);
+                treeMutated = true;
             }
 
             if (ImGui.MenuItem(EditorIcons.ArrowUp + "  Move Up"))
@@ -2644,6 +3202,7 @@ public sealed unsafe class UiWorkspace
                 _selectedNodeIndex = MoveNodeSibling(index, -1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
+                treeMutated = true;
             }
 
             if (ImGui.MenuItem(EditorIcons.ArrowDown + "  Move Down"))
@@ -2651,6 +3210,7 @@ public sealed unsafe class UiWorkspace
                 _selectedNodeIndex = MoveNodeSibling(index, 1);
                 Doc.CommitUndo();
                 _layoutDirty = true;
+                treeMutated = true;
             }
 
             if (ImGui.MenuItem(vis ? EditorIcons.EyeOff + "  Hide Widget" : EditorIcons.Eye + "  Show Widget"))
@@ -2666,16 +3226,19 @@ public sealed unsafe class UiWorkspace
             if (ImGui.MenuItem(EditorIcons.Trash + "  Delete", "Del"))
             {
                 DeleteSelected(log);
+                treeMutated = true;
             }
 
             ImGui.EndPopup();
         }
 
-        for (int i = 0; i < Doc.Nodes.Count; i++)
+        if (!treeMutated && hasChildren && effectiveExpanded)
         {
-            if (Doc.Nodes[i].ParentIndex == index)
+            int child = _uiTreeScratch.GetFirstChild(index);
+            while (child >= 0 && !treeMutated)
             {
-                DrawUiTreeNode(i, depth + 1, log);
+                DrawUiTreeNode(child, depth + 1, hasSearch, log, ref treeMutated);
+                child = _uiTreeScratch.GetNextSibling(child);
             }
         }
 

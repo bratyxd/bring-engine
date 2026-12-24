@@ -927,6 +927,7 @@ public sealed unsafe class LevelDocument
     public readonly List<LevelPropertyData> Properties = new();
     public string? FilePath;
     public bool IsDirty;
+    public int LoadRevision { get; private set; }
     public readonly EditorUndoStack Undo = new();
 
     public LevelDocument()
@@ -1033,6 +1034,7 @@ public sealed unsafe class LevelDocument
 
         FilePath = null;
         IsDirty = false;
+        LoadRevision++;
         Undo.Reset(SerializeToUtf8(indented: false));
     }
 
@@ -1047,6 +1049,7 @@ public sealed unsafe class LevelDocument
         Properties.Clear();
         FilePath = null;
         IsDirty = false;
+        LoadRevision++;
         Undo.Reset(SerializeToUtf8(indented: false));
     }
 
@@ -1164,6 +1167,7 @@ public sealed unsafe class LevelDocument
 
             FilePath = Path.GetFullPath(path);
             IsDirty = false;
+            LoadRevision++;
             Undo.Reset(SerializeToUtf8(indented: false));
             return true;
         }
@@ -1478,6 +1482,7 @@ public sealed unsafe class UiDocument
     public readonly List<UiLayoutNodeData> Nodes = new();
     public string? FilePath;
     public bool IsDirty;
+    public int LoadRevision { get; private set; }
     public readonly EditorUndoStack Undo = new();
 
     public UiDocument()
@@ -1666,6 +1671,7 @@ public sealed unsafe class UiDocument
 
         FilePath = null;
         IsDirty = false;
+        LoadRevision++;
         Undo.Reset(SerializeToUtf8(indented: false));
     }
 
@@ -1777,6 +1783,7 @@ public sealed unsafe class UiDocument
 
             FilePath = Path.GetFullPath(path);
             IsDirty = false;
+            LoadRevision++;
             Undo.Reset(SerializeToUtf8(indented: false));
             return true;
         }

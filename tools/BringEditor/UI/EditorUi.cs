@@ -107,17 +107,20 @@ public readonly struct HierarchyRowResult
     public readonly bool SelectedClicked;
     public readonly bool VisibilityToggled;
     public readonly bool FocusClicked;
+    public readonly bool ToggleExpandClicked;
     public readonly bool Hovered;
 
     public HierarchyRowResult(
         bool selectedClicked,
         bool visibilityToggled,
         bool focusClicked,
-        bool hovered)
+        bool hovered,
+        bool toggleExpandClicked = false)
     {
         SelectedClicked = selectedClicked;
         VisibilityToggled = visibilityToggled;
         FocusClicked = focusClicked;
+        ToggleExpandClicked = toggleExpandClicked;
         Hovered = hovered;
     }
 }
@@ -128,6 +131,25 @@ public readonly struct HierarchyRowResult
 /// </summary>
 public static unsafe class EditorUi
 {
+    private static readonly string[] s_smallCountStrings = BuildSmallCountStrings();
+
+    private static string[] BuildSmallCountStrings()
+    {
+        var arr = new string[257];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            arr[i] = i.ToString();
+        }
+
+        return arr;
+    }
+
+    private static string GetCachedCountText(int count)
+    {
+        return (uint)count < (uint)s_smallCountStrings.Length
+            ? s_smallCountStrings[count]
+            : count.ToString();
+    }
     public static float CenteredTextY(float minY, float containerHeight, float textHeight)
     {
         return MathF.Floor(minY + (containerHeight - textHeight) * 0.5f);
@@ -476,9 +498,125 @@ public static unsafe class EditorUi
     }
 
     /// <summary>
+    /// Renders a collapsible Hierarchy section header (e.g. Objects, Colliders, Markers) sharing the exact
+    /// disclosure chevron glyph, vertical centerline, count pill, and hover styling used by parent rows below it.
+    /// </summary>
+    public static bool DrawHierarchyGroupHeader(
+        string id,
+        string icon,
+        Vector4 iconColor,
+        string title,
+        int itemCount,
+        bool isExpanded,
+        out bool toggled)
+    {
+        float scale = EditorTheme.ActiveScale;
+        float rowH = MathF.Round(MathF.Max(22f * scale, ImGui.GetFrameHeight()));
+        Vector2 rowStart = ImGui.GetCursorScreenPos();
+        float availW = MathF.Max(40f, ImGui.GetContentRegionAvail().X);
+        float rowRightX = rowStart.X + availW;
+
+        Vector2 winPos = ImGui.GetWindowPos();
+        float bandMinX = winPos.X;
+        float rightContentEdge = rowRightX + ImGui.GetStyle().WindowPadding.X;
+        float bandMaxX = MathF.Min(winPos.X + ImGui.GetWindowWidth(), rightContentEdge);
+        Vector2 bandMin = new(bandMinX, rowStart.Y);
+        Vector2 bandMax = new(MathF.Max(bandMinX + 1f, bandMaxX), rowStart.Y + rowH);
+
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
+        toggled = ImGui.InvisibleButton(id, new Vector2(availW, rowH));
+        bool hovered = ImGui.IsItemHovered();
+        ImGui.PopStyleVar();
+
+        ImDrawListPtr draw = ImGui.GetWindowDrawList();
+        if (hovered)
+        {
+            draw.AddRectFilled(bandMin, bandMax, EditorTheme.ColorU32(EditorTheme.RowHover));
+        }
+        else
+        {
+            draw.AddRectFilled(bandMin, bandMax, EditorTheme.ColorU32(EditorTheme.BgSectionHeader, EditorTheme.IsLightTheme ? 0.55f : 0.45f));
+        }
+
+        // 1. Disclosure chevron aligned identically to parent row chevrons
+        float chevW = MathF.Round(18f * scale);
+        float chevGap = MathF.Round(2f * scale);
+        string chevIcon = isExpanded ? EditorIcons.ChevronDown : EditorIcons.ChevronRight;
+        Vector2 chevSz = ImGui.CalcTextSize(chevIcon);
+        Vector4 collapsedAccent = EditorTheme.IsLightTheme ? EditorTheme.AccentPrimary : EditorTheme.AccentBright;
+        Vector4 chevCol = hovered
+            ? EditorTheme.TextPrimary
+            : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent);
+        draw.AddText(
+            new Vector2(MathF.Round(rowStart.X + (chevW - chevSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, chevSz.Y)),
+            EditorTheme.ColorU32(chevCol),
+            chevIcon);
+
+        // 2. Right-aligned count pill
+        string countText = GetCachedCountText(Math.Max(0, itemCount));
+        bool countFont = PushMono(11.0f);
+        Vector2 countSz = ImGui.CalcTextSize(countText);
+        PopFont(countFont);
+        float pillPadX = MathF.Round(5f * scale);
+        float pillW = MathF.Max(MathF.Round(18f * scale), countSz.X + pillPadX * 2f);
+        float pillH = MathF.Round(MathF.Min(rowH - 4f, countSz.Y + 2f));
+        float rightEdge = rowRightX - MathF.Round(4f * scale);
+
+        // 3. Section icon + SemiBold title
+        float iconX = rowStart.X + chevW + chevGap;
+        Vector2 iconSz = ImGui.CalcTextSize(icon);
+        float titleX = iconX + iconSz.X + MathF.Round(6f * scale);
+        bool canDrawCount = (rightEdge - pillW) >= titleX + MathF.Round(22f * scale);
+        float titleRightEdge = canDrawCount ? (rightEdge - pillW - MathF.Round(5f * scale)) : rightEdge;
+
+        if (iconX < rowRightX)
+        {
+            Vector4 icCol = itemCount > 0 ? iconColor : EditorTheme.TextMuted;
+            draw.PushClipRect(new Vector2(rowStart.X, rowStart.Y), new Vector2(rowRightX, rowStart.Y + rowH), true);
+            draw.AddText(
+                new Vector2(MathF.Round(iconX), CenteredTextY(rowStart.Y, rowH, iconSz.Y)),
+                EditorTheme.ColorU32(icCol),
+                icon);
+            draw.PopClipRect();
+        }
+
+        float titleMaxW = titleRightEdge - titleX;
+        if (titleMaxW > 2f)
+        {
+            bool bold = PushSemiBold();
+            string clippedTitle = TruncateTextWithEllipsis(title, titleMaxW);
+            Vector2 titleSz = ImGui.CalcTextSize(clippedTitle);
+            draw.PushClipRect(new Vector2(titleX, rowStart.Y), new Vector2(titleRightEdge, rowStart.Y + rowH), true);
+            draw.AddText(
+                new Vector2(MathF.Round(titleX), CenteredTextY(rowStart.Y, rowH, titleSz.Y)),
+                EditorTheme.ColorU32(EditorTheme.TextPrimary),
+                clippedTitle);
+            draw.PopClipRect();
+            PopFont(bold);
+        }
+
+        if (canDrawCount)
+        {
+            Vector2 pMin = new(MathF.Round(rightEdge - pillW), MathF.Round(rowStart.Y + (rowH - pillH) * 0.5f));
+            Vector2 pMax = new(pMin.X + pillW, pMin.Y + pillH);
+            draw.AddRectFilled(pMin, pMax, EditorTheme.ColorU32(EditorTheme.BgSubPanel), pillH * 0.5f);
+            draw.AddRect(pMin, pMax, EditorTheme.ColorU32(EditorTheme.BorderSubtle), pillH * 0.5f, ImDrawFlags.None, 1f);
+            bool cFont = PushMono(11.0f);
+            draw.AddText(
+                new Vector2(MathF.Round(pMin.X + (pillW - countSz.X) * 0.5f), CenteredTextY(pMin.Y, pillH, countSz.Y)),
+                EditorTheme.ColorU32(itemCount > 0 ? EditorTheme.TextSecondary : EditorTheme.TextMuted),
+                countText);
+            PopFont(cFont);
+        }
+
+        return isExpanded;
+    }
+
+    /// <summary>
     /// Renders a pixel-aligned full-width hierarchy row (used by Level Objects/Colliders/Markers and UI Widgets)
-    /// where the zebra stripe, selection highlight, hover band, optional eye toggle, kind icon, ellipsized name,
-    /// and optional hover focus button all share one exact vertical centerline with zero Selectable offset drift.
+    /// where the zebra stripe, selection highlight, hover band, optional disclosure chevron, optional eye toggle,
+    /// kind icon, ellipsized name, optional collapsed descendant pill, and optional hover focus button all share
+    /// one exact vertical centerline with zero Selectable offset drift.
     /// </summary>
     public static HierarchyRowResult DrawHierarchyRow(
         int rowIndex,
@@ -492,7 +630,11 @@ public static unsafe class EditorUi
         ref bool visible,
         bool showFocusButton,
         string? contextPopupId = null,
-        string? tooltip = null)
+        string? tooltip = null,
+        bool hasChildren = false,
+        bool isExpanded = true,
+        bool reserveDisclosureSlot = false,
+        int hiddenDescendantCount = 0)
     {
         float scale = EditorTheme.ActiveScale;
         float rowH = MathF.Round(ImGui.GetFrameHeight());
@@ -507,22 +649,31 @@ public static unsafe class EditorUi
         Vector2 bandMin = new(bandMinX, rowStart.Y);
         Vector2 bandMax = new(MathF.Max(bandMinX + 1f, bandMaxX), rowStart.Y + rowH);
 
+        bool showDisclosureSlot = hasChildren || reserveDisclosureSlot;
+        float chevW = showDisclosureSlot ? MathF.Round(18f * scale) : 0f;
+        float chevGap = showDisclosureSlot ? MathF.Round(2f * scale) : 0f;
         float eyeW = showEye ? MathF.Round(20f * scale) : 0f;
         Vector2 iconSz = ImGui.CalcTextSize(icon);
         float eyeToIconGap = showEye ? MathF.Round(5f * scale) : MathF.Round(2f * scale);
         float iconToNameGap = MathF.Round(6f * scale);
-        float minContentW = eyeW + eyeToIconGap + iconSz.X + iconToNameGap + MathF.Round(16f * scale);
+        float minContentW = chevW + chevGap + eyeW + eyeToIconGap + iconSz.X + iconToNameGap + MathF.Round(16f * scale);
         float maxIndentPx = MathF.Max(0f, availW - minContentW);
         float indentPx = MathF.Min(Math.Max(0, depth) * MathF.Round(14f * scale), maxIndentPx);
 
-        Vector2 eyeMin = new(rowStart.X + indentPx, rowStart.Y);
+        Vector2 chevMin = new(rowStart.X + indentPx, rowStart.Y);
+        Vector2 chevMax = new(MathF.Min(rowRightX, chevMin.X + chevW), rowStart.Y + rowH);
+        float clampedChevW = MathF.Max(0f, chevMax.X - chevMin.X);
+        bool canShowChevron = hasChildren && clampedChevW >= 4f;
+
+        float afterChevX = showDisclosureSlot ? (chevMax.X + chevGap) : (rowStart.X + indentPx);
+        Vector2 eyeMin = new(afterChevX, rowStart.Y);
         Vector2 eyeMax = new(MathF.Min(rowRightX, eyeMin.X + eyeW), rowStart.Y + rowH);
         float clampedEyeW = MathF.Max(0f, eyeMax.X - eyeMin.X);
         bool canShowEye = showEye && clampedEyeW >= 4f;
 
         float iconX = showEye
             ? (eyeMax.X + eyeToIconGap)
-            : (rowStart.X + indentPx + eyeToIconGap);
+            : (afterChevX + eyeToIconGap);
         float nameX = iconX + iconSz.X + iconToNameGap;
 
         float focusW = showFocusButton ? MathF.Min(MathF.Round(20f * scale), availW) : 0f;
@@ -534,6 +685,11 @@ public static unsafe class EditorUi
         bool bandHovered = ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) &&
             mouse.X >= rowStart.X && mouse.X < rowRightX &&
             mouse.Y >= rowStart.Y && mouse.Y < rowStart.Y + rowH;
+
+        bool chevClicked = false;
+        bool chevHovered = false;
+        bool chevPopupHovered = false;
+        bool chevTooltipHovered = false;
 
         bool eyeClicked = false;
         bool eyeHovered = false;
@@ -552,6 +708,15 @@ public static unsafe class EditorUi
 
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 0f));
 
+        if (canShowChevron)
+        {
+            ImGui.SetCursorScreenPos(chevMin);
+            chevClicked = ImGui.InvisibleButton("##hchev", new Vector2(clampedChevW, rowH));
+            chevHovered = ImGui.IsItemHovered();
+            chevPopupHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByPopup);
+            chevTooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
+        }
+
         if (canShowEye)
         {
             ImGui.SetCursorScreenPos(eyeMin);
@@ -561,7 +726,7 @@ public static unsafe class EditorUi
             eyeTooltipHovered = ImGui.IsItemHovered(TooltipHoveredFlags);
         }
 
-        if (canShowFocus && (bandHovered || eyeHovered))
+        if (canShowFocus && (bandHovered || chevHovered || eyeHovered))
         {
             ImGui.SetCursorScreenPos(focusMin);
             focusClicked = ImGui.InvisibleButton("##hfoc", new Vector2(focusW, rowH));
@@ -578,7 +743,18 @@ public static unsafe class EditorUi
 
         ImGui.PopStyleVar();
 
-        if (eyeTooltipHovered)
+        if (chevTooltipHovered)
+        {
+            string chevTip = isExpanded
+                ? (hiddenDescendantCount > 0
+                    ? $"Collapse ({hiddenDescendantCount} {(hiddenDescendantCount == 1 ? "child" : "descendants")})"
+                    : "Collapse")
+                : (hiddenDescendantCount > 0
+                    ? $"Expand ({hiddenDescendantCount} hidden)"
+                    : "Expand");
+            DrawTooltipBody(chevTip);
+        }
+        else if (eyeTooltipHovered)
         {
             DrawTooltipBody(visible ? "Hide in viewport" : "Show in viewport");
         }
@@ -591,8 +767,8 @@ public static unsafe class EditorUi
             DrawTooltipBody(tooltip);
         }
 
-        bool anyHover = rowHovered || eyeHovered || focusHovered;
-        bool anyPopupHover = rowPopupHovered || eyePopupHovered || focusPopupHovered;
+        bool anyHover = rowHovered || chevHovered || eyeHovered || focusHovered;
+        bool anyPopupHover = rowPopupHovered || chevPopupHovered || eyePopupHovered || focusPopupHovered;
         ImGuiIOPtr io = ImGui.GetIO();
         float dragThreshold = io.MouseDragThreshold;
         if (!string.IsNullOrEmpty(contextPopupId) &&
@@ -610,7 +786,14 @@ public static unsafe class EditorUi
             visibilityToggled = true;
         }
 
-        bool selectedClicked = rowClicked && !eyeClicked && !focusClicked;
+        bool rowDoubleClicked = hasChildren &&
+            rowHovered &&
+            !chevHovered &&
+            !eyeHovered &&
+            !focusHovered &&
+            ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
+        bool toggleExpandClicked = chevClicked || rowDoubleClicked;
+        bool selectedClicked = rowClicked && !chevClicked && !eyeClicked && !focusClicked;
 
         ImDrawListPtr draw = ImGui.GetWindowDrawList();
         bool darkSelected = selected && !EditorTheme.IsLightTheme;
@@ -640,7 +823,35 @@ public static unsafe class EditorUi
             draw.AddRectFilled(bandMin, bandMax, EditorTheme.ColorU32(EditorTheme.ZebraRowOdd));
         }
 
-        // 2. Eye toggle icon
+        // 2. Disclosure chevron for parent rows (matches top-level section chevrons)
+        if (canShowChevron)
+        {
+            if (chevHovered)
+            {
+                draw.AddRectFilled(
+                    new Vector2(chevMin.X + 1f, chevMin.Y + 1f),
+                    new Vector2(chevMax.X - 1f, chevMax.Y - 1f),
+                    EditorTheme.ColorU32(EditorTheme.BgButtonHover, 0.7f),
+                    3f);
+            }
+
+            string chevIcon = isExpanded ? EditorIcons.ChevronDown : EditorIcons.ChevronRight;
+            Vector2 chevSz = ImGui.CalcTextSize(chevIcon);
+            Vector4 collapsedAccent = EditorTheme.IsLightTheme ? EditorTheme.AccentPrimary : EditorTheme.AccentBright;
+            Vector4 chevCol = darkSelected
+                ? EditorTheme.TextOnAccent
+                : (chevHovered
+                    ? EditorTheme.TextPrimary
+                    : (isExpanded ? EditorTheme.TextSecondary : collapsedAccent));
+            draw.PushClipRect(chevMin, chevMax, true);
+            draw.AddText(
+                new Vector2(MathF.Round(chevMin.X + (clampedChevW - chevSz.X) * 0.5f), CenteredTextY(rowStart.Y, rowH, chevSz.Y)),
+                EditorTheme.ColorU32(chevCol),
+                chevIcon);
+            draw.PopClipRect();
+        }
+
+        // 3. Eye toggle icon
         if (canShowEye)
         {
             if (eyeHovered)
@@ -665,7 +876,7 @@ public static unsafe class EditorUi
             draw.PopClipRect();
         }
 
-        // 3. Object / widget type icon
+        // 4. Object / widget type icon
         if (iconX < rowRightX)
         {
             Vector4 resolvedIconCol = muted ? EditorTheme.TextMuted : iconColor;
@@ -677,10 +888,32 @@ public static unsafe class EditorUi
             draw.PopClipRect();
         }
 
-        // 4. Cleanly ellipsized object / widget name on the exact same vertical centerline
-        float nameRightEdge = (canShowFocus && anyHover)
+        // 5. Optional compact hidden-descendant count badge on collapsed parents
+        bool showCollapsedBadge = hasChildren && !isExpanded && hiddenDescendantCount > 0;
+        float badgeW = 0f;
+        float badgeH = 0f;
+        string badgeText = string.Empty;
+        Vector2 badgeTextSz = Vector2.Zero;
+        if (showCollapsedBadge)
+        {
+            badgeText = GetCachedCountText(hiddenDescendantCount);
+            bool badgeFont = PushMono(11.0f);
+            badgeTextSz = ImGui.CalcTextSize(badgeText);
+            PopFont(badgeFont);
+            float badgePadX = MathF.Round(5f * scale);
+            badgeW = MathF.Max(MathF.Round(18f * scale), badgeTextSz.X + badgePadX * 2f);
+            badgeH = MathF.Round(MathF.Min(rowH - 4f, badgeTextSz.Y + 2f));
+        }
+
+        float rightCursorX = (canShowFocus && anyHover)
             ? focusMin.X - MathF.Round(4f * scale)
             : rowRightX - MathF.Round(4f * scale);
+        bool canDrawCollapsedBadge = showCollapsedBadge && (rightCursorX - badgeW) >= nameX + MathF.Round(18f * scale);
+
+        // 6. Cleanly ellipsized object / widget name on the exact same vertical centerline
+        float nameRightEdge = canDrawCollapsedBadge
+            ? (rightCursorX - badgeW - MathF.Round(5f * scale))
+            : rightCursorX;
         float nameMaxW = nameRightEdge - nameX;
         if (nameMaxW > 2f)
         {
@@ -697,7 +930,30 @@ public static unsafe class EditorUi
             draw.PopClipRect();
         }
 
-        // 5. Optional right-aligned Focus button on hover
+        if (canDrawCollapsedBadge)
+        {
+            Vector2 bMin = new(MathF.Round(rightCursorX - badgeW), MathF.Round(rowStart.Y + (rowH - badgeH) * 0.5f));
+            Vector2 bMax = new(bMin.X + badgeW, bMin.Y + badgeH);
+            Vector4 pillBg = darkSelected
+                ? new Vector4(1f, 1f, 1f, 0.18f)
+                : EditorTheme.BgPanelAlt;
+            Vector4 pillBorder = darkSelected
+                ? new Vector4(1f, 1f, 1f, 0.30f)
+                : EditorTheme.BorderSubtle;
+            Vector4 pillTxt = darkSelected
+                ? EditorTheme.TextOnAccent
+                : EditorTheme.TextSecondary;
+            draw.AddRectFilled(bMin, bMax, EditorTheme.ColorU32(pillBg), badgeH * 0.5f);
+            draw.AddRect(bMin, bMax, EditorTheme.ColorU32(pillBorder), badgeH * 0.5f, ImDrawFlags.None, 1f);
+            bool badgeFont = PushMono(11.0f);
+            draw.AddText(
+                new Vector2(MathF.Round(bMin.X + (badgeW - badgeTextSz.X) * 0.5f), CenteredTextY(bMin.Y, badgeH, badgeTextSz.Y)),
+                EditorTheme.ColorU32(pillTxt),
+                badgeText);
+            PopFont(badgeFont);
+        }
+
+        // 7. Optional right-aligned Focus button on hover
         if (canShowFocus && anyHover)
         {
             if (focusHovered)
@@ -719,7 +975,7 @@ public static unsafe class EditorUi
                 EditorIcons.Focus);
         }
 
-        return new HierarchyRowResult(selectedClicked, visibilityToggled, focusClicked, anyHover);
+        return new HierarchyRowResult(selectedClicked, visibilityToggled, focusClicked, anyHover, toggleExpandClicked);
     }
 
     public static void DrawModifiedAccentBar(Vector2 min, Vector2 max)

@@ -107,6 +107,9 @@ public static unsafe class EditorNumericInputTests
             stdout.Contains("Numeric keyboard input self-test PASSED.", StringComparison.Ordinal),
             "BringEditor --headless executed and passed keyboard numeric input self-tests");
         Assert.True(
+            stdout.Contains("Hierarchy parent collapse/expand self-test PASSED", StringComparison.Ordinal),
+            "BringEditor --headless executed and passed Hierarchy parent collapse/expand self-tests");
+        Assert.True(
             stdout.Contains("NativeMemoryTracker.LiveBytes == 0 (0 leaks).", StringComparison.Ordinal),
             "BringEditor --headless reported 0 native memory leaks");
     }

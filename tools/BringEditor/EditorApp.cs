@@ -52,6 +52,7 @@ public enum EditorVerifyShotKind : byte
     Preferences = 2,
     Palette = 3,
     OverlaysMenu = 4,
+    HierarchyCollapsed = 5,
 }
 
 public sealed class EditorLaunchOptions
@@ -666,6 +667,18 @@ public sealed unsafe class EditorApp
                     _lastViewportMin.X + MathF.Max(220f, _lastViewportSize.X - 18f),
                     _lastViewportMin.Y + MathF.Max(220f, _lastViewportSize.Y - 40f));
                 EditorViewportOverlays.OpenOverlaysMenu(anchor);
+                break;
+
+            case EditorVerifyShotKind.HierarchyCollapsed:
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.CollapseRepresentativeHierarchyForVerify();
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    _uiWorkspace.CollapseRepresentativeHierarchyForVerify();
+                }
+
                 break;
         }
     }
@@ -17397,6 +17410,15 @@ public sealed unsafe class EditorApp
             // 9. Inspector Lock (LevelWorkspace + UiWorkspace) and VFX Play/Pause/Step regression tests (B2, B4)
             RunWorkspaceLockAndVfxPlaySelfTests(tempRoot);
 
+            // 10. Per-parent Hierarchy collapse/expand across Level Objects and UI Widgets (multi-level, search, mutations, keyboard, ImGui height)
+            if (!Program.TryParseArgs(new[] { "--verify-shot", "hierarchy-collapsed" }, out EditorLaunchOptions hierShotOpts, out _) ||
+                hierShotOpts.VerifyShot != EditorVerifyShotKind.HierarchyCollapsed)
+            {
+                throw new InvalidOperationException("Program.TryParseArgs failed to parse '--verify-shot hierarchy-collapsed'.");
+            }
+
+            RunHierarchyParentCollapseSelfTests(tempRoot);
+
             Console.WriteLine("[BringEditor --headless] Unity 7 UI Overhaul self-test PASSED (Preferences, Themes/Scale non-compounding, LayoutManager, CommandPalette, SelectionHistory, CLI QA flags, InspectorLock, VfxPlayStep).");
         }
         finally
@@ -17623,6 +17645,500 @@ public sealed unsafe class EditorApp
             levelWs.Dispose(ref world, ref alloc);
             stageAssets.Dispose(ref world);
             alloc.Dispose();
+        }
+    }
+
+    private static void RunHierarchyParentCollapseSelfTests(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 1 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var levelWs = new LevelWorkspace();
+        var uiWs = new UiWorkspace();
+        var console = new EditorConsoleLog();
+
+        ImGuiContextPtr prevCtx = ImGui.GetCurrentContext();
+        ImGuiContextPtr hierCtx = ImGui.CreateContext();
+        ImGui.SetCurrentContext(hierCtx);
+        ImGuiSdl3Input.ConfigureContext();
+        ImGuiIOPtr io = ImGui.GetIO();
+        io.IniFilename = null;
+        EditorPreferencesData defaultPrefs = EditorPreferencesData.CreateDefault();
+        EditorTheme.Apply(in defaultPrefs, displayDpiScale: 1.0f, isPlayModeActive: false);
+
+        void DrawLevelHierarchyFrame()
+        {
+            io.DisplaySize = new Vector2(1280f, 720f);
+            io.DeltaTime = 1f / 60f;
+            ImGui.NewFrame();
+            ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(280f, 600f), ImGuiCond.Always);
+            _ = levelWs.DrawHierarchyPanel(console);
+            ImGui.Render();
+        }
+
+        void DrawUiHierarchyFrame()
+        {
+            io.DisplaySize = new Vector2(1280f, 720f);
+            io.DeltaTime = 1f / 60f;
+            ImGui.NewFrame();
+            ImGui.SetNextWindowPos(new Vector2(20f, 20f), ImGuiCond.Always);
+            ImGui.SetNextWindowSize(new Vector2(280f, 600f), ImGuiCond.Always);
+            uiWs.DrawHierarchyPanel(console);
+            ImGui.Render();
+        }
+
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 1024);
+            stageAssets.Initialize(ref world, ref alloc);
+
+            // =========================================================================
+            // A. Level Objects multi-level parent collapse/expand (root -> child-parent -> grandchild-parent -> leaf)
+            // =========================================================================
+            levelWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            levelWs.ResetToSingleNewScene(withStarterContent: false);
+            LevelDocument lvDoc = levelWs.Scenes[0].Doc;
+
+            LevelObjectData MakeObj(string name, int parentIndex, LevelObjectKind kind = LevelObjectKind.Empty)
+            {
+                LevelObjectData o = LevelObjectData.Default;
+                o.Name = FixedString64.From(name);
+                o.Id = o.Name.ToStringId();
+                o.ParentIndex = parentIndex;
+                o.Kind = kind;
+                return o;
+            }
+
+            // 0: RootEnv -> 1: SubRoom (child-who-is-also-a-parent!) -> 2: SubProps (grandchild-parent!) -> 3: Torch (leaf)
+            //            -> 4: Floor (leaf under RootEnv)
+            // 5: RootLighting -> 6: KeyLight (leaf)
+            // 7: LoneLeaf (root leaf, 0 children)
+            lvDoc.Objects.Add(MakeObj("RootEnv", -1));
+            lvDoc.Objects.Add(MakeObj("SubRoom", 0));
+            lvDoc.Objects.Add(MakeObj("SubProps", 1));
+            lvDoc.Objects.Add(MakeObj("Torch", 2, LevelObjectKind.GltfModel));
+            lvDoc.Objects.Add(MakeObj("Floor", 0, LevelObjectKind.GltfModel));
+            lvDoc.Objects.Add(MakeObj("RootLighting", -1));
+            lvDoc.Objects.Add(MakeObj("KeyLight", 5, LevelObjectKind.PointLight));
+            lvDoc.Objects.Add(MakeObj("LoneLeaf", -1, LevelObjectKind.GltfModel));
+            lvDoc.Colliders.Add(new LevelColliderData { Id = StringId.Hash("col_floor"), Name = FixedString64.From("FloorCol"), Kind = LevelColliderKind.Box3D });
+            lvDoc.Markers.Add(new LevelMarkerData { Id = StringId.Hash("mk_spawn"), Name = FixedString64.From("Spawn0"), Kind = StringId.Hash("Spawn"), KindText = FixedString64.From("Spawn") });
+            lvDoc.CommitUndo();
+
+            // Leaf cannot be collapsed
+            if (levelWs.SetObjectCollapsed(0, 7, true) || levelWs.IsObjectCollapsed(0, 7))
+            {
+                throw new InvalidOperationException("LevelWorkspace allowed collapsing a leaf object with 0 children.");
+            }
+
+            // Warm-up + measure fully expanded ImGui row count and content height (8 objects + 1 collider + 1 marker = 10 rows)
+            DrawLevelHierarchyFrame();
+            int lvRowsExpanded = levelWs.LastVisibleHierarchyRowCount;
+            float lvHeightExpanded = levelWs.LastHierarchyContentHeight;
+            if (lvRowsExpanded != 10 || lvHeightExpanded <= 0f)
+            {
+                throw new InvalidOperationException($"LevelHierarchy expanded expected 10 visible rows, got {lvRowsExpanded} (h={lvHeightExpanded}).");
+            }
+
+            // Collapse nested child-parent SubRoom (1) -> hides SubProps (2) and Torch (3) -> 8 rows, strictly smaller height!
+            if (!levelWs.SetObjectCollapsed(0, 1, true) || !levelWs.IsObjectCollapsed(0, 1))
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to collapse nested child-parent SubRoom.");
+            }
+
+            DrawLevelHierarchyFrame();
+            int lvRowsSubCollapsed = levelWs.LastVisibleHierarchyRowCount;
+            float lvHeightSubCollapsed = levelWs.LastHierarchyContentHeight;
+            if (lvRowsSubCollapsed != 8 || !(lvHeightSubCollapsed < lvHeightExpanded))
+            {
+                throw new InvalidOperationException($"Collapsing nested child-parent SubRoom expected 8 rows & smaller height (rows={lvRowsSubCollapsed}, h={lvHeightSubCollapsed} vs {lvHeightExpanded}).");
+            }
+
+            // Collapse RootEnv (0) -> hides SubRoom (1), SubProps (2), Torch (3), Floor (4) -> 6 rows, strictly smaller height!
+            if (!levelWs.SetObjectCollapsed(0, 0, true))
+            {
+                throw new InvalidOperationException("LevelWorkspace failed to collapse root parent RootEnv.");
+            }
+
+            DrawLevelHierarchyFrame();
+            int lvRowsRootCollapsed = levelWs.LastVisibleHierarchyRowCount;
+            float lvHeightRootCollapsed = levelWs.LastHierarchyContentHeight;
+            if (lvRowsRootCollapsed != 6 || !(lvHeightRootCollapsed < lvHeightSubCollapsed))
+            {
+                throw new InvalidOperationException($"Collapsing RootEnv expected 6 rows & smaller height (rows={lvRowsRootCollapsed}, h={lvHeightRootCollapsed} vs {lvHeightSubCollapsed}).");
+            }
+
+            // Re-expanding RootEnv (0) MUST preserve SubRoom (1)'s collapsed state (8 rows, NOT 10)!
+            if (!levelWs.SetObjectCollapsed(0, 0, false) || !levelWs.IsObjectCollapsed(0, 1))
+            {
+                throw new InvalidOperationException("Re-expanding RootEnv did not preserve nested SubRoom collapsed state.");
+            }
+
+            DrawLevelHierarchyFrame();
+            if (levelWs.LastVisibleHierarchyRowCount != 8)
+            {
+                throw new InvalidOperationException($"After re-expanding RootEnv with SubRoom still collapsed expected 8 rows, got {levelWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            // Search while collapsed: searching "Torch" must temporarily reveal RootEnv -> SubRoom -> SubProps -> Torch without clobbering SubRoom's collapsed flag!
+            levelWs.SetObjectCollapsed(0, 0, true);
+            levelWs.SetSectionCollapsed(0, LevelSelectionKind.Object, true);
+            levelWs.SetHierarchySearchForTest("Torch");
+            DrawLevelHierarchyFrame();
+            if (levelWs.LastVisibleHierarchyRowCount != 4)
+            {
+                throw new InvalidOperationException($"Search 'Torch' while collapsed expected 4 ancestor+match rows, got {levelWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            // Clearing search restores collapsed states cleanly!
+            levelWs.SetHierarchySearchForTest(string.Empty);
+            if (!levelWs.IsObjectCollapsed(0, 0) || !levelWs.IsObjectCollapsed(0, 1) || !levelWs.IsSectionCollapsed(0, LevelSelectionKind.Object))
+            {
+                throw new InvalidOperationException("Search filter permanently overwrote saved Level collapsed state.");
+            }
+
+            levelWs.SetSectionCollapsed(0, LevelSelectionKind.Object, false);
+            levelWs.SetObjectCollapsed(0, 0, false);
+
+            // Keyboard navigation: Up/Down walks visible rows (skipping collapsed descendants of SubRoom), Left collapses/jumps to parent, Right expands/enters child
+            levelWs.Select(0, LevelSelectionKind.Object, 1); // SubRoom (currently collapsed)
+            DrawLevelHierarchyFrame();
+            if (!levelWs.HandleHierarchyKeyboardStep(up: false, down: true, left: false, right: false) ||
+                levelWs.SelectionKind != LevelSelectionKind.Object ||
+                levelWs.SelectionIndex != 4)
+            {
+                throw new InvalidOperationException($"Down arrow from collapsed SubRoom should jump to Floor (4), got kind={levelWs.SelectionKind} idx={levelWs.SelectionIndex}.");
+            }
+
+            // Up back to SubRoom (1), then Right expands SubRoom, then Right enters SubProps (2), then Left jumps back to SubRoom (1), then Left collapses SubRoom (1)
+            levelWs.HandleHierarchyKeyboardStep(up: true, down: false, left: false, right: false);
+            if (levelWs.SelectionIndex != 1)
+            {
+                throw new InvalidOperationException("Up arrow failed to return to SubRoom (1).");
+            }
+
+            levelWs.HandleHierarchyKeyboardStep(up: false, down: false, left: false, right: true);
+            if (levelWs.IsObjectCollapsed(0, 1))
+            {
+                throw new InvalidOperationException("Right arrow failed to expand collapsed SubRoom.");
+            }
+
+            levelWs.HandleHierarchyKeyboardStep(up: false, down: false, left: false, right: true);
+            if (levelWs.SelectionIndex != 2)
+            {
+                throw new InvalidOperationException($"Right arrow on expanded SubRoom should select first child SubProps (2), got {levelWs.SelectionIndex}.");
+            }
+
+            levelWs.HandleHierarchyKeyboardStep(up: false, down: false, left: true, right: false);
+            if (!levelWs.IsObjectCollapsed(0, 2))
+            {
+                throw new InvalidOperationException("Left arrow on expanded child-parent SubProps (2) should collapse it.");
+            }
+
+            levelWs.HandleHierarchyKeyboardStep(up: false, down: false, left: true, right: false);
+            if (levelWs.SelectionIndex != 1)
+            {
+                throw new InvalidOperationException($"Second Left arrow on collapsed SubProps should jump to parent SubRoom (1), got {levelWs.SelectionIndex}.");
+            }
+
+            // Expand All / Collapse All
+            levelWs.SetAllHierarchyExpanded(false);
+            DrawLevelHierarchyFrame();
+            if (levelWs.LastVisibleHierarchyRowCount != 0 || !levelWs.IsObjectCollapsed(0, 0) || !levelWs.IsObjectCollapsed(0, 5))
+            {
+                throw new InvalidOperationException("LevelWorkspace.SetAllHierarchyExpanded(false) did not collapse sections and all parent objects.");
+            }
+
+            levelWs.SetAllHierarchyExpanded(true);
+            DrawLevelHierarchyFrame();
+            if (levelWs.LastVisibleHierarchyRowCount != 10 || levelWs.GetCollapsedObjectCountForTest(0) != 0)
+            {
+                throw new InvalidOperationException("LevelWorkspace.SetAllHierarchyExpanded(true) did not expand all sections and parent objects.");
+            }
+
+            // Reparenting under collapsed parent auto-expands target parent, and losing last child prunes old parent!
+            levelWs.SetObjectCollapsed(0, 5, true); // Collapse RootLighting (parent of KeyLight=6)
+            levelWs.SetObjectCollapsed(0, 2, true); // Collapse SubProps (parent of Torch=3)
+            if (!levelWs.ReparentObject(0, 6, 2))
+            {
+                throw new InvalidOperationException("LevelWorkspace.ReparentObject(KeyLight -> SubProps) failed.");
+            }
+
+            if (levelWs.IsObjectCollapsed(0, 2) || levelWs.IsObjectCollapsed(0, 5))
+            {
+                throw new InvalidOperationException("ReparentObject did not expand target parent SubProps and prune now-childless RootLighting.");
+            }
+
+            // TryGroupSelectedUnderEmpty remaps collapsed indices cleanly (collapse SubProps=2, then group SubRoom=1 -> SubProps shifts from 2 to 3)
+            levelWs.SetObjectCollapsed(0, 2, true);
+            levelWs.Select(0, LevelSelectionKind.Object, 1);
+            if (!levelWs.TryGroupSelectedUnderEmpty(console, "GroupedSub"))
+            {
+                throw new InvalidOperationException("LevelWorkspace.TryGroupSelectedUnderEmpty failed.");
+            }
+
+            if (levelWs.IsObjectCollapsed(0, 2) || !levelWs.IsObjectCollapsed(0, 3))
+            {
+                throw new InvalidOperationException("TryGroupSelectedUnderEmpty did not remap collapsed index from 2 to 3.");
+            }
+
+            // MoveObjectToScene preserves collapsed state in destination scene and remaps source scene cleanly
+            int scene1Idx = levelWs.AddNewAdditiveScene("sub_hier_move");
+            if (!levelWs.MoveObjectToScene(0, 1, scene1Idx, console))
+            {
+                throw new InvalidOperationException("MoveObjectToScene failed for grouped subtree.");
+            }
+
+            // In scene 1, GroupedSub(0) -> SubRoom(1) -> SubProps(2) (SubProps was collapsed!)
+            if (!levelWs.IsObjectCollapsed(scene1Idx, 2) || levelWs.GetCollapsedObjectCountForTest(0) != 0)
+            {
+                throw new InvalidOperationException("MoveObjectToScene failed to transfer collapsed parent state to destination scene.");
+            }
+
+            // Delete child before collapsed parent remaps index cleanly; deleting last child prunes parent
+            levelWs.SetObjectCollapsed(scene1Idx, 2, true);
+            // Delete Torch (3) and KeyLight (4) -> SubProps (2) loses all children and gets pruned
+            levelWs.Select(scene1Idx, LevelSelectionKind.Object, 4);
+            levelWs.DeleteSelected(console);
+            if (!levelWs.IsObjectCollapsed(scene1Idx, 2))
+            {
+                throw new InvalidOperationException("Deleting one of two children unexpectedly uncollapsed SubProps.");
+            }
+
+            levelWs.Select(scene1Idx, LevelSelectionKind.Object, 3);
+            levelWs.DeleteSelected(console);
+            if (levelWs.IsObjectCollapsed(scene1Idx, 2))
+            {
+                throw new InvalidOperationException("Deleting last child did not prune newly childless SubProps from collapsed set.");
+            }
+
+            // Undo restores child cleanly without stale crashes
+            if (!levelWs.TryUndoScene(scene1Idx))
+            {
+                throw new InvalidOperationException("LevelWorkspace.TryUndoScene failed.");
+            }
+
+            // Save & ReloadSceneAt resets collapse state cleanly
+            string saveLvPath = Path.Combine(tempRoot, "hier_reload_test.blevel.json");
+            if (!levelWs.Scenes[scene1Idx].Doc.SaveAs(saveLvPath, out string saveLvErr))
+            {
+                throw new InvalidOperationException($"Failed to save test level: {saveLvErr}");
+            }
+
+            levelWs.SetObjectCollapsed(scene1Idx, 0, true);
+            if (!levelWs.ReloadSceneAt(scene1Idx, out string reloadLvErr) || levelWs.GetCollapsedObjectCountForTest(scene1Idx) != 0)
+            {
+                throw new InvalidOperationException($"ReloadSceneAt failed to clear stale collapse state: {reloadLvErr}");
+            }
+
+            // =========================================================================
+            // B. UI Widgets multi-level parent collapse/expand (4 nesting levels)
+            // =========================================================================
+            uiWs.Initialize(ref world, ref alloc, stageAssets, tempRoot);
+            uiWs.Doc.Nodes.Clear();
+
+            UiLayoutNodeData MakeUi(string id, string name, int parentIndex, UiNodeKind kind)
+            {
+                UiLayoutNodeData n = new()
+                {
+                    ParentIndex = parentIndex,
+                    Kind = kind,
+                    Visible = 1,
+                    IdText = FixedString64.From(id),
+                    Name = FixedString64.From(name),
+                    Style = UiStyle.DefaultContainer(),
+                };
+                n.Id = n.IdText.ToStringId();
+                return n;
+            }
+
+            // 0: RootDock -> 1: SkillsRow -> 2: SkillCard0 -> 3: SkillIcon0 (leaf)
+            //                                              -> 4: SkillCd0 (leaf)
+            //                             -> 5: SkillCard1 -> 6: SkillIcon1 (leaf)
+            //             -> 7: HpRow -> 8: HpBar (leaf)
+            // 9: HintBanner (root leaf)
+            uiWs.Doc.Nodes.Add(MakeUi("root_dock", "RootDock", -1, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("skills_row", "SkillsRow", 0, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("skill_card_0", "SkillCard0", 1, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("skill_icon_0", "SkillIcon0", 2, UiNodeKind.Image));
+            uiWs.Doc.Nodes.Add(MakeUi("skill_cd_0", "SkillCd0", 2, UiNodeKind.Label));
+            uiWs.Doc.Nodes.Add(MakeUi("skill_card_1", "SkillCard1", 1, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("skill_icon_1", "SkillIcon1", 5, UiNodeKind.Image));
+            uiWs.Doc.Nodes.Add(MakeUi("hp_row", "HpRow", 0, UiNodeKind.Container));
+            uiWs.Doc.Nodes.Add(MakeUi("hp_bar", "HpBar", 7, UiNodeKind.ProgressBar));
+            uiWs.Doc.Nodes.Add(MakeUi("hint_banner", "HintBanner", -1, UiNodeKind.Label));
+            uiWs.Doc.CommitUndo();
+
+            // Leaf widget cannot be collapsed
+            if (uiWs.SetNodeCollapsed(9, true) || uiWs.IsNodeCollapsed(9))
+            {
+                throw new InvalidOperationException("UiWorkspace allowed collapsing a leaf widget.");
+            }
+
+            DrawUiHierarchyFrame();
+            int uiRowsExpanded = uiWs.LastVisibleHierarchyRowCount;
+            float uiHeightExpanded = uiWs.LastHierarchyContentHeight;
+            if (uiRowsExpanded != 10 || uiHeightExpanded <= 0f)
+            {
+                throw new InvalidOperationException($"UI Hierarchy expanded expected 10 rows, got {uiRowsExpanded} (h={uiHeightExpanded}).");
+            }
+
+            // Collapse grandchild parent SkillCard0 (2) -> hides SkillIcon0 (3), SkillCd0 (4) -> 8 rows, smaller height
+            if (!uiWs.SetNodeCollapsed(2, true))
+            {
+                throw new InvalidOperationException("UiWorkspace failed to collapse nested parent SkillCard0.");
+            }
+
+            DrawUiHierarchyFrame();
+            int uiRowsCardCollapsed = uiWs.LastVisibleHierarchyRowCount;
+            float uiHeightCardCollapsed = uiWs.LastHierarchyContentHeight;
+            if (uiRowsCardCollapsed != 8 || !(uiHeightCardCollapsed < uiHeightExpanded))
+            {
+                throw new InvalidOperationException($"UI collapsing SkillCard0 expected 8 rows & smaller height (rows={uiRowsCardCollapsed}, h={uiHeightCardCollapsed} vs {uiHeightExpanded}).");
+            }
+
+            // Collapse parent SkillsRow (1) -> hides SkillCard0, SkillIcon0, SkillCd0, SkillCard1, SkillIcon1 -> 5 rows, even smaller height
+            if (!uiWs.SetNodeCollapsed(1, true))
+            {
+                throw new InvalidOperationException("UiWorkspace failed to collapse child-parent SkillsRow.");
+            }
+
+            DrawUiHierarchyFrame();
+            int uiRowsRowCollapsed = uiWs.LastVisibleHierarchyRowCount;
+            float uiHeightRowCollapsed = uiWs.LastHierarchyContentHeight;
+            if (uiRowsRowCollapsed != 5 || !(uiHeightRowCollapsed < uiHeightCardCollapsed))
+            {
+                throw new InvalidOperationException($"UI collapsing SkillsRow expected 5 rows & smaller height (rows={uiRowsRowCollapsed}, h={uiHeightRowCollapsed} vs {uiHeightCardCollapsed}).");
+            }
+
+            // Collapse RootDock (0) -> 2 visible rows (RootDock + HintBanner)
+            uiWs.SetNodeCollapsed(0, true);
+            DrawUiHierarchyFrame();
+            if (uiWs.LastVisibleHierarchyRowCount != 2 || !(uiWs.LastHierarchyContentHeight < uiHeightRowCollapsed))
+            {
+                throw new InvalidOperationException($"UI collapsing RootDock expected 2 rows, got {uiWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            // Search while deeply collapsed: "SkillCd0" must reveal RootDock -> SkillsRow -> SkillCard0 -> SkillCd0 (4 rows) and preserve collapsed flags!
+            uiWs.SetHierarchySearchForTest("SkillCd0");
+            DrawUiHierarchyFrame();
+            if (uiWs.LastVisibleHierarchyRowCount != 4)
+            {
+                throw new InvalidOperationException($"UI search 'SkillCd0' while collapsed expected 4 rows, got {uiWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            uiWs.SetHierarchySearchForTest(string.Empty);
+            if (!uiWs.IsNodeCollapsed(0) || !uiWs.IsNodeCollapsed(1) || !uiWs.IsNodeCollapsed(2))
+            {
+                throw new InvalidOperationException("UI search filter clobbered saved collapsed states.");
+            }
+
+            // Expand RootDock (0) -> SkillsRow (1) stays collapsed (5 rows)
+            uiWs.SetNodeCollapsed(0, false);
+            DrawUiHierarchyFrame();
+            if (uiWs.LastVisibleHierarchyRowCount != 5)
+            {
+                throw new InvalidOperationException($"UI re-expanding RootDock expected 5 rows, got {uiWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            // Keyboard navigation: Down from SkillsRow (1, collapsed) jumps to HpRow (7), skipping all 5 hidden descendants!
+            uiWs.SelectNodeForTest(1);
+            if (!uiWs.HandleHierarchyKeyboardStep(up: false, down: true, left: false, right: false) || uiWs.SelectedNodeIndex != 7)
+            {
+                throw new InvalidOperationException($"UI Down arrow from collapsed SkillsRow should select HpRow (7), got {uiWs.SelectedNodeIndex}.");
+            }
+
+            // MoveNodeSibling swaps collapsed state along with the moved parent (swap SkillsRow=1 and HpRow=7 -> SkillsRow becomes 7 and stays collapsed!)
+            int movedSkillsIdx = uiWs.MoveNodeSibling(1, 1);
+            if (movedSkillsIdx != 7 || !uiWs.IsNodeCollapsed(7) || uiWs.IsNodeCollapsed(1))
+            {
+                throw new InvalidOperationException($"UiWorkspace.MoveNodeSibling did not swap collapsed state with moved parent (newIdx={movedSkillsIdx}).");
+            }
+
+            // DeleteSelected on HpRow (1, along with its HpBar child=8) remaps surviving collapsed SkillsRow (7 -> 5) cleanly!
+            uiWs.SelectNodeForTest(1);
+            uiWs.DeleteSelected(console);
+            if (!uiWs.IsNodeCollapsed(6) && !uiWs.IsNodeCollapsed(5))
+            {
+                throw new InvalidOperationException("UiWorkspace.DeleteSelected lost collapsed state on surviving sibling SkillsRow.");
+            }
+
+            // Verify exact index of SkillsRow after removing HpRow(1) and HpBar(8): indices 0,2,3,4,5,6,7,9 -> SkillsRow is now index 6!
+            int skillsIdxAfterDel = -1;
+            for (int i = 0; i < uiWs.Doc.Nodes.Count; i++)
+            {
+                if (uiWs.Doc.Nodes[i].IdText.ToString() == "skills_row")
+                {
+                    skillsIdxAfterDel = i;
+                    break;
+                }
+            }
+
+            if (skillsIdxAfterDel < 0 || !uiWs.IsNodeCollapsed(skillsIdxAfterDel))
+            {
+                throw new InvalidOperationException($"UiWorkspace.DeleteSelected remapped SkillsRow to {skillsIdxAfterDel} without preserving its collapsed state.");
+            }
+
+            // SetAllHierarchyExpanded(false) / (true)
+            uiWs.SetAllHierarchyExpanded(false);
+            DrawUiHierarchyFrame();
+            if (uiWs.LastVisibleHierarchyRowCount != 2)
+            {
+                throw new InvalidOperationException($"UiWorkspace.SetAllHierarchyExpanded(false) expected 2 root rows, got {uiWs.LastVisibleHierarchyRowCount}.");
+            }
+
+            uiWs.SetAllHierarchyExpanded(true);
+            DrawUiHierarchyFrame();
+            if (uiWs.LastVisibleHierarchyRowCount != uiWs.Doc.Nodes.Count || uiWs.CollapsedNodeCountForTest != 0)
+            {
+                throw new InvalidOperationException("UiWorkspace.SetAllHierarchyExpanded(true) did not expand all nodes.");
+            }
+
+            // Doc.NewDefault() increments LoadRevision and automatically clears stale collapsed indices without explicit workspace reset
+            uiWs.SetNodeCollapsed(0, true);
+            if (uiWs.CollapsedNodeCountForTest == 0)
+            {
+                throw new InvalidOperationException("UiWorkspace failed to collapse root node before NewDefault test.");
+            }
+
+            uiWs.Doc.NewDefault();
+            if (uiWs.CollapsedNodeCountForTest != 0)
+            {
+                throw new InvalidOperationException("UiWorkspace retained stale collapse state after Doc.NewDefault().");
+            }
+
+            // Representative verify preset collapses nested UI parents cleanly
+            uiWs.CollapseRepresentativeHierarchyForVerify();
+            DrawUiHierarchyFrame();
+            if (uiWs.CollapsedNodeCountForTest == 0 || uiWs.LastVisibleHierarchyRowCount >= uiWs.Doc.Nodes.Count)
+            {
+                throw new InvalidOperationException("UiWorkspace.CollapseRepresentativeHierarchyForVerify did not collapse any parent nodes.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Hierarchy parent collapse/expand self-test PASSED (Level + UI multi-level trees, content height reduction, search reveal, mutations/undo/reload, keyboard nav, 0 leaks).");
+        }
+        finally
+        {
+            uiWs.Dispose();
+            levelWs.Dispose(ref world, ref alloc);
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+            ImGui.SetCurrentContext(hierCtx);
+            ImGui.DestroyContext(hierCtx);
+            ImGui.SetCurrentContext(prevCtx);
+            EditorTheme.ResetFontRefs();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunHierarchyParentCollapseSelfTests leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 
