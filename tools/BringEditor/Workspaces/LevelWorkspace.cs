@@ -3708,14 +3708,13 @@ public sealed unsafe class LevelWorkspace
                                 forceDisabled: effectiveVisible == 0);
 
                             var bursts = new int[compoundInst.Count];
-                            int bIdx = 0;
-                            for (int l = 0; l < compound.LayerCount && bIdx < bursts.Length; l++)
+                            int count = Math.Min(compoundInst.Count, compound.LayerCount);
+                            for (int l = 0; l < count; l++)
                             {
                                 VfxLayerData layer = compound.GetLayer(l);
-                                if (layer.Enabled != 0)
-                                {
-                                    bursts[bIdx++] = layer.Preset.InitialBurst;
-                                }
+                                bursts[l] = (effectiveVisible != 0 && layer.Enabled != 0 && layer.Preset.Enabled != 0)
+                                    ? layer.Preset.InitialBurst
+                                    : 0;
                             }
 
                             slot.ObjectVfxInstances[i] = (compoundInst, bursts);
@@ -8335,7 +8334,7 @@ public sealed unsafe class LevelWorkspace
                     }
 
                     uint seed = emPtr->Seed != 0u ? emPtr->Seed : (uint)(l + 1);
-                    int burst = l < vfxRec.InitialBursts.Length ? vfxRec.InitialBursts[l] : 0;
+                    int burst = (emPtr->Enabled != 0 && l < vfxRec.InitialBursts.Length) ? vfxRec.InitialBursts[l] : 0;
                     ParticleSystem.ResetEmitterState(ref world.Particles, handle, seed, burst);
                 }
             }
@@ -8352,7 +8351,7 @@ public sealed unsafe class LevelWorkspace
                         uint seed = em.Seed != 0u
                             ? em.Seed
                             : (uint)(e + 1);
-                        int burst = matchedIdx < _cachedVfxLayerInitialBursts.Count
+                        int burst = (em.Enabled != 0 && matchedIdx < _cachedVfxLayerInitialBursts.Count)
                             ? _cachedVfxLayerInitialBursts[matchedIdx]
                             : 0;
                         ParticleSystem.ResetEmitterState(ref world.Particles, handle, seed, burst);
@@ -8383,7 +8382,7 @@ public sealed unsafe class LevelWorkspace
                 {
                     EmitterHandle handle = vfxRec.Instance.GetEmitter(l);
                     ParticleEmitterData* emPtr = ParticleSystem.TryGetEmitter(in world.Particles, handle);
-                    if (emPtr == null)
+                    if (emPtr == null || emPtr->Enabled == 0)
                     {
                         continue;
                     }
@@ -8407,8 +8406,14 @@ public sealed unsafe class LevelWorkspace
                         world.Particles.Emitters[e].FollowEntity == ent)
                     {
                         ref readonly ParticleEmitterData em = ref world.Particles.Emitters[e];
-                        int configuredBurst = matchedIdx < _cachedVfxLayerInitialBursts.Count
-                            ? _cachedVfxLayerInitialBursts[matchedIdx]
+                        int layerIdx = matchedIdx++;
+                        if (em.Enabled == 0)
+                        {
+                            continue;
+                        }
+
+                        int configuredBurst = layerIdx < _cachedVfxLayerInitialBursts.Count
+                            ? _cachedVfxLayerInitialBursts[layerIdx]
                             : 0;
                         if (configuredBurst <= 0 && em.BurstCount > 0 && em.Bursts[0].Count > 0)
                         {
@@ -8417,7 +8422,6 @@ public sealed unsafe class LevelWorkspace
 
                         int burstCount = configuredBurst > 0 ? configuredBurst : 24;
                         ParticleSystem.Burst(ref world.Particles, em.Handle, burstCount);
-                        matchedIdx++;
                     }
                 }
             }
@@ -8494,10 +8498,7 @@ public sealed unsafe class LevelWorkspace
         for (int i = 0; i < compound.LayerCount; i++)
         {
             VfxLayerData layer = compound.GetLayer(i);
-            if (layer.Enabled != 0)
-            {
-                _cachedVfxLayerInitialBursts.Add(layer.Preset.InitialBurst);
-            }
+            _cachedVfxLayerInitialBursts.Add((layer.Enabled != 0 && layer.Preset.Enabled != 0) ? layer.Preset.InitialBurst : 0);
 
             if (layer.Preset.CustomShaderName.Length > 0)
             {

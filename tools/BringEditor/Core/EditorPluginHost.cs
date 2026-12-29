@@ -1439,8 +1439,11 @@ public sealed unsafe class EditorPluginHost : IDisposable
     private static bool IsPathInsideDirectory(string candidateFullPath, string directoryPath)
     {
         string normalizedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
-        string dirPrefix = normalizedDir + Path.DirectorySeparatorChar;
-        return candidateFullPath.StartsWith(dirPrefix, s_pathComparison);
+        string dirPrefix = Path.EndsInDirectorySeparator(normalizedDir)
+            ? normalizedDir
+            : normalizedDir + Path.DirectorySeparatorChar;
+        return candidateFullPath.Length > dirPrefix.Length &&
+            candidateFullPath.StartsWith(dirPrefix, s_pathComparison);
     }
 
     private static string ResolveCanonicalDirectoryPath(string fullDir)
