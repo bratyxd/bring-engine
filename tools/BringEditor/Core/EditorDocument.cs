@@ -685,35 +685,94 @@ public sealed class EditorUndoStack
 }
 
 /// <summary>
-/// Authoring document wrapping <see cref="VfxPresetData"/> with JSON round-trip, dirty tracking, and Undo/Redo.
+/// Authoring document wrapping single-emitter and multi-layer compound <see cref="VfxCompoundData"/>
+/// with JSON round-trip, dirty tracking, layer operations, and Undo/Redo.
 /// </summary>
 public sealed class VfxDocument
 {
-    public VfxPresetData Preset;
+    public VfxCompoundData Compound;
     public string? FilePath;
     public bool IsDirty;
     public readonly EditorUndoStack Undo = new();
+
+    private int _activeLayerIndex;
 
     public VfxDocument()
     {
         NewDefault();
     }
 
-    public string DisplayName => string.IsNullOrEmpty(FilePath)
-        ? $"{(Preset.Name.Length > 0 ? Preset.Name.ToString() : "untitled")}.vfx.json"
-        : Path.GetFileName(FilePath);
+    public int LayerCount => Math.Clamp(Compound.LayerCount, 1, VfxCompoundData.MaxLayers);
+
+    public bool IsCompound => Compound.IsCompound != 0 || Compound.LayerCount > 1;
+
+    public int ActiveLayerIndex
+    {
+        get => ClampActiveLayerIndex();
+        set => _activeLayerIndex = Math.Clamp(value, 0, Math.Max(0, LayerCount - 1));
+    }
+
+    public ref VfxPresetData Preset
+    {
+        get
+        {
+            EnsureAtLeastOneLayer();
+            return ref Compound.Layers[ClampActiveLayerIndex()].Preset;
+        }
+    }
+
+    public ref VfxPresetData Data => ref Preset;
+
+    public ref VfxLayerData ActiveLayer
+    {
+        get
+        {
+            EnsureAtLeastOneLayer();
+            return ref Compound.Layers[ClampActiveLayerIndex()];
+        }
+    }
+
+    public ref VfxLayerData GetLayerRef(int index)
+    {
+        EnsureAtLeastOneLayer();
+        int clamped = Math.Clamp(index, 0, LayerCount - 1);
+        return ref Compound.Layers[clamped];
+    }
+
+    public string DisplayName
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(FilePath))
+            {
+                return Path.GetFileName(FilePath);
+            }
+
+            EnsureAtLeastOneLayer();
+            if (IsCompound && Compound.Name.Length > 0)
+            {
+                return $"{Compound.Name}.vfx.json";
+            }
+
+            ref readonly VfxPresetData activePreset = ref Compound.Layers[ClampActiveLayerIndex()].Preset;
+            return $"{(activePreset.Name.Length > 0 ? activePreset.Name.ToString() : "untitled")}.vfx.json";
+        }
+    }
 
     public void NewDefault()
     {
-        Preset = VfxPresetData.Default;
+        Compound = VfxCompoundData.Default;
+        Compound.Layers[0].Enabled = 1;
+        _activeLayerIndex = 0;
         FilePath = null;
         IsDirty = false;
-        Undo.Reset(VfxDataSystem.SerializeToUtf8(in Preset, indented: false));
+        Undo.Reset(VfxDataSystem.SerializeCompoundToUtf8(in Compound, indented: false));
     }
 
     public void CommitUndo()
     {
-        byte[] snap = VfxDataSystem.SerializeToUtf8(in Preset, indented: false);
+        PrepareCompoundForSerialization();
+        byte[] snap = VfxDataSystem.SerializeCompoundToUtf8(in Compound, indented: false);
         if (Undo.Push(snap))
         {
             IsDirty = true;
@@ -727,12 +786,14 @@ public sealed class VfxDocument
             return false;
         }
 
-        if (!VfxDataSystem.TryLoadFromBytes(snap, out VfxPresetData loaded, out _))
+        if (!VfxDataSystem.TryLoadCompoundFromBytes(snap, out VfxCompoundData loaded, out _))
         {
             return false;
         }
 
-        Preset = loaded;
+        NormalizeLoadedCompound(ref loaded);
+        Compound = loaded;
+        _activeLayerIndex = ClampActiveLayerIndex();
         IsDirty = true;
         return true;
     }
@@ -744,27 +805,46 @@ public sealed class VfxDocument
             return false;
         }
 
-        if (!VfxDataSystem.TryLoadFromBytes(snap, out VfxPresetData loaded, out _))
+        if (!VfxDataSystem.TryLoadCompoundFromBytes(snap, out VfxCompoundData loaded, out _))
         {
             return false;
         }
 
-        Preset = loaded;
+        NormalizeLoadedCompound(ref loaded);
+        Compound = loaded;
+        _activeLayerIndex = ClampActiveLayerIndex();
         IsDirty = true;
+        return true;
+    }
+
+    public bool TryLoadFromBytes(ReadOnlySpan<byte> jsonUtf8, out string error)
+    {
+        if (!VfxDataSystem.TryLoadCompoundFromBytes(jsonUtf8, out VfxCompoundData loaded, out error))
+        {
+            return false;
+        }
+
+        NormalizeLoadedCompound(ref loaded);
+        Compound = loaded;
+        _activeLayerIndex = 0;
+        IsDirty = false;
+        Undo.Reset(VfxDataSystem.SerializeCompoundToUtf8(in Compound, indented: false));
         return true;
     }
 
     public bool TryLoadFromFile(string path, out string error)
     {
-        if (!VfxDataSystem.TryLoadFromFile(path, out VfxPresetData loaded, out error))
+        if (!VfxDataSystem.TryLoadCompoundFromFile(path, out VfxCompoundData loaded, out error))
         {
             return false;
         }
 
-        Preset = loaded;
+        NormalizeLoadedCompound(ref loaded);
+        Compound = loaded;
+        _activeLayerIndex = 0;
         FilePath = Path.GetFullPath(path);
         IsDirty = false;
-        Undo.Reset(VfxDataSystem.SerializeToUtf8(in Preset, indented: false));
+        Undo.Reset(VfxDataSystem.SerializeCompoundToUtf8(in Compound, indented: false));
         return true;
     }
 
@@ -784,7 +864,8 @@ public sealed class VfxDocument
         try
         {
             string fullPath = Path.GetFullPath(path);
-            VfxDataSystem.SaveToFile(fullPath, in Preset, indented: true);
+            PrepareCompoundForSerialization();
+            VfxDataSystem.SaveCompoundToFile(fullPath, in Compound, indented: true);
             FilePath = fullPath;
             IsDirty = false;
             error = string.Empty;
@@ -794,6 +875,302 @@ public sealed class VfxDocument
         {
             error = ex.Message;
             return false;
+        }
+    }
+
+    public bool AddLayer(string? name = null)
+    {
+        EnsureAtLeastOneLayer();
+        if (Compound.LayerCount >= VfxCompoundData.MaxLayers)
+        {
+            return false;
+        }
+
+        int newIdx = Compound.LayerCount;
+        VfxPresetData preset = VfxPresetData.Default;
+        preset.Name = FixedString64.From(string.IsNullOrWhiteSpace(name) ? $"layer_{newIdx + 1}" : name.Trim());
+        preset.Seed = (uint)(1337 + newIdx * 7919);
+
+        VfxLayerData layer = VfxLayerData.FromPreset(in preset, Vec3.Zero, enabled: true);
+        return AddLayer(in layer);
+    }
+
+    public bool AddLayer(in VfxLayerData layer)
+    {
+        EnsureAtLeastOneLayer();
+        if (Compound.LayerCount >= VfxCompoundData.MaxLayers)
+        {
+            return false;
+        }
+
+        if (Compound.Name.Length == 0 && Compound.LayerCount > 0)
+        {
+            Compound.Name = Compound.Layers[0].Preset.Name;
+        }
+
+        if (!Compound.TryAddLayer(in layer))
+        {
+            return false;
+        }
+
+        Compound.IsCompound = 1;
+        _activeLayerIndex = Compound.LayerCount - 1;
+        IsDirty = true;
+        CommitUndo();
+        return true;
+    }
+
+    public bool DuplicateLayer(int index)
+    {
+        EnsureAtLeastOneLayer();
+        int count = Compound.LayerCount;
+        if (count >= VfxCompoundData.MaxLayers || index < 0 || index >= count)
+        {
+            return false;
+        }
+
+        VfxLayerData copy = Compound.GetLayer(index);
+        string baseName = copy.Preset.Name.Length > 0 ? copy.Preset.Name.ToString() : $"layer_{index + 1}";
+        copy.Preset.Name = FixedString64.From($"{baseName}_copy");
+        copy.Preset.Seed = unchecked(copy.Preset.Seed + 7919u);
+        if (copy.Preset.Seed == 0u)
+        {
+            copy.Preset.Seed = 1337u;
+        }
+
+        int insertAt = index + 1;
+        for (int i = count; i > insertAt; i--)
+        {
+            Compound.Layers[i] = Compound.Layers[i - 1];
+        }
+
+        Compound.Layers[insertAt] = copy;
+        Compound.LayerCount = count + 1;
+        Compound.IsCompound = 1;
+        if (Compound.Name.Length == 0)
+        {
+            Compound.Name = Compound.Layers[0].Preset.Name;
+        }
+
+        _activeLayerIndex = insertAt;
+        IsDirty = true;
+        CommitUndo();
+        return true;
+    }
+
+    public bool RemoveLayer(int index)
+    {
+        EnsureAtLeastOneLayer();
+        if (Compound.LayerCount <= 1 || index < 0 || index >= Compound.LayerCount)
+        {
+            return false;
+        }
+
+        if (!Compound.RemoveLayer(index))
+        {
+            return false;
+        }
+
+        if (Compound.LayerCount == 1 &&
+            Compound.Layers[0].LocalOffset.Equals(Vec3.Zero) &&
+            Compound.Layers[0].Enabled != 0)
+        {
+            Compound.IsCompound = 0;
+            Compound.Name = Compound.Layers[0].Preset.Name;
+        }
+
+        if (_activeLayerIndex >= Compound.LayerCount)
+        {
+            _activeLayerIndex = Compound.LayerCount - 1;
+        }
+        else if (_activeLayerIndex > index)
+        {
+            _activeLayerIndex--;
+        }
+
+        IsDirty = true;
+        CommitUndo();
+        return true;
+    }
+
+    public bool MoveLayer(int index, int delta)
+    {
+        EnsureAtLeastOneLayer();
+        int target = index + delta;
+        if (delta == 0 || index < 0 || index >= Compound.LayerCount || target < 0 || target >= Compound.LayerCount)
+        {
+            return false;
+        }
+
+        VfxLayerData tmp = Compound.Layers[index];
+        Compound.Layers[index] = Compound.Layers[target];
+        Compound.Layers[target] = tmp;
+
+        if (_activeLayerIndex == index)
+        {
+            _activeLayerIndex = target;
+        }
+        else if (_activeLayerIndex == target)
+        {
+            _activeLayerIndex = index;
+        }
+
+        IsDirty = true;
+        CommitUndo();
+        return true;
+    }
+
+    public bool SetLayerEnabled(int index, bool enabled, bool commitUndo = true)
+    {
+        EnsureAtLeastOneLayer();
+        if (index < 0 || index >= Compound.LayerCount)
+        {
+            return false;
+        }
+
+        byte flag = (byte)(enabled ? 1 : 0);
+        bool changed = Compound.Layers[index].Enabled != flag;
+        Compound.Layers[index].Enabled = flag;
+
+        if (!IsCompound && index == 0)
+        {
+            if (Compound.Layers[0].Preset.Enabled != flag)
+            {
+                Compound.Layers[0].Preset.Enabled = flag;
+                changed = true;
+            }
+        }
+
+        if (!changed)
+        {
+            return false;
+        }
+
+        IsDirty = true;
+        if (commitUndo)
+        {
+            CommitUndo();
+        }
+
+        return true;
+    }
+
+    public bool SetLayerOffset(int index, Vec3 localOffset, bool commitUndo = true)
+    {
+        EnsureAtLeastOneLayer();
+        if (index < 0 || index >= Compound.LayerCount)
+        {
+            return false;
+        }
+
+        Vec3 sanitized = new(
+            float.IsFinite(localOffset.X) ? localOffset.X : 0f,
+            float.IsFinite(localOffset.Y) ? localOffset.Y : 0f,
+            float.IsFinite(localOffset.Z) ? localOffset.Z : 0f);
+
+        if (Compound.Layers[index].LocalOffset.Equals(sanitized))
+        {
+            return false;
+        }
+
+        Compound.Layers[index].LocalOffset = sanitized;
+        if (!sanitized.Equals(Vec3.Zero))
+        {
+            Compound.IsCompound = 1;
+            if (Compound.Name.Length == 0)
+            {
+                Compound.Name = Compound.Layers[0].Preset.Name;
+            }
+        }
+
+        IsDirty = true;
+        if (commitUndo)
+        {
+            CommitUndo();
+        }
+
+        return true;
+    }
+
+    public void SetCompound(in VfxCompoundData compound, bool commitUndo = true)
+    {
+        VfxCompoundData copy = compound;
+        NormalizeLoadedCompound(ref copy);
+        Compound = copy;
+        _activeLayerIndex = 0;
+        IsDirty = true;
+        if (commitUndo)
+        {
+            CommitUndo();
+        }
+    }
+
+    private void EnsureAtLeastOneLayer()
+    {
+        if (Compound.LayerCount <= 0)
+        {
+            Compound = VfxCompoundData.Default;
+            Compound.Layers[0].Enabled = 1;
+            _activeLayerIndex = 0;
+        }
+        else if (Compound.LayerCount > VfxCompoundData.MaxLayers)
+        {
+            Compound.LayerCount = VfxCompoundData.MaxLayers;
+        }
+    }
+
+    private int ClampActiveLayerIndex()
+    {
+        int count = LayerCount;
+        if (_activeLayerIndex < 0)
+        {
+            _activeLayerIndex = 0;
+        }
+        else if (_activeLayerIndex >= count)
+        {
+            _activeLayerIndex = count - 1;
+        }
+
+        return _activeLayerIndex;
+    }
+
+    private void PrepareCompoundForSerialization()
+    {
+        EnsureAtLeastOneLayer();
+        if (Compound.LayerCount > 1)
+        {
+            Compound.IsCompound = 1;
+        }
+        else if (Compound.IsCompound == 0)
+        {
+            Compound.Name = Compound.Layers[0].Preset.Name;
+            if (!Compound.Layers[0].LocalOffset.Equals(Vec3.Zero))
+            {
+                Compound.IsCompound = 1;
+            }
+        }
+
+        if (Compound.IsCompound != 0 && Compound.Name.Length == 0)
+        {
+            Compound.Name = Compound.Layers[0].Preset.Name;
+        }
+    }
+
+    private static void NormalizeLoadedCompound(ref VfxCompoundData loaded)
+    {
+        if (loaded.LayerCount <= 0)
+        {
+            loaded = VfxCompoundData.Default;
+        }
+        else if (loaded.LayerCount > VfxCompoundData.MaxLayers)
+        {
+            loaded.LayerCount = VfxCompoundData.MaxLayers;
+        }
+
+        if (loaded.IsCompound == 0 && loaded.LayerCount == 1)
+        {
+            loaded.Layers[0].Enabled = 1;
+            loaded.Name = loaded.Layers[0].Preset.Name;
         }
     }
 }

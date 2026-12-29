@@ -34,6 +34,14 @@ public enum VfxBackdropPreset : byte
     SkyLight = 3,
 }
 
+public enum VfxMotionPathMode : byte
+{
+    Stationary = 0,
+    Orbit = 1,
+    Figure8 = 2,
+    LinearSweep = 3,
+}
+
 public enum CameraOrientationSnap : byte
 {
     None = 0,
@@ -114,6 +122,16 @@ public struct VfxOverlayState
     public string StatsText;
     public Vector4 StatsAccentDot;
     public Mat4 ViewMatrix;
+    public float TimeScale;
+    public bool AutoReplay;
+    public float AutoReplayInterval;
+    public VfxMotionPathMode MotionPath;
+    public float MotionSpeed;
+    public float MotionRadius;
+    public bool SceneContextEnabled;
+    public bool ShowTimeline;
+    public int BurstCount;
+    public float BottomReservedHeight;
 }
 
 public struct VfxOverlayResult
@@ -129,6 +147,13 @@ public struct VfxOverlayResult
     public bool ResetCameraClicked;
     public CameraOrientationSnap OrientationSnap;
     public bool PreferencesChanged;
+    public bool TimeScaleChanged;
+    public bool AutoReplayChanged;
+    public bool AutoReplayIntervalChanged;
+    public bool MotionPathChanged;
+    public bool MotionParamsChanged;
+    public bool SceneContextChanged;
+    public bool ShowTimelineChanged;
 }
 
 /// <summary>
@@ -143,10 +168,26 @@ public static class EditorViewportOverlays
 
     private const float BaseInset = 8f;
     private const float OverlayGap = 6f;
-    private const int MaxOverlayRects = 16;
+    private const int MaxOverlayRects = 24;
 
     private static readonly float[] s_translateSnapPresets = { 0.25f, 0.5f, 1.0f, 2.0f };
     private static readonly float[] s_rotateSnapPresets = { 15f, 45f, 90f };
+    private static readonly float[] s_vfxTimeScalePresets = { 0.25f, 0.5f, 1.0f, 2.0f };
+    private static readonly string[] s_vfxMotionPathLabels =
+    {
+        "Stationary",
+        "Orbit",
+        "Figure-8",
+        "Linear Sweep",
+    };
+
+    private static readonly string[] s_vfxMotionPathShortLabels =
+    {
+        "Static",
+        "Orbit",
+        "Fig-8",
+        "Sweep",
+    };
 
     private static readonly string[] s_uiPresetLabels =
     {
@@ -269,6 +310,41 @@ public static class EditorViewportOverlays
         }
 
         return s_vfxBackdropLabels[0];
+    }
+
+    public static string GetVfxMotionPathLabel(VfxMotionPathMode mode)
+    {
+        int idx = (int)mode;
+        if ((uint)idx < (uint)s_vfxMotionPathLabels.Length)
+        {
+            return s_vfxMotionPathLabels[idx];
+        }
+
+        return s_vfxMotionPathLabels[0];
+    }
+
+    /// <summary>
+    /// Registers an additional custom viewport overlay screen rect (such as the docked VFX Timeline Scrubber)
+    /// into the current frame's hit-mask so clicking or dragging inside it never leaks into viewport camera input.
+    /// </summary>
+    public static void RegisterExternalOverlayRect(Vector2 min, Vector2 max, bool hovered, bool active)
+    {
+        if (s_currentRectCount < MaxOverlayRects)
+        {
+            s_currentRects[s_currentRectCount++] = new OverlayScreenRect(min, max);
+        }
+
+        Vector2 mouse = ImGui.GetMousePos();
+        bool inside = mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y;
+        if (hovered || inside)
+        {
+            s_isOverlayHovered = true;
+        }
+
+        if (active || (inside && ImGui.IsMouseDown(ImGuiMouseButton.Left)))
+        {
+            s_isAnyOverlayActive = true;
+        }
     }
 
     public static ColorF GetVfxBackdropClearColor(VfxBackdropPreset preset)
@@ -570,14 +646,19 @@ public static class EditorViewportOverlays
             }
         }
 
-        float menuTriggerLeftX = DrawOverlaysMenuTrigger(viewportImageMin, vpMax, inset, overlays.ShowOverlays ? overlays.Opacity : 0.65f, overlays.ShowOverlays);
+        float bottomReserve = float.IsFinite(state.BottomReservedHeight) && state.BottomReservedHeight > 0f
+            ? state.BottomReservedHeight
+            : 0f;
+        Vector2 bottomVpMax = new(vpMax.X, MathF.Max(viewportImageMin.Y + 72f, vpMax.Y - bottomReserve));
+
+        float menuTriggerLeftX = DrawOverlaysMenuTrigger(viewportImageMin, bottomVpMax, inset, overlays.ShowOverlays ? overlays.Opacity : 0.65f, overlays.ShowOverlays);
 
         if (overlays.ShowOverlays && overlays.ShowViewportStats && !string.IsNullOrEmpty(state.StatsText))
         {
             float maxStatsW = MathF.Max(80f, menuTriggerLeftX - (viewportImageMin.X + inset) - gap);
             DrawBottomLeftStatsChip(
                 viewportImageMin,
-                vpMax,
+                bottomVpMax,
                 inset,
                 maxStatsW,
                 overlays.Opacity,
@@ -1390,8 +1471,8 @@ public static class EditorViewportOverlays
         ref VfxOverlayState state,
         ref VfxOverlayResult result)
     {
-        Vector2 clamped = ClampOverlayOrigin(pos, vpMin, vpMax, 38f, collapsed ? 36f : 154f);
-        Vector2 actualSize = new(36f, collapsed ? 34f : 148f);
+        Vector2 clamped = ClampOverlayOrigin(pos, vpMin, vpMax, 38f, collapsed ? 36f : 244f);
+        Vector2 actualSize = new(36f, collapsed ? 34f : 238f);
 
         if (EditorUi.BeginViewportOverlay("##OvVfxToolsRail", clamped, opacity, border: true))
         {
@@ -1429,7 +1510,8 @@ public static class EditorViewportOverlays
                     result.PlayPauseToggled = true;
                 }
 
-                if (EditorUi.OverlayIconButton("OvVfxBurst", EditorIcons.Flame, "Emit Immediate Burst (+24 Particles)", active: false, size: 24f))
+                int burstAmt = state.BurstCount > 0 ? state.BurstCount : 24;
+                if (EditorUi.OverlayIconButton("OvVfxBurst", EditorIcons.Flame, $"Emit Immediate Burst (+{burstAmt} Particles)", active: false, size: 24f))
                 {
                     result.BurstClicked = true;
                 }
@@ -1437,6 +1519,41 @@ public static class EditorViewportOverlays
                 if (EditorUi.OverlayIconButton("OvVfxReset", EditorIcons.Restart, "Reset / Respawn Emitter", active: false, size: 24f))
                 {
                     result.ResetSimClicked = true;
+                }
+
+                DrawHorizontalHairline(MathF.Round(24f * EditorTheme.ActiveScale));
+
+                if (EditorUi.OverlayIconButton(
+                    "OvVfxRailAutoReplay",
+                    EditorIcons.Refresh,
+                    state.AutoReplay ? "Auto-Replay One-Shot VFX: ON" : "Auto-Replay One-Shot VFX: OFF",
+                    state.AutoReplay,
+                    size: 24f))
+                {
+                    state.AutoReplay = !state.AutoReplay;
+                    result.AutoReplayChanged = true;
+                }
+
+                if (EditorUi.OverlayIconButton(
+                    "OvVfxRailTimeline",
+                    EditorIcons.Sliders,
+                    state.ShowTimeline ? "Hide Deterministic Timeline Scrubber" : "Show Deterministic Timeline Scrubber",
+                    state.ShowTimeline,
+                    size: 24f))
+                {
+                    state.ShowTimeline = !state.ShowTimeline;
+                    result.ShowTimelineChanged = true;
+                }
+
+                if (EditorUi.OverlayIconButton(
+                    "OvVfxRailSceneCtx",
+                    EditorIcons.Map,
+                    state.SceneContextEnabled ? "Scene Context Active (Click for Studio Stage)" : "Preview in Project Level Scene Context (.blevel.json)",
+                    state.SceneContextEnabled,
+                    size: 24f))
+                {
+                    state.SceneContextEnabled = !state.SceneContextEnabled;
+                    result.SceneContextChanged = true;
                 }
 
                 ImGui.PopStyleVar();
@@ -1467,7 +1584,7 @@ public static class EditorViewportOverlays
             ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 2f));
             if (collapsed)
             {
-                if (EditorUi.OverlayToggleChip("OvVfxTopExpand", EditorIcons.SlidersHorizontal, "Stage", active: false, tooltip: "Expand VFX Stage & Display Overlay Strip"))
+                if (EditorUi.OverlayToggleChip("OvVfxTopExpand", EditorIcons.SlidersHorizontal, "Stage", active: false, tooltip: "Expand VFX Stage & Playback Overlay Strip"))
                 {
                     collapsed = false;
                 }
@@ -1479,29 +1596,74 @@ public static class EditorViewportOverlays
                     collapsed = true;
                 }
 
-                bool compact = maxStripWidth < MathF.Round(390f * scale);
+                bool compact = maxStripWidth < MathF.Round(660f * scale);
+                bool veryCompact = maxStripWidth < MathF.Round(460f * scale);
                 bool drewGroup = false;
 
-                if (overlays.ShowGridSnap)
+                // Group 1: Playback Speed, Auto-Replay, Motion Path & Timeline
+                if (overlays.ShowToolSettings)
                 {
                     ImGui.SameLine(0f, 4f);
-                    if (DrawDisplayToggleChip("OvVfxGrid", EditorIcons.Grid, compact ? string.Empty : "Grid", state.ShowGrid, "Toggle ground reference grid"))
+                    float effScale = (float.IsFinite(state.TimeScale) && state.TimeScale > 0f) ? state.TimeScale : 1.0f;
+                    string tsLabel = $"{effScale:0.##}x {EditorIcons.ChevronDown}";
+                    if (EditorUi.OverlayToggleChip(
+                        "OvVfxTimeScale",
+                        EditorIcons.Gauge,
+                        tsLabel,
+                        ImGui.IsPopupOpen("##OvVfxTimeScalePopup") || MathF.Abs(effScale - 1.0f) > 0.01f,
+                        "Simulation time scale (0.05x..2.0x) & auto-replay interval"))
                     {
-                        state.ShowGrid = !state.ShowGrid;
-                        result.GridChanged = true;
+                        ImGui.OpenPopup("##OvVfxTimeScalePopup");
+                    }
+
+                    DrawVfxTimeScalePopup(ref state, ref result);
+
+                    ImGui.SameLine(0f, 3f);
+                    if (DrawDisplayToggleChip(
+                        "OvVfxAutoReplay",
+                        EditorIcons.Refresh,
+                        compact ? string.Empty : "Auto",
+                        state.AutoReplay,
+                        "Auto-replay finished one-shot VFX emitters"))
+                    {
+                        state.AutoReplay = !state.AutoReplay;
+                        result.AutoReplayChanged = true;
                     }
 
                     ImGui.SameLine(0f, 3f);
-                    if (DrawDisplayToggleChip("OvVfxShape", EditorIcons.Shapes, compact ? string.Empty : "Shape", state.ShowEmitterShape, "Toggle emitter shape wireframe"))
+                    int mpIdx = Math.Clamp((int)state.MotionPath, 0, s_vfxMotionPathShortLabels.Length - 1);
+                    string mpLabel = veryCompact
+                        ? EditorIcons.ChevronDown
+                        : $"{s_vfxMotionPathShortLabels[mpIdx]} {EditorIcons.ChevronDown}";
+                    if (EditorUi.OverlayToggleChip(
+                        "OvVfxMotion",
+                        EditorIcons.Activity,
+                        mpLabel,
+                        ImGui.IsPopupOpen("##OvVfxMotionPopup") || state.MotionPath != VfxMotionPathMode.Stationary,
+                        $"Emitter motion path: {GetVfxMotionPathLabel(state.MotionPath)} (tests RateOverDistance & trails)"))
                     {
-                        state.ShowEmitterShape = !state.ShowEmitterShape;
-                        result.EmitterShapeChanged = true;
+                        ImGui.OpenPopup("##OvVfxMotionPopup");
+                    }
+
+                    DrawVfxMotionPathPopup(ref state, ref result);
+
+                    ImGui.SameLine(0f, 3f);
+                    if (DrawDisplayToggleChip(
+                        "OvVfxTimeline",
+                        EditorIcons.Sliders,
+                        compact ? string.Empty : "Timeline",
+                        state.ShowTimeline,
+                        "Toggle docked deterministic timeline scrubber & burst markers"))
+                    {
+                        state.ShowTimeline = !state.ShowTimeline;
+                        result.ShowTimelineChanged = true;
                     }
 
                     drewGroup = true;
                 }
 
-                if (overlays.ShowViewOptions || overlays.ShowToolSettings)
+                // Group 2: Grid & Emitter Shape
+                if (overlays.ShowGridSnap)
                 {
                     if (drewGroup)
                     {
@@ -1510,17 +1672,60 @@ public static class EditorViewportOverlays
                     }
 
                     ImGui.SameLine(0f, 4f);
-                    if (DrawDisplayToggleChip("OvVfxFloor", EditorIcons.Layers, compact ? string.Empty : "Floor", state.ShowFloor, "Toggle reference floor mesh"))
+                    if (DrawDisplayToggleChip("OvVfxGrid", EditorIcons.Grid, compact ? string.Empty : "Grid", state.ShowGrid, "Toggle ground reference grid"))
                     {
-                        state.ShowFloor = !state.ShowFloor;
-                        result.FloorChanged = true;
+                        state.ShowGrid = !state.ShowGrid;
+                        result.GridChanged = true;
                     }
 
                     ImGui.SameLine(0f, 3f);
-                    if (DrawDisplayToggleChip("OvVfxProps", EditorIcons.Cuboid, compact ? string.Empty : "Props", state.ShowProps, "Toggle PBR reference lighting props"))
+                    if (DrawDisplayToggleChip("OvVfxShape", EditorIcons.Shapes, compact ? string.Empty : "Shape", state.ShowEmitterShape, "Toggle emitter shape & motion path wireframe"))
                     {
-                        state.ShowProps = !state.ShowProps;
-                        result.PropsChanged = true;
+                        state.ShowEmitterShape = !state.ShowEmitterShape;
+                        result.EmitterShapeChanged = true;
+                    }
+
+                    drewGroup = true;
+                }
+
+                // Group 3: Stage Context (Scene vs Studio Floor/Props) & Backdrop
+                if (overlays.ShowViewOptions)
+                {
+                    if (drewGroup)
+                    {
+                        ImGui.SameLine(0f, 4f);
+                        DrawOverlayDivider();
+                    }
+
+                    ImGui.SameLine(0f, 4f);
+                    if (EditorUi.OverlayToggleChip(
+                        "OvVfxSceneCtx",
+                        EditorIcons.Map,
+                        veryCompact ? string.Empty : "Scene",
+                        state.SceneContextEnabled,
+                        state.SceneContextEnabled
+                            ? "Project .blevel.json scene context active — click to return to Studio Stage"
+                            : "Preview VFX inside project startup .blevel.json scene context"))
+                    {
+                        state.SceneContextEnabled = !state.SceneContextEnabled;
+                        result.SceneContextChanged = true;
+                    }
+
+                    if (!state.SceneContextEnabled)
+                    {
+                        ImGui.SameLine(0f, 3f);
+                        if (DrawDisplayToggleChip("OvVfxFloor", EditorIcons.Layers, compact ? string.Empty : "Floor", state.ShowFloor, "Toggle reference floor mesh"))
+                        {
+                            state.ShowFloor = !state.ShowFloor;
+                            result.FloorChanged = true;
+                        }
+
+                        ImGui.SameLine(0f, 3f);
+                        if (DrawDisplayToggleChip("OvVfxProps", EditorIcons.Cuboid, compact ? string.Empty : "Props", state.ShowProps, "Toggle PBR reference lighting props"))
+                        {
+                            state.ShowProps = !state.ShowProps;
+                            result.PropsChanged = true;
+                        }
                     }
 
                     ImGui.SameLine(0f, 3f);
@@ -1544,6 +1749,128 @@ public static class EditorViewportOverlays
         }
 
         EditorUi.EndViewportOverlay();
+    }
+
+    private static void DrawVfxTimeScalePopup(ref VfxOverlayState state, ref VfxOverlayResult result)
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 8f));
+        ImGui.PushStyleColor(ImGuiCol.PopupBg, EditorTheme.BgPopup);
+        bool open = ImGui.BeginPopup("##OvVfxTimeScalePopup");
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar();
+        if (!open)
+        {
+            return;
+        }
+
+        s_isOverlayHovered = true;
+        s_isAnyOverlayActive = true;
+
+        bool bold = EditorUi.PushSemiBold();
+        ImGui.TextUnformatted(EditorIcons.Gauge + "  Simulation Time Scale");
+        EditorUi.PopFont(bold);
+        ImGui.Separator();
+
+        float current = (float.IsFinite(state.TimeScale) && state.TimeScale > 0f) ? state.TimeScale : 1.0f;
+        for (int i = 0; i < s_vfxTimeScalePresets.Length; i++)
+        {
+            float preset = s_vfxTimeScalePresets[i];
+            bool active = MathF.Abs(current - preset) < 0.015f;
+            if (EditorUi.SegmentedButton(
+                $"VfxTs_{i}",
+                $"{preset:0.##}x",
+                active,
+                first: i == 0,
+                last: i == s_vfxTimeScalePresets.Length - 1,
+                minWidth: 44f,
+                height: 22f))
+            {
+                state.TimeScale = preset;
+                current = preset;
+                result.TimeScaleChanged = true;
+            }
+        }
+
+        ImGui.Dummy(new Vector2(0f, 3f));
+        ImGui.SetNextItemWidth(182f);
+        if (EditorUi.NumericDragFloat("##VfxTsDrag", ref current, out _, 0.01f, 0.05f, 2.0f, "Scale: %.2fx"))
+        {
+            state.TimeScale = Math.Clamp(current, 0.05f, 2.0f);
+            result.TimeScaleChanged = true;
+        }
+
+        ImGui.Separator();
+        bool autoRep = state.AutoReplay;
+        if (ImGui.Checkbox("Auto-Replay One-Shots", ref autoRep))
+        {
+            state.AutoReplay = autoRep;
+            result.AutoReplayChanged = true;
+        }
+
+        float repInterval = (float.IsFinite(state.AutoReplayInterval) && state.AutoReplayInterval > 0f) ? state.AutoReplayInterval : 2.0f;
+        ImGui.SetNextItemWidth(182f);
+        if (EditorUi.NumericDragFloat("##VfxRepInt", ref repInterval, out _, 0.05f, 0.1f, 30.0f, "Delay: %.2fs"))
+        {
+            state.AutoReplayInterval = Math.Clamp(repInterval, 0.1f, 30.0f);
+            result.AutoReplayIntervalChanged = true;
+        }
+
+        ImGui.EndPopup();
+    }
+
+    private static void DrawVfxMotionPathPopup(ref VfxOverlayState state, ref VfxOverlayResult result)
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(10f, 8f));
+        ImGui.PushStyleColor(ImGuiCol.PopupBg, EditorTheme.BgPopup);
+        bool open = ImGui.BeginPopup("##OvVfxMotionPopup");
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar();
+        if (!open)
+        {
+            return;
+        }
+
+        s_isOverlayHovered = true;
+        s_isAnyOverlayActive = true;
+
+        bool bold = EditorUi.PushSemiBold();
+        ImGui.TextUnformatted(EditorIcons.Activity + "  Emitter Motion Path");
+        EditorUi.PopFont(bold);
+        ImGui.Separator();
+
+        for (int i = 0; i < s_vfxMotionPathLabels.Length; i++)
+        {
+            VfxMotionPathMode mode = (VfxMotionPathMode)i;
+            bool selected = state.MotionPath == mode;
+            if (ImGui.MenuItem(s_vfxMotionPathLabels[i], string.Empty, selected))
+            {
+                state.MotionPath = mode;
+                result.MotionPathChanged = true;
+            }
+        }
+
+        if (state.MotionPath != VfxMotionPathMode.Stationary)
+        {
+            ImGui.Separator();
+            float speed = (float.IsFinite(state.MotionSpeed) && state.MotionSpeed > 0f) ? state.MotionSpeed : 1.5f;
+            float radius = (float.IsFinite(state.MotionRadius) && state.MotionRadius > 0f) ? state.MotionRadius : 2.0f;
+
+            ImGui.SetNextItemWidth(168f);
+            if (EditorUi.NumericDragFloat("##VfxMotSpeed", ref speed, out _, 0.05f, 0.1f, 12.0f, "Speed: %.2f"))
+            {
+                state.MotionSpeed = Math.Clamp(speed, 0.1f, 12.0f);
+                result.MotionParamsChanged = true;
+            }
+
+            ImGui.SetNextItemWidth(168f);
+            if (EditorUi.NumericDragFloat("##VfxMotRad", ref radius, out _, 0.05f, 0.25f, 10.0f, "Radius: %.2fm"))
+            {
+                state.MotionRadius = Math.Clamp(radius, 0.25f, 10.0f);
+                result.MotionParamsChanged = true;
+            }
+        }
+
+        ImGui.EndPopup();
     }
 
     private static void DrawVfxBackdropPopup(ref VfxOverlayState state, ref VfxOverlayResult result)
