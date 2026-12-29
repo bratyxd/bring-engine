@@ -859,7 +859,7 @@ public static unsafe class GpuSystem
         ctx.JointPaletteBufferBytes = 2 * 1024 * 1024;     // 32,768 joint matrices
         ctx.SpriteInstanceBufferBytes = 2 * 1024 * 1024;   // ~14.5k sprites (144B each)
         ctx.TextGlyphBufferBytes = 4 * 1024 * 1024;        // ~29,127 text glyphs
-        ctx.ParticleInstanceBufferBytes = 2 * 1024 * 1024; // 32,768 particles
+        ctx.ParticleInstanceBufferBytes = 2 * 1024 * 1024; // ~18,724 particles (112B each)
         ctx.Rig2DVertexBufferBytes = 2 * 1024 * 1024;      // 65,536 Rig2D vertices (32B each)
         ctx.Rig2DIndexBufferBytes = 1 * 1024 * 1024;       // 262,144 Rig2D indices (4B each)
 

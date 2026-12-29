@@ -177,6 +177,25 @@ public static unsafe class ImGuiSdl3Input
             return;
         }
 
+        if (s_multiViewportEnabled)
+        {
+            try
+            {
+                ImGui.DestroyPlatformWindows();
+            }
+            catch
+            {
+            }
+        }
+
+        ImGuiViewportPtr existingMainViewport = ImGui.GetMainViewport();
+        if (existingMainViewport.Handle != null)
+        {
+            existingMainViewport.PlatformUserData = null;
+            existingMainViewport.PlatformHandle = null;
+            existingMainViewport.PlatformHandleRaw = null;
+        }
+
         CleanupTrackedViewportResources(destroyRemainingSecondaryWindows: true);
         ResetMultiViewportRuntimeFlags();
 
@@ -367,6 +386,14 @@ public static unsafe class ImGuiSdl3Input
                 catch
                 {
                 }
+            }
+
+            ImGuiViewportPtr mainViewport = ImGui.GetMainViewport();
+            if (mainViewport.Handle != null)
+            {
+                mainViewport.PlatformUserData = null;
+                mainViewport.PlatformHandle = null;
+                mainViewport.PlatformHandleRaw = null;
             }
 
             ImGuiIOPtr io = ImGui.GetIO();
@@ -1564,9 +1591,12 @@ public static unsafe class ImGuiSdl3Input
             case SDL.EventType.WindowMouseLeave:
                 if (viewportsActive)
                 {
-                    s_mousePendingLeaveFrame = 2;
+                    if (s_mouseWindowId == ev.Window.WindowID)
+                    {
+                        s_mousePendingLeaveFrame = 2;
+                    }
                 }
-                else
+                else if (s_mouseWindowId == 0u || s_mouseWindowId == ev.Window.WindowID)
                 {
                     s_mouseWindowId = 0u;
                     io.AddMousePosEvent(-float.MaxValue, -float.MaxValue);
@@ -1672,7 +1702,11 @@ public static unsafe class ImGuiSdl3Input
                     }
                 }
 
-                s_mainWindowCloseRequested = true;
+                if (s_mainWindowId == 0u || ev.Window.WindowID == s_mainWindowId)
+                {
+                    s_mainWindowCloseRequested = true;
+                }
+
                 break;
             }
 

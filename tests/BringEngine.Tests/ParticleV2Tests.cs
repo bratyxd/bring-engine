@@ -1,5 +1,9 @@
 using System;
 using System.IO;
+using System.Reflection;
+using System.Text;
+using BringEditor.ImGuiBackend;
+using BringEditor.UI;
 using BringEngine.Assets;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Handles;
@@ -7,15 +11,20 @@ using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
 using BringEngine.Rendering.Gpu;
+using BringEngine.Rendering.Platform;
+using BringEngine.Rendering.Shaders;
 using BringEngine.Simulation.Camera;
+using BringEngine.Simulation.Input;
 using BringEngine.Simulation.Particles;
 using BringEngine.Simulation.World;
+using Hexa.NET.ImGui;
+using SDL3;
 
 namespace BringEngine.Tests;
 
 public static unsafe class ParticleV2Tests
 {
-    public static void RunAll()
+    public static void RunAll(bool headlessOnly = false)
     {
         Console.WriteLine("\n=== Phase 2 Particle System v2, Curves, Gradients, Bursts, Velocity Stretch & Compound VFX Tests ===");
         Assert.Run("ParticleV2_ColorGradient8AndHdrBloom", &TestColorGradient8);
@@ -27,6 +36,18 @@ public static unsafe class ParticleV2Tests
         Assert.Run("ParticleV2_VelocityStretchAndCustomParamsGpuInstance", &TestVelocityStretchAndCustomParamsGpuInstance);
         Assert.Run("ParticleV2_LegacyAndV2JsonRoundTripCompoundAndLevelGpuPlumbing", &TestLegacyAndV2JsonRoundTripCompoundAndLevelGpuPlumbing);
         Assert.Run("ParticleV2_ZeroGcHotLoopAndZeroNativeLeaks", &TestZeroGcHotLoopAndZeroNativeLeaks);
+        Assert.Run("ParticleV2_LoopingBurstOverflowAndStaleLoopCount", &TestLoopingBurstOverflowAndStaleLoopCount);
+        Assert.Run("ParticleV2_DisabledFiniteEmitterDoesNotExpire", &TestDisabledFiniteEmitterDoesNotExpire);
+        Assert.Run("ParticleV2_UnsortedCurvesSingleKeyBurstsNegativeAndNaNSafety", &TestUnsortedCurvesSingleKeyBurstsNegativeAndNaNSafety);
+        Assert.Run("ParticleV2_SingleLayerDisabledCompoundRoundTrip", &TestSingleLayerDisabledCompoundRoundTrip);
+        Assert.Run("ParticleV2_CrossLayoutShaderResolutionPreference", &TestCrossLayoutShaderResolutionPreference);
+        Assert.Run("ParticleV2_SdlPlatform_SecondaryWindowInputFilteredFromMainInputState", &TestSdlPlatformSecondaryWindowInputFiltering);
+        Assert.Run("ParticleV2_ImGuiSdl3Input_MultiViewportTeardownAndWindowCloseGuard", &TestImGuiSdl3InputMultiViewportTeardownAndGuards);
+
+        if (!headlessOnly)
+        {
+            Assert.Run("ParticleV2_Gpu_FullscreenPostFx_RejectsInvalidBindingsCleanly", &TestGpuFullscreenPostFxValidation);
+        }
     }
 
     private static string? FindRepoFile(string relativePath)
@@ -1070,5 +1091,894 @@ public static unsafe class ParticleV2Tests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after Particle v2 hot-loop GC test");
+    }
+
+    private static void TestLoopingBurstOverflowAndStaleLoopCount()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(8 * 1024 * 1024, 1 * 1024 * 1024, 1 * 1024 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 4096);
+
+        try
+        {
+            // (a) Tiny Duration + huge ElapsedTime (activeEnd / dur > int.MaxValue) completes cleanly without hang or NaN
+            ParticleEmitterData overflowCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            overflowCfg.EmitRate = 0f;
+            overflowCfg.Duration = 1e-6f;
+            overflowCfg.Looping = 1;
+            overflowCfg.LifetimeMin = 1f;
+            overflowCfg.LifetimeMax = 1f;
+            overflowCfg.PerEmitterMaxParticles = 16;
+            overflowCfg.BurstCount = 1;
+            overflowCfg.Bursts[0] = new ParticleBurstEvent
+            {
+                Time = 0f,
+                Count = 2,
+                Cycles = 1,
+                Interval = 0f,
+                Probability = 1f,
+            };
+
+            EmitterHandle hOverflow = ParticleSystem.CreateEmitter(ref world.Particles, in overflowCfg);
+            ParticleEmitterData* emOverflow = ParticleSystem.TryGetEmitter(in world.Particles, hOverflow);
+            Assert.True(emOverflow != null, "Overflow test emitter created");
+            emOverflow->ElapsedTime = 1e6f; // 1e6 / 1e-6 = 1e12 > int.MaxValue
+            emOverflow->LoopCount = -5;     // Negative loop count must not underflow/overflow deltaLoops
+
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            Assert.Equal(int.MaxValue - 1, emOverflow->LoopCount, "LoopCount clamped safely to int.MaxValue - 1 without overflow");
+            Assert.True(emOverflow->ActiveParticleCount > 0 && emOverflow->ActiveParticleCount <= 16, "Capped particle spawn succeeded cleanly");
+            for (int i = 0; i < world.Particles.ParticleCount; i++)
+            {
+                Assert.True(float.IsFinite(world.Particles.PosX[i]) && float.IsFinite(world.Particles.Lifetime[i]), "Spawned particle state is finite");
+            }
+
+            ParticleSystem.DestroyEmitter(ref world.Particles, hOverflow);
+
+            // (b) Looping emitter with BurstCount == 0 updates LoopCount and does not replay past loops when a burst is added later
+            ParticleEmitterData liveCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            liveCfg.EmitRate = 0f;
+            liveCfg.Duration = 1.0f;
+            liveCfg.Looping = 1;
+            liveCfg.LifetimeMin = 5f;
+            liveCfg.LifetimeMax = 5f;
+            liveCfg.BurstCount = 0;
+
+            EmitterHandle hLive = ParticleSystem.CreateEmitter(ref world.Particles, in liveCfg);
+            ParticleEmitterData* emLive = ParticleSystem.TryGetEmitter(in world.Particles, hLive);
+            Assert.True(emLive != null, "Live burst-addition emitter created");
+
+            for (int s = 0; s < 30; s++)
+            {
+                ParticleSystem.Step(ref world.Particles, in world.Transforms, 1.0f);
+            }
+
+            Assert.Equal(30, emLive->LoopCount, "LoopCount advances to 30 even while BurstCount == 0");
+            Assert.Equal(0, emLive->ActiveParticleCount, "Zero particles spawned while BurstCount == 0");
+
+            // Add a scheduled burst live after 30 loops have already elapsed
+            emLive->Bursts[0] = new ParticleBurstEvent
+            {
+                Time = 0.0f,
+                Count = 3,
+                Cycles = 1,
+                Interval = 0f,
+                Probability = 1f,
+            };
+            emLive->BurstCount = 1;
+
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            Assert.Equal(3, emLive->ActiveParticleCount, "Adding burst live at loop 30 fires only current loop (3 particles, not 31-loop burst storm)");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hLive);
+
+            // (c) Shrinking and re-expanding BurstCount across a loop wrap resets all MaxBursts slots
+            ParticleEmitterData shrinkCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            shrinkCfg.EmitRate = 0f;
+            shrinkCfg.Duration = 1.0f;
+            shrinkCfg.Looping = 1;
+            shrinkCfg.LifetimeMin = 5f;
+            shrinkCfg.LifetimeMax = 5f;
+            shrinkCfg.BurstCount = 2;
+            shrinkCfg.Bursts[0] = new ParticleBurstEvent { Time = 0.1f, Count = 2, Cycles = 1, Interval = 0f, Probability = 1f };
+            shrinkCfg.Bursts[1] = new ParticleBurstEvent { Time = 0.2f, Count = 4, Cycles = 1, Interval = 0f, Probability = 1f };
+
+            EmitterHandle hShrink = ParticleSystem.CreateEmitter(ref world.Particles, in shrinkCfg);
+            ParticleEmitterData* emShrink = ParticleSystem.TryGetEmitter(in world.Particles, hShrink);
+            Assert.True(emShrink != null, "Shrink/expand burst emitter created");
+
+            // Loop 0: fire both bursts at t = 0.5s
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.5f);
+            Assert.Equal(6, emShrink->ActiveParticleCount, "Loop 0 fires both burst slots (2 + 4 = 6)");
+            Assert.Equal(1, emShrink->BurstFiredCycles[0], "Slot 0 fired in loop 0");
+            Assert.Equal(1, emShrink->BurstFiredCycles[1], "Slot 1 fired in loop 0");
+
+            // Clear particles, shrink BurstCount to 1, and cross into loop 1 (t = 1.05s, before 0.1s/0.2s)
+            ParticleSystem.ClearEmitterParticles(ref world.Particles, hShrink);
+            emShrink->BurstCount = 1;
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.55f);
+            Assert.Equal(1, emShrink->LoopCount, "Crossed into loop 1");
+            Assert.Equal(0, emShrink->BurstFiredCycles[0], "Slot 0 reset on loop wrap");
+            Assert.Equal(0, emShrink->BurstFiredCycles[1], "Hidden slot 1 also reset on loop wrap");
+
+            // Re-expand BurstCount to 2 and advance past 0.2s in loop 1 (t = 1.35s)
+            emShrink->BurstCount = 2;
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.30f);
+            Assert.Equal(6, emShrink->ActiveParticleCount, "Re-expanded slot 1 fires cleanly in loop 1 (2 + 4 = 6)");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hShrink);
+        }
+        finally
+        {
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after looping burst overflow/stale loop tests");
+    }
+
+    private static void TestDisabledFiniteEmitterDoesNotExpire()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 1024);
+
+        try
+        {
+            ParticleEmitterData cfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            cfg.Duration = 0.5f;
+            cfg.Looping = 0;
+            cfg.EmitRate = 20f;
+            cfg.Enabled = 0;
+            cfg.StartDelay = 0f;
+            cfg.LifetimeMin = 2.0f;
+            cfg.LifetimeMax = 2.0f;
+
+            EmitterHandle h = ParticleSystem.CreateEmitter(ref world.Particles, in cfg);
+            ParticleEmitterData* em = ParticleSystem.TryGetEmitter(in world.Particles, h);
+            Assert.True(em != null, "Disabled finite emitter created");
+
+            // Step 2 full seconds while disabled — ElapsedTime must stay 0 and emitter must not expire
+            for (int f = 0; f < 120; f++)
+            {
+                ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            }
+
+            Assert.Near(0f, em->ElapsedTime, 1e-6f, "ElapsedTime does not advance while Enabled == 0");
+            Assert.True(!ParticleSystem.IsEmitterFinished(in world.Particles, h), "Disabled finite emitter does not finish before being enabled");
+            Assert.Equal(0, ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, h), "No rate particles emitted while disabled");
+
+            // Manual PendingBurst still works while Enabled == 0 (when StartDelay <= 0) without advancing ElapsedTime
+            ParticleSystem.Burst(ref world.Particles, h, 4);
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            Assert.Equal(4, ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, h), "Manual PendingBurst still services while Enabled == 0");
+            Assert.Near(0f, em->ElapsedTime, 1e-6f, "Manual burst while disabled does not advance ElapsedTime");
+            Assert.True(!ParticleSystem.IsEmitterFinished(in world.Particles, h), "Still not finished after manual burst while disabled");
+
+            // Now enable and verify it emits across its full 0.5s Duration before finishing
+            ParticleSystem.ClearEmitterParticles(ref world.Particles, h);
+            Assert.True(ParticleSystem.SetEmitterEnabled(ref world.Particles, h, true), "Emitter enabled");
+
+            for (int f = 0; f < 15; f++)
+            {
+                ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            }
+
+            Assert.True(!ParticleSystem.IsEmitterFinished(in world.Particles, h), "Mid-duration (0.25s / 0.5s) emitter is still active");
+            Assert.True(ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, h) >= 4, "Enabled emitter emits particles during its duration");
+
+            for (int f = 0; f < 20; f++)
+            {
+                ParticleSystem.Step(ref world.Particles, in world.Transforms, 1f / 60f);
+            }
+
+            Assert.True(ParticleSystem.IsEmitterFinished(in world.Particles, h), "Emitter finishes after completing its full 0.5s Duration");
+            ParticleSystem.DestroyEmitter(ref world.Particles, h);
+        }
+        finally
+        {
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after disabled finite emitter test");
+    }
+
+    private static void TestUnsortedCurvesSingleKeyBurstsNegativeAndNaNSafety()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 1024);
+
+        try
+        {
+            // 1. Unsorted SetStop / SetKey passed directly to CreateEmitter, PopulateEmitterFields, and JSON serialization
+            ColorGradient8 unsortedGrad = default;
+            unsortedGrad.SetStop(0, 1.0f, new Vec4(0f, 0f, 1f, 0f));
+            unsortedGrad.SetStop(1, 0.0f, new Vec4(1f, 0f, 0f, 1f));
+            unsortedGrad.SetStop(2, 0.5f, new Vec4(0f, 2f, 0f, 0.5f));
+
+            FloatCurve8 unsortedSize = default;
+            unsortedSize.InterpMode = FloatCurveInterpMode.Linear;
+            unsortedSize.SetKey(0, 1.0f, 0.2f);
+            unsortedSize.SetKey(1, 0.0f, 1.0f);
+            unsortedSize.SetKey(2, 0.5f, 3.0f);
+
+            FloatCurve8 unsortedSpeed = default;
+            unsortedSpeed.InterpMode = FloatCurveInterpMode.Linear;
+            unsortedSpeed.SetKey(0, 1.0f, 0.0f);
+            unsortedSpeed.SetKey(1, 0.0f, 2.0f);
+
+            ParticleEmitterData cfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            cfg.UseColorGradient = 1;
+            cfg.ColorGradient = unsortedGrad;
+            cfg.UseSizeCurve = 1;
+            cfg.SizeCurve = unsortedSize;
+            cfg.UseSpeedCurve = 1;
+            cfg.SpeedCurve = unsortedSpeed;
+            cfg.EmitRate = 0f;
+            cfg.LifetimeMin = 1f;
+            cfg.LifetimeMax = 1f;
+
+            EmitterHandle hUnsorted = ParticleSystem.CreateEmitter(ref world.Particles, in cfg);
+            ParticleEmitterData* emUnsorted = ParticleSystem.TryGetEmitter(in world.Particles, hUnsorted);
+            Assert.True(emUnsorted != null, "Emitter with unsorted SetStop/SetKey created");
+            Assert.Near(0f, emUnsorted->ColorGradient.GetStop(0).Time, 1e-5f, "CreateEmitter sorted ColorGradient stop 0");
+            Assert.Near(0.5f, emUnsorted->ColorGradient.GetStop(1).Time, 1e-5f, "CreateEmitter sorted ColorGradient stop 1");
+            Assert.Near(1f, emUnsorted->ColorGradient.GetStop(2).Time, 1e-5f, "CreateEmitter sorted ColorGradient stop 2");
+            AssertVec4Near(new Vec4(0f, 2f, 0f, 0.5f), emUnsorted->ColorGradient.Evaluate(0.5f), 1e-4f, "Sorted ColorGradient evaluates mid stop");
+            Assert.Near(3.0f, emUnsorted->SizeCurve.Evaluate(0.5f), 1e-4f, "CreateEmitter sorted SizeCurve evaluates mid key");
+            Assert.Near(1.0f, emUnsorted->SpeedCurve.Evaluate(0.5f), 1e-4f, "CreateEmitter sorted SpeedCurve evaluates mid key");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hUnsorted);
+
+            // VfxPresetData with unsorted curves -> SpawnEmitter & SerializeToUtf8 both sort cleanly
+            VfxPresetData preset = VfxPresetData.Default;
+            preset.UseColorGradient = 1;
+            preset.ColorGradient = unsortedGrad;
+            preset.UseSizeCurve = 1;
+            preset.SizeCurve = unsortedSize;
+            preset.UseSpeedCurve = 1;
+            preset.SpeedCurve = unsortedSpeed;
+
+            EmitterHandle hPreset = VfxDataSystem.SpawnEmitter(ref world, in preset, Vec3.Zero);
+            ParticleEmitterData* emPreset = ParticleSystem.TryGetEmitter(in world.Particles, hPreset);
+            Assert.True(emPreset != null, "SpawnEmitter with unsorted curves succeeded");
+            Assert.Near(3.0f, emPreset->SizeCurve.Evaluate(0.5f), 1e-4f, "PopulateEmitterFields sorted SizeCurve");
+            AssertVec4Near(new Vec4(0f, 2f, 0f, 0.5f), emPreset->ColorGradient.Evaluate(0.5f), 1e-4f, "PopulateEmitterFields sorted ColorGradient");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hPreset);
+
+            byte[] serializedUnsorted = VfxDataSystem.SerializeToUtf8(in preset, indented: false);
+            string jsonText = Encoding.UTF8.GetString(serializedUnsorted);
+            int gradIdx = jsonText.IndexOf("\"colorGradient\"", StringComparison.Ordinal);
+            Assert.True(gradIdx >= 0, "Serialized JSON contains colorGradient");
+            int t0Pos = jsonText.IndexOf("\"time\":0,", gradIdx, StringComparison.Ordinal);
+            int t05Pos = jsonText.IndexOf("\"time\":0.5,", gradIdx, StringComparison.Ordinal);
+            int t1Pos = jsonText.IndexOf("\"time\":1,", gradIdx, StringComparison.Ordinal);
+            Assert.True(t0Pos > gradIdx && t05Pos > t0Pos && t1Pos > t05Pos, "WriteColorGradient writes stops sorted by time");
+
+            int sizeIdx = jsonText.IndexOf("\"sizeCurve\"", StringComparison.Ordinal);
+            Assert.True(sizeIdx >= 0, "Serialized JSON contains sizeCurve");
+            int st0Pos = jsonText.IndexOf("\"time\":0,", sizeIdx, StringComparison.Ordinal);
+            int st05Pos = jsonText.IndexOf("\"time\":0.5,", sizeIdx, StringComparison.Ordinal);
+            int st1Pos = jsonText.IndexOf("\"time\":1,", sizeIdx, StringComparison.Ordinal);
+            Assert.True(st0Pos > sizeIdx && st05Pos > st0Pos && st1Pos > st05Pos, "WriteFloatCurve writes keys sorted by time");
+
+            // 2. Count == 1 gradient and curve evaluate cleanly across [0, 1]
+            ColorGradient8 singleGrad = default;
+            singleGrad.SetStop(0, 0.4f, new Vec4(1.5f, 0.5f, 0.25f, 0.8f));
+            Assert.Equal(1, singleGrad.Count, "Single-stop gradient count == 1");
+            AssertVec4Near(new Vec4(1.5f, 0.5f, 0.25f, 0.8f), singleGrad.Evaluate(0f), 1e-5f, "Single-stop gradient at t=0");
+            AssertVec4Near(new Vec4(1.5f, 0.5f, 0.25f, 0.8f), singleGrad.Evaluate(0.5f), 1e-5f, "Single-stop gradient at t=0.5");
+            AssertVec4Near(new Vec4(1.5f, 0.5f, 0.25f, 0.8f), singleGrad.Evaluate(1f), 1e-5f, "Single-stop gradient at t=1");
+
+            FloatCurve8 singleCurve = default;
+            singleCurve.InterpMode = FloatCurveInterpMode.Smooth;
+            singleCurve.SetKey(0, 0.7f, 2.5f);
+            Assert.Equal(1, singleCurve.Count, "Single-key curve count == 1");
+            Assert.Near(2.5f, singleCurve.Evaluate(0f), 1e-5f, "Single-key curve at t=0");
+            Assert.Near(2.5f, singleCurve.Evaluate(0.5f), 1e-5f, "Single-key curve at t=0.5");
+            Assert.Near(2.5f, singleCurve.Evaluate(1f), 1e-5f, "Single-key curve at t=1");
+
+            // 3. Burst with Cycles == 0 && Interval == 0 fires once (not infinite/1024) + negative Duration/RateOverDistance safety
+            ParticleEmitterData edgeCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            edgeCfg.EmitRate = 0f;
+            edgeCfg.Duration = -5.0f;
+            edgeCfg.RateOverDistance = -10.0f;
+            edgeCfg.Looping = 0;
+            edgeCfg.LifetimeMin = 5f;
+            edgeCfg.LifetimeMax = 5f;
+            edgeCfg.BurstCount = 1;
+            edgeCfg.Bursts[0] = new ParticleBurstEvent
+            {
+                Time = 0.0f,
+                Count = 3,
+                Cycles = 0,
+                Interval = 0.0f,
+                Probability = 1.0f,
+            };
+
+            EmitterHandle hEdge = ParticleSystem.CreateEmitter(ref world.Particles, in edgeCfg);
+            ParticleSystem.SetEmitterPosition(ref world.Particles, hEdge, new Vec3(50f, 0f, 0f));
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.1f);
+            Assert.Equal(3, ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, hEdge), "Cycles==0 && Interval==0 fires once (3 particles) and negative RateOverDistance emits 0");
+            Assert.True(!ParticleSystem.IsEmitterFinished(in world.Particles, hEdge), "Negative Duration treated as infinite (not finished)");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hEdge);
+
+            // 4. NaN Lifetime / StartRotation safety (no immortal NaN-lifetime or NaN-rotation particles)
+            ParticleEmitterData nanCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
+            nanCfg.EmitRate = 0f;
+            nanCfg.LifetimeMin = float.NaN;
+            nanCfg.LifetimeMax = float.NaN;
+            nanCfg.StartRotationMin = float.NaN;
+            nanCfg.StartRotationMax = float.NaN;
+            nanCfg.PendingBurst = 4;
+
+            EmitterHandle hNan = ParticleSystem.CreateEmitter(ref world.Particles, in nanCfg);
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.005f);
+            Assert.Equal(4, ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, hNan), "4 particles spawned with NaN lifetime/rotation bounds");
+            for (int i = 0; i < world.Particles.ParticleCount; i++)
+            {
+                Assert.True(float.IsFinite(world.Particles.Lifetime[i]) && world.Particles.Lifetime[i] >= 0.02f, "NaN lifetime clamped to finite 0.02s minimum");
+                Assert.True(float.IsFinite(world.Particles.Rotation[i]), "NaN StartRotation clamped to finite 0");
+                Assert.Near(0f, world.Particles.Rotation[i], 1e-6f, "NaN StartRotation defaults to 0");
+            }
+
+            // Advance past 0.02s to prove particles expire cleanly (not immortal)
+            ParticleSystem.Step(ref world.Particles, in world.Transforms, 0.05f);
+            Assert.Equal(0, ParticleSystem.GetEmitterActiveParticleCount(in world.Particles, hNan), "Clamped NaN-lifetime particles expire cleanly");
+            ParticleSystem.DestroyEmitter(ref world.Particles, hNan);
+        }
+        finally
+        {
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after unsorted/edge/NaN safety test");
+    }
+
+    private static void TestSingleLayerDisabledCompoundRoundTrip()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        VfxPresetData basePreset = VfxPresetData.Default;
+        basePreset.Name = FixedString64.From("disabled_single_layer");
+        basePreset.Enabled = 1;
+
+        VfxCompoundData compound = VfxCompoundData.FromSinglePreset(in basePreset);
+        Assert.Equal(0, (int)compound.IsCompound, "FromSinglePreset starts non-compound");
+        Assert.Equal(1, compound.LayerCount, "FromSinglePreset has 1 layer");
+
+        // Disable the layer wrapper while leaving Preset.Enabled == 1
+        VfxLayerData layer0 = compound.GetLayer(0);
+        layer0.Enabled = 0;
+        layer0.Preset.Enabled = 1;
+        compound.SetLayer(0, in layer0);
+
+        byte[] utf8 = VfxDataSystem.SerializeCompoundToUtf8(in compound, indented: false);
+        Assert.True(VfxDataSystem.TryLoadCompoundFromBytes(utf8, out VfxCompoundData reloaded, out string err), $"Single-layer disabled compound reloads cleanly: {err}");
+        Assert.Equal(1, reloaded.LayerCount, "Reloaded single-layer compound has 1 layer");
+        Assert.Equal(0, (int)reloaded.Layers[0].Enabled, "Layers[0].Enabled == 0 preserved across round-trip");
+        Assert.Equal(0, (int)reloaded.Layers[0].Preset.Enabled, "Layers[0].Preset.Enabled == 0 synced across round-trip");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after single-layer disabled compound round-trip");
+    }
+
+    private static void TestCrossLayoutShaderResolutionPreference()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 128);
+
+        try
+        {
+            GpuShaderSlot* slots = alloc.Persistent.Alloc<GpuShaderSlot>(4, 64);
+            uint* gens = alloc.Persistent.Alloc<uint>(4, 64);
+            for (int i = 0; i < 4; i++)
+            {
+                slots[i] = default;
+                gens[i] = 1u;
+            }
+
+            StringId sharedName = StringId.Hash("shared_fx_shader");
+            ShaderHandle postFxHandle = ShaderHandle.Create(0u, 1u);
+            ShaderHandle quadHandle = ShaderHandle.Create(1u, 1u);
+            ShaderHandle fallbackOnlyHandle = ShaderHandle.Create(2u, 1u);
+
+            // Place FullscreenPostFx FIRST at slot 0 and InstancedQuad SECOND at slot 1
+            slots[0] = new GpuShaderSlot
+            {
+                Handle = postFxHandle,
+                Name = sharedName,
+                Layout = ShaderVertexLayout.FullscreenPostFx,
+                Alive = 1,
+            };
+            slots[1] = new GpuShaderSlot
+            {
+                Handle = quadHandle,
+                Name = sharedName,
+                Layout = ShaderVertexLayout.InstancedQuad,
+                Alive = 1,
+            };
+            slots[2] = new GpuShaderSlot
+            {
+                Handle = fallbackOnlyHandle,
+                Name = StringId.Hash("legacy_default_layout_shader"),
+                Layout = ShaderVertexLayout.Mesh3D,
+                Alive = 1,
+            };
+
+            GpuContext mockGpu = default;
+            mockGpu.Initialized = 1;
+            mockGpu.MaxShaders = 4;
+            mockGpu.Shaders = slots;
+            mockGpu.ShaderGens = gens;
+
+            VfxPresetData vfxPreset = VfxPresetData.Default;
+            vfxPreset.CustomShaderName = FixedString256.From("shared_fx_shader");
+            EmitterHandle emH = VfxDataSystem.SpawnEmitter(ref world, in vfxPreset, Vec3.Zero, gpu: &mockGpu);
+            ParticleEmitterData* em = ParticleSystem.TryGetEmitter(in world.Particles, emH);
+            Assert.True(em != null, "VfxDataSystem.SpawnEmitter succeeded with mock GpuContext");
+            Assert.Equal(quadHandle.Raw, em->CustomShader.Raw, "VfxDataSystem.SpawnEmitter resolves InstancedQuad slot despite FullscreenPostFx appearing first");
+            ParticleSystem.DestroyEmitter(ref world.Particles, emH);
+
+            LookPresetData lookPreset = LookPresetData.Default;
+            lookPreset.CustomPostFxShaderName = FixedString256.From("shared_fx_shader");
+            LookDataSystem.ApplyTo(in lookPreset, &mockGpu, out _, out PostFxSettings pfx);
+            Assert.Equal(postFxHandle.Raw, pfx.CustomShader.Raw, "LookDataSystem.ApplyTo resolves FullscreenPostFx slot");
+
+            // Swap slot order (InstancedQuad first, FullscreenPostFx second) and verify LookDataSystem still prefers FullscreenPostFx
+            slots[0].Handle = quadHandle;
+            slots[0].Layout = ShaderVertexLayout.InstancedQuad;
+            slots[1].Handle = postFxHandle;
+            slots[1].Layout = ShaderVertexLayout.FullscreenPostFx;
+
+            LookDataSystem.ApplyTo(in lookPreset, &mockGpu, out _, out PostFxSettings pfxSwapped);
+            Assert.Equal(postFxHandle.Raw, pfxSwapped.CustomShader.Raw, "LookDataSystem.ApplyTo resolves FullscreenPostFx slot even when InstancedQuad appears first");
+
+            // Legacy compatibility fallback when no layout-matched slot exists
+            FixedString256 legacyName = FixedString256.From("legacy_default_layout_shader");
+            ShaderHandle fallbackResolved = AuthoringJsonHelper.ResolveShaderByName(&mockGpu, in legacyName, ShaderVertexLayout.InstancedQuad);
+            Assert.Equal(fallbackOnlyHandle.Raw, fallbackResolved.Raw, "ResolveShaderByName falls back to matching Name when no preferred layout exists");
+        }
+        finally
+        {
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after cross-layout shader resolution test");
+    }
+
+    private static void RawEventCounterCallback(in SDL.Event ev, void* userData)
+    {
+        _ = ev;
+        if (userData != null)
+        {
+            (*(int*)userData)++;
+        }
+    }
+
+    private static void TestSdlPlatformSecondaryWindowInputFiltering()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        PlatformWindow win = new PlatformWindow
+        {
+            LogicalWidth = 1280,
+            LogicalHeight = 720,
+            PixelWidth = 1280,
+            PixelHeight = 720,
+            Width = 1280,
+            Height = 720,
+        };
+        InputState input = default;
+        input.BeginFrame();
+
+        const uint MainWinId = 10u;
+        const uint SecondaryWinId = 99u;
+        int rawCount = 0;
+
+        byte* secondaryUtf8 = stackalloc byte[2];
+        secondaryUtf8[0] = (byte)'a';
+        secondaryUtf8[1] = 0;
+
+        byte* mainUtf8 = stackalloc byte[2];
+        mainUtf8[0] = (byte)'z';
+        mainUtf8[1] = 0;
+
+        // 1. Secondary-window events must be forwarded to onRawEvent without mutating main InputState
+        SDL.Event secKeyDown = default;
+        secKeyDown.Type = (uint)SDL.EventType.KeyDown;
+        secKeyDown.Key.WindowID = SecondaryWinId;
+        secKeyDown.Key.Scancode = (SDL.Scancode)KeyCode.W;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secKeyDown, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event secText = default;
+        secText.Type = (uint)SDL.EventType.TextInput;
+        secText.Text.WindowID = SecondaryWinId;
+        secText.Text.Text = (nint)secondaryUtf8;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secText, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event secMotion = default;
+        secMotion.Type = (uint)SDL.EventType.MouseMotion;
+        secMotion.Motion.WindowID = SecondaryWinId;
+        secMotion.Motion.X = 250f;
+        secMotion.Motion.Y = 180f;
+        secMotion.Motion.XRel = 12f;
+        secMotion.Motion.YRel = -4f;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secMotion, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event secBtnDown = default;
+        secBtnDown.Type = (uint)SDL.EventType.MouseButtonDown;
+        secBtnDown.Button.WindowID = SecondaryWinId;
+        secBtnDown.Button.Button = 1;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secBtnDown, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event secWheel = default;
+        secWheel.Type = (uint)SDL.EventType.MouseWheel;
+        secWheel.Wheel.WindowID = SecondaryWinId;
+        secWheel.Wheel.Y = 3.0f;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secWheel, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        Assert.Equal(5, rawCount, "All 5 secondary-window events forwarded to onRawEvent");
+        Assert.True(!input.IsKeyDown(KeyCode.W), "Secondary KeyDown did not mutate main InputState");
+        Assert.True(!input.HasTextInput, "Secondary TextInput did not mutate main InputState");
+        Assert.Near(0f, input.MouseX, 1e-5f, "Secondary MouseMotion did not mutate MouseX");
+        Assert.Near(0f, input.MouseY, 1e-5f, "Secondary MouseMotion did not mutate MouseY");
+        Assert.Near(0f, input.MouseDeltaX, 1e-5f, "Secondary MouseMotion did not mutate MouseDeltaX");
+        Assert.Near(0f, input.MouseDeltaY, 1e-5f, "Secondary MouseMotion did not mutate MouseDeltaY");
+        Assert.Equal(0u, input.MouseButtonsDown, "Secondary MouseButtonDown did not mutate MouseButtonsDown");
+        Assert.Near(0f, input.MouseWheelY, 1e-5f, "Secondary MouseWheel did not mutate MouseWheelY");
+
+        // 2. Main-window events mutate main InputState normally and are forwarded to onRawEvent
+        SDL.Event mainKeyDown = default;
+        mainKeyDown.Type = (uint)SDL.EventType.KeyDown;
+        mainKeyDown.Key.WindowID = MainWinId;
+        mainKeyDown.Key.Scancode = (SDL.Scancode)KeyCode.W;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in mainKeyDown, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event mainText = default;
+        mainText.Type = (uint)SDL.EventType.TextInput;
+        mainText.Text.WindowID = MainWinId;
+        mainText.Text.Text = (nint)mainUtf8;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in mainText, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event mainMotion = default;
+        mainMotion.Type = (uint)SDL.EventType.MouseMotion;
+        mainMotion.Motion.WindowID = MainWinId;
+        mainMotion.Motion.X = 100f;
+        mainMotion.Motion.Y = 200f;
+        mainMotion.Motion.XRel = 5f;
+        mainMotion.Motion.YRel = -3f;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in mainMotion, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event mainBtnDown = default;
+        mainBtnDown.Type = (uint)SDL.EventType.MouseButtonDown;
+        mainBtnDown.Button.WindowID = MainWinId;
+        mainBtnDown.Button.Button = 1;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in mainBtnDown, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event mainWheel = default;
+        mainWheel.Type = (uint)SDL.EventType.MouseWheel;
+        mainWheel.Wheel.WindowID = MainWinId;
+        mainWheel.Wheel.Y = 2.0f;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in mainWheel, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        Assert.Equal(10, rawCount, "All 5 main-window events also forwarded to onRawEvent");
+        Assert.True(input.IsKeyDown(KeyCode.W), "Main KeyDown updated InputState");
+        Assert.True(input.HasTextInput, "Main TextInput updated InputState");
+        Assert.Near(100f, input.MouseX, 1e-5f, "Main MouseMotion updated MouseX");
+        Assert.Near(200f, input.MouseY, 1e-5f, "Main MouseMotion updated MouseY");
+        Assert.Near(5f, input.MouseDeltaX, 1e-5f, "Main MouseMotion updated MouseDeltaX");
+        Assert.Near(-3f, input.MouseDeltaY, 1e-5f, "Main MouseMotion updated MouseDeltaY");
+        Assert.Equal(1u, input.MouseButtonsDown, "Main MouseButtonDown updated MouseButtonsDown");
+        Assert.Near(2.0f, input.MouseWheelY, 1e-5f, "Main MouseWheel updated MouseWheelY");
+
+        // Secondary KeyUp / MouseButtonUp must not clear keys/buttons held on the main window
+        SDL.Event secKeyUp = default;
+        secKeyUp.Type = (uint)SDL.EventType.KeyUp;
+        secKeyUp.Key.WindowID = SecondaryWinId;
+        secKeyUp.Key.Scancode = (SDL.Scancode)KeyCode.W;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secKeyUp, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        SDL.Event secBtnUp = default;
+        secBtnUp.Type = (uint)SDL.EventType.MouseButtonUp;
+        secBtnUp.Button.WindowID = SecondaryWinId;
+        secBtnUp.Button.Button = 1;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in secBtnUp, MainWinId, &RawEventCounterCallback, &rawCount);
+
+        Assert.True(input.IsKeyDown(KeyCode.W), "Secondary KeyUp did not release main-window key");
+        Assert.Equal(1u, input.MouseButtonsDown, "Secondary MouseButtonUp did not release main-window button");
+
+        // 3. WindowID == 0 synthetic events remain accepted
+        SDL.Event syntheticKey = default;
+        syntheticKey.Type = (uint)SDL.EventType.KeyDown;
+        syntheticKey.Key.WindowID = 0u;
+        syntheticKey.Key.Scancode = (SDL.Scancode)KeyCode.Space;
+        PlatformSystem.ProcessPolledEvent(ref win, ref input, in syntheticKey, MainWinId, null, null);
+        Assert.True(input.IsKeyDown(KeyCode.Space), "WindowID==0 KeyDown remains accepted");
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after SDL platform secondary-window filtering test");
+    }
+
+    private static void TestImGuiSdl3InputMultiViewportTeardownAndGuards()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        ImGuiContextPtr prevCtx = ImGui.GetCurrentContext();
+        ImGuiContextPtr ctx = ImGui.CreateContext();
+
+        try
+        {
+            ImGui.SetCurrentContext(ctx);
+            ImGuiSdl3Input.Initialize(nint.Zero, enableMultiViewport: false);
+
+            // Activate multi-viewport platform backend state in headless mode with nint.Zero window handle
+            // (safe against SDL native derefs while exercising real ViewportPlatformData native allocation)
+            Type inputType = typeof(ImGuiSdl3Input);
+            FieldInfo? mainWinIdField = inputType.GetField("s_mainWindowId", BindingFlags.NonPublic | BindingFlags.Static);
+            FieldInfo? pendingLeaveField = inputType.GetField("s_mousePendingLeaveFrame", BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo? enableMvMethod = inputType.GetMethod("EnableMultiViewportPlatformBackend", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.True(mainWinIdField != null && pendingLeaveField != null && enableMvMethod != null, "Located ImGuiSdl3Input multi-viewport internals for headless verification");
+
+            mainWinIdField!.SetValue(null, 42u);
+            enableMvMethod!.Invoke(null, new object[] { ImGui.GetIO(), ImGui.GetPlatformIO(), nint.Zero });
+
+            ImGuiViewportPtr mainVp = ImGui.GetMainViewport();
+            Assert.True(ImGuiSdl3Input.IsMultiViewportEnabled, "Multi-viewport enabled for headless test");
+            Assert.True(mainVp.PlatformUserData != null, "Main viewport PlatformUserData allocated");
+            Assert.True(NativeMemoryTracker.LiveBytes > 0L, "NativeMemoryTracker tracks allocated main ViewportPlatformData");
+
+            // Populate synthetic non-null PlatformHandle/PlatformHandleRaw to verify Shutdown clears all three
+            mainVp.PlatformHandle = (void*)0x1;
+            mainVp.PlatformHandleRaw = (void*)0x2;
+
+            // I1: Unmapped non-main WindowCloseRequested must NOT trigger MainWindowCloseRequested
+            ImGuiSdl3Input.ResetFrameCloseFlags();
+            SDL.Event unknownCloseEv = default;
+            unknownCloseEv.Type = (uint)SDL.EventType.WindowCloseRequested;
+            unknownCloseEv.Window.WindowID = 999u;
+            ImGuiSdl3Input.OnRawSdlEvent(in unknownCloseEv, null);
+            Assert.True(!ImGuiSdl3Input.MainWindowCloseRequested, "Unknown non-main WindowCloseRequested does not quit main editor");
+            Assert.True(!ImGuiSdl3Input.SecondaryWindowCloseRequested, "Unknown non-main WindowCloseRequested does not set SecondaryWindowCloseRequested");
+
+            // Main window WindowCloseRequested still sets MainWindowCloseRequested
+            SDL.Event mainCloseEv = default;
+            mainCloseEv.Type = (uint)SDL.EventType.WindowCloseRequested;
+            mainCloseEv.Window.WindowID = 42u;
+            ImGuiSdl3Input.OnRawSdlEvent(in mainCloseEv, null);
+            Assert.True(ImGuiSdl3Input.MainWindowCloseRequested, "Main window WindowCloseRequested sets MainWindowCloseRequested");
+
+            // N1: Delayed WindowMouseLeave from Window A after entering Window B must not arm s_mousePendingLeaveFrame
+            SDL.Event enterA = default;
+            enterA.Type = (uint)SDL.EventType.WindowMouseEnter;
+            enterA.Window.WindowID = 42u;
+            ImGuiSdl3Input.OnRawSdlEvent(in enterA, null);
+
+            SDL.Event enterB = default;
+            enterB.Type = (uint)SDL.EventType.WindowMouseEnter;
+            enterB.Window.WindowID = 77u;
+            ImGuiSdl3Input.OnRawSdlEvent(in enterB, null);
+
+            SDL.Event staleLeaveA = default;
+            staleLeaveA.Type = (uint)SDL.EventType.WindowMouseLeave;
+            staleLeaveA.Window.WindowID = 42u;
+            ImGuiSdl3Input.OnRawSdlEvent(in staleLeaveA, null);
+            Assert.Equal(0, (int)pendingLeaveField!.GetValue(null)!, "Stale WindowMouseLeave from Window A ignored after entering Window B");
+
+            SDL.Event leaveB = default;
+            leaveB.Type = (uint)SDL.EventType.WindowMouseLeave;
+            leaveB.Window.WindowID = 77u;
+            ImGuiSdl3Input.OnRawSdlEvent(in leaveB, null);
+            Assert.Equal(2, (int)pendingLeaveField.GetValue(null)!, "Matching WindowMouseLeave from Window B arms pending leave countdown");
+
+            // B3: Shutdown BEFORE DestroyContext must clear mainViewport pointers and leave 0 native leaks
+            ImGuiSdl3Input.Shutdown();
+            Assert.True(!ImGuiSdl3Input.IsMultiViewportEnabled, "Shutdown disables multi-viewport");
+            Assert.True(mainVp.PlatformUserData == null, "Shutdown clears mainViewport.PlatformUserData before DestroyContext");
+            Assert.True(mainVp.PlatformHandle == null, "Shutdown clears mainViewport.PlatformHandle before DestroyContext");
+            Assert.True(mainVp.PlatformHandleRaw == null, "Shutdown clears mainViewport.PlatformHandleRaw before DestroyContext");
+            Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Shutdown leaves NativeMemoryTracker.LiveBytes == 0");
+
+            // B3 re-init check: re-initializing over active multi-viewport also clears pointers and frees without leaking
+            ImGuiSdl3Input.Initialize(nint.Zero, enableMultiViewport: false);
+            mainWinIdField.SetValue(null, 42u);
+            enableMvMethod.Invoke(null, new object[] { ImGui.GetIO(), ImGui.GetPlatformIO(), nint.Zero });
+            Assert.True(ImGui.GetMainViewport().PlatformUserData != null, "Re-enabled multi-viewport allocated PlatformUserData");
+
+            ImGuiSdl3Input.Initialize(nint.Zero, enableMultiViewport: false);
+            Assert.True(ImGui.GetMainViewport().PlatformUserData == null, "Re-Initialize clears previous mainViewport.PlatformUserData");
+            Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Re-Initialize leaves 0 native leaks");
+
+            ImGuiSdl3Input.Shutdown();
+        }
+        finally
+        {
+            ImGuiSdl3Input.Shutdown();
+            ImGui.SetCurrentContext(ctx);
+            ImGui.DestroyContext(ctx);
+            ImGui.SetCurrentContext(prevCtx);
+            EditorTheme.ResetFontRefs();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after ImGuiSdl3Input multi-viewport teardown test");
+    }
+
+    private static void TestGpuFullscreenPostFxValidation()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024, 256 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 64, 32);
+
+        PlatformWindow window = PlatformSystem.InitWindow("BringEngine FullscreenPostFx Validation Test", 160, 120, hidden: true);
+        GpuContext* gpu = alloc.Persistent.Alloc<GpuContext>(1, 64);
+        GpuSystem.Init(gpu, window.Window, ref alloc.Persistent, ref world.Assets, debugMode: true);
+
+        static int CountAliveShaderSlots(in GpuContext ctx)
+        {
+            int alive = 0;
+            for (int i = 0; i < ctx.MaxShaders; i++)
+            {
+                if (ctx.Shaders[i].Alive != 0)
+                {
+                    alive++;
+                }
+            }
+
+            return alive;
+        }
+
+        try
+        {
+            int slotsBefore = CountAliveShaderSlots(in *gpu);
+
+            // 1. Particle-layout HLSL (declaring VS StructuredBuffer & VS cbuffer) must be rejected for FullscreenPostFx
+            const string ParticleLayoutHlsl = """
+                #pragma pack_matrix(column_major)
+
+                struct ParticleInst
+                {
+                    float4 PosSize;
+                };
+
+                StructuredBuffer<ParticleInst> Instances : register(t0, space0);
+
+                cbuffer CameraUbo : register(b0, space1)
+                {
+                    float4x4 ViewProj;
+                };
+
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+                {
+                    ParticleInst inst = Instances[instanceId];
+                    PSInput o;
+                    o.ClipPos = mul(ViewProj, float4(inst.PosSize.xyz, 1.0));
+                    o.Uv = float2((vertexId << 1) & 2u, vertexId & 2u);
+                    return o;
+                }
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return float4(input.Uv, 0.0, 1.0);
+                }
+                """;
+
+            bool threwParticleLayout = false;
+            try
+            {
+                _ = ShaderSystem.CompileFromSource(
+                    ref *gpu,
+                    ParticleLayoutHlsl,
+                    "bad_particle_as_postfx",
+                    ShaderVertexLayout.FullscreenPostFx,
+                    SDL.GPUCullMode.None);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threwParticleLayout = ex.Message.Contains("FullscreenPostFx", StringComparison.Ordinal);
+            }
+
+            Assert.True(threwParticleLayout, "Particle-layout HLSL with VS storage/uniform buffers rejected for FullscreenPostFx");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Zero GPU shader slots leaked after rejected particle-layout Post-FX compile");
+
+            // 2. 3-sampler Post-FX fragment shader must be rejected (max 2 fragment samplers)
+            const string ThreeSamplerPostFxHlsl = """
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(uint vertexId : SV_VertexID)
+                {
+                    float2 uv = float2((vertexId << 1) & 2u, vertexId & 2u);
+                    PSInput o;
+                    o.Uv = uv;
+                    o.ClipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+                    return o;
+                }
+
+                SamplerState Samp0 : register(s0, space2);
+                Texture2D Tex0     : register(t0, space2);
+                SamplerState Samp1 : register(s1, space2);
+                Texture2D Tex1     : register(t1, space2);
+                SamplerState Samp2 : register(s2, space2);
+                Texture2D Tex2     : register(t2, space2);
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return Tex0.Sample(Samp0, input.Uv) + Tex1.Sample(Samp1, input.Uv) + Tex2.Sample(Samp2, input.Uv);
+                }
+                """;
+
+            bool threwThreeSamplers = false;
+            try
+            {
+                _ = ShaderSystem.CompileFromSource(
+                    ref *gpu,
+                    ThreeSamplerPostFxHlsl,
+                    "bad_3sampler_postfx",
+                    ShaderVertexLayout.FullscreenPostFx,
+                    SDL.GPUCullMode.None);
+            }
+            catch (InvalidOperationException ex)
+            {
+                threwThreeSamplers = ex.Message.Contains("FullscreenPostFx", StringComparison.Ordinal);
+            }
+
+            Assert.True(threwThreeSamplers, "3-sampler Post-FX HLSL rejected for FullscreenPostFx");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Zero GPU shader slots leaked after rejected 3-sampler Post-FX compile");
+
+            // 3. Valid 2-sampler + 1-cbuffer FullscreenPostFx shader compiles and releases cleanly
+            const string ValidPostFxHlsl = """
+                struct PSInput
+                {
+                    float4 ClipPos : SV_Position;
+                    float2 Uv      : TEXCOORD0;
+                };
+
+                PSInput VSMain(uint vertexId : SV_VertexID)
+                {
+                    float2 uv = float2((vertexId << 1) & 2u, vertexId & 2u);
+                    PSInput o;
+                    o.Uv = uv;
+                    o.ClipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+                    return o;
+                }
+
+                SamplerState Samp0 : register(s0, space2);
+                Texture2D Tex0     : register(t0, space2);
+                SamplerState Samp1 : register(s1, space2);
+                Texture2D Tex1     : register(t1, space2);
+
+                cbuffer PostFxUniforms : register(b0, space3)
+                {
+                    float4 ExposureGammaBloom;
+                };
+
+                float4 PSMain(PSInput input) : SV_Target0
+                {
+                    return (Tex0.Sample(Samp0, input.Uv) + Tex1.Sample(Samp1, input.Uv)) * ExposureGammaBloom.x;
+                }
+                """;
+
+            ShaderHandle validHandle = ShaderSystem.CompileFromSource(
+                ref *gpu,
+                ValidPostFxHlsl,
+                "valid_2sampler_postfx",
+                ShaderVertexLayout.FullscreenPostFx,
+                SDL.GPUCullMode.None);
+            Assert.True(validHandle.IsValid, "Valid 2-sampler FullscreenPostFx shader compiles cleanly");
+            Assert.Equal(slotsBefore + 1, CountAliveShaderSlots(in *gpu), "Valid Post-FX shader occupies 1 slot");
+            Assert.True(ShaderSystem.ReleaseShader(ref *gpu, validHandle), "Valid Post-FX shader releases cleanly");
+            Assert.Equal(slotsBefore, CountAliveShaderSlots(in *gpu), "Releasing valid Post-FX shader returns slot count to baseline");
+        }
+        finally
+        {
+            GpuSystem.Dispose(ref *gpu, ref world.Assets);
+            PlatformSystem.Shutdown(ref window);
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after GPU FullscreenPostFx validation test");
     }
 }

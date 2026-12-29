@@ -335,6 +335,10 @@ public static unsafe class ParticleSystem
                     table.Emitters[i].BurstCount = ParticleBurstEvent.MaxBursts;
                 }
 
+                table.Emitters[i].ColorGradient.SortByTime();
+                table.Emitters[i].SizeCurve.SortByTime();
+                table.Emitters[i].SpeedCurve.SortByTime();
+
                 if (table.Emitters[i].AtlasColumns == 0)
                 {
                     table.Emitters[i].AtlasColumns = 1;
@@ -825,7 +829,8 @@ public static unsafe class ParticleSystem
         Vec3 p = spawnOrigin + offset;
         float startSz = em.Rng.NextRange(em.StartSizeMin, em.StartSizeMax);
         float endSz = em.Rng.NextRange(em.EndSizeMin, em.EndSizeMax);
-        float life = DetMath.Max(0.02f, em.Rng.NextRange(em.LifetimeMin, em.LifetimeMax));
+        float rawLife = em.Rng.NextRange(em.LifetimeMin, em.LifetimeMax);
+        float life = (float.IsFinite(rawLife) && rawLife > 0.02f) ? rawLife : 0.02f;
 
         float initialSize = startSz;
         if (em.UseSizeCurve != 0 && em.SizeCurve.Count > 0)
@@ -847,7 +852,8 @@ public static unsafe class ParticleSystem
         t.StartSize[idx] = startSz;
         t.EndSize[idx] = endSz;
         t.Size[idx] = initialSize;
-        t.Rotation[idx] = em.Rng.NextRange(em.StartRotationMin, em.StartRotationMax);
+        float rawRot = em.Rng.NextRange(em.StartRotationMin, em.StartRotationMax);
+        t.Rotation[idx] = float.IsFinite(rawRot) ? rawRot : 0f;
         t.AngularVel[idx] = em.Rng.NextRange(em.AngularVelMin, em.AngularVelMax);
         t.Age[idx] = 0f;
         t.Lifetime[idx] = life;
@@ -1214,6 +1220,30 @@ public static unsafe class ParticleSystem
         Vec3 currPos)
     {
         float prevTotal = (float.IsFinite(em.ElapsedTime) && em.ElapsedTime >= 0f) ? em.ElapsedTime : 0f;
+        float delay = (float.IsFinite(em.StartDelay) && em.StartDelay > 0f) ? em.StartDelay : 0f;
+
+        if (em.Enabled == 0)
+        {
+            em.ElapsedTime = prevTotal;
+            if (em.PendingBurst > 0 && (delay <= 0f || prevTotal >= delay - 1e-6f))
+            {
+                int burst = em.PendingBurst;
+                em.PendingBurst = 0;
+                int avail = GetEmitterAvailableCapacity(in t, in em);
+                if (burst > avail)
+                {
+                    burst = avail;
+                }
+
+                for (int b = 0; b < burst; b++)
+                {
+                    SpawnParticle(ref t, slot, ref em, currPos);
+                }
+            }
+
+            return;
+        }
+
         float nextTotal = prevTotal + dt;
         if (!float.IsFinite(nextTotal))
         {
@@ -1222,7 +1252,6 @@ public static unsafe class ParticleSystem
 
         em.ElapsedTime = nextTotal;
 
-        float delay = (float.IsFinite(em.StartDelay) && em.StartDelay > 0f) ? em.StartDelay : 0f;
         if (nextTotal < delay - 1e-6f)
         {
             return;
@@ -1273,60 +1302,70 @@ public static unsafe class ParticleSystem
             }
         }
 
-        if (em.Enabled == 0 || !emissionActive)
+        if (!emissionActive)
         {
             return;
         }
 
-        // Scheduled bursts
+        // Scheduled bursts & loop tracking
         int burstCount = em.BurstCount;
-        if (burstCount > 0)
+        if (burstCount < 0)
         {
-            if (burstCount > ParticleBurstEvent.MaxBursts)
+            burstCount = 0;
+        }
+        else if (burstCount > ParticleBurstEvent.MaxBursts)
+        {
+            burstCount = ParticleBurstEvent.MaxBursts;
+        }
+
+        if (dur > 0f && !finiteNonLoop)
+        {
+            double loopsD = Math.Floor((double)activeEnd / (double)dur);
+            if (!double.IsFinite(loopsD) || loopsD < 0.0)
             {
-                burstCount = ParticleBurstEvent.MaxBursts;
+                loopsD = 0.0;
             }
 
-            if (dur <= 0f)
+            int targetLoop = loopsD >= (double)(int.MaxValue - 1) ? (int.MaxValue - 1) : (int)loopsD;
+            if (em.LoopCount < 0)
             {
-                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, activeEnd, strictLess: false);
+                em.LoopCount = 0;
             }
-            else if (finiteNonLoop)
+
+            if (targetLoop < em.LoopCount)
             {
-                float winEnd = activeEnd < dur ? activeEnd : dur;
-                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, winEnd, strictLess: false);
+                em.LoopCount = targetLoop;
             }
-            else
+
+            long deltaLoops = (long)targetLoop - (long)em.LoopCount;
+            if (deltaLoops > 64L)
             {
-                int targetLoop = (int)MathF.Floor(activeEnd / dur);
-                if (targetLoop < em.LoopCount)
+                em.LoopCount = targetLoop - 64;
+                deltaLoops = 64L;
+                for (int b = 0; b < ParticleBurstEvent.MaxBursts; b++)
                 {
-                    em.LoopCount = targetLoop;
+                    em.BurstFiredCycles[b] = 0;
                 }
+            }
 
-                if (targetLoop - em.LoopCount > 64)
+            int clampedSpan = (int)deltaLoops;
+            if (burstCount > 0)
+            {
+                for (int iter = 0; iter <= clampedSpan; iter++)
                 {
-                    em.LoopCount = targetLoop - 64;
-                    for (int b = 0; b < burstCount; b++)
-                    {
-                        em.BurstFiredCycles[b] = 0;
-                    }
-                }
-
-                for (int loop = em.LoopCount; loop <= targetLoop; loop++)
-                {
-                    if (loop < targetLoop)
+                    if (iter < clampedSpan)
                     {
                         FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, dur, strictLess: true);
-                        for (int b = 0; b < burstCount; b++)
+                        for (int b = 0; b < ParticleBurstEvent.MaxBursts; b++)
                         {
                             em.BurstFiredCycles[b] = 0;
                         }
                     }
                     else
                     {
-                        float localEnd = activeEnd - targetLoop * dur;
-                        if (localEnd < 0f)
+                        double localEndD = (double)activeEnd - loopsD * (double)dur;
+                        float localEnd = (double.IsFinite(localEndD) && localEndD > 0.0) ? (float)localEndD : 0f;
+                        if (!float.IsFinite(localEnd) || localEnd < 0f)
                         {
                             localEnd = 0f;
                         }
@@ -1334,8 +1373,27 @@ public static unsafe class ParticleSystem
                         FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, localEnd, strictLess: false);
                     }
                 }
+            }
+            else if (clampedSpan > 0)
+            {
+                for (int b = 0; b < ParticleBurstEvent.MaxBursts; b++)
+                {
+                    em.BurstFiredCycles[b] = 0;
+                }
+            }
 
-                em.LoopCount = targetLoop;
+            em.LoopCount = targetLoop;
+        }
+        else if (burstCount > 0)
+        {
+            if (dur <= 0f)
+            {
+                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, activeEnd, strictLess: false);
+            }
+            else
+            {
+                float winEnd = activeEnd < dur ? activeEnd : dur;
+                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, winEnd, strictLess: false);
             }
         }
 

@@ -861,48 +861,88 @@ public static unsafe class ShaderSystem
         in ShaderCross.GraphicsShaderMetadata meta,
         LogState* log)
     {
-        if (layout != ShaderVertexLayout.InstancedQuad)
-        {
-            return;
-        }
-
         ShaderCross.GraphicsShaderResourceInfo resInfo = meta.ResourceInfo;
-        if (stage == ShaderCross.ShaderStage.Vertex)
-        {
-            if (meta.NumInputs != 0u ||
-                resInfo.NumStorageBuffers > 1u ||
-                resInfo.NumUniformBuffers > 2u ||
-                resInfo.NumSamplers != 0u ||
-                resInfo.NumStorageTextures != 0u)
-            {
-                string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad vertex bindings " +
-                             $"(inputs={meta.NumInputs} [max 0], storageBuffers={resInfo.NumStorageBuffers} [max 1], " +
-                             $"uniformBuffers={resInfo.NumUniformBuffers} [max 2], samplers={resInfo.NumSamplers} [max 0], " +
-                             $"storageTextures={resInfo.NumStorageTextures} [max 0]).";
-                if (log != null)
-                {
-                    LogSystem.Error(log, $"{msg}");
-                }
 
-                throw new InvalidOperationException(msg);
+        if (layout == ShaderVertexLayout.InstancedQuad)
+        {
+            if (stage == ShaderCross.ShaderStage.Vertex)
+            {
+                if (meta.NumInputs != 0u ||
+                    resInfo.NumStorageBuffers > 1u ||
+                    resInfo.NumUniformBuffers > 2u ||
+                    resInfo.NumSamplers != 0u ||
+                    resInfo.NumStorageTextures != 0u)
+                {
+                    string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad vertex bindings " +
+                                 $"(inputs={meta.NumInputs} [max 0], storageBuffers={resInfo.NumStorageBuffers} [max 1], " +
+                                 $"uniformBuffers={resInfo.NumUniformBuffers} [max 2], samplers={resInfo.NumSamplers} [max 0], " +
+                                 $"storageTextures={resInfo.NumStorageTextures} [max 0]).";
+                    if (log != null)
+                    {
+                        LogSystem.Error(log, $"{msg}");
+                    }
+
+                    throw new InvalidOperationException(msg);
+                }
+            }
+            else if (stage == ShaderCross.ShaderStage.Fragment)
+            {
+                if (resInfo.NumSamplers > 1u ||
+                    resInfo.NumStorageBuffers != 0u ||
+                    resInfo.NumStorageTextures != 0u ||
+                    resInfo.NumUniformBuffers > 1u)
+                {
+                    string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad fragment bindings " +
+                                 $"(samplers={resInfo.NumSamplers} [max 1], storageBuffers={resInfo.NumStorageBuffers} [max 0], " +
+                                 $"storageTextures={resInfo.NumStorageTextures} [max 0], uniformBuffers={resInfo.NumUniformBuffers} [max 1]).";
+                    if (log != null)
+                    {
+                        LogSystem.Error(log, $"{msg}");
+                    }
+
+                    throw new InvalidOperationException(msg);
+                }
             }
         }
-        else if (stage == ShaderCross.ShaderStage.Fragment)
+        else if (layout == ShaderVertexLayout.FullscreenPostFx)
         {
-            if (resInfo.NumSamplers > 1u ||
-                resInfo.NumStorageBuffers != 0u ||
-                resInfo.NumStorageTextures != 0u ||
-                resInfo.NumUniformBuffers > 1u)
+            if (stage == ShaderCross.ShaderStage.Vertex)
             {
-                string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.InstancedQuad fragment bindings " +
-                             $"(samplers={resInfo.NumSamplers} [max 1], storageBuffers={resInfo.NumStorageBuffers} [max 0], " +
-                             $"storageTextures={resInfo.NumStorageTextures} [max 0], uniformBuffers={resInfo.NumUniformBuffers} [max 1]).";
-                if (log != null)
+                if (meta.NumInputs != 0u ||
+                    resInfo.NumStorageBuffers != 0u ||
+                    resInfo.NumUniformBuffers != 0u ||
+                    resInfo.NumSamplers != 0u ||
+                    resInfo.NumStorageTextures != 0u)
                 {
-                    LogSystem.Error(log, $"{msg}");
-                }
+                    string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.FullscreenPostFx vertex bindings " +
+                                 $"(inputs={meta.NumInputs} [max 0], storageBuffers={resInfo.NumStorageBuffers} [max 0], " +
+                                 $"uniformBuffers={resInfo.NumUniformBuffers} [max 0], samplers={resInfo.NumSamplers} [max 0], " +
+                                 $"storageTextures={resInfo.NumStorageTextures} [max 0]).";
+                    if (log != null)
+                    {
+                        LogSystem.Error(log, $"{msg}");
+                    }
 
-                throw new InvalidOperationException(msg);
+                    throw new InvalidOperationException(msg);
+                }
+            }
+            else if (stage == ShaderCross.ShaderStage.Fragment)
+            {
+                if (resInfo.NumSamplers > 2u ||
+                    resInfo.NumStorageBuffers != 0u ||
+                    resInfo.NumStorageTextures != 0u ||
+                    resInfo.NumUniformBuffers > 1u)
+                {
+                    string msg = $"Shader '{debugName}' ({entryPoint}) is incompatible with ShaderVertexLayout.FullscreenPostFx fragment bindings " +
+                                 $"(samplers={resInfo.NumSamplers} [max 2], storageBuffers={resInfo.NumStorageBuffers} [max 0], " +
+                                 $"storageTextures={resInfo.NumStorageTextures} [max 0], uniformBuffers={resInfo.NumUniformBuffers} [max 1]).";
+                    if (log != null)
+                    {
+                        LogSystem.Error(log, $"{msg}");
+                    }
+
+                    throw new InvalidOperationException(msg);
+                }
             }
         }
     }

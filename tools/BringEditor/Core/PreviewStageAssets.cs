@@ -940,15 +940,16 @@ public sealed unsafe class PreviewStageAssets
 
             if (layout == ShaderVertexLayout.FullscreenPostFx && compiledSlot->FragmentSamplerCount > 2)
             {
+                byte samplerCount = compiledSlot->FragmentSamplerCount;
                 ShaderSystem.ReleaseShader(ref *_gpu, compiled);
-                string samplerMsg = $"Post-FX shader '{trimmed}' requires {compiledSlot->FragmentSamplerCount} fragment samplers (max 2 supported: s0/t0 scene color, s1/t1 bloom).";
+                string samplerMsg = $"Post-FX shader '{trimmed}' requires {samplerCount} fragment samplers (max 2 supported: s0/t0 scene color, s1/t1 bloom).";
                 RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, samplerMsg, console);
                 compileError = samplerMsg;
                 return false;
             }
 
-            // Reclaim any stale Tier 2 GPU alias slot that previously held the same primary key hash.
-            ReclaimConflictingTier2GpuAlias(keyId, exceptHandle: compiled);
+            // Reclaim any stale Tier 2 GPU alias slot of the same layout that previously held the same primary key hash.
+            ReclaimConflictingTier2GpuAlias(keyId, layout, exceptHandle: compiled);
 
             var entry = new CompiledProjectShaderEntry(
                 compiled,
@@ -2067,11 +2068,13 @@ public sealed unsafe class PreviewStageAssets
             return false;
         }
 
-        // Check if aliasId is already present in GpuContext.Shaders
+        // Check if aliasId is already present in GpuContext.Shaders for the same layout
         int existingSlotIdx = -1;
         for (int i = 0; i < _gpu->MaxShaders; i++)
         {
-            if (_gpu->Shaders[i].Alive != 0 && _gpu->Shaders[i].Name == aliasId)
+            if (_gpu->Shaders[i].Alive != 0 &&
+                _gpu->Shaders[i].Name == aliasId &&
+                _gpu->Shaders[i].Layout == entry.Layout)
             {
                 existingSlotIdx = i;
                 break;
@@ -2103,7 +2106,7 @@ public sealed unsafe class PreviewStageAssets
                 return false;
             }
 
-            if (!ReclaimConflictingTier2GpuAlias(aliasId, exceptHandle: entry.Handle))
+            if (!ReclaimConflictingTier2GpuAlias(aliasId, entry.Layout, exceptHandle: entry.Handle))
             {
                 return false;
             }
@@ -2212,46 +2215,49 @@ public sealed unsafe class PreviewStageAssets
         }
     }
 
-    private bool ReclaimConflictingTier2GpuAlias(StringId keyHash, ShaderHandle exceptHandle)
+    private bool ReclaimConflictingTier2GpuAlias(StringId keyHash, ShaderVertexLayout layout, ShaderHandle exceptHandle)
     {
         if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
         {
             return false;
         }
 
-        bool reclaimed = false;
-        for (int li = 0; li < ShaderLayoutCount; li++)
+        int layoutIdx = (int)layout;
+        if ((uint)layoutIdx >= (uint)ShaderLayoutCount)
         {
-            foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[li].Values)
+            return false;
+        }
+
+        bool reclaimed = false;
+        foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[layoutIdx].Values)
+        {
+            if (entry.Handle == exceptHandle || entry.Layout != layout)
             {
-                if (entry.Handle == exceptHandle)
+                continue;
+            }
+
+            for (int i = entry.GpuAliasSlots.Count - 1; i >= 0; i--)
+            {
+                GpuShaderAliasRecord rec = entry.GpuAliasSlots[i];
+                if (rec.KeyHash != keyHash || rec.IsPrimary)
                 {
                     continue;
                 }
 
-                for (int i = entry.GpuAliasSlots.Count - 1; i >= 0; i--)
+                if ((uint)rec.SlotIndex < (uint)_gpu->MaxShaders)
                 {
-                    GpuShaderAliasRecord rec = entry.GpuAliasSlots[i];
-                    if (rec.KeyHash != keyHash || rec.IsPrimary)
+                    ref GpuShaderSlot slot = ref _gpu->Shaders[rec.SlotIndex];
+                    if (slot.Alive != 0 &&
+                        slot.Handle == entry.Handle &&
+                        slot.VertexShader == nint.Zero &&
+                        slot.FragmentShader == nint.Zero)
                     {
-                        continue;
+                        slot = default;
                     }
-
-                    if ((uint)rec.SlotIndex < (uint)_gpu->MaxShaders)
-                    {
-                        ref GpuShaderSlot slot = ref _gpu->Shaders[rec.SlotIndex];
-                        if (slot.Alive != 0 &&
-                            slot.Handle == entry.Handle &&
-                            slot.VertexShader == nint.Zero &&
-                            slot.FragmentShader == nint.Zero)
-                        {
-                            slot = default;
-                        }
-                    }
-
-                    entry.GpuAliasSlots.RemoveAt(i);
-                    reclaimed = true;
                 }
+
+                entry.GpuAliasSlots.RemoveAt(i);
+                reclaimed = true;
             }
         }
 

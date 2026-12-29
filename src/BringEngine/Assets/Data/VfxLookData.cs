@@ -560,6 +560,7 @@ public static unsafe class VfxDataSystem
             VfxLayerData only = compound.GetLayer(0);
             if (only.LocalOffset.Equals(Vec3.Zero))
             {
+                only.Preset.Enabled = (byte)((only.Enabled != 0 && only.Preset.Enabled != 0) ? 1 : 0);
                 return SerializeToUtf8(in only.Preset, indented);
             }
         }
@@ -889,7 +890,7 @@ public static unsafe class VfxDataSystem
         ShaderHandle shader = ShaderHandle.Invalid;
         if (gpu != null && preset.CustomShaderName.Length > 0)
         {
-            shader = AuthoringJsonHelper.ResolveShaderByName(gpu, in preset.CustomShaderName);
+            shader = AuthoringJsonHelper.ResolveShaderByName(gpu, in preset.CustomShaderName, ShaderVertexLayout.InstancedQuad);
         }
 
         float stretchScale = (float.IsFinite(preset.VelocityStretchScale) && preset.VelocityStretchScale > 0f)
@@ -944,10 +945,13 @@ public static unsafe class VfxDataSystem
         cfg.CustomParams = preset.CustomParams;
         cfg.UseColorGradient = preset.UseColorGradient;
         cfg.ColorGradient = preset.ColorGradient;
+        cfg.ColorGradient.SortByTime();
         cfg.UseSizeCurve = preset.UseSizeCurve;
         cfg.SizeCurve = preset.SizeCurve;
+        cfg.SizeCurve.SortByTime();
         cfg.UseSpeedCurve = preset.UseSpeedCurve;
         cfg.SpeedCurve = preset.SpeedCurve;
+        cfg.SpeedCurve.SortByTime();
         cfg.BurstCount = preset.BurstCount < 0
             ? 0
             : (preset.BurstCount > ParticleBurstEvent.MaxBursts ? ParticleBurstEvent.MaxBursts : preset.BurstCount);
@@ -1979,11 +1983,13 @@ public static unsafe class VfxDataSystem
 
     private static void WriteColorGradient(Utf8JsonWriter w, in ColorGradient8 gradient)
     {
-        int count = gradient.Count < 0 ? 0 : (gradient.Count > ColorGradient8.MaxStops ? ColorGradient8.MaxStops : gradient.Count);
+        ColorGradient8 sorted = gradient;
+        sorted.SortByTime();
+        int count = sorted.Count;
         w.WriteStartArray();
         for (int i = 0; i < count; i++)
         {
-            ColorGradientStop stop = gradient.GetStop(i);
+            ColorGradientStop stop = sorted.GetStop(i);
             w.WriteStartObject();
             w.WriteNumber("time"u8, AuthoringJsonHelper.SafeFloat(DetMath.Clamp01(stop.Time)));
             AuthoringJsonHelper.WriteVec4(w, "color"u8, stop.Color);
@@ -2168,13 +2174,15 @@ public static unsafe class VfxDataSystem
 
     private static void WriteFloatCurve(Utf8JsonWriter w, in FloatCurve8 curve)
     {
-        int count = curve.Count < 0 ? 0 : (curve.Count > FloatCurve8.MaxKeys ? FloatCurve8.MaxKeys : curve.Count);
+        FloatCurve8 sorted = curve;
+        sorted.SortByTime();
+        int count = sorted.Count;
         w.WriteStartObject();
-        w.WriteString("interpMode"u8, FloatCurveInterpModeToUtf8(curve.InterpMode));
+        w.WriteString("interpMode"u8, FloatCurveInterpModeToUtf8(sorted.InterpMode));
         w.WriteStartArray("keys"u8);
         for (int i = 0; i < count; i++)
         {
-            FloatCurveKey key = curve.GetKey(i);
+            FloatCurveKey key = sorted.GetKey(i);
             w.WriteStartObject();
             w.WriteNumber("time"u8, AuthoringJsonHelper.SafeFloat(DetMath.Clamp01(key.Time)));
             w.WriteNumber("value"u8, AuthoringJsonHelper.SafeFloat(key.Value));
@@ -2720,7 +2728,7 @@ public static unsafe class LookDataSystem
     {
         lighting = preset.Lighting;
         postFx = preset.PostFx;
-        postFx.CustomShader = AuthoringJsonHelper.ResolveShaderByName(gpu, in preset.CustomPostFxShaderName);
+        postFx.CustomShader = AuthoringJsonHelper.ResolveShaderByName(gpu, in preset.CustomPostFxShaderName, ShaderVertexLayout.FullscreenPostFx);
     }
 
     private static bool TryReadSceneLighting(ref Utf8JsonReader r, ref SceneLighting lighting, out string error)
@@ -3346,6 +3354,39 @@ internal static unsafe class AuthoringJsonHelper
         }
 
         return ShaderHandle.Invalid;
+    }
+
+    public static ShaderHandle ResolveShaderByName(GpuContext* gpu, in FixedString256 shaderName, ShaderVertexLayout preferredLayout)
+    {
+        if (gpu == null || gpu->Initialized == 0 || gpu->Shaders == null || gpu->MaxShaders <= 0 || shaderName.Length <= 0)
+        {
+            return ShaderHandle.Invalid;
+        }
+
+        StringId id = shaderName.ToStringId();
+        if (!id.IsValid)
+        {
+            return ShaderHandle.Invalid;
+        }
+
+        ShaderHandle fallback = ShaderHandle.Invalid;
+        for (int i = 0; i < gpu->MaxShaders; i++)
+        {
+            if (gpu->Shaders[i].Alive != 0 && gpu->Shaders[i].Name == id)
+            {
+                if (gpu->Shaders[i].Layout == preferredLayout)
+                {
+                    return gpu->Shaders[i].Handle;
+                }
+
+                if (!fallback.IsValid)
+                {
+                    fallback = gpu->Shaders[i].Handle;
+                }
+            }
+        }
+
+        return fallback;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -962,229 +962,256 @@ public static unsafe partial class PlatformSystem
 
         while (SDL.PollEvent(out SDL.Event ev))
         {
-            if (onRawEvent != null)
-            {
-                onRawEvent(in ev, rawEventUserData);
-            }
+            ProcessPolledEvent(ref win, ref input, in ev, mainWinId, onRawEvent, rawEventUserData);
+        }
 
-            SDL.EventType type = (SDL.EventType)ev.Type;
-            switch (type)
-            {
-                case SDL.EventType.Quit:
+        SyncPixelSize(ref win);
+    }
+
+    internal static void ProcessPolledEvent(
+        ref PlatformWindow win,
+        ref InputState input,
+        in SDL.Event ev,
+        uint mainWinId,
+        delegate*<in SDL.Event, void*, void> onRawEvent,
+        void* rawEventUserData = null)
+    {
+        if (onRawEvent != null)
+        {
+            onRawEvent(in ev, rawEventUserData);
+        }
+
+        SDL.EventType type = (SDL.EventType)ev.Type;
+        switch (type)
+        {
+            case SDL.EventType.Quit:
+                win.Closed = 1;
+                input.QuitRequested = 1;
+                break;
+
+            case SDL.EventType.WindowCloseRequested:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
                     win.Closed = 1;
                     input.QuitRequested = 1;
-                    break;
+                }
 
-                case SDL.EventType.WindowCloseRequested:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                break;
+
+            case SDL.EventType.WindowFocusGained:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    win.Focused = 1;
+                    input.SetWindowFocused(true);
+                    if (win.Window != nint.Zero)
                     {
-                        win.Closed = 1;
-                        input.QuitRequested = 1;
-                    }
-
-                    break;
-
-                case SDL.EventType.WindowFocusGained:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        win.Focused = 1;
-                        input.SetWindowFocused(true);
-                        if (win.Window != nint.Zero)
+                        if (win.MouseLocked != 0)
                         {
-                            if (win.MouseLocked != 0)
-                            {
-                                if (!SDL.SetWindowRelativeMouseMode(win.Window, true))
-                                {
-                                    win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
-                                }
-                            }
-                            else
+                            if (!SDL.SetWindowRelativeMouseMode(win.Window, true))
                             {
                                 win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
                             }
-
-                            input.SetMouseLocked(win.MouseLocked != 0);
                         }
-                    }
-
-                    break;
-
-                case SDL.EventType.WindowFocusLost:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        win.Focused = 0;
-                        InputSystem.ApplyFocusLost(ref input);
-                    }
-
-                    break;
-
-                case SDL.EventType.WindowMinimized:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        win.Minimized = 1;
-                        input.SetWindowMinimized(true);
-                    }
-
-                    break;
-
-                case SDL.EventType.WindowRestored:
-                case SDL.EventType.WindowMaximized:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        win.Minimized = 0;
-                        input.SetWindowMinimized(false);
-                    }
-
-                    break;
-
-                case SDL.EventType.WindowResized:
-                case SDL.EventType.WindowPixelSizeChanged:
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        SDL.GetWindowSizeInPixels(win.Window, out int pw, out int ph);
-                        if (pw > 0 && ph > 0)
+                        else
                         {
-                            win.PixelWidth = pw;
-                            win.PixelHeight = ph;
-                            win.Width = pw;
-                            win.Height = ph;
-                            win.Resized = 1;
+                            win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
                         }
 
-                        SDL.GetWindowSize(win.Window, out int ww, out int wh);
-                        if (ww > 0 && wh > 0)
-                        {
-                            win.LogicalWidth = ww;
-                            win.LogicalHeight = wh;
-                            if (win.Mode == WindowMode.Windowed)
-                            {
-                                win.WindowedWidth = ww;
-                                win.WindowedHeight = wh;
-                            }
-                        }
+                        input.SetMouseLocked(win.MouseLocked != 0);
                     }
-
-                    break;
-
-                case SDL.EventType.WindowDisplayChanged:
-                {
-                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
-                    {
-                        int displayIdx = GetDisplayIndexForWindowHandle(win.Window);
-                        if (displayIdx >= 0)
-                        {
-                            win.DisplayIndex = displayIdx;
-                        }
-                    }
-
-                    break;
                 }
 
-                case SDL.EventType.KeyDown:
-                    input.SetKey((int)ev.Key.Scancode, true);
-                    break;
+                break;
 
-                case SDL.EventType.KeyUp:
-                    input.SetKey((int)ev.Key.Scancode, false);
-                    break;
+            case SDL.EventType.WindowFocusLost:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    win.Focused = 0;
+                    InputSystem.ApplyFocusLost(ref input);
+                }
 
-                case SDL.EventType.TextInput:
-                    if (ev.Text.Text != nint.Zero)
+                break;
+
+            case SDL.EventType.WindowMinimized:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    win.Minimized = 1;
+                    input.SetWindowMinimized(true);
+                }
+
+                break;
+
+            case SDL.EventType.WindowRestored:
+            case SDL.EventType.WindowMaximized:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    win.Minimized = 0;
+                    input.SetWindowMinimized(false);
+                }
+
+                break;
+
+            case SDL.EventType.WindowResized:
+            case SDL.EventType.WindowPixelSizeChanged:
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    SDL.GetWindowSizeInPixels(win.Window, out int pw, out int ph);
+                    if (pw > 0 && ph > 0)
                     {
-                        input.AppendTextInputUtf8((byte*)ev.Text.Text);
+                        win.PixelWidth = pw;
+                        win.PixelHeight = ph;
+                        win.Width = pw;
+                        win.Height = ph;
+                        win.Resized = 1;
                     }
 
-                    break;
+                    SDL.GetWindowSize(win.Window, out int ww, out int wh);
+                    if (ww > 0 && wh > 0)
+                    {
+                        win.LogicalWidth = ww;
+                        win.LogicalHeight = wh;
+                        if (win.Mode == WindowMode.Windowed)
+                        {
+                            win.WindowedWidth = ww;
+                            win.WindowedHeight = wh;
+                        }
+                    }
+                }
 
-                case SDL.EventType.MouseMotion:
+                break;
+
+            case SDL.EventType.WindowDisplayChanged:
+            {
+                if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                {
+                    int displayIdx = GetDisplayIndexForWindowHandle(win.Window);
+                    if (displayIdx >= 0)
+                    {
+                        win.DisplayIndex = displayIdx;
+                    }
+                }
+
+                break;
+            }
+
+            case SDL.EventType.KeyDown:
+                if (mainWinId == 0u || ev.Key.WindowID == 0u || ev.Key.WindowID == mainWinId)
+                {
+                    input.SetKey((int)ev.Key.Scancode, true);
+                }
+
+                break;
+
+            case SDL.EventType.KeyUp:
+                if (mainWinId == 0u || ev.Key.WindowID == 0u || ev.Key.WindowID == mainWinId)
+                {
+                    input.SetKey((int)ev.Key.Scancode, false);
+                }
+
+                break;
+
+            case SDL.EventType.TextInput:
+                if ((mainWinId == 0u || ev.Text.WindowID == 0u || ev.Text.WindowID == mainWinId) && ev.Text.Text != nint.Zero)
+                {
+                    input.AppendTextInputUtf8((byte*)ev.Text.Text);
+                }
+
+                break;
+
+            case SDL.EventType.MouseMotion:
+                if (mainWinId == 0u || ev.Motion.WindowID == 0u || ev.Motion.WindowID == mainWinId)
+                {
                     ScaleLogicalToPixel(ev.Motion.X, ev.Motion.Y, win.LogicalWidth, win.LogicalHeight, win.PixelWidth, win.PixelHeight, out float mx, out float my);
                     input.MouseX = mx;
                     input.MouseY = my;
                     input.MouseDeltaX += ev.Motion.XRel;
                     input.MouseDeltaY += ev.Motion.YRel;
-                    break;
+                }
 
-                case SDL.EventType.MouseButtonDown:
-                    if (ev.Button.Button >= 1 && ev.Button.Button <= 8)
-                    {
-                        input.MouseButtonsDown |= 1u << (ev.Button.Button - 1);
-                    }
+                break;
 
-                    break;
+            case SDL.EventType.MouseButtonDown:
+                if ((mainWinId == 0u || ev.Button.WindowID == 0u || ev.Button.WindowID == mainWinId) && ev.Button.Button >= 1 && ev.Button.Button <= 8)
+                {
+                    input.MouseButtonsDown |= 1u << (ev.Button.Button - 1);
+                }
 
-                case SDL.EventType.MouseButtonUp:
-                    if (ev.Button.Button >= 1 && ev.Button.Button <= 8)
-                    {
-                        input.MouseButtonsDown &= ~(1u << (ev.Button.Button - 1));
-                    }
+                break;
 
-                    break;
+            case SDL.EventType.MouseButtonUp:
+                if ((mainWinId == 0u || ev.Button.WindowID == 0u || ev.Button.WindowID == mainWinId) && ev.Button.Button >= 1 && ev.Button.Button <= 8)
+                {
+                    input.MouseButtonsDown &= ~(1u << (ev.Button.Button - 1));
+                }
 
-                case SDL.EventType.MouseWheel:
+                break;
+
+            case SDL.EventType.MouseWheel:
+                if (mainWinId == 0u || ev.Wheel.WindowID == 0u || ev.Wheel.WindowID == mainWinId)
+                {
                     input.MouseWheelY += ev.Wheel.Y;
-                    break;
-
-                case SDL.EventType.FingerDown:
-                case SDL.EventType.FingerMotion:
-                {
-                    ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
-                    input.UpsertTouch(
-                        unchecked((long)ev.TFinger.TouchID),
-                        unchecked((long)ev.TFinger.FingerID),
-                        tx,
-                        ty,
-                        ev.TFinger.Pressure,
-                        TouchSource.SdlTouch);
-                    break;
                 }
 
-                case SDL.EventType.FingerUp:
-                case SDL.EventType.FingerCanceled:
+                break;
+
+            case SDL.EventType.FingerDown:
+            case SDL.EventType.FingerMotion:
+            {
+                ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
+                input.UpsertTouch(
+                    unchecked((long)ev.TFinger.TouchID),
+                    unchecked((long)ev.TFinger.FingerID),
+                    tx,
+                    ty,
+                    ev.TFinger.Pressure,
+                    TouchSource.SdlTouch);
+                break;
+            }
+
+            case SDL.EventType.FingerUp:
+            case SDL.EventType.FingerCanceled:
+            {
+                ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
+                input.EndTouch(
+                    unchecked((long)ev.TFinger.TouchID),
+                    unchecked((long)ev.TFinger.FingerID),
+                    tx,
+                    ty,
+                    cancelled: type == SDL.EventType.FingerCanceled);
+                break;
+            }
+
+            case SDL.EventType.GamepadAdded:
+                HandleGamepadAdded(ref win, ref input, ev.GDevice.Which);
+                break;
+
+            case SDL.EventType.GamepadRemoved:
+                HandleGamepadRemoved(ref win, ref input, ev.GDevice.Which);
+                break;
+
+            case SDL.EventType.GamepadButtonDown:
+            case SDL.EventType.GamepadButtonUp:
+            {
+                int slot = FindGamepadSlot(in win, ev.GButton.Which);
+                if (slot >= 0 && TryMapGamepadButton((SDL.GamepadButton)ev.GButton.Button, out GamepadButton mapped))
                 {
-                    ScaleNormalizedToPixel(ev.TFinger.X, ev.TFinger.Y, win.PixelWidth, win.PixelHeight, out float tx, out float ty);
-                    input.EndTouch(
-                        unchecked((long)ev.TFinger.TouchID),
-                        unchecked((long)ev.TFinger.FingerID),
-                        tx,
-                        ty,
-                        cancelled: type == SDL.EventType.FingerCanceled);
-                    break;
+                    input.SetGamepadButton(slot, mapped, type == SDL.EventType.GamepadButtonDown);
                 }
 
-                case SDL.EventType.GamepadAdded:
-                    HandleGamepadAdded(ref win, ref input, ev.GDevice.Which);
-                    break;
+                break;
+            }
 
-                case SDL.EventType.GamepadRemoved:
-                    HandleGamepadRemoved(ref win, ref input, ev.GDevice.Which);
-                    break;
-
-                case SDL.EventType.GamepadButtonDown:
-                case SDL.EventType.GamepadButtonUp:
+            case SDL.EventType.GamepadAxisMotion:
+            {
+                int slot = FindGamepadSlot(in win, ev.GAxis.Which);
+                if (slot >= 0 && TryMapGamepadAxis((SDL.GamepadAxis)ev.GAxis.Axis, ev.GAxis.Value, out GamepadAxis axis, out float norm))
                 {
-                    int slot = FindGamepadSlot(in win, ev.GButton.Which);
-                    if (slot >= 0 && TryMapGamepadButton((SDL.GamepadButton)ev.GButton.Button, out GamepadButton mapped))
-                    {
-                        input.SetGamepadButton(slot, mapped, type == SDL.EventType.GamepadButtonDown);
-                    }
-
-                    break;
+                    input.SetGamepadAxis(slot, axis, norm);
                 }
 
-                case SDL.EventType.GamepadAxisMotion:
-                {
-                    int slot = FindGamepadSlot(in win, ev.GAxis.Which);
-                    if (slot >= 0 && TryMapGamepadAxis((SDL.GamepadAxis)ev.GAxis.Axis, ev.GAxis.Value, out GamepadAxis axis, out float norm))
-                    {
-                        input.SetGamepadAxis(slot, axis, norm);
-                    }
-
-                    break;
-                }
+                break;
             }
         }
-
-        SyncPixelSize(ref win);
     }
 
     /// <summary>

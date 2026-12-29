@@ -96,7 +96,7 @@ public struct BringProjectData
             return default;
         }
 
-        return EditorPlugins[index];
+        return Unsafe.Add(ref Unsafe.AsRef(in EditorPlugins[0]), index);
     }
 
     public void ClearEditorPlugins()
@@ -554,7 +554,7 @@ public static class BringProjectSystem
             int validPluginCount = 0;
             for (int i = 0; i < clampedPluginCount; i++)
             {
-                if (data.EditorPlugins[i].Length > 0)
+                if (Unsafe.Add(ref Unsafe.AsRef(in data.EditorPlugins[0]), i).Length > 0)
                 {
                     validPluginCount++;
                 }
@@ -565,7 +565,7 @@ public static class BringProjectSystem
                 writer.WriteStartArray("editor_plugins"u8);
                 for (int i = 0; i < clampedPluginCount; i++)
                 {
-                    FixedString256 pluginPath = data.EditorPlugins[i];
+                    ref FixedString256 pluginPath = ref Unsafe.Add(ref Unsafe.AsRef(in data.EditorPlugins[0]), i);
                     if (pluginPath.Length > 0)
                     {
                         writer.WriteStringValue(pluginPath.AsUtf8Span());
@@ -879,7 +879,7 @@ public static class BringProjectSystem
         var list = new List<string>(count);
         for (int i = 0; i < count; i++)
         {
-            FixedString256 entry = data.EditorPlugins[i];
+            ref FixedString256 entry = ref Unsafe.Add(ref Unsafe.AsRef(in data.EditorPlugins[0]), i);
             if (entry.Length > 0)
             {
                 string text = entry.ToString().Trim();
