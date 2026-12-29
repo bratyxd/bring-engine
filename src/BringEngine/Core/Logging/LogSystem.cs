@@ -307,7 +307,8 @@ public static unsafe class LogSystem
             {
                 Name = "BringEngine.LogWriter",
                 IsBackground = true,
-                Priority = ThreadPriority.BelowNormal,
+                // Normal priority prevents Windows priority-inversion starvation when Normal-priority producers saturate CPU cores under BlockUntilSpace.
+                Priority = ThreadPriority.Normal,
             };
             s_pools[poolSlot].WriterThread = thread;
             thread.Start(rawPtr);
@@ -571,9 +572,10 @@ public static unsafe class LogSystem
         // 2. Reject new producers BEFORE draining, and wait until all in-flight producers finish writing & signaling
         Volatile.Write(ref state->Active, 0);
         Thread.MemoryBarrier();
+        int producerWaitIter = 0;
         while (Volatile.Read(ref state->InFlightProducers.Value) > 0)
         {
-            Thread.Yield();
+            BackoffSpinWait(ref producerWaitIter);
         }
 
         // 3. Drain all already-enqueued entries so TotalWritten == TotalLogged and RingHead == RingTail
@@ -986,9 +988,10 @@ public static unsafe class LogSystem
 
         if (detached)
         {
+            int hookWaitIter = 0;
             while (Volatile.Read(ref s_exceptionHookSlots[slot].ActiveHooks) > 0)
             {
-                Thread.Yield();
+                BackoffSpinWait(ref hookWaitIter);
             }
         }
     }
@@ -1389,6 +1392,7 @@ public static unsafe class LogSystem
         bool shouldBlock = forceBlock || state->OverflowPolicy == LogOverflowPolicy.BlockUntilSpace;
         int poolSlot = state->PoolSlot;
         AutoResetEvent? wakeEvt = s_pools[poolSlot].WakeEvent;
+        int waitIter = 0;
 
         while (true)
         {
@@ -1417,7 +1421,9 @@ public static unsafe class LogSystem
                 {
                     wakeEvt?.Set();
                 }
-                catch { }
+                catch
+                {
+                }
                 return;
             }
             ReleaseSpinLock(ref state->QueueLock.Value);
@@ -1437,8 +1443,44 @@ public static unsafe class LogSystem
             {
                 wakeEvt?.Set();
             }
-            catch { }
-            Thread.Yield();
+            catch
+            {
+            }
+
+            // Wait without hammering QueueLock while the ring remains full; progressive backoff ensures
+            // producers relinquish CPU cleanly so the background writer drains without starvation.
+            bool backedOff = false;
+            while ((Volatile.Read(ref state->RingTail) - Volatile.Read(ref state->RingHead)) > state->RingMask)
+            {
+                if (Volatile.Read(ref state->Active) == 0 || Volatile.Read(ref state->ShutdownFlag) != 0)
+                {
+                    return;
+                }
+
+                if (Volatile.Read(ref state->WriterAlive) == 0)
+                {
+                    Interlocked.Increment(ref state->TotalDropped.Value);
+                    return;
+                }
+
+                BackoffWaitForWriter(ref waitIter);
+                backedOff = true;
+                if (waitIter >= 24)
+                {
+                    try
+                    {
+                        wakeEvt?.Set();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (!backedOff)
+            {
+                BackoffWaitForWriter(ref waitIter);
+            }
         }
     }
 
@@ -1976,14 +2018,69 @@ public static unsafe class LogSystem
         int spins = 0;
         while (Interlocked.Exchange(ref lockWord, 1) != 0)
         {
-            if (++spins < 32)
-            {
-                Thread.SpinWait(16);
-            }
-            else
-            {
-                Thread.Yield();
-            }
+            BackoffSpinWait(ref spins);
+        }
+    }
+
+    /// <summary>
+    /// Zero-GC bounded progressive backoff for short spinlocks and teardown drain waits
+    /// (SpinWait -> Yield -> Sleep(0) -> Sleep(1)).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BackoffSpinWait(ref int iter)
+    {
+        int n = iter;
+        if (n < 48)
+        {
+            iter = n + 1;
+        }
+
+        if (n < 16)
+        {
+            Thread.SpinWait(16);
+        }
+        else if (n < 32)
+        {
+            Thread.Yield();
+        }
+        else if (n < 48)
+        {
+            Thread.Sleep(0);
+        }
+        else
+        {
+            Thread.Sleep(1);
+        }
+    }
+
+    /// <summary>
+    /// Zero-GC bounded progressive backoff when waiting for the background writer thread to drain a full ring
+    /// (SpinWait -> Yield -> Sleep(0) -> Sleep(1)).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BackoffWaitForWriter(ref int iter)
+    {
+        int n = iter;
+        if (n < 24)
+        {
+            iter = n + 1;
+        }
+
+        if (n < 8)
+        {
+            Thread.SpinWait(32);
+        }
+        else if (n < 16)
+        {
+            Thread.Yield();
+        }
+        else if (n < 24)
+        {
+            Thread.Sleep(0);
+        }
+        else
+        {
+            Thread.Sleep(1);
         }
     }
 

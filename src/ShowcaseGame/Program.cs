@@ -210,18 +210,17 @@ public static unsafe class Program
     }
 
     /// <summary>
-    /// Logic/Update Thread entry point (runs Frame N concurrently with Main/Render Thread submitting Frame N-1!).
+    /// Runs one deterministic simulation + view-sync + core-systems tick without GPU packet extraction.
+    /// Shared by RunLogicFrame (2-thread pipelined frames) and --verify-render CPU warmup fast-forward.
     /// ZERO SDL3 or GPU calls allowed here.
     /// </summary>
-    private static void RunLogicFrame(void* userCtx, ref PipelineFrameInput frameIn, ref RenderPacket outPacket)
+    private static void StepLogicSimulationAndView(GameLogicContext* ctx, in PipelineFrameInput frameIn, FrameProfiler* prof)
     {
-        GameLogicContext* ctx = (GameLogicContext*)userCtx;
         ref var engAlloc = ref *ctx->EngAlloc;
         ref var gameAlloc = ref *ctx->GameAlloc;
         ref var world = ref *ctx->World;
         ref var bundles = ref *ctx->Bundles;
         ref var scenes = ref *ctx->Scenes;
-        FrameProfiler* prof = ctx->ProfileScopesActive != 0 ? ctx->Profiler : null;
 
         gameAlloc.BeginFrame();
         world.Input = frameIn.Input;
@@ -273,6 +272,20 @@ public static unsafe class Program
         {
             ProfilerSystem.EndScope(ref *prof, coreScope);
         }
+    }
+
+    /// <summary>
+    /// Logic/Update Thread entry point (runs Frame N concurrently with Main/Render Thread submitting Frame N-1!).
+    /// ZERO SDL3 or GPU calls allowed here.
+    /// </summary>
+    private static void RunLogicFrame(void* userCtx, ref PipelineFrameInput frameIn, ref RenderPacket outPacket)
+    {
+        GameLogicContext* ctx = (GameLogicContext*)userCtx;
+        ref var engAlloc = ref *ctx->EngAlloc;
+        ref var world = ref *ctx->World;
+        FrameProfiler* prof = ctx->ProfileScopesActive != 0 ? ctx->Profiler : null;
+
+        StepLogicSimulationAndView(ctx, in frameIn, prof);
 
         // Extract immutable Frame N RenderPacket into engAlloc.Frame (pure CPU, zero GPU calls!)
         BatchRenderer.ExtractRenderPacket(
@@ -622,15 +635,44 @@ public static unsafe class Program
 
             if (verifyRender)
             {
+                const int TitleWarmupTicks = 40;
+                const int TitleTotalFrames = 48;
+                const int TitleProfileStartFrame = 42;
+                const int ArenaWarmupTicks = 82;
+                const int ArenaTotalFrames = 92;
+                const int ArenaProfileStartFrame = 84;
+
                 Directory.CreateDirectory(outDir);
                 GpuSystem.EnsureCaptureTarget(ref *gpu, 1280, 720);
 
-                // 1. Title Scene: 36 fast-forward ticks + 12 real 2-thread pipelined 60 FPS profiled frames!
+                // 1. Title Scene: fast-forward 40 pure-CPU ticks (identical deterministic state), then run
+                //    8 real 2-thread pipelined GPU frames (2 pipeline/GPU prime frames + 6 paced profiled frames).
                 InputState scriptedInput = default;
-                for (int f = 0; f < 48; f++)
+                logicCtx->ProfileScopesActive = 0;
+                for (int f = 0; f < TitleWarmupTicks; f++)
                 {
-                    bool paced = f >= 36;
-                    if (f == 36)
+                    engAlloc.BeginFrame();
+                    var warmupIn = new PipelineFrameInput
+                    {
+                        Input = scriptedInput,
+                        DeltaTime = 1f / 60f,
+                        ViewportWidth = 1280f,
+                        ViewportHeight = 720f,
+                        PrevRenderStats = gpu->LastFrameStats,
+                        PrevRenderCpuMs = pipeline->LastRenderCpuMs,
+                        PrevGpuMs = pipeline->LastGpuMs,
+                        BuiltinShaders = builtinShaders,
+                    };
+                    StepLogicSimulationAndView(logicCtx, in warmupIn, prof: null);
+                }
+
+                // Reset write frame arena cleanly before entering the 2-thread pipeline
+                engAlloc.BeginFrame();
+
+                for (int f = TitleWarmupTicks; f < TitleTotalFrames; f++)
+                {
+                    bool paced = f >= TitleProfileStartFrame;
+                    if (f == TitleProfileStartFrame)
                     {
                         ProfilerSystem.ResetHistory(ref *profiler);
                     }
@@ -680,11 +722,34 @@ public static unsafe class Program
                 BatchRenderer.UploadPendingAssets(ref *gpu, ref *world);
                 Console.WriteLine($"  [Transition -> Arena+HUD] Loaded={bundles->LoadedBundleCount} (common={BundleSystem.GetRefCount(in *bundles, bCommon)}, title={BundleSystem.IsLoaded(in *bundles, bTitle)}, arena={BundleSystem.IsLoaded(in *bundles, bArena)})");
 
-                // 3. Step 92 scripted gameplay frames on the 2-thread pipeline (last 12 frames paced at 60 FPS!)
-                for (int f = 0; f < 92; f++)
+                // 3. Fast-forward 82 scripted pure-CPU gameplay ticks (identical deterministic sim + view state), then run
+                //    10 real 2-thread pipelined GPU frames (2 shadow/HDR/HUD prime frames + 8 paced profiled frames).
+                logicCtx->ProfileScopesActive = 0;
+                for (int f = 0; f < ArenaWarmupTicks; f++)
                 {
-                    bool paced = f >= 80;
-                    if (f == 80)
+                    engAlloc.BeginFrame();
+                    FeedScriptedGameplayInput(ref scriptedInput, f);
+                    var warmupIn = new PipelineFrameInput
+                    {
+                        Input = scriptedInput,
+                        DeltaTime = 1f / 60f,
+                        ViewportWidth = 1280f,
+                        ViewportHeight = 720f,
+                        PrevRenderStats = gpu->LastFrameStats,
+                        PrevRenderCpuMs = pipeline->LastRenderCpuMs,
+                        PrevGpuMs = pipeline->LastGpuMs,
+                        BuiltinShaders = builtinShaders,
+                    };
+                    StepLogicSimulationAndView(logicCtx, in warmupIn, prof: null);
+                }
+
+                // Reset write frame arena cleanly before entering the 2-thread pipeline
+                engAlloc.BeginFrame();
+
+                for (int f = ArenaWarmupTicks; f < ArenaTotalFrames; f++)
+                {
+                    bool paced = f >= ArenaProfileStartFrame;
+                    if (f == ArenaProfileStartFrame)
                     {
                         ProfilerSystem.ResetHistory(ref *profiler);
                     }
