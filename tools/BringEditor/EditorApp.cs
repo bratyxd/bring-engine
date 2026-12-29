@@ -279,6 +279,7 @@ public sealed unsafe class EditorApp
     private LevelSceneSlot? _saveAsSceneSlot;
     private readonly Queue<PendingSaveAsEntry> _pendingSaveAsQueue = new();
     private string _lastWindowTitle = string.Empty;
+    private string? _lastTrackedLevelPath;
 
     // Project manifest (.bproj) state
     private string? _projectName;
@@ -377,6 +378,7 @@ public sealed unsafe class EditorApp
             _themeDirty = false;
 
             _imguiRenderer.Initialize(in *gpuPtr);
+            _vfxWorkspace.SetImGuiRenderer(_imguiRenderer);
 
             _assetBrowser.SetExtensionProviders(_schemaRegistry, _pluginHost, _console);
             _assetBrowser.SetProjectRoot(_projectRoot);
@@ -412,6 +414,7 @@ public sealed unsafe class EditorApp
                 }
             }
 
+            SyncVfxSceneContextLevelPath(_projectRoot);
             ApplyStartupWorkspace(ref world);
 
             if (!captureMode)
@@ -551,6 +554,7 @@ public sealed unsafe class EditorApp
                 AssetWatchSystem.Stop(watchPtr);
             }
 
+            _vfxWorkspace.SetImGuiRenderer(null);
             _vfxWorkspace.Dispose(ref world, ref alloc);
             _levelWorkspace.Dispose(ref world, ref alloc);
             _uiWorkspace.Dispose();
@@ -805,23 +809,11 @@ public sealed unsafe class EditorApp
 
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
-            _vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, _stageAssets);
+            _vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, _stageAssets, _console);
             _vfxWorkspace.StepCamera(ref world);
             _vfxWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
-            if (_vfxWorkspace.IsPlaying)
-            {
-                simDt = dt;
-            }
-            else if (_pendingVfxStepFrame)
-            {
-                _vfxWorkspace.PrepareStepFrame(ref world);
-                simDt = 1f / 60f;
-                _pendingVfxStepFrame = false;
-            }
-            else
-            {
-                simDt = 0f;
-            }
+            simDt = _vfxWorkspace.PrepareSimulationStep(ref world, dt, _pendingVfxStepFrame);
+            _pendingVfxStepFrame = false;
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
@@ -1696,13 +1688,29 @@ public sealed unsafe class EditorApp
             StartProjectWatches(_activeWatchPtr, _projectRoot);
         }
 
+        bool openedStartup = false;
         if (hasNewProj &&
             newProjectData.StartupScene.Length > 0 &&
             BringProjectSystem.TryResolveProjectPath(_projectRoot, newProjectData.StartupScene.ToString().AsSpan(), out string startupPath) &&
             File.Exists(startupPath))
         {
-            OpenDocumentFile(startupPath, ref world, ref alloc, _projectRoot);
+            openedStartup = OpenDocumentFile(startupPath, ref world, ref alloc, _projectRoot);
         }
+
+        string? activeLevelPath = GetActiveLevelFilePath();
+        if (!openedStartup &&
+            !string.IsNullOrWhiteSpace(activeLevelPath) &&
+            !TryMakeRelativePathUnderRoot(_projectRoot, activeLevelPath, out _))
+        {
+            _lastTrackedLevelPath = activeLevelPath;
+            _vfxWorkspace.SetSceneContextLevelPath(ResolveProjectStartupScenePath(_projectRoot));
+        }
+        else
+        {
+            SyncVfxSceneContextLevelPath(_projectRoot);
+        }
+
+        _vfxWorkspace.MarkAssetsDirty();
 
         EditorPreferencesSystem.PushRecentProject(newBprojPath ?? _projectRoot, saveIfPersisting: true);
         _console.Info($"Opened project '{_projectName}' ('{_projectRoot}').");
@@ -2710,9 +2718,67 @@ public sealed unsafe class EditorApp
     private void SwitchWorkspace(EditorWorkspaceKind target, ref EngineWorld world)
     {
         _activeWorkspace = target;
+        if (target == EditorWorkspaceKind.VfxLook)
+        {
+            string? currentLevelPath = GetActiveLevelFilePath();
+            if (!string.Equals(currentLevelPath, _lastTrackedLevelPath, StringComparison.Ordinal))
+            {
+                SyncVfxSceneContextLevelPath();
+            }
+        }
+
         _vfxWorkspace.SetActive(ref world, target == EditorWorkspaceKind.VfxLook);
         _levelWorkspace.SetActive(ref world, target == EditorWorkspaceKind.Level);
         _uiWorkspace.SetActive(ref world, target == EditorWorkspaceKind.Ui);
+    }
+
+    private string? GetActiveLevelFilePath()
+    {
+        if (_levelWorkspace.Scenes.Count > 0 &&
+            (uint)_levelWorkspace.ActiveSceneIndex < (uint)_levelWorkspace.Scenes.Count)
+        {
+            return _levelWorkspace.ActiveScene.Doc.FilePath;
+        }
+
+        return null;
+    }
+
+    private string? ResolveProjectStartupScenePath(string? projectRoot = null)
+    {
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        if (_hasProjectData && _projectData.StartupScene.Length > 0)
+        {
+            string startupRaw = _projectData.StartupScene.ToString();
+            if (BringProjectSystem.TryResolveProjectPath(effectiveRoot, startupRaw.AsSpan(), out string startupFull) &&
+                File.Exists(startupFull))
+            {
+                return startupFull;
+            }
+
+            return startupRaw;
+        }
+
+        return null;
+    }
+
+    private void SyncVfxSceneContextLevelPath(string? projectRoot = null)
+    {
+        string? activeLevelPath = GetActiveLevelFilePath();
+        _lastTrackedLevelPath = activeLevelPath;
+        string? effectivePath = !string.IsNullOrWhiteSpace(activeLevelPath)
+            ? activeLevelPath
+            : ResolveProjectStartupScenePath(projectRoot);
+        _vfxWorkspace.SetSceneContextLevelPath(effectivePath);
+    }
+
+    private void NotifyLevelFileUpdatedForVfxContext(string? savedOrReloadedPath)
+    {
+        if (_vfxWorkspace.SceneContextEnabled &&
+            !string.IsNullOrWhiteSpace(savedOrReloadedPath) &&
+            AreSameFilePath(_vfxWorkspace.ActiveSceneContextLevelPath, savedOrReloadedPath))
+        {
+            _vfxWorkspace.MarkAssetsDirty();
+        }
     }
 
     internal static bool IsPrimaryShortcutModifierDown(bool isMacOs, bool keyCtrl, bool keySuper)
@@ -3052,6 +3118,7 @@ public sealed unsafe class EditorApp
         if (slot.Doc.Save(out string err))
         {
             RecordInternalSave(slot.Doc.FilePath);
+            NotifyLevelFileUpdatedForVfxContext(slot.Doc.FilePath);
             _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
             return true;
         }
@@ -3083,6 +3150,7 @@ public sealed unsafe class EditorApp
             if (slot.Doc.Save(out string err))
             {
                 RecordInternalSave(slot.Doc.FilePath);
+                NotifyLevelFileUpdatedForVfxContext(slot.Doc.FilePath);
                 savedCount++;
                 _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
             }
@@ -3448,6 +3516,7 @@ public sealed unsafe class EditorApp
             if (slot.Doc.Save(out string err))
             {
                 RecordInternalSave(slot.Doc.FilePath);
+                NotifyLevelFileUpdatedForVfxContext(slot.Doc.FilePath);
                 savedCount++;
                 _console.Info($"Saved Level: '{slot.Doc.FilePath}'");
             }
@@ -4100,7 +4169,7 @@ public sealed unsafe class EditorApp
         {
             case PendingDestructiveActionKind.NewVfx:
                 _vfxWorkspace.VfxDoc.NewDefault();
-                _vfxWorkspace.SpawnActiveEmitter(ref world, _stageAssets);
+                _vfxWorkspace.SpawnActiveEmitter(ref world, projectRoot, ref alloc, _stageAssets, _console);
                 _vfxWorkspace.SelectVfxTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info("Created new VFX preset.");
@@ -4108,6 +4177,7 @@ public sealed unsafe class EditorApp
 
             case PendingDestructiveActionKind.NewLook:
                 _vfxWorkspace.LookDoc.NewDefault();
+                _vfxWorkspace.MarkAssetsDirty();
                 _vfxWorkspace.SelectLookTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info("Created new Look preset.");
@@ -4115,6 +4185,7 @@ public sealed unsafe class EditorApp
 
             case PendingDestructiveActionKind.NewLevel:
                 _levelWorkspace.ResetToSingleNewScene(withStarterContent: false);
+                SyncVfxSceneContextLevelPath(projectRoot);
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 _console.Info("Created new empty Level document.");
                 return true;
@@ -4145,6 +4216,7 @@ public sealed unsafe class EditorApp
                         bool wasSingleScene = _levelWorkspace.Scenes.Count == 1;
                         if (_levelWorkspace.UnloadScene(idx, ref world, ref alloc, out string unloadedName))
                         {
+                            SyncVfxSceneContextLevelPath(projectRoot);
                             _console.Info(wasSingleScene
                                 ? $"Cleared scene '{unloadedName}'."
                                 : $"Unloaded scene '{unloadedName}'.");
@@ -4295,6 +4367,7 @@ public sealed unsafe class EditorApp
         _stageAssets.ClearFailedCache();
         if (_levelWorkspace.ReloadSceneAt(sceneIndex, out string err))
         {
+            NotifyLevelFileUpdatedForVfxContext(slot.Doc.FilePath);
             _console.Info($"Reloaded Level scene: '{slot.Doc.FilePath}'");
             return true;
         }
@@ -4406,7 +4479,7 @@ public sealed unsafe class EditorApp
         {
             if (_vfxWorkspace.VfxDoc.TryLoadFromFile(full, out string err))
             {
-                _vfxWorkspace.SyncEmitterLive(ref world, projectRoot, ref alloc, _stageAssets);
+                _vfxWorkspace.SyncEmitterLive(ref world, projectRoot, ref alloc, _stageAssets, _console);
                 _vfxWorkspace.SelectVfxTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info($"Opened VFX preset: '{full}'");
@@ -4421,6 +4494,7 @@ public sealed unsafe class EditorApp
         {
             if (_vfxWorkspace.LookDoc.TryLoadFromFile(full, out string err))
             {
+                _vfxWorkspace.MarkAssetsDirty();
                 _vfxWorkspace.SelectLookTab();
                 SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
                 _console.Info($"Opened Look preset: '{full}'");
@@ -4436,6 +4510,7 @@ public sealed unsafe class EditorApp
         {
             if (_levelWorkspace.OpenSceneSingle(full, out string err))
             {
+                SyncVfxSceneContextLevelPath(projectRoot);
                 SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
                 _console.Info($"Opened Level: '{full}'");
                 return true;
@@ -4482,6 +4557,7 @@ public sealed unsafe class EditorApp
         _stageAssets.ClearFailedCache();
         if (_levelWorkspace.OpenSceneAdditive(full, out string err, out int openedIdx, out bool alreadyOpen))
         {
+            SyncVfxSceneContextLevelPath(projectRoot);
             SwitchWorkspace(EditorWorkspaceKind.Level, ref world);
             if (alreadyOpen)
             {
@@ -4564,7 +4640,7 @@ public sealed unsafe class EditorApp
             return true;
         }
 
-        if (!VfxDataSystem.TryLoadFromFile(fullPath, out _, out string parseErr))
+        if (!VfxDataSystem.TryLoadCompoundFromFile(fullPath, out _, out string parseErr))
         {
             _console.Error($"Failed to open VFX preset: {parseErr}");
             return false;
@@ -5057,6 +5133,11 @@ public sealed unsafe class EditorApp
             else if (target == "vfx")
             {
                 OnVfxPresetSaved(effectiveSavedPath, projectRoot, allowBrowserRefresh: false);
+            }
+            else if (target == "level" || target == "level_slot")
+            {
+                SyncVfxSceneContextLevelPath(projectRoot);
+                NotifyLevelFileUpdatedForVfxContext(effectiveSavedPath);
             }
 
             _saveAsSceneSlot = null;
@@ -5764,6 +5845,12 @@ public sealed unsafe class EditorApp
             }
         }
 
+        if (fullPath.EndsWith(".blevel.json", StringComparison.OrdinalIgnoreCase) ||
+            fullPath.EndsWith(".level.json", StringComparison.OrdinalIgnoreCase))
+        {
+            NotifyLevelFileUpdatedForVfxContext(fullPath);
+        }
+
         if (fullPath.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
         {
             if (AreSameFilePath(_vfxWorkspace.LookDoc.FilePath, fullPath))
@@ -5776,6 +5863,7 @@ public sealed unsafe class EditorApp
                 {
                     if (_vfxWorkspace.LookDoc.TryLoadFromFile(fullPath, out string lookErr))
                     {
+                        _vfxWorkspace.MarkAssetsDirty();
                         _console.Info($"[Hot-Reload] Reloaded Look preset '{_vfxWorkspace.LookDoc.DisplayName}'.");
                     }
                     else
@@ -6408,6 +6496,10 @@ public sealed unsafe class EditorApp
                 else if (_activeWorkspace == EditorWorkspaceKind.Ui)
                 {
                     _uiWorkspace.Doc.CommitUndo();
+                }
+                else if (_vfxWorkspace.IsLookTabActive)
+                {
+                    _vfxWorkspace.LookDoc.CommitUndo();
                 }
                 else
                 {
@@ -10327,6 +10419,9 @@ public sealed unsafe class EditorApp
 
                 // 15f. Stage B Extensions, Schema/Plugin Host, Multi-Viewport Headless Gate & Drag-Drop Self-Test
                 RunStageBExtensionsAndMultiViewportSelfTest(tempDir);
+
+                // 15g. Stage C1 VFX Live View Glue Self-Test (VfxDocument compound round-trip, PrepareSimulationStep, ScrubToTime, Scene Context tracking)
+                RunStageC1VfxLiveViewGlueSelfTest(tempDir);
 
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
@@ -16264,6 +16359,8 @@ public sealed unsafe class EditorApp
                 }
             }
 
+            app._projectRoot = projectRoot;
+            app.SyncVfxSceneContextLevelPath(projectRoot);
             app.ApplyStartupWorkspace(ref world);
             alloc.BeginFrame();
             if (app._activeWorkspace == EditorWorkspaceKind.Level)
@@ -16272,7 +16369,7 @@ public sealed unsafe class EditorApp
             }
             else if (app._activeWorkspace == EditorWorkspaceKind.VfxLook)
             {
-                app._vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, app._stageAssets);
+                app._vfxWorkspace.EnsureAssetsSynced(ref world, projectRoot, ref alloc, app._stageAssets, app._console);
                 app._vfxWorkspace.StepCamera(ref world);
             }
             else if (app._activeWorkspace == EditorWorkspaceKind.Ui)
@@ -20047,6 +20144,172 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunStageBExtensionsAndMultiViewportSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunStageC1VfxLiveViewGlueSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string subRoot = Path.Combine(tempRoot, "stage_c1_vfx_glue");
+        string vfxDir = Path.Combine(subRoot, "assets", "vfx");
+        string scenesDir = Path.Combine(subRoot, "assets", "scenes");
+        Directory.CreateDirectory(vfxDir);
+        Directory.CreateDirectory(scenesDir);
+
+        // 1. VfxDocument compound multi-emitter round-trip + Undo/Redo
+        var compoundDoc = new VfxDocument();
+        compoundDoc.Preset.Name = FixedString64.From("core_flame");
+        compoundDoc.Preset.EmitRate = 48f;
+        compoundDoc.Preset.InitialBurst = 8;
+        compoundDoc.Preset.VelocityStretchScale = 1.75f;
+        compoundDoc.Preset.CustomParams = new Vec4(1.25f, 0.5f, 2.0f, 0.75f);
+        compoundDoc.CommitUndo();
+
+        if (!compoundDoc.AddLayer("ember_sparks") || !compoundDoc.IsCompound || compoundDoc.LayerCount != 2 || !compoundDoc.IsDirty)
+        {
+            throw new InvalidOperationException("Stage C1: VfxDocument.AddLayer failed to create 2-layer compound preset.");
+        }
+
+        compoundDoc.Preset.EmitRate = 96f;
+        compoundDoc.CommitUndo();
+        if (!compoundDoc.SetLayerOffset(1, new Vec3(0.5f, 1.25f, -0.25f)))
+        {
+            throw new InvalidOperationException("Stage C1: VfxDocument.SetLayerOffset failed.");
+        }
+
+        if (!compoundDoc.TryUndo() || Vec3.Distance(compoundDoc.GetLayerRef(1).LocalOffset, Vec3.Zero) > 1e-4f)
+        {
+            throw new InvalidOperationException("Stage C1: VfxDocument compound Undo did not revert layer offset.");
+        }
+
+        if (!compoundDoc.TryRedo() || Vec3.Distance(compoundDoc.GetLayerRef(1).LocalOffset, new Vec3(0.5f, 1.25f, -0.25f)) > 1e-4f)
+        {
+            throw new InvalidOperationException("Stage C1: VfxDocument compound Redo did not restore layer offset.");
+        }
+
+        string compoundPath = Path.Combine(vfxDir, "multi_torch.vfx.json");
+        if (!compoundDoc.SaveAs(compoundPath, out string saveErr) || compoundDoc.IsDirty)
+        {
+            throw new InvalidOperationException($"Stage C1: VfxDocument compound SaveAs failed: {saveErr}");
+        }
+
+        // Write a valid scene file for VFX Scene Context tracking verification
+        var sceneDoc = new LevelDocument();
+        LevelObjectData stageFloor = LevelObjectData.Default;
+        stageFloor.Name = FixedString64.From("ContextStageFloor");
+        stageFloor.Id = stageFloor.Name.ToStringId();
+        stageFloor.Kind = LevelObjectKind.Empty;
+        sceneDoc.Objects.Add(stageFloor);
+        string levelPath = Path.Combine(scenesDir, "vfx_context_stage.blevel.json");
+        if (!sceneDoc.SaveAs(levelPath, out string levelSaveErr))
+        {
+            throw new InvalidOperationException($"Stage C1: LevelDocument SaveAs failed: {levelSaveErr}");
+        }
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 8 * 1024 * 1024,
+            frameBytes: 2 * 1024 * 1024,
+            scratchBytes: 4 * 1024 * 1024,
+            dynamicBytes: 1 * 1024 * 1024);
+        EngineWorld world = default;
+        var app = new EditorApp(new EditorLaunchOptions { ProjectDir = subRoot, Headless = true });
+        app._projectRoot = subRoot;
+        try
+        {
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 2048);
+            app._stageAssets.Initialize(ref world, ref alloc);
+            app._assetBrowser.SetProjectRoot(subRoot);
+            app._stageAssets.RefreshProjectIndex(subRoot);
+
+            app._vfxWorkspace.Initialize(ref world, ref alloc, app._stageAssets);
+            app._vfxWorkspace.SetImGuiRenderer(null);
+            app._levelWorkspace.Initialize(ref world, ref alloc, app._stageAssets, subRoot);
+            app._uiWorkspace.Initialize(ref world, ref alloc, app._stageAssets, subRoot);
+
+            // 2. Open compound .vfx.json via OpenVfxPresetInVfxWorkspace (uses TryLoadCompoundFromFile)
+            if (!app.OpenVfxPresetInVfxWorkspace("assets/vfx/multi_torch.vfx.json", ref world, ref alloc, subRoot))
+            {
+                throw new InvalidOperationException("Stage C1: OpenVfxPresetInVfxWorkspace failed on compound 2-layer .vfx.json.");
+            }
+
+            if (!app._vfxWorkspace.VfxDoc.IsCompound ||
+                app._vfxWorkspace.VfxDoc.LayerCount != 2 ||
+                MathF.Abs(app._vfxWorkspace.VfxDoc.GetLayerRef(0).Preset.VelocityStretchScale - 1.75f) > 1e-3f ||
+                MathF.Abs(app._vfxWorkspace.VfxDoc.GetLayerRef(1).Preset.EmitRate - 96f) > 1e-3f ||
+                Vec3.Distance(app._vfxWorkspace.VfxDoc.GetLayerRef(1).LocalOffset, new Vec3(0.5f, 1.25f, -0.25f)) > 1e-3f)
+            {
+                throw new InvalidOperationException("Stage C1: OpenVfxPresetInVfxWorkspace did not preserve compound layers and Particle v2 fields.");
+            }
+
+            // 3. PrepareSimulationStep (TimeScale, Pause, Single-Frame Step) & deterministic ScrubToTime
+            app._vfxWorkspace.EnsureAssetsSynced(ref world, subRoot, ref alloc, app._stageAssets, app._console);
+            app._vfxWorkspace.TimeScale = 0.5f;
+            app._vfxWorkspace.IsPlaying = true;
+            app._vfxWorkspace.MotionPath = VfxMotionPathMode.Orbit;
+
+            float scaledDt = app._vfxWorkspace.PrepareSimulationStep(ref world, 1f / 60f, stepSingleFrame: false);
+            if (MathF.Abs(scaledDt - (0.5f / 60f)) > 1e-5f)
+            {
+                throw new InvalidOperationException($"Stage C1: PrepareSimulationStep did not apply TimeScale (got {scaledDt}).");
+            }
+
+            alloc.BeginFrame();
+            EngineWorldSystem.StepCoreSystems(ref world, ref alloc, scaledDt, 960f, 540f);
+
+            app._vfxWorkspace.IsPlaying = false;
+            float pausedDt = app._vfxWorkspace.PrepareSimulationStep(ref world, 1f / 60f, stepSingleFrame: false);
+            if (pausedDt != 0f)
+            {
+                throw new InvalidOperationException($"Stage C1: PrepareSimulationStep returned non-zero dt while paused ({pausedDt}).");
+            }
+
+            float simBeforeStep = app._vfxWorkspace.SimulationTime;
+            float stepDt = app._vfxWorkspace.PrepareSimulationStep(ref world, 1f / 60f, stepSingleFrame: true);
+            if (MathF.Abs(stepDt - (1f / 60f)) > 1e-5f || app._vfxWorkspace.SimulationTime <= simBeforeStep)
+            {
+                throw new InvalidOperationException($"Stage C1: PrepareSimulationStep single-frame step failed (dt={stepDt}, simBefore={simBeforeStep}, simAfter={app._vfxWorkspace.SimulationTime}).");
+            }
+
+            app._vfxWorkspace.ScrubToTime(ref world, 0.25f);
+            if (app._vfxWorkspace.IsPlaying ||
+                MathF.Abs(app._vfxWorkspace.SimulationTime - 0.25f) > 1e-4f ||
+                app._vfxWorkspace.GetTotalActiveParticleCount(in world) <= 0)
+            {
+                throw new InvalidOperationException("Stage C1: ScrubToTime failed to pause and deterministically fast-forward compound emitters.");
+            }
+
+            // 4. Scene Context level tracking on .blevel.json open + workspace switch
+            if (!app.OpenDocumentFile(levelPath, ref world, ref alloc, subRoot))
+            {
+                throw new InvalidOperationException("Stage C1: OpenDocumentFile failed on vfx_context_stage.blevel.json.");
+            }
+
+            app.SwitchWorkspace(EditorWorkspaceKind.VfxLook, ref world);
+            app._vfxWorkspace.SceneContextEnabled = true;
+            app._vfxWorkspace.EnsureAssetsSynced(ref world, subRoot, ref alloc, app._stageAssets, app._console);
+            if (!AreSameFilePath(app._vfxWorkspace.ActiveSceneContextLevelPath, levelPath))
+            {
+                throw new InvalidOperationException($"Stage C1: VFX Scene Context did not track opened level (expected='{levelPath}', actual='{app._vfxWorkspace.ActiveSceneContextLevelPath}').");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Stage C1 VFX Live View glue self-test PASSED (compound round-trip, PrepareSimulationStep, ScrubToTime, Scene Context tracking, 0 leaks).");
+        }
+        finally
+        {
+            app._vfxWorkspace.SetImGuiRenderer(null);
+            app._vfxWorkspace.Dispose(ref world, ref alloc);
+            app._levelWorkspace.Dispose(ref world, ref alloc);
+            app._uiWorkspace.Dispose();
+            app._stageAssets.Dispose(ref world);
+            app._playController.Dispose();
+            app._packController.Dispose();
+            alloc.Dispose();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunStageC1VfxLiveViewGlueSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 
