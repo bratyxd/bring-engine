@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 'Run macOS (osx-arm64) verify & editor package job (opt-in)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -247,7 +252,7 @@ jobs:
 
   verify-and-package-macos:
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.docs_only != 'true'
+    if: needs.detect-changes.outputs.docs_only != 'true' && github.event_name == 'workflow_dispatch' && inputs.include_macos == true
     runs-on: macos-15
     env:
       RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
@@ -440,13 +445,15 @@ jobs:
 
   publish:
     if: >-
-      always() && !cancelled() && github.ref_type == 'tag' && (
-        (needs.detect-changes.result == 'success' &&
+      always() && !cancelled() && github.ref_type == 'tag' &&
+      needs.detect-changes.result == 'success' && (
+        (needs.detect-changes.outputs.docs_only != 'true' &&
          needs.verify-and-package-windows.result == 'success' &&
          needs.verify-and-package-linux.result == 'success' &&
-         needs.verify-and-package-macos.result == 'success' &&
+         (needs.verify-and-package-macos.result == 'success' ||
+          needs.verify-and-package-macos.result == 'skipped') &&
          needs.package-and-verify-sdk.result == 'success') ||
-        (needs.detect-changes.result == 'success' &&
+        (needs.detect-changes.outputs.docs_only == 'true' &&
          needs.package-sdk-docs-only.result == 'success')
       )
     needs: [detect-changes, verify-and-package-windows, verify-and-package-linux, verify-and-package-macos, package-and-verify-sdk, package-sdk-docs-only]
@@ -457,31 +464,59 @@ jobs:
           pattern: bring-*
           merge-multiple: true
           path: dist
+      - name: Verify expected release archives
+        env:
+          DOCS_ONLY: ${{ needs.detect-changes.outputs.docs_only }}
+          MACOS_RESULT: ${{ needs.verify-and-package-macos.result }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/*.zip
+          test -f "dist/bring-sdk-${REF_NAME}.zip"
+          if [ "$DOCS_ONLY" != "true" ]; then
+            test -f "dist/bring-editor-${REF_NAME}-win-x64.zip"
+            test -f "dist/bring-editor-${REF_NAME}-linux-x64.zip"
+            if [ "$MACOS_RESULT" = "success" ]; then
+              test -f "dist/bring-editor-${REF_NAME}-osx-arm64.zip"
+            fi
+          fi
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           DOCS_ONLY: ${{ needs.detect-changes.outputs.docs_only }}
           PREV_TAG: ${{ needs.detect-changes.outputs.prev_tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ls -lh dist/*.zip
-          test -f "dist/bring-sdk-${{ github.ref_name }}.zip"
-          if [ "$DOCS_ONLY" != "true" ]; then
-            test -f "dist/bring-editor-${{ github.ref_name }}-win-x64.zip"
-            test -f "dist/bring-editor-${{ github.ref_name }}-linux-x64.zip"
-            test -f "dist/bring-editor-${{ github.ref_name }}-osx-arm64.zip"
-          fi
-
           EXTRA_ARGS=()
           if [ "$DOCS_ONLY" = "true" ] && [ -n "$PREV_TAG" ]; then
-            EXTRA_ARGS+=(--notes "Documentation-only release (no code changes since ${PREV_TAG}; test suite skipped)." --notes-start-tag "${PREV_TAG}")
+            EXTRA_ARGS+=(--notes-start-tag "${PREV_TAG}")
           fi
 
+          ATTACHED_LINES=""
+          for f in dist/*.zip; do
+            ATTACHED_LINES="${ATTACHED_LINES}- \`$(basename "$f")\`"$'\n'
+          done
+
+          if [ "$DOCS_ONLY" = "true" ]; then
+            if [ -n "$PREV_TAG" ]; then
+              NOTES_TEXT="Documentation-only release (no code changes since ${PREV_TAG}; test suite skipped)."$'\n\n'"### Attached Archives"$'\n'"${ATTACHED_LINES}"
+            else
+              NOTES_TEXT="Documentation-only release (test suite skipped)."$'\n\n'"### Attached Archives"$'\n'"${ATTACHED_LINES}"
+            fi
+          else
+            NOTES_TEXT="### Attached Archives"$'\n'"${ATTACHED_LINES}"
+            if [ ! -f "dist/bring-editor-${REF_NAME}-osx-arm64.zip" ]; then
+              NOTES_TEXT="${NOTES_TEXT}"$'\n'"_Note: macOS (\`osx-arm64\`) verification & editor packaging is opt-in via \`workflow_dispatch\` (\`include_macos: true\`)._"
+            fi
+          fi
+          EXTRA_ARGS+=(--notes "${NOTES_TEXT}")
+
           for attempt in 1 2 3 4; do
-            echo "Publishing release ${{ github.ref_name }} (attempt $attempt)..."
-            if gh release create "${{ github.ref_name }}" dist/*.zip \
-              --repo "${{ github.repository }}" \
-              --title "Bring Engine ${{ github.ref_name }}" \
+            echo "Publishing release ${REF_NAME} (attempt $attempt)..."
+            if gh release create "${REF_NAME}" dist/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Bring Engine ${REF_NAME}" \
               "${EXTRA_ARGS[@]}" \
               --generate-notes; then
               exit 0

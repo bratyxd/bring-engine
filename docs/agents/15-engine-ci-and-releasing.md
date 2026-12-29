@@ -66,15 +66,15 @@ Games consume released SDK archives (`bring-sdk-vX.Y.Z.zip`) from GitHub Release
 
 ## 4. GitHub Actions CI (`.github/workflows/build.yml`)
 
-Every push (excluding `v*` tags) and pull request starts with a lightweight `detect-changes` job:
+Every push (excluding `v*` tags), pull request, and `workflow_dispatch` starts with a lightweight `detect-changes` job:
 
-- **Code, project, shader, or workflow changes**:
-  - Runs the full 3-OS Desktop CoreCLR matrix (with cross-OS NuGet caching under `RUNNER_TEMP` via `actions/cache@v4` and clean `dotnet build-server shutdown` at job end):
+- **Code, project, shader, or workflow changes (default automated matrix: Windows + Linux)**:
+  - Runs the 2-OS Desktop CoreCLR matrix automatically on every push, pull request, and `workflow_dispatch` (with cross-OS NuGet caching under `RUNNER_TEMP` via `actions/cache@v4` and clean `dotnet build-server shutdown` at job end):
     - **`windows-x64`** (`windows-latest`): `dotnet build`, single-pass full `BringEngine.Tests` (WARP D3D12 + Headless), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`, `--verify-render --workspace level` & `--workspace vfx`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D` (`--help`, `template`, `validate`), and `ShowcaseGame` (`--headless` + `--verify-render`).
     - **`linux-x64`** (`ubuntu-24.04`): `dotnet build`, single-pass full `BringEngine.Tests` (lavapipe Vulkan under `xvfb-run` + Headless), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`, `xvfb-run -a BringEditor --verify-render --workspace level` & `--workspace vfx`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D`, and `ShowcaseGame` (`--headless` + `--verify-render`).
-    - **`macos-arm64`** (`macos-15`): `dotnet build`, headless `BringEngine.Tests` (`--headless-only`), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D`, and `ShowcaseGame --headless`.
+  - **`macos-arm64`** (`macos-15`) — **opt-in only**: Disabled by default on pushes, pull requests, and default `workflow_dispatch` so GitHub-hosted macOS runner queue constraints never block pushes, version bumps, or tag releases. Trigger it explicitly via `workflow_dispatch` with `include_macos: true` (e.g., `gh workflow run build.yml -f include_macos=true`); `detect-changes` always sets `run_tests=true` on `workflow_dispatch`, running `dotnet build`, headless `BringEngine.Tests` (`--headless-only`), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D`, and `ShowcaseGame --headless`.
 - **Docs / README-only changes (`*.md` and `docs/**` only)**:
-  - **Skips all 3 test jobs** (`run_tests=false`) so documentation updates finish in seconds without wasting CI minutes.
+  - **Skips all test jobs** (`run_tests=false`) so documentation updates finish in seconds without wasting CI minutes.
 
 ---
 
@@ -86,7 +86,7 @@ A release is **public and immutable**: never move or reuse a tag; fix any issue 
 
 Whenever you push a commit to `main` that changes **only** READMEs or documentation (`*.md`, `docs/**`) and **zero code files have changed since the latest `vX.Y.Z` tag**:
 
-1. `.github/workflows/build.yml` detects no code changes and **skips the 3-OS test matrix**.
+1. `.github/workflows/build.yml` detects no code changes and **skips the test matrix**.
 2. Its `docs-only-release` job automatically:
    - Increments the latest semver patch tag (e.g. `v0.4.0` → `v0.4.1`) **without modifying `EngineInfo.cs`**.
    - Packages `bring-sdk-vX.Y.Z.zip` and verifies the archive layout (`AGENTS.md` + `src/BringEngine/BringEngine.csproj`).
@@ -101,9 +101,9 @@ gh run watch --exit-status
 ```
 
 - **Safety guard**: If unreleased code commits already exist between the latest `v*` tag and `HEAD`, `docs-only-release` will **not** trigger (preventing untested code from sneaking into a docs-only release).
-- **Manual docs-only tags**: If you manually push a `vX.Y.Z` tag whose diff from the previous `v*` tag contains zero code changes, `.github/workflows/release.yml` also detects `docs_only=true`, skips the 3-OS test matrix and `EngineInfo.Version` check, packages `bring-sdk-vX.Y.Z.zip`, and publishes the release.
+- **Manual docs-only tags**: If you manually push a `vX.Y.Z` tag whose diff from the previous `v*` tag contains zero code changes, `.github/workflows/release.yml` also detects `docs_only=true`, skips the verification/packaging matrix and `EngineInfo.Version` check, packages `bring-sdk-vX.Y.Z.zip`, and publishes the release.
 
-### Path B — Code Release (Full 3-OS Verified Release)
+### Path B — Code Release (Windows + Linux Verified Release; macOS Opt-In)
 
 Whenever engine, tool, shader, or project code has changed since the last release:
 
@@ -120,13 +120,14 @@ Whenever engine, tool, shader, or project code has changed since the last releas
    git push origin main
    gh run watch --exit-status
 
-   # 3. Tag and push to trigger full verified GitHub release
+   # 3. Tag and push to trigger verified GitHub release (Windows + Linux + SDK)
    git tag vX.Y.Z
    git push origin vX.Y.Z
    gh run watch --exit-status
    gh release view vX.Y.Z
    ```
 4. `.github/workflows/release.yml` runs a **single parallel verification & packaging wave** after `detect-changes` (with cross-OS NuGet caching and clean build-server shutdown):
-   - **`verify-and-package-windows`** (`windows-latest`), **`verify-and-package-linux`** (`ubuntu-24.04`), and **`verify-and-package-macos`** (`macos-15`): verify `EngineInfo.Version == tag` (Windows), build and run `BringEngine.Tests` + `ShowcaseGame` verification, and immediately publish, smoke-test, and package full ReadyToRun (`PublishReadyToRun=true`, `PublishSingleFile=true`, `SelfContained=true`) `BringEditor` + `BringPacker` release archives on the same runner.
+   - **`verify-and-package-windows`** (`windows-latest`) and **`verify-and-package-linux`** (`ubuntu-24.04`): run by default on every non-docs tag push and `workflow_dispatch`; verify `EngineInfo.Version == tag` (Windows, tag runs), build and run `BringEngine.Tests` + `ShowcaseGame` verification, and immediately publish, smoke-test, and package full ReadyToRun (`PublishReadyToRun=true`, `PublishSingleFile=true`, `SelfContained=true`) `BringEditor` + `BringPacker` release archives (`bring-editor-vX.Y.Z-win-x64.zip`, `bring-editor-vX.Y.Z-linux-x64.zip`) on the same runner.
    - **`package-and-verify-sdk`** (`windows-latest`, in parallel): assembles `bring-sdk-vX.Y.Z.zip` (including `tools/BringEditor.Sdk` and `tools/BringUiImport`), smoke-tests self-contained single-file `BringPacker`, `BringRig2D`, and `BringEditor` (`ShowcaseGame.bproj --headless`) plus Node.js `BringUiImport` tests against the extracted SDK archive, and verifies a full ReadyToRun (`PublishReadyToRun=true`) `ShowcaseGame` publish from the extracted SDK.
-   - **`publish`**: gated on all 4 jobs succeeding (or `package-sdk-docs-only` for docs-only tags), publishing the GitHub Release only if every OS test, SDK verification, and binary package passes.
+   - **`verify-and-package-macos`** (`macos-15`) — **opt-in only**: Disabled by default on tag pushes so macOS runner capacity never blocks releases. Runs **only** when explicitly triggered via `workflow_dispatch` with `include_macos: true` (on a non-docs ref) — e.g., `gh workflow run release.yml -f include_macos=true` on a branch to build and download the `bring-editor-osx-arm64` workflow artifact without publishing a release, or on a non-docs tag ref to include `bring-editor-vX.Y.Z-osx-arm64.zip`.
+   - **`publish`**: gated on `github.ref_type == 'tag'` and `detect-changes` succeeding, plus either (a) non-docs releases where `verify-and-package-windows`, `verify-and-package-linux`, and `package-and-verify-sdk` all succeed and `verify-and-package-macos` is either `skipped` (default) or `success` (opt-in; a failed macOS opt-in run blocks publish), or (b) docs-only tag releases where `package-sdk-docs-only` succeeds. Verifies the expected release archives in `dist/` (requiring `bring-editor-vX.Y.Z-osx-arm64.zip` only when `verify-and-package-macos` succeeded) and lists the exact attached archives in the GitHub Release notes.

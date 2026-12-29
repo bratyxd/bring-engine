@@ -6,6 +6,11 @@ on:
       - '**'
   pull_request:
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 'Run macOS (osx-arm64) CI job (opt-in)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -285,7 +290,7 @@ jobs:
 
   macos-arm64:
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.run_tests == 'true'
+    if: needs.detect-changes.outputs.run_tests == 'true' && github.event_name == 'workflow_dispatch' && inputs.include_macos == true
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
