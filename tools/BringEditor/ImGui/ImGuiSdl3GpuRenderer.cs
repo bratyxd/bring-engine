@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using BringEditor.UI;
 using BringEngine.Core.Math;
+using BringEngine.Core.Memory;
 using BringEngine.Rendering.Gpu;
 using Hexa.NET.ImGui;
 using SDL3;
@@ -14,8 +16,9 @@ namespace BringEditor.ImGuiBackend;
 /// <summary>
 /// Pure-C# SDL3_gpu + SDL_shadercross renderer for Dear ImGui (Hexa.NET.ImGui 2.2.9 / ImGui 1.92 dynamic texture API).
 /// Supports rendering ImGui draw lists directly onto the swapchain OR into <see cref="GpuContext.CaptureColorTexture"/>
-/// for deterministic <c>--verify-render</c> screenshots, while binding Bring Engine's live <c>SceneColorTexture</c>
-/// directly inside an <c>ImGui.Image</c> viewport.
+/// for deterministic <c>--verify-render</c> screenshots, rendering secondary multi-monitor tear-off OS viewports on the
+/// shared <c>SDL_GPUDevice</c>, and binding Bring Engine's live <c>SceneColorTexture</c> directly inside an
+/// <c>ImGui.Image</c> viewport.
 /// </summary>
 public sealed unsafe class ImGuiSdl3GpuRenderer
 {
@@ -29,7 +32,21 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         public bool Owned;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ViewportRendererData
+    {
+        public nint Window;
+        public SDL.GPUTextureFormat SwapchainFormat;
+        public byte Claimed;
+    }
+
+    private static ImGuiSdl3GpuRenderer? s_activeViewportRenderer;
+
     private nint _device;
+    private nint _mainWindow;
+    private SDL.GPUTextureFormat _swapchainFormat;
+    private SDL.GPUPresentMode _preferredPresentMode = SDL.GPUPresentMode.VSync;
+    private nint _defaultWhiteTexture;
     private nint _vertexShader;
     private nint _fragmentShader;
     private nint _pipeline;
@@ -43,10 +60,18 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
     private uint _transferBufferBytes;
 
     private readonly Dictionary<ulong, TextureEntry> _textures = new();
+    private readonly Dictionary<SDL.GPUTextureFormat, nint> _extraPipelines = new();
+    private readonly HashSet<nint> _claimedSecondaryWindows = new();
+    private readonly HashSet<nint> _allocatedRendererData = new();
     private ulong _nextTextureId = 16UL;
     private bool _initialized;
+    private bool _multiViewportInitialized;
 
     public bool IsInitialized => _initialized;
+
+    public bool IsMultiViewportInitialized => _multiViewportInitialized;
+
+    public int ClaimedSecondaryWindowCount => _claimedSecondaryWindows.Count;
 
     public static ImTextureRef MakeTextureRef(ulong id) => new ImTextureRef(null, new ImTextureID((nuint)id));
 
@@ -63,6 +88,10 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         }
 
         _device = gpu.Device;
+        _mainWindow = gpu.Window;
+        _swapchainFormat = gpu.SwapchainFormat;
+        _preferredPresentMode = gpu.ActivePresentMode;
+        _defaultWhiteTexture = gpu.DefaultWhiteTexture;
 
         string shaderPath = ResolveShaderPath(shadersDir);
         string hlsl = File.ReadAllText(shaderPath);
@@ -89,12 +118,77 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
             }
 
             _initialized = true;
+
+            if (ImGui.GetCurrentContext().Handle != null &&
+                (ImGui.GetIO().ConfigFlags & ImGuiConfigFlags.ViewportsEnable) != 0)
+            {
+                RegisterMultiViewportCallbacks();
+            }
         }
         catch
         {
             Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Registers <see cref="ImGuiPlatformIO"/> renderer viewport callbacks and sets
+    /// <see cref="ImGuiBackendFlags.RendererHasViewports"/> when <see cref="ImGuiConfigFlags.ViewportsEnable"/>
+    /// is active on the current Dear ImGui context. Safe and idempotent to call multiple times.
+    /// </summary>
+    public void RegisterMultiViewportCallbacks()
+    {
+        if (!_initialized || _device == nint.Zero || ImGui.GetCurrentContext().Handle == null)
+        {
+            return;
+        }
+
+        ImGuiIOPtr io = ImGui.GetIO();
+        if ((io.ConfigFlags & ImGuiConfigFlags.ViewportsEnable) == 0)
+        {
+            return;
+        }
+
+        s_activeViewportRenderer = this;
+        io.BackendFlags |= ImGuiBackendFlags.RendererHasViewports;
+
+        ImGuiPlatformIOPtr platformIo = ImGui.GetPlatformIO();
+        platformIo.RendererCreateWindow = (void*)(delegate* unmanaged[Cdecl]<ImGuiViewport*, void>)&RendererCreateWindowCallback;
+        platformIo.RendererDestroyWindow = (void*)(delegate* unmanaged[Cdecl]<ImGuiViewport*, void>)&RendererDestroyWindowCallback;
+        platformIo.RendererSetWindowSize = (void*)(delegate* unmanaged[Cdecl]<ImGuiViewport*, Vector2, void>)&RendererSetWindowSizeCallback;
+        platformIo.RendererRenderWindow = (void*)(delegate* unmanaged[Cdecl]<ImGuiViewport*, void*, void>)&RendererRenderWindowCallback;
+        platformIo.RendererSwapBuffers = null;
+
+        _multiViewportInitialized = true;
+    }
+
+    /// <summary>
+    /// Updates and renders all secondary Dear ImGui OS platform viewports when multi-viewport mode is enabled.
+    /// Safely no-ops when uninitialized, in headless/capture mode, or when <see cref="ImGuiConfigFlags.ViewportsEnable"/>
+    /// or platform/renderer viewport flags are disabled.
+    /// </summary>
+    public void RenderPlatformWindows(bool isHeadless = false)
+    {
+        if (isHeadless || !_initialized || _device == nint.Zero || ImGui.GetCurrentContext().Handle == null)
+        {
+            return;
+        }
+
+        ImGuiIOPtr io = ImGui.GetIO();
+        if ((io.ConfigFlags & ImGuiConfigFlags.ViewportsEnable) == 0)
+        {
+            return;
+        }
+
+        if ((io.BackendFlags & ImGuiBackendFlags.PlatformHasViewports) == 0 ||
+            (io.BackendFlags & ImGuiBackendFlags.RendererHasViewports) == 0)
+        {
+            return;
+        }
+
+        ImGui.UpdatePlatformWindows();
+        ImGui.RenderPlatformWindowsDefault();
     }
 
     public void SetExternalTexture(ulong id, nint sdlTexture, int width, int height)
@@ -264,14 +358,73 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
             return;
         }
 
+        _mainWindow = gpu.Window;
+        _defaultWhiteTexture = gpu.DefaultWhiteTexture;
+        if (_preferredPresentMode != gpu.ActivePresentMode)
+        {
+            _preferredPresentMode = gpu.ActivePresentMode;
+            SyncSecondarySwapchainPresentModes();
+        }
+
+        nint captureTex = nint.Zero;
+        uint capW = 0u;
+        uint capH = 0u;
+        if (captureToOffscreen)
+        {
+            int fbWidth = (int)(drawData.DisplaySize.X * drawData.FramebufferScale.X);
+            int fbHeight = (int)(drawData.DisplaySize.Y * drawData.FramebufferScale.Y);
+            uint w = captureWidth > 0u ? captureWidth : (uint)Math.Max(1, fbWidth);
+            uint h = captureHeight > 0u ? captureHeight : (uint)Math.Max(1, fbHeight);
+            GpuSystem.EnsureCaptureTarget(ref gpu, w, h);
+            captureTex = gpu.CaptureColorTexture;
+            capW = gpu.CaptureWidth;
+            capH = gpu.CaptureHeight;
+        }
+
+        RenderDrawDataCore(
+            drawData,
+            gpu.Window,
+            _pipeline,
+            gpu.DefaultWhiteTexture,
+            captureToOffscreen,
+            captureTex,
+            capW,
+            capH,
+            waitForFence);
+    }
+
+    private void RenderDrawDataCore(
+        ImDrawDataPtr drawData,
+        nint windowHandle,
+        nint pipeline,
+        nint defaultFallbackTexture,
+        bool captureToOffscreen,
+        nint captureTexture,
+        uint captureWidth,
+        uint captureHeight,
+        bool waitForFence)
+    {
+        if (!_initialized || _device == nint.Zero || pipeline == nint.Zero || drawData.Handle == null || !drawData.Valid)
+        {
+            return;
+        }
+
         // 1. Process Dear ImGui 1.92 dynamic texture requests (font atlas creation/updates/destruction)
         ProcessImGuiTextures(drawData);
 
         int fbWidth = (int)(drawData.DisplaySize.X * drawData.FramebufferScale.X);
         int fbHeight = (int)(drawData.DisplaySize.Y * drawData.FramebufferScale.Y);
-        if (!captureToOffscreen && (fbWidth <= 0 || fbHeight <= 0))
+        if (!captureToOffscreen)
         {
-            return;
+            if (fbWidth <= 0 || fbHeight <= 0)
+            {
+                return;
+            }
+
+            if (windowHandle == nint.Zero || (SDL.GetWindowFlags(windowHandle) & SDL.WindowFlags.Minimized) != 0)
+            {
+                return;
+            }
         }
 
         uint totalVtxBytes = (uint)(drawData.TotalVtxCount * sizeof(ImDrawVert));
@@ -288,7 +441,7 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
             return;
         }
 
-        // 2. Upload all ImGui vertices & 16-bit indices in a single CopyPass
+        // 2. Upload all ImGui vertices & 16-bit indices in a single CopyPass (cycled so multi-viewport uploads never collide)
         if (hasGeometry)
         {
             nint mapped = SDL.MapGPUTransferBuffer(_device, _transferBuffer, true);
@@ -354,22 +507,13 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
 
         if (captureToOffscreen)
         {
-            uint w = captureWidth > 0u ? captureWidth : (uint)Math.Max(1, fbWidth);
-            uint h = captureHeight > 0u ? captureHeight : (uint)Math.Max(1, fbHeight);
-            GpuSystem.EnsureCaptureTarget(ref gpu, w, h);
-            targetTex = gpu.CaptureColorTexture;
-            targetW = gpu.CaptureWidth;
-            targetH = gpu.CaptureHeight;
+            targetTex = captureTexture;
+            targetW = captureWidth;
+            targetH = captureHeight;
         }
         else
         {
-            if (gpu.Window == nint.Zero || (SDL.GetWindowFlags(gpu.Window) & SDL.WindowFlags.Minimized) != 0)
-            {
-                SDL.SubmitGPUCommandBuffer(cmd);
-                return;
-            }
-
-            if (!SDL.WaitAndAcquireGPUSwapchainTexture(cmd, gpu.Window, out targetTex, out targetW, out targetH))
+            if (!SDL.WaitAndAcquireGPUSwapchainTexture(cmd, windowHandle, out targetTex, out targetW, out targetH))
             {
                 SDL.SubmitGPUCommandBuffer(cmd);
                 return;
@@ -413,7 +557,7 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
 
         if (hasGeometry)
         {
-            SDL.BindGPUGraphicsPipeline(renderPass, _pipeline);
+            SDL.BindGPUGraphicsPipeline(renderPass, pipeline);
 
             var vbBind = new SDL.GPUBufferBinding { Buffer = _vertexBuffer, Offset = 0u };
             var ibBind = new SDL.GPUBufferBinding { Buffer = _indexBuffer, Offset = 0u };
@@ -500,10 +644,15 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
                     SDL.SetGPUScissor(renderPass, in scissor);
 
                     ulong texId = (ulong)pcmd.GetTexID().Handle;
-                    nint sdlTex = gpu.DefaultWhiteTexture;
+                    nint sdlTex = defaultFallbackTexture;
                     if (texId != 0UL && _textures.TryGetValue(texId, out TextureEntry entry) && entry.SdlTexture != nint.Zero)
                     {
                         sdlTex = entry.SdlTexture;
+                    }
+
+                    if (sdlTex == nint.Zero)
+                    {
+                        continue;
                     }
 
                     if (sdlTex != boundTex)
@@ -546,6 +695,247 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
         else
         {
             SDL.SubmitGPUCommandBuffer(cmd);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void RendererCreateWindowCallback(ImGuiViewport* viewport)
+    {
+        try
+        {
+            s_activeViewportRenderer?.OnRendererCreateWindow(viewport);
+        }
+        catch
+        {
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void RendererDestroyWindowCallback(ImGuiViewport* viewport)
+    {
+        try
+        {
+            s_activeViewportRenderer?.OnRendererDestroyWindow(viewport);
+        }
+        catch
+        {
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void RendererSetWindowSizeCallback(ImGuiViewport* viewport, Vector2 size)
+    {
+        try
+        {
+            s_activeViewportRenderer?.OnRendererSetWindowSize(viewport, size);
+        }
+        catch
+        {
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void RendererRenderWindowCallback(ImGuiViewport* viewport, void* renderArg)
+    {
+        try
+        {
+            s_activeViewportRenderer?.OnRendererRenderWindow(viewport);
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnRendererCreateWindow(ImGuiViewport* viewport)
+    {
+        if (viewport == null || !_initialized || _device == nint.Zero)
+        {
+            return;
+        }
+
+        nint sdlWindow = (nint)viewport->PlatformHandle;
+        if (sdlWindow == nint.Zero || sdlWindow == _mainWindow)
+        {
+            return;
+        }
+
+        if (!SDL.ClaimWindowForGPUDevice(_device, sdlWindow))
+        {
+            Console.Error.WriteLine($"[BringEditor] SDL_ClaimWindowForGPUDevice failed for secondary viewport 0x{viewport->ID:X}: {SDL.GetError()}");
+            viewport->RendererUserData = null;
+            return;
+        }
+
+        SDL.GPUPresentMode chosenPresentMode = SDL.WindowSupportsGPUPresentMode(_device, sdlWindow, _preferredPresentMode)
+            ? _preferredPresentMode
+            : SDL.GPUPresentMode.VSync;
+        if (SDL.WindowSupportsGPUSwapchainComposition(_device, sdlWindow, SDL.GPUSwapchainComposition.SDR))
+        {
+            if (!SDL.SetGPUSwapchainParameters(_device, sdlWindow, SDL.GPUSwapchainComposition.SDR, chosenPresentMode))
+            {
+                Console.Error.WriteLine($"[BringEditor] SDL_SetGPUSwapchainParameters({chosenPresentMode}) warning for secondary viewport 0x{viewport->ID:X}: {SDL.GetError()}");
+            }
+        }
+
+        SDL.GPUTextureFormat vpFmt = SDL.GetGPUSwapchainTextureFormat(_device, sdlWindow);
+        nint vpPipeline = GetOrCreatePipelineForFormat(vpFmt);
+        if (vpPipeline == nint.Zero)
+        {
+            Console.Error.WriteLine($"[BringEditor] Failed to create ImGui GPU pipeline for secondary viewport format {vpFmt}; releasing secondary window.");
+            SDL.ReleaseWindowFromGPUDevice(_device, sdlWindow);
+            viewport->RendererUserData = null;
+            return;
+        }
+
+        ViewportRendererData* rdata = (ViewportRendererData*)NativeMemoryTracker.AlignedAlloc((nuint)sizeof(ViewportRendererData), 64);
+        rdata->Window = sdlWindow;
+        rdata->SwapchainFormat = vpFmt;
+        rdata->Claimed = 1;
+
+        _allocatedRendererData.Add((nint)rdata);
+        _claimedSecondaryWindows.Add(sdlWindow);
+        viewport->RendererUserData = rdata;
+    }
+
+    private void OnRendererDestroyWindow(ImGuiViewport* viewport)
+    {
+        if (viewport == null)
+        {
+            return;
+        }
+
+        ViewportRendererData* rdata = (ViewportRendererData*)viewport->RendererUserData;
+        viewport->RendererUserData = null;
+        if (rdata == null)
+        {
+            return;
+        }
+
+        nint sdlWindow = rdata->Window;
+        bool claimed = rdata->Claimed != 0;
+
+        if (claimed && sdlWindow != nint.Zero && sdlWindow != _mainWindow && _device != nint.Zero)
+        {
+            SDL.WaitForGPUIdle(_device);
+            SDL.ReleaseWindowFromGPUDevice(_device, sdlWindow);
+            _claimedSecondaryWindows.Remove(sdlWindow);
+        }
+
+        FreeRendererData(rdata);
+    }
+
+    private void OnRendererSetWindowSize(ImGuiViewport* viewport, Vector2 size)
+    {
+        if (viewport == null || !_initialized || _device == nint.Zero)
+        {
+            return;
+        }
+
+        // SDL3_gpu automatically tracks swapchain size on the next WaitAndAcquireGPUSwapchainTexture call.
+        _ = size;
+    }
+
+    private void OnRendererRenderWindow(ImGuiViewport* viewport)
+    {
+        if (viewport == null || !_initialized || _device == nint.Zero || viewport->DrawData == null)
+        {
+            return;
+        }
+
+        ViewportRendererData* rdata = (ViewportRendererData*)viewport->RendererUserData;
+        if (rdata == null || rdata->Claimed == 0 || rdata->Window == nint.Zero)
+        {
+            return;
+        }
+
+        ImDrawDataPtr drawData = new ImDrawDataPtr(viewport->DrawData);
+        if (!drawData.Valid)
+        {
+            return;
+        }
+
+        nint pipeline = GetOrCreatePipelineForFormat(rdata->SwapchainFormat);
+        if (pipeline == nint.Zero)
+        {
+            return;
+        }
+
+        RenderDrawDataCore(
+            drawData,
+            rdata->Window,
+            pipeline,
+            _defaultWhiteTexture,
+            captureToOffscreen: false,
+            captureTexture: nint.Zero,
+            captureWidth: 0u,
+            captureHeight: 0u,
+            waitForFence: false);
+    }
+
+    private void SyncSecondarySwapchainPresentModes()
+    {
+        if (_device == nint.Zero || _claimedSecondaryWindows.Count == 0)
+        {
+            return;
+        }
+
+        foreach (nint sdlWindow in _claimedSecondaryWindows)
+        {
+            if (sdlWindow == nint.Zero || sdlWindow == _mainWindow)
+            {
+                continue;
+            }
+
+            SDL.GPUPresentMode chosenMode = SDL.WindowSupportsGPUPresentMode(_device, sdlWindow, _preferredPresentMode)
+                ? _preferredPresentMode
+                : SDL.GPUPresentMode.VSync;
+            if (SDL.WindowSupportsGPUSwapchainComposition(_device, sdlWindow, SDL.GPUSwapchainComposition.SDR))
+            {
+                SDL.SetGPUSwapchainParameters(_device, sdlWindow, SDL.GPUSwapchainComposition.SDR, chosenMode);
+            }
+        }
+    }
+
+    private nint GetOrCreatePipelineForFormat(SDL.GPUTextureFormat format)
+    {
+        if (format == _swapchainFormat)
+        {
+            return _pipeline;
+        }
+
+        if (_extraPipelines.TryGetValue(format, out nint cached) && cached != nint.Zero)
+        {
+            return cached;
+        }
+
+        if (_device == nint.Zero || _vertexShader == nint.Zero || _fragmentShader == nint.Zero)
+        {
+            return nint.Zero;
+        }
+
+        try
+        {
+            nint created = CreateImGuiPipeline(_device, _vertexShader, _fragmentShader, format);
+            _extraPipelines[format] = created;
+            return created;
+        }
+        catch
+        {
+            return nint.Zero;
+        }
+    }
+
+    private void FreeRendererData(ViewportRendererData* data)
+    {
+        if (data == null)
+        {
+            return;
+        }
+
+        nint key = (nint)data;
+        if (_allocatedRendererData.Remove(key))
+        {
+            NativeMemoryTracker.AlignedFree(data, (nuint)sizeof(ViewportRendererData));
         }
     }
 
@@ -996,6 +1386,74 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
 
     public void Dispose()
     {
+        if (_device != nint.Zero)
+        {
+            SDL.WaitForGPUIdle(_device);
+        }
+
+        if (_multiViewportInitialized)
+        {
+            if (ImGui.GetCurrentContext().Handle != null)
+            {
+                try
+                {
+                    ImGui.DestroyPlatformWindows();
+                }
+                catch
+                {
+                }
+
+                ImGuiIOPtr io = ImGui.GetIO();
+                io.BackendFlags &= ~ImGuiBackendFlags.RendererHasViewports;
+
+                ImGuiPlatformIOPtr platformIo = ImGui.GetPlatformIO();
+                platformIo.RendererCreateWindow = null;
+                platformIo.RendererDestroyWindow = null;
+                platformIo.RendererSetWindowSize = null;
+                platformIo.RendererRenderWindow = null;
+                platformIo.RendererSwapBuffers = null;
+            }
+
+            if (_device != nint.Zero && _claimedSecondaryWindows.Count > 0)
+            {
+                foreach (nint win in _claimedSecondaryWindows)
+                {
+                    if (win != nint.Zero && win != _mainWindow)
+                    {
+                        try
+                        {
+                            SDL.ReleaseWindowFromGPUDevice(_device, win);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+
+            _claimedSecondaryWindows.Clear();
+
+            if (_allocatedRendererData.Count > 0)
+            {
+                foreach (nint rawPtr in _allocatedRendererData)
+                {
+                    if (rawPtr != nint.Zero)
+                    {
+                        NativeMemoryTracker.AlignedFree((void*)rawPtr, (nuint)sizeof(ViewportRendererData));
+                    }
+                }
+
+                _allocatedRendererData.Clear();
+            }
+
+            if (ReferenceEquals(s_activeViewportRenderer, this))
+            {
+                s_activeViewportRenderer = null;
+            }
+
+            _multiViewportInitialized = false;
+        }
+
         if (ImGui.GetCurrentContext().Handle != null)
         {
             ImGuiPlatformIOPtr platformIo = ImGui.GetPlatformIO();
@@ -1030,6 +1488,16 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
             }
 
             _textures.Clear();
+
+            foreach (KeyValuePair<SDL.GPUTextureFormat, nint> kvp in _extraPipelines)
+            {
+                if (kvp.Value != nint.Zero)
+                {
+                    SDL.ReleaseGPUGraphicsPipeline(_device, kvp.Value);
+                }
+            }
+
+            _extraPipelines.Clear();
 
             if (_transferBuffer != nint.Zero)
             {
@@ -1076,6 +1544,8 @@ public sealed unsafe class ImGuiSdl3GpuRenderer
             _device = nint.Zero;
         }
 
+        _mainWindow = nint.Zero;
+        _defaultWhiteTexture = nint.Zero;
         _vertexBufferBytes = 0u;
         _indexBufferBytes = 0u;
         _transferBufferBytes = 0u;

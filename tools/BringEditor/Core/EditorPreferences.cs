@@ -317,6 +317,14 @@ public struct EditorPreferencesData
     public bool ReopenLastProject;
     public bool AutoSaveOnPlay;
     public bool HotReloadEnabled;
+
+    /// <summary>
+    /// Enables Dear ImGui multi-monitor tear-off OS windows (<c>ImGuiConfigFlags.ViewportsEnable</c>).
+    /// Defaults to <c>false</c> for zero regression on headless/CI/Wayland environments; can be enabled
+    /// via Preferences or CLI override on supported desktop display servers (Windows, macOS, Linux X11).
+    /// </summary>
+    public bool EnableMultiViewport;
+
     public AssetBrowserColumnMode AssetBrowserMode;
     public float AssetThumbnailSize;
 
@@ -348,6 +356,7 @@ public struct EditorPreferencesData
             ReopenLastProject = true,
             AutoSaveOnPlay = true,
             HotReloadEnabled = true,
+            EnableMultiViewport = false,
             AssetBrowserMode = AssetBrowserColumnMode.TwoColumn,
             AssetThumbnailSize = DefaultThumbnailSize,
             ActiveLayoutName = "Default",
@@ -1233,6 +1242,7 @@ public static class EditorPreferencesSystem
             writer.WriteBoolean("reopenLastProject", clean.ReopenLastProject);
             writer.WriteBoolean("autoSaveOnPlay", clean.AutoSaveOnPlay);
             writer.WriteBoolean("hotReloadEnabled", clean.HotReloadEnabled);
+            writer.WriteBoolean("enableMultiViewport", clean.EnableMultiViewport);
             writer.WriteString("assetBrowserMode", clean.AssetBrowserMode.ToString());
             writer.WriteNumber("assetThumbnailSize", clean.AssetThumbnailSize);
 
@@ -1379,6 +1389,11 @@ public static class EditorPreferencesSystem
             if (TryReadBool(root, "hotReloadEnabled", out bool hotReloadEnabled))
             {
                 data.HotReloadEnabled = hotReloadEnabled;
+            }
+
+            if (TryReadBool(root, "enableMultiViewport", out bool enableMultiViewport))
+            {
+                data.EnableMultiViewport = enableMultiViewport;
             }
 
             if (TryReadString(root, "assetBrowserMode", out string? browserModeStr) &&
