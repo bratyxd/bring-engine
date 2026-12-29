@@ -1403,6 +1403,8 @@ public static unsafe class ParticleV2Tests
             // 4. NaN Lifetime / StartRotation safety (no immortal NaN-lifetime or NaN-rotation particles)
             ParticleEmitterData nanCfg = ParticleSystem.DefaultEmitter(Vec3.Zero);
             nanCfg.EmitRate = 0f;
+            nanCfg.AngularVelMin = 0f;
+            nanCfg.AngularVelMax = 0f;
             nanCfg.LifetimeMin = float.NaN;
             nanCfg.LifetimeMax = float.NaN;
             nanCfg.StartRotationMin = float.NaN;

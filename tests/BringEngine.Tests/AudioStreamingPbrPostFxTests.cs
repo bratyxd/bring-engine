@@ -828,7 +828,17 @@ public static unsafe class AudioStreamingPbrPostFxTests
             Assert.True(rgbaCustom[hudIdx + 1] > 220 && rgbaCustom[hudIdx + 0] < 20 && rgbaCustom[hudIdx + 2] < 20,
                 $"HUD sprite bypassed custom blue Post-FX with zero bleed (RGB={rgbaCustom[hudIdx]},{rgbaCustom[hudIdx + 1]},{rgbaCustom[hudIdx + 2]})");
 
-            // 4. Regression D5: Invalid 3-sampler FullscreenPostFx shader falls back gracefully to builtin composite without crash
+            // 4. Regression D5: Invalid 3-sampler FullscreenPostFx shader is rejected cleanly at compile time (zero slot leak),
+            //    and invalid/mismatched/stale CustomShader handles fall back gracefully to builtin composite without crash
+            int aliveShaderSlotsBefore = 0;
+            for (int si = 0; si < gpu->MaxShaders; si++)
+            {
+                if (gpu->Shaders[si].Alive != 0)
+                {
+                    aliveShaderSlotsBefore++;
+                }
+            }
+
             string invalid3SampPostFx = """
             struct PSInput { float4 ClipPos : SV_Position; float2 Uv : TEXCOORD0; };
             PSInput VSMain(uint id : SV_VertexID) { float2 uv = float2((id << 1) & 2u, id & 2u); PSInput o; o.Uv = uv; o.ClipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0); return o; }
@@ -837,13 +847,50 @@ public static unsafe class AudioStreamingPbrPostFxTests
             SamplerState S2 : register(s2, space2); Texture2D T2 : register(t2, space2);
             float4 PSMain(PSInput input) : SV_Target0 { return T0.Sample(S0, input.Uv) * 0.998 + T1.Sample(S1, input.Uv) * 0.001 + T2.Sample(S2, input.Uv) * 0.001; }
             """;
-            ShaderHandle bad3Pfx = ShaderSystem.CompileFromSource(ref *gpu, invalid3SampPostFx, "bad_3samp_postfx", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
-            Assert.True(bad3Pfx.IsValid && ShaderSystem.TryGetShader(in *gpu, bad3Pfx)->FragmentSamplerCount == 3, "3-sampler Post-FX shader compiled and reflected 3 samplers for fallback check");
+            ShaderHandle bad3Pfx = ShaderHandle.Invalid;
+            bool rejected3Samp = false;
+            try
+            {
+                bad3Pfx = ShaderSystem.CompileFromSource(ref *gpu, invalid3SampPostFx, "bad_3samp_postfx", ShaderVertexLayout.FullscreenPostFx, SDL.GPUCullMode.None);
+            }
+            catch (InvalidOperationException ex)
+            {
+                rejected3Samp = ex.Message.Contains("FullscreenPostFx", StringComparison.Ordinal) &&
+                                ex.Message.Contains("samplers=3", StringComparison.Ordinal);
+            }
+
+            Assert.True(rejected3Samp && !bad3Pfx.IsValid, "3-sampler FullscreenPostFx shader rejected cleanly at compile time");
+
+            int aliveShaderSlotsAfter = 0;
+            for (int si = 0; si < gpu->MaxShaders; si++)
+            {
+                if (gpu->Shaders[si].Alive != 0)
+                {
+                    aliveShaderSlotsAfter++;
+                }
+            }
+
+            Assert.Equal(aliveShaderSlotsBefore, aliveShaderSlotsAfter, "Rejected 3-sampler Post-FX compile leaked zero GPU shader slots");
+
+            byte[] rgbaFallback = new byte[320 * 180 * 4];
             pfxBloom.CustomShader = bad3Pfx;
             alloc.BeginFrame();
             BatchRenderer.RenderFrame(ref *gpu, ref world, ref alloc, SceneLighting.Default, in pfxBloom, captureToOffscreen: true);
-            Assert.True(ShaderSystem.ReleaseShader(ref *gpu, bad3Pfx), "Released 3-sampler Post-FX test shader");
+            Assert.True(GpuSystem.ReadCaptureTextureRgba(ref *gpu, rgbaFallback), "Read invalid-CustomShader Post-FX fallback capture succeeded");
+            Assert.True(rgbaFallback[centerIdx + 0] > 180 && rgbaFallback[bgIdx + 2] < 40,
+                $"Invalid CustomShader fell back to builtin Post-FX composite (centerR={rgbaFallback[centerIdx + 0]}, bgB={rgbaFallback[bgIdx + 2]})");
+
+            pfxBloom.CustomShader = gpu->BuiltinPbrShader;
+            alloc.BeginFrame();
+            BatchRenderer.RenderFrame(ref *gpu, ref world, ref alloc, SceneLighting.Default, in pfxBloom, captureToOffscreen: true);
+            Assert.True(GpuSystem.ReadCaptureTextureRgba(ref *gpu, rgbaFallback), "Read layout-mismatched CustomShader Post-FX fallback capture succeeded");
+            Assert.True(rgbaFallback[centerIdx + 0] > 180 && rgbaFallback[bgIdx + 2] < 40,
+                $"Layout-mismatched CustomShader fell back to builtin Post-FX composite (centerR={rgbaFallback[centerIdx + 0]}, bgB={rgbaFallback[bgIdx + 2]})");
+
             Assert.True(ShaderSystem.ReleaseShader(ref *gpu, customPfx), "Released custom Post-FX shader");
+            pfxBloom.CustomShader = customPfx;
+            alloc.BeginFrame();
+            BatchRenderer.RenderFrame(ref *gpu, ref world, ref alloc, SceneLighting.Default, in pfxBloom, captureToOffscreen: true);
 
             // 5. Regression D7 (AO map GPU verification): compare ambient-only non-emissive cube with bright vs dark OcclusionTexture
             SceneLighting ambientOnly = SceneLighting.Default;
