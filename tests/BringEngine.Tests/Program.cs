@@ -29,6 +29,7 @@ public static class Program
         TuioSystemTests.RunAll();
         CollisionTests.RunAll();
         TweenAnimParticleTests.RunAll();
+        ParticleV2Tests.RunAll();
         AssetBundleSceneGltfTests.RunAll();
         AssetPackingAndNineSliceTests.RunAll(headlessOnly);
         NineSliceUiScalingTests.RunAll(headlessOnly);
@@ -44,6 +45,7 @@ public static class Program
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         AuthoringDataTests.RunAll(headlessOnly);
         EditorNumericInputTests.RunAll();
+        EditorSchemaAndPluginTests.RunAll();
         RenderTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
 

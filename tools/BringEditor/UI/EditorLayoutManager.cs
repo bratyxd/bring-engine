@@ -703,7 +703,8 @@ public static unsafe class EditorLayoutManager
     public static void DrawWindowMenuItems(
         ref EditorLayoutState state,
         ref EditorPreferencesData prefs,
-        out bool openSaveLayoutModal)
+        out bool openSaveLayoutModal,
+        EditorPluginHost? pluginHost = null)
     {
         openSaveLayoutModal = false;
 
@@ -731,6 +732,39 @@ public static unsafe class EditorLayoutManager
         if (ImGui.MenuItem(EditorIcons.Terminal + "  Console", string.Empty, ref prefs.Panels.Console))
         {
             panelChanged = true;
+        }
+
+        if (pluginHost != null && pluginHost.Windows.Count > 0)
+        {
+            ImGui.Separator();
+            if (ImGui.BeginMenu(EditorIcons.AppWindow + "  Plugin Windows"))
+            {
+                System.Collections.Generic.IReadOnlyList<EditorPluginWindowInfo> pluginWindows = pluginHost.Windows;
+                for (int i = 0; i < pluginWindows.Count; i++)
+                {
+                    EditorPluginWindowInfo winInfo = pluginWindows[i];
+                    if (winInfo.IsFaulted)
+                    {
+                        ImGui.BeginDisabled(true);
+                        ImGui.MenuItem(EditorIcons.AlertTriangle + "  " + winInfo.Title + " (Faulted)");
+                        ImGui.EndDisabled();
+                        continue;
+                    }
+
+                    bool isOpen = winInfo.IsOpen;
+                    string menuLabel = ImGuiFieldHelpers.AppendId(EditorIcons.AppWindow + "  " + winInfo.Title, $"###PluginWin_{winInfo.Id}");
+                    string shortcutHint = !string.IsNullOrWhiteSpace(winInfo.MenuPath) &&
+                                          !string.Equals(winInfo.MenuPath, "Window", StringComparison.OrdinalIgnoreCase)
+                        ? winInfo.MenuPath
+                        : string.Empty;
+                    if (ImGui.MenuItem(menuLabel, shortcutHint, ref isOpen))
+                    {
+                        pluginHost.SetWindowOpen(winInfo.Id, isOpen);
+                    }
+                }
+
+                ImGui.EndMenu();
+            }
         }
 
         ImGui.Separator();

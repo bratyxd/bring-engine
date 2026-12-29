@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using BringEditor.Core;
+using BringEditor.ImGuiBackend;
 using Hexa.NET.ImGui;
 
 namespace BringEditor.UI;
@@ -127,11 +129,43 @@ public static class EditorPreferencesWindow
         out EditorLayoutPreset? applyPresetRequested,
         out string? loadUserLayoutRequested)
     {
+        Draw(
+            ref state,
+            ref prefs,
+            ref layout,
+            ref isOpen,
+            extraWindowFlags,
+            schemaRegistry: null,
+            pluginHost: null,
+            out themeOrStyleChanged,
+            out resetLayoutRequested,
+            out saveLayoutRequested,
+            out applyPresetRequested,
+            out loadUserLayoutRequested,
+            out _);
+    }
+
+    public static void Draw(
+        ref EditorPreferencesWindowState state,
+        ref EditorPreferencesData prefs,
+        ref EditorLayoutState layout,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags,
+        EditorSchemaRegistry? schemaRegistry,
+        EditorPluginHost? pluginHost,
+        out bool themeOrStyleChanged,
+        out bool resetLayoutRequested,
+        out bool saveLayoutRequested,
+        out EditorLayoutPreset? applyPresetRequested,
+        out string? loadUserLayoutRequested,
+        out bool reloadExtensionsRequested)
+    {
         themeOrStyleChanged = false;
         resetLayoutRequested = false;
         saveLayoutRequested = false;
         applyPresetRequested = null;
         loadUserLayoutRequested = null;
+        reloadExtensionsRequested = false;
 
         if (!isOpen)
         {
@@ -215,7 +249,15 @@ public static class EditorPreferencesWindow
                         break;
 
                     case PreferencesTab.General:
-                        DrawGeneralTab(ref state, ref prefs, ref themeOrStyleChanged, ref resetLayoutRequested, scale);
+                        DrawGeneralTab(
+                            ref state,
+                            ref prefs,
+                            schemaRegistry,
+                            pluginHost,
+                            ref themeOrStyleChanged,
+                            ref resetLayoutRequested,
+                            ref reloadExtensionsRequested,
+                            scale);
                         break;
 
                     case PreferencesTab.Shortcuts:
@@ -932,14 +974,17 @@ public static class EditorPreferencesWindow
     private static void DrawGeneralTab(
         ref EditorPreferencesWindowState state,
         ref EditorPreferencesData prefs,
+        EditorSchemaRegistry? schemaRegistry,
+        EditorPluginHost? pluginHost,
         ref bool themeOrStyleChanged,
         ref bool resetLayoutRequested,
+        ref bool reloadExtensionsRequested,
         float scale)
     {
         DrawPaneHeader(
             EditorIcons.SlidersHorizontal,
             "General",
-            "Configure startup behavior, play-mode saving, asset hot-reloading, and Asset Browser defaults.");
+            "Configure startup behavior, play-mode saving, multi-monitor tear-off viewports, extensions, and Asset Browser defaults.");
 
         if (EditorUi.BeginSection("PrefsSecWorkflow", EditorIcons.Wrench, "Workflow & Live Reload", defaultOpen: true))
         {
@@ -956,6 +1001,137 @@ public static class EditorPreferencesWindow
             if (ImGui.Checkbox("Enable Asset Live Hot-Reload Watcher", ref prefs.HotReloadEnabled))
             {
                 state.DirtyFlag = true;
+            }
+
+            ImGui.Spacing();
+            if (ImGui.Checkbox("Multi-Monitor Tear-Off (Viewports)", ref prefs.EnableMultiViewport))
+            {
+                state.DirtyFlag = true;
+            }
+
+            bool driverSupported = ImGuiSdl3Input.IsMultiViewportSupportedByCurrentDriver();
+            bool currentlyActive = ImGuiSdl3Input.IsMultiViewportEnabled;
+            ImGui.PushTextWrapPos(0f);
+            ImGuiFieldHelpers.TextDisabledUnformatted(
+                "Allows dragging docked panels outside the main window onto secondary monitors. Restart Bring Editor to apply changes.");
+            if (driverSupported)
+            {
+                Vector4 statusCol = currentlyActive ? EditorTheme.Success : EditorTheme.TextSecondary;
+                ImGui.PushStyleColor(ImGuiCol.Text, statusCol);
+                ImGui.TextUnformatted(
+                    currentlyActive
+                        ? $"{EditorIcons.Check} Driver supported — Multi-Viewport active ({ImGuiSdl3Input.SecondaryViewportCount} secondary window(s))."
+                        : $"{EditorIcons.Info} Driver supported — Restart Bring Editor after enabling to activate tear-off windows.");
+                ImGui.PopStyleColor();
+            }
+            else
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                ImGui.TextUnformatted(
+                    $"{EditorIcons.AlertTriangle} Current video driver does not support multi-viewport tear-off (requires Windows, macOS, or Linux X11).");
+                ImGui.PopStyleColor();
+            }
+
+            ImGui.PopTextWrapPos();
+
+            EditorUi.EndSection();
+        }
+
+        if (EditorUi.BeginSection("PrefsSecExtensions", EditorIcons.Zap, "Editor Extensions & Plugins", defaultOpen: true))
+        {
+            int schemaCount = schemaRegistry?.SchemaCount ?? 0;
+            int markerSchemaCount = schemaRegistry?.MarkerSchemas.Count ?? 0;
+            int assetSchemaCount = schemaRegistry?.AssetSchemas.Count ?? 0;
+            int schemaErrorCount = schemaRegistry?.LoadErrors.Count ?? 0;
+
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted($"Tier 1 Schemas (.bschema.json): {schemaCount} loaded ({markerSchemaCount} marker, {assetSchemaCount} asset)");
+
+            if (schemaRegistry != null && schemaErrorCount > 0)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                ImGui.PushTextWrapPos(0f);
+                for (int i = 0; i < schemaErrorCount; i++)
+                {
+                    ImGui.TextUnformatted($"{EditorIcons.AlertTriangle} {schemaRegistry.LoadErrors[i]}");
+                }
+
+                ImGui.PopTextWrapPos();
+                ImGui.PopStyleColor();
+            }
+
+            ImGui.Spacing();
+            int loadedPluginCount = pluginHost?.ActivePluginCount ?? 0;
+            int faultedPluginCount = pluginHost?.FaultedPluginCount ?? 0;
+            IReadOnlyList<EditorPluginInfo>? plugins = pluginHost?.LoadedPlugins;
+
+            ImGui.TextUnformatted($"Tier 2 C# Plugins: {loadedPluginCount} active{(faultedPluginCount > 0 ? $", {faultedPluginCount} faulted" : string.Empty)}");
+
+            if (pluginHost != null && pluginHost.HasPendingSourceChanges)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Warning);
+                ImGui.TextUnformatted($"{EditorIcons.Info} Plugin source files changed on disk — click Reload to rebuild.");
+                ImGui.PopStyleColor();
+            }
+
+            if (plugins != null && plugins.Count > 0)
+            {
+                ImGui.Spacing();
+                for (int i = 0; i < plugins.Count; i++)
+                {
+                    EditorPluginInfo p = plugins[i];
+                    Vector4 statusCol = p.Status switch
+                    {
+                        EditorPluginStatus.Loaded => EditorTheme.Success,
+                        EditorPluginStatus.Faulted => EditorTheme.Danger,
+                        EditorPluginStatus.LoadFailed => EditorTheme.Danger,
+                        _ => EditorTheme.TextMuted,
+                    };
+                    string statusLabel = p.Status.ToString();
+                    string display = string.IsNullOrWhiteSpace(p.Version) ? p.DisplayName : $"{p.DisplayName} v{p.Version}";
+
+                    ImGui.PushID(i);
+                    ImGui.PushStyleColor(ImGuiCol.Text, statusCol);
+                    ImGui.TextUnformatted($"[{statusLabel}]");
+                    ImGui.PopStyleColor();
+                    ImGui.SameLine(0f, 6f);
+                    ImGui.TextUnformatted(display);
+                    if (p.Status == EditorPluginStatus.Loaded)
+                    {
+                        ImGui.SameLine(0f, 8f);
+                        ImGuiFieldHelpers.TextDisabledUnformatted(
+                            $"({p.WindowCount}W · {p.MarkerInspectorCount}M · {p.AssetEditorCount}A · {p.SceneGizmoCount}G · {p.CommandCount}C)");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(p.LastError))
+                    {
+                        ImGui.Indent(14f);
+                        ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Danger);
+                        ImGui.PushTextWrapPos(0f);
+                        ImGui.TextUnformatted(p.LastError);
+                        ImGui.PopTextWrapPos();
+                        ImGui.PopStyleColor();
+                        ImGui.Unindent(14f);
+                    }
+
+                    ImGui.PopID();
+                }
+            }
+            else
+            {
+                ImGuiFieldHelpers.TextDisabledUnformatted("No project plugins loaded. Declare plugins in .bproj \"editor_plugins\" or place *.Editor.dll under editor/.");
+            }
+
+            ImGui.Spacing();
+            if (EditorUi.ToolbarButton(
+                "PrefsReloadExtensions",
+                EditorIcons.Refresh,
+                "Reload Schemas & Plugins",
+                "Rescan assets/editor/*.bschema.json and rebuild/reload project C# editor plugins",
+                enabled: schemaRegistry != null || pluginHost != null,
+                height: MathF.Round(24f * scale)))
+            {
+                reloadExtensionsRequested = true;
             }
 
             EditorUi.EndSection();
@@ -1357,7 +1533,7 @@ public static class EditorPreferencesWindow
                 return ContainsAny(q, "viewport", "overlay", "tools", "rail", "grid", "snap", "gizmo", "orientation", "opacity", "stats", "clean", "minimal");
 
             case PreferencesTab.General:
-                return ContainsAny(q, "general", "reopen", "project", "auto-save", "autosave", "play", "hot-reload", "reload", "asset", "browser", "column", "thumbnail", "storage", "reset");
+                return ContainsAny(q, "general", "reopen", "project", "auto-save", "autosave", "play", "hot-reload", "reload", "asset", "browser", "column", "thumbnail", "storage", "reset", "multi-monitor", "monitor", "tear-off", "viewport", "plugin", "plugins", "schema", "schemas", "bschema", "extension", "extensions");
 
             case PreferencesTab.Shortcuts:
                 if (ContainsAny(q, "shortcut", "hotkey", "key", "binding", "keyboard"))

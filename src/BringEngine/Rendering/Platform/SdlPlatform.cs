@@ -958,6 +958,8 @@ public static unsafe partial class PlatformSystem
         input.SetWindowMinimized(win.Minimized != 0);
         input.SetMouseLocked(win.MouseLocked != 0);
 
+        uint mainWinId = win.Window != nint.Zero ? SDL.GetWindowID(win.Window) : 0u;
+
         while (SDL.PollEvent(out SDL.Event ev))
         {
             if (onRawEvent != null)
@@ -969,77 +971,110 @@ public static unsafe partial class PlatformSystem
             switch (type)
             {
                 case SDL.EventType.Quit:
-                case SDL.EventType.WindowCloseRequested:
                     win.Closed = 1;
                     input.QuitRequested = 1;
                     break;
 
-                case SDL.EventType.WindowFocusGained:
-                    win.Focused = 1;
-                    input.SetWindowFocused(true);
-                    if (win.Window != nint.Zero)
+                case SDL.EventType.WindowCloseRequested:
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
                     {
-                        if (win.MouseLocked != 0)
+                        win.Closed = 1;
+                        input.QuitRequested = 1;
+                    }
+
+                    break;
+
+                case SDL.EventType.WindowFocusGained:
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                    {
+                        win.Focused = 1;
+                        input.SetWindowFocused(true);
+                        if (win.Window != nint.Zero)
                         {
-                            if (!SDL.SetWindowRelativeMouseMode(win.Window, true))
+                            if (win.MouseLocked != 0)
+                            {
+                                if (!SDL.SetWindowRelativeMouseMode(win.Window, true))
+                                {
+                                    win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
+                                }
+                            }
+                            else
                             {
                                 win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
                             }
+
+                            input.SetMouseLocked(win.MouseLocked != 0);
                         }
-                        else
-                        {
-                            win.MouseLocked = (byte)(SDL.GetWindowRelativeMouseMode(win.Window) ? 1 : 0);
-                        }
-                        input.SetMouseLocked(win.MouseLocked != 0);
                     }
+
                     break;
 
                 case SDL.EventType.WindowFocusLost:
-                    win.Focused = 0;
-                    InputSystem.ApplyFocusLost(ref input);
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                    {
+                        win.Focused = 0;
+                        InputSystem.ApplyFocusLost(ref input);
+                    }
+
                     break;
 
                 case SDL.EventType.WindowMinimized:
-                    win.Minimized = 1;
-                    input.SetWindowMinimized(true);
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                    {
+                        win.Minimized = 1;
+                        input.SetWindowMinimized(true);
+                    }
+
                     break;
 
                 case SDL.EventType.WindowRestored:
                 case SDL.EventType.WindowMaximized:
-                    win.Minimized = 0;
-                    input.SetWindowMinimized(false);
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
+                    {
+                        win.Minimized = 0;
+                        input.SetWindowMinimized(false);
+                    }
+
                     break;
 
                 case SDL.EventType.WindowResized:
                 case SDL.EventType.WindowPixelSizeChanged:
-                    SDL.GetWindowSizeInPixels(win.Window, out int pw, out int ph);
-                    if (pw > 0 && ph > 0)
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
                     {
-                        win.PixelWidth = pw;
-                        win.PixelHeight = ph;
-                        win.Width = pw;
-                        win.Height = ph;
-                        win.Resized = 1;
-                    }
-                    SDL.GetWindowSize(win.Window, out int ww, out int wh);
-                    if (ww > 0 && wh > 0)
-                    {
-                        win.LogicalWidth = ww;
-                        win.LogicalHeight = wh;
-                        if (win.Mode == WindowMode.Windowed)
+                        SDL.GetWindowSizeInPixels(win.Window, out int pw, out int ph);
+                        if (pw > 0 && ph > 0)
                         {
-                            win.WindowedWidth = ww;
-                            win.WindowedHeight = wh;
+                            win.PixelWidth = pw;
+                            win.PixelHeight = ph;
+                            win.Width = pw;
+                            win.Height = ph;
+                            win.Resized = 1;
+                        }
+
+                        SDL.GetWindowSize(win.Window, out int ww, out int wh);
+                        if (ww > 0 && wh > 0)
+                        {
+                            win.LogicalWidth = ww;
+                            win.LogicalHeight = wh;
+                            if (win.Mode == WindowMode.Windowed)
+                            {
+                                win.WindowedWidth = ww;
+                                win.WindowedHeight = wh;
+                            }
                         }
                     }
+
                     break;
 
                 case SDL.EventType.WindowDisplayChanged:
                 {
-                    int displayIdx = GetDisplayIndexForWindowHandle(win.Window);
-                    if (displayIdx >= 0)
+                    if (mainWinId == 0u || ev.Window.WindowID == mainWinId)
                     {
-                        win.DisplayIndex = displayIdx;
+                        int displayIdx = GetDisplayIndexForWindowHandle(win.Window);
+                        if (displayIdx >= 0)
+                        {
+                            win.DisplayIndex = displayIdx;
+                        }
                     }
 
                     break;

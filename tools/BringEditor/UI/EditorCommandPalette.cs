@@ -216,6 +216,63 @@ public static class EditorCommandPalette
         return tokenCount > 0 ? totalScore : 1;
     }
 
+    /// <summary>
+    /// Appends active plugin-registered commands and toggleable plugin windows from
+    /// <paramref name="pluginHost"/> into <paramref name="destination"/> for quick search execution.
+    /// </summary>
+    public static void AppendPluginEntries(
+        List<CommandPaletteItem> destination,
+        EditorPluginHost? pluginHost)
+    {
+        if (destination == null || pluginHost == null)
+        {
+            return;
+        }
+
+        IReadOnlyList<EditorPluginCommandInfo> commands = pluginHost.Commands;
+        for (int i = 0; i < commands.Count; i++)
+        {
+            EditorPluginCommandInfo cmd = commands[i];
+            if (cmd.IsFaulted || string.IsNullOrWhiteSpace(cmd.Id))
+            {
+                continue;
+            }
+
+            string subtitle = string.IsNullOrWhiteSpace(cmd.Category)
+                ? "Plugin Command"
+                : $"Plugin · {cmd.Category}";
+            destination.Add(new CommandPaletteItem(
+                id: "plugin:cmd",
+                title: string.IsNullOrWhiteSpace(cmd.Label) ? cmd.Id : cmd.Label,
+                subtitle: subtitle,
+                category: CommandPaletteCategory.Actions,
+                icon: EditorIcons.Zap,
+                shortcut: cmd.ShortcutHint ?? string.Empty,
+                payloadIndex: i,
+                payloadString: cmd.Id));
+        }
+
+        IReadOnlyList<EditorPluginWindowInfo> windows = pluginHost.Windows;
+        for (int i = 0; i < windows.Count; i++)
+        {
+            EditorPluginWindowInfo win = windows[i];
+            if (win.IsFaulted || string.IsNullOrWhiteSpace(win.Id))
+            {
+                continue;
+            }
+
+            destination.Add(new CommandPaletteItem(
+                id: "plugin:win",
+                title: $"Toggle Window: {win.Title}",
+                subtitle: win.IsOpen ? "Plugin Window (Open)" : "Plugin Window",
+                category: CommandPaletteCategory.PanelsAndLayouts,
+                icon: EditorIcons.AppWindow,
+                shortcut: string.Empty,
+                payloadIndex: i,
+                payloadString: win.Id));
+        }
+    }
+
     public static bool Draw(
         ref EditorCommandPaletteState state,
         ReadOnlySpan<CommandPaletteItem> items,

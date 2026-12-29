@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using System.Text;
 using BringEditor.Core;
+using BringEditor.Sdk;
 using BringEditor.UI;
 using BringEngine.Assets;
 using BringEngine.Assets.Data;
@@ -14,6 +16,7 @@ using BringEngine.Rendering;
 using BringEngine.Rendering.Gpu;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Collision;
+using BringEngine.Simulation.Particles;
 using BringEngine.Simulation.RenderData;
 using BringEngine.Simulation.Rig2D;
 using BringEngine.Simulation.World;
@@ -277,7 +280,26 @@ public sealed unsafe class LevelWorkspace
 
     private bool _sceneDirty = true;
     private bool _lookDirty;
+    private bool _postFxShaderNeedsEnsure = true;
     private bool _isActive;
+
+    // Stage assets, asset browser & Tier 1/Tier 2 extension hosts
+    private PreviewStageAssets? _stageAssets;
+    private AssetBrowserPanel? _lastAssetBrowser;
+    private EditorSchemaRegistry? _schemaRegistry;
+    private EditorPluginHost? _pluginHost;
+    private Func<EditorPluginContext>? _pluginContextProvider;
+    private readonly List<EditorSceneMarkerInfo> _sceneMarkerInfoScratch = new(32);
+    private int _pendingPluginMarkerUndoScene = -1;
+
+    // Live VFX playback controls for selected ParticleEmitter objects
+    private bool _vfxPreviewPaused;
+    private float _vfxPreviewTimeScale = 1.0f;
+    private bool _vfxPendingStepFrame;
+    private string _cachedVfxShaderErrorPath = string.Empty;
+    private long _cachedVfxShaderErrorWriteTicks = long.MinValue;
+    private readonly List<string> _cachedVfxLayerShaderNames = new(8);
+    private readonly List<int> _cachedVfxLayerInitialBursts = new(8);
 
     // Event-driven Look, VFX, Tilemap & Rig2D resolution caches (zero per-frame disk I/O)
     private IReadOnlyList<ProjectAssetItem>? _cachedLookAssetsRef;
@@ -397,6 +419,40 @@ public sealed unsafe class LevelWorkspace
     public int TargetSceneIndex => HasValidSelection() ? _selectedSceneIndex : _activeSceneIndex;
 
     public LevelSceneSlot TargetScene => _scenes[TargetSceneIndex];
+
+    public bool IsVfxPreviewPaused
+    {
+        get => _vfxPreviewPaused;
+        set => _vfxPreviewPaused = value;
+    }
+
+    public float VfxPreviewTimeScale
+    {
+        get => _vfxPreviewTimeScale;
+        set => _vfxPreviewTimeScale = float.IsFinite(value) ? Math.Clamp(value, 0.05f, 2.0f) : 1.0f;
+    }
+
+    public bool ConsumeVfxStepFrame()
+    {
+        bool step = _vfxPendingStepFrame;
+        _vfxPendingStepFrame = false;
+        return step;
+    }
+
+    public void SetExtensionHosts(
+        EditorSchemaRegistry? schemaRegistry,
+        EditorPluginHost? pluginHost,
+        Func<EditorPluginContext>? pluginContextProvider = null)
+    {
+        _schemaRegistry = schemaRegistry;
+        _pluginHost = pluginHost;
+        _pluginContextProvider = pluginContextProvider;
+    }
+
+    public void SetAssetBrowserReference(AssetBrowserPanel? assetBrowser)
+    {
+        _lastAssetBrowser = assetBrowser;
+    }
 
     public bool ContainsSceneSlot(LevelSceneSlot? slot)
     {
@@ -1443,6 +1499,7 @@ public sealed unsafe class LevelWorkspace
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
+        _stageAssets = stageAssets;
         _projectRoot = projectRoot ?? string.Empty;
         InvalidateLookResolutionCache();
         _editorCameraScene = SceneId.Create(2u, 1u);
@@ -2069,6 +2126,7 @@ public sealed unsafe class LevelWorkspace
     public void MarkSceneDirty()
     {
         _sceneDirty = true;
+        _postFxShaderNeedsEnsure = true;
     }
 
     public void Select(LevelSelectionKind kind, int index)
@@ -2103,11 +2161,13 @@ public sealed unsafe class LevelWorkspace
 
     public void EnsureSynced(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
+        _stageAssets = stageAssets;
         if (!string.IsNullOrWhiteSpace(projectRoot) &&
             !string.Equals(_projectRoot, projectRoot, StringComparison.Ordinal))
         {
             _projectRoot = projectRoot;
             InvalidateLookResolutionCache();
+            _postFxShaderNeedsEnsure = true;
         }
 
         if (_sceneDirty)
@@ -2116,11 +2176,29 @@ public sealed unsafe class LevelWorkspace
         }
         else if (_lookDirty)
         {
+            EnsureActiveLookPostFxShaderCompiled(ref world, stageAssets, projectRoot);
             RefreshPointLightsLive(in world);
             _lookDirty = false;
         }
+        else if (_postFxShaderNeedsEnsure)
+        {
+            EnsureActiveLookPostFxShaderCompiled(ref world, stageAssets, projectRoot);
+        }
 
         UpdateEditorCameraData(ref world);
+    }
+
+    private void EnsureActiveLookPostFxShaderCompiled(ref EngineWorld world, PreviewStageAssets? stageAssets, string projectRoot)
+    {
+        _postFxShaderNeedsEnsure = false;
+        if (stageAssets == null || _activeLookPreset.CustomPostFxShaderName.Length <= 0)
+        {
+            return;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _projectRoot;
+        string shaderKey = _activeLookPreset.CustomPostFxShaderName.ToString();
+        stageAssets.TryEnsureProjectPostFxShaderLoaded(effectiveRoot, shaderKey, ref world, _lastConsoleLog, out _);
     }
 
     public void InvalidateLookResolutionCache()
@@ -3267,6 +3345,7 @@ public sealed unsafe class LevelWorkspace
         bool ok = LoadActiveSceneLook(projectRoot, out error, keepExistingOnParseError);
         if (ok || !keepExistingOnParseError)
         {
+            _postFxShaderNeedsEnsure = true;
             if (world.Entities.Capacity > 0)
             {
                 RefreshPointLightsLive(in world);
@@ -3283,6 +3362,7 @@ public sealed unsafe class LevelWorkspace
 
     public void RebuildScene(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets, string projectRoot)
     {
+        _stageAssets = stageAssets;
         if (!string.IsNullOrWhiteSpace(projectRoot))
         {
             _projectRoot = projectRoot;
@@ -3338,8 +3418,9 @@ public sealed unsafe class LevelWorkspace
 
         UpdateEditorCameraData(ref world);
 
-        // Load lighting & Post-FX from Active Scene's LookPresetPath
+        // Load lighting & Post-FX from Active Scene's LookPresetPath and pre-compile custom Post-FX shader if present
         LoadActiveSceneLook(projectRoot, out _, keepExistingOnParseError: false);
+        EnsureActiveLookPostFxShaderCompiled(ref world, stageAssets, projectRoot);
 
         // Instantiate every visible scene slot under its own isolated RuntimeSceneId
         for (int s = 0; s < _scenes.Count; s++)
@@ -3350,7 +3431,7 @@ public sealed unsafe class LevelWorkspace
                 continue;
             }
 
-            InstantiateSceneSlot(ref world, ref alloc, stageAssets, projectRoot, slot);
+            InstantiateSceneSlot(ref world, ref alloc, stageAssets, projectRoot, slot, _lastConsoleLog);
         }
 
         TransformSystem.PropagateHierarchy(ref world.Transforms);
@@ -3372,12 +3453,13 @@ public sealed unsafe class LevelWorkspace
         ref EngineAllocators alloc,
         PreviewStageAssets stageAssets,
         string projectRoot,
-        LevelSceneSlot slot)
+        LevelSceneSlot slot,
+        EditorConsoleLog? console)
     {
         LevelDocument doc = slot.Doc;
         SceneId runtimeScene = slot.RuntimeSceneId;
 
-        // Pre-load referenced external project assets before instantiation
+        // Pre-load referenced external project assets & custom particle shaders before instantiation
         for (int i = 0; i < doc.Objects.Count; i++)
         {
             LevelObjectData obj = doc.Objects[i];
@@ -3408,16 +3490,25 @@ public sealed unsafe class LevelWorkspace
                 if (assetKey.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
                 {
                     string? vfxFile = PreviewStageAssets.ResolveAssetFilePath(projectRoot, assetKey);
-                    if (vfxFile != null && VfxDataSystem.TryLoadFromFile(vfxFile, out VfxPresetData vfxPreset, out _))
+                    if (vfxFile != null && VfxDataSystem.TryLoadCompoundFromFile(vfxFile, out VfxCompoundData compound, out _))
                     {
-                        if (vfxPreset.SpriteRegionName.Length > 0)
+                        for (int layerIdx = 0; layerIdx < compound.LayerCount; layerIdx++)
                         {
-                            stageAssets.TryEnsureProjectSpriteRegionLoaded(projectRoot, vfxPreset.SpriteRegionName.ToString(), ref world, ref alloc);
-                        }
+                            VfxLayerData layer = compound.GetLayer(layerIdx);
+                            if (layer.Preset.SpriteRegionName.Length > 0)
+                            {
+                                stageAssets.TryEnsureProjectSpriteRegionLoaded(projectRoot, layer.Preset.SpriteRegionName.ToString(), ref world, ref alloc);
+                            }
 
-                        if (vfxPreset.TextureName.Length > 0)
-                        {
-                            stageAssets.TryEnsureProjectTextureLoaded(projectRoot, vfxPreset.TextureName.ToString(), ref world, ref alloc);
+                            if (layer.Preset.TextureName.Length > 0)
+                            {
+                                stageAssets.TryEnsureProjectTextureLoaded(projectRoot, layer.Preset.TextureName.ToString(), ref world, ref alloc);
+                            }
+
+                            if (layer.Preset.CustomShaderName.Length > 0)
+                            {
+                                stageAssets.TryEnsureProjectParticleShaderLoaded(projectRoot, layer.Preset.CustomShaderName.ToString(), ref world, console, out _);
+                            }
                         }
                     }
                 }
@@ -3443,7 +3534,8 @@ public sealed unsafe class LevelWorkspace
                 ref alloc.Scratch,
                 spawned,
                 doc.Objects.Count,
-                baseDir: projectRoot);
+                baseDir: projectRoot,
+                gpu: stageAssets.AttachedGpu);
 
             for (int i = 0; i < doc.Objects.Count; i++)
             {
@@ -3652,6 +3744,16 @@ public sealed unsafe class LevelWorkspace
         float renderedOrthoHeight = (float.IsFinite(renderedCam.OrthoHeight) && renderedCam.OrthoHeight > 1e-4f)
             ? renderedCam.OrthoHeight
             : _cam2DOrthoHeight;
+
+        // Attach Drag-and-Drop target directly to the Level Viewport Image submitted immediately prior
+        HandleViewportAssetDragDrop(
+            ref world,
+            in renderedCam,
+            vpMin,
+            vpSize,
+            renderedIs2D,
+            out bool hasDragPreviewPos,
+            out Vec3 dragPreviewWorldPos);
 
         if (_pendingFocusFromHierarchy)
         {
@@ -4067,6 +4169,31 @@ public sealed unsafe class LevelWorkspace
                     string label = mk.Name.Length > 0 ? mk.Name.ToString() : (mk.KindText.Length > 0 ? mk.KindText.ToString() : $"Marker_{i}");
                     ViewportGizmos.DrawMarkerDiamond(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, mk.Position, label, sel);
                 }
+
+                if (_schemaRegistry != null && _schemaRegistry.MarkerSchemas.Count > 0)
+                {
+                    int selMarkerIdx = isSelScene && _selectionKind == LevelSelectionKind.Marker ? _selectionIndex : -1;
+                    _schemaRegistry.DrawMarkerGizmos(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, doc, selMarkerIdx);
+                }
+            }
+
+            if (_pluginHost != null && _pluginHost.SceneGizmoCount > 0 && _pluginContextProvider != null)
+            {
+                DrawPluginSceneGizmos(draw, in renderedCam, vpMin, vpSize, renderedIs2D);
+            }
+        }
+
+        if (hasDragPreviewPos)
+        {
+            uint dropCol = EditorTheme.ColorU32(EditorTheme.AccentBright, 0.95f);
+            if (renderedIs2D)
+            {
+                ViewportGizmos.DrawWireCircle(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, dragPreviewWorldPos, Vec3.UnitX, Vec3.UnitY, 0.55f, dropCol, 2.0f, 20);
+            }
+            else
+            {
+                ViewportGizmos.DrawWireCircle(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, dragPreviewWorldPos, Vec3.UnitX, Vec3.UnitZ, 0.6f, dropCol, 2.0f, 20);
+                ViewportGizmos.DrawLine3D(draw, in renderedCam.ViewProjMatrix, vpMin, vpSize, dragPreviewWorldPos, dragPreviewWorldPos + Vec3.Up * 0.75f, dropCol, 2.0f);
             }
         }
 
@@ -5188,6 +5315,11 @@ public sealed unsafe class LevelWorkspace
             _lastConsoleLog = log;
         }
 
+        if (assetBrowser != null)
+        {
+            _lastAssetBrowser = assetBrowser;
+        }
+
         LevelInspectorAction pendingAction = default;
         bool windowOpen = useClosable
             ? ImGui.Begin(EditorPanels.Inspector, ref isOpen, extraWindowFlags)
@@ -5318,6 +5450,14 @@ public sealed unsafe class LevelWorkspace
                         ImGui.PopStyleColor();
                     }
 
+                    if (isActiveScene &&
+                        _stageAssets != null &&
+                        _activeLookPreset.CustomPostFxShaderName.Length > 0 &&
+                        _stageAssets.TryGetPostFxShaderCompileError(_activeLookPreset.CustomPostFxShaderName.ToString(), out string postFxErr))
+                    {
+                        DrawInlineShaderCompileErrorBadge("Post-FX", _activeLookPreset.CustomPostFxShaderName.ToString(), postFxErr);
+                    }
+
                     if (!string.IsNullOrEmpty(inspectedDoc.TilemapPath))
                     {
                         ImGui.Spacing();
@@ -5351,7 +5491,7 @@ public sealed unsafe class LevelWorkspace
                 }
                 else if (hasTarget && inspectedKind == LevelSelectionKind.Marker)
                 {
-                    DrawMarkerInspector(inspectedSceneIdx, inspectedIdx);
+                    DrawMarkerInspector(inspectedSceneIdx, inspectedIdx, assetBrowser);
                 }
                 else
                 {
@@ -5478,12 +5618,443 @@ public sealed unsafe class LevelWorkspace
             res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
         }
 
+        if (TryAcceptInspectorAssetDrop(AssetCategory.Look, requireRig2D: false, requireImage2D: false, assetBrowser, out string droppedLookPath, out _))
+        {
+            SetSceneLookPreset(inspectedSceneIdx, droppedLookPath, ref world, log);
+            res = ResolveLookPreset(inspectedDoc.LookPresetPath, lookAssets, lookAssetsRevision);
+        }
+
         if (pick.ActionClicked && res.CanOpenInLookDev)
         {
             pendingAction = new LevelInspectorAction(LevelInspectorActionKind.OpenLookPreset, res.ResolvedFullPath);
         }
 
         return res;
+    }
+
+    public bool TrySpawnDroppedAssetAtWorldPos(
+        string droppedRelativePath,
+        Vec3 worldPos,
+        ref EngineWorld world,
+        AssetBrowserPanel? assetBrowser = null,
+        EditorConsoleLog? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(droppedRelativePath))
+        {
+            return false;
+        }
+
+        string trimmed = droppedRelativePath.Trim().Replace('\\', '/');
+        if (TryFindAssetItemByPath(assetBrowser, trimmed, out ProjectAssetItem matched))
+        {
+            string targetSceneName = ActiveScene.Doc.DisplayName;
+            if (matched.Category == AssetCategory.Models3D)
+            {
+                AddObjectAt(LevelObjectKind.GltfModel, Path.GetFileNameWithoutExtension(matched.FileName), matched.CanonicalKey, worldPos);
+                log?.Info($"Dropped 3D model '{matched.CanonicalKey}' into '{targetSceneName}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+                return true;
+            }
+
+            if (matched.Category == AssetCategory.Vfx)
+            {
+                AddObjectAt(LevelObjectKind.ParticleEmitter, Path.GetFileNameWithoutExtension(matched.FileName), matched.RelativePath, worldPos);
+                log?.Info($"Dropped VFX emitter '{matched.RelativePath}' into '{targetSceneName}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+                return true;
+            }
+
+            if (matched.Category == AssetCategory.Art2D)
+            {
+                bool isRig = matched.IsRig2D;
+                LevelObjectKind kind = isRig ? LevelObjectKind.Rig2D : LevelObjectKind.Sprite;
+                string baseName = isRig
+                    ? Rig2DCompiler.StripRig2DExtension(matched.FileName)
+                    : Path.GetFileNameWithoutExtension(matched.FileName);
+                Vec2? pivotOverride = !isRig && !matched.IsStandaloneTexture && matched.HasPackPivot ? matched.PackPivot : null;
+                SpriteDrawMode? drawModeOverride = !isRig && !matched.IsStandaloneTexture && matched.HasPackSlice ? SpriteDrawMode.Sliced : null;
+                AddObjectAt(kind, baseName, matched.CanonicalKey, worldPos, pivotOverride, drawModeOverride);
+                log?.Info($"Dropped {kind} '{matched.CanonicalKey}' into '{targetSceneName}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+                return true;
+            }
+
+            if (matched.Category == AssetCategory.Tilemaps)
+            {
+                AddObjectAt(LevelObjectKind.Tilemap, Path.GetFileNameWithoutExtension(matched.FileName), matched.RelativePath, worldPos);
+                log?.Info($"Dropped Tilemap '{matched.RelativePath}' into '{targetSceneName}'.");
+                return true;
+            }
+
+            if (matched.Category == AssetCategory.Fonts)
+            {
+                AddObjectAt(LevelObjectKind.Text, Path.GetFileNameWithoutExtension(matched.FileName), matched.CanonicalKey, worldPos);
+                log?.Info($"Dropped Text with font '{matched.CanonicalKey}' into '{targetSceneName}'.");
+                return true;
+            }
+
+            if (matched.Category == AssetCategory.Look)
+            {
+                SetSceneLookPreset(_activeSceneIndex, matched.RelativePath, ref world, log);
+                log?.Info($"Applied dropped Look preset '{matched.RelativePath}' to '{targetSceneName}'.");
+                return true;
+            }
+
+            return false;
+        }
+
+        string fileName = Path.GetFileName(trimmed);
+        if (fileName.EndsWith(".glb", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase))
+        {
+            AddObjectAt(LevelObjectKind.GltfModel, Path.GetFileNameWithoutExtension(fileName), trimmed, worldPos);
+            log?.Info($"Dropped 3D model '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (fileName.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            AddObjectAt(LevelObjectKind.ParticleEmitter, Path.GetFileNameWithoutExtension(fileName), NormalizeLookRelativePath(trimmed), worldPos);
+            log?.Info($"Dropped VFX emitter '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (fileName.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase))
+        {
+            AddObjectAt(LevelObjectKind.Rig2D, Rig2DCompiler.StripRig2DExtension(fileName), trimmed, worldPos);
+            log?.Info($"Dropped Rig2D '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (fileName.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            AddObjectAt(LevelObjectKind.Sprite, Path.GetFileNameWithoutExtension(fileName), trimmed, worldPos);
+            log?.Info($"Dropped Sprite '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (IsTilemapFileExtension(fileName))
+        {
+            AddObjectAt(LevelObjectKind.Tilemap, Path.GetFileNameWithoutExtension(fileName), NormalizeLookRelativePath(trimmed), worldPos);
+            log?.Info($"Dropped Tilemap '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (fileName.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase))
+        {
+            AddObjectAt(LevelObjectKind.Text, Path.GetFileNameWithoutExtension(fileName), trimmed, worldPos);
+            log?.Info($"Dropped Text with font '{trimmed}' at ({worldPos.X:F2}, {worldPos.Y:F2}, {worldPos.Z:F2}).");
+            return true;
+        }
+
+        if (fileName.EndsWith(".look.json", StringComparison.OrdinalIgnoreCase))
+        {
+            SetSceneLookPreset(_activeSceneIndex, trimmed, ref world, log);
+            log?.Info($"Applied dropped Look preset '{trimmed}'.");
+            return true;
+        }
+
+        return false;
+    }
+
+    private void HandleViewportAssetDragDrop(
+        ref EngineWorld world,
+        in CameraData renderedCam,
+        Vector2 vpMin,
+        Vector2 vpSize,
+        bool renderedIs2D,
+        out bool hasDragPreviewPos,
+        out Vec3 dragPreviewWorldPos)
+    {
+        hasDragPreviewPos = false;
+        dragPreviewWorldPos = Vec3.Zero;
+
+        if (!ImGui.BeginDragDropTarget())
+        {
+            return;
+        }
+
+        try
+        {
+            ImGuiPayloadPtr payload = ImGui.AcceptDragDropPayload(
+                AssetBrowserPanel.DragDropPayloadType,
+                ImGuiDragDropFlags.AcceptBeforeDelivery);
+            if (payload.Handle != null && payload.Data != null && payload.DataSize > 0)
+            {
+                Vec3 dropPos = ComputeDropWorldPosition(in renderedCam, ImGui.GetMousePos(), vpMin, vpSize, renderedIs2D);
+                hasDragPreviewPos = true;
+                dragPreviewWorldPos = dropPos;
+
+                if (payload.IsDelivery())
+                {
+                    string droppedPath = Encoding.UTF8.GetString((byte*)payload.Data, payload.DataSize);
+                    TrySpawnDroppedAssetAtWorldPos(droppedPath, dropPos, ref world, _lastAssetBrowser, _lastConsoleLog);
+                }
+            }
+        }
+        finally
+        {
+            ImGui.EndDragDropTarget();
+        }
+    }
+
+    private Vec3 ComputeDropWorldPosition(
+        in CameraData renderedCam,
+        Vector2 mousePos,
+        Vector2 vpMin,
+        Vector2 vpSize,
+        bool renderedIs2D)
+    {
+        ViewportGizmos.ScreenToWorldRay(in renderedCam, mousePos, vpMin, vpSize, out Vec3 rayOrigin, out Vec3 rayDir);
+        Vec3 hit;
+        if (renderedIs2D)
+        {
+            if (MathF.Abs(rayDir.Z) > 1e-5f)
+            {
+                float t = -rayOrigin.Z / rayDir.Z;
+                hit = rayOrigin + rayDir * t;
+                hit.Z = 0f;
+            }
+            else
+            {
+                hit = new Vec3(rayOrigin.X, rayOrigin.Y, 0f);
+            }
+
+            if (Gizmos.SnapEnabled && Gizmos.SnapTranslate > 1e-4f)
+            {
+                float step = Gizmos.SnapTranslate;
+                hit.X = MathF.Round(hit.X / step) * step;
+                hit.Y = MathF.Round(hit.Y / step) * step;
+            }
+        }
+        else
+        {
+            bool hitGround = false;
+            hit = Vec3.Zero;
+            if (MathF.Abs(rayDir.Y) > 1e-5f)
+            {
+                float t = -rayOrigin.Y / rayDir.Y;
+                if (t > 0.05f && t < 200f)
+                {
+                    hit = rayOrigin + rayDir * t;
+                    hit.Y = 0f;
+                    hitGround = true;
+                }
+            }
+
+            if (!hitGround)
+            {
+                float fallbackDist = Math.Clamp(_orbitDist * 0.6f, 2f, 12f);
+                hit = rayOrigin + rayDir * fallbackDist;
+            }
+
+            if (Gizmos.SnapEnabled && Gizmos.SnapTranslate > 1e-4f)
+            {
+                float step = Gizmos.SnapTranslate;
+                hit.X = MathF.Round(hit.X / step) * step;
+                hit.Z = MathF.Round(hit.Z / step) * step;
+            }
+        }
+
+        return hit;
+    }
+
+    private static bool TryFindAssetItemByPath(AssetBrowserPanel? assetBrowser, string normalizedRelPath, out ProjectAssetItem matched)
+    {
+        matched = default;
+        if (assetBrowser == null || string.IsNullOrWhiteSpace(normalizedRelPath))
+        {
+            return false;
+        }
+
+        IReadOnlyList<ProjectAssetItem> items = assetBrowser.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            ProjectAssetItem candidate = items[i];
+            if (string.Equals(candidate.RelativePath, normalizedRelPath, s_pathComparison) ||
+                string.Equals(candidate.CanonicalKey, normalizedRelPath, s_pathComparison))
+            {
+                matched = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryAcceptInspectorAssetDrop(
+        AssetCategory expectedCategory,
+        bool requireRig2D,
+        bool requireImage2D,
+        AssetBrowserPanel? assetBrowser,
+        out string resolvedValue,
+        out bool isStandaloneSprite)
+    {
+        resolvedValue = string.Empty;
+        isStandaloneSprite = false;
+
+        Vector2 itemMin = ImGui.GetItemRectMin();
+        Vector2 itemMax = ImGui.GetItemRectMax();
+        float cellLeftX = MathF.Min(itemMin.X, ImGui.GetCursorScreenPos().X);
+        ImRect dropRect = new ImRect(new Vector2(cellLeftX, itemMin.Y), itemMax);
+        uint dropId = ImGui.GetID($"##InspAssetDrop_{(int)expectedCategory}_{(requireRig2D ? 1 : 0)}_{(requireImage2D ? 1 : 0)}");
+
+        if (!ImGuiP.BeginDragDropTargetCustom(dropRect, dropId))
+        {
+            return false;
+        }
+
+        try
+        {
+            ImGuiPayloadPtr payload = ImGui.AcceptDragDropPayload(AssetBrowserPanel.DragDropPayloadType);
+            if (payload.Handle == null || payload.Data == null || payload.DataSize <= 0)
+            {
+                return false;
+            }
+
+            string droppedPath = Encoding.UTF8.GetString((byte*)payload.Data, payload.DataSize).Trim().Replace('\\', '/');
+            if (string.IsNullOrEmpty(droppedPath))
+            {
+                return false;
+            }
+
+            if (TryFindAssetItemByPath(assetBrowser, droppedPath, out ProjectAssetItem item))
+            {
+                if (item.Category != expectedCategory)
+                {
+                    return false;
+                }
+
+                if (requireRig2D && !item.IsRig2D)
+                {
+                    return false;
+                }
+
+                if (requireImage2D && !item.IsImage2D)
+                {
+                    return false;
+                }
+
+                isStandaloneSprite = item.IsStandaloneTexture;
+                resolvedValue = expectedCategory is AssetCategory.Vfx or AssetCategory.Look or AssetCategory.Tilemaps
+                    ? item.RelativePath
+                    : item.CanonicalKey;
+                return !string.IsNullOrWhiteSpace(resolvedValue);
+            }
+
+            if (!AssetBrowserPanel.TryClassify(droppedPath, out AssetCategory inferred) || inferred != expectedCategory)
+            {
+                return false;
+            }
+
+            bool isRig = droppedPath.EndsWith(".rig2d.json", StringComparison.OrdinalIgnoreCase);
+            if (requireRig2D && !isRig)
+            {
+                return false;
+            }
+
+            if (requireImage2D && isRig)
+            {
+                return false;
+            }
+
+            resolvedValue = droppedPath;
+            return true;
+        }
+        finally
+        {
+            ImGui.EndDragDropTarget();
+        }
+    }
+
+    private void DrawPluginSceneGizmos(
+        ImDrawListPtr draw,
+        in CameraData renderedCam,
+        Vector2 vpMin,
+        Vector2 vpSize,
+        bool renderedIs2D)
+    {
+        if (_pluginHost == null || _pluginContextProvider == null)
+        {
+            return;
+        }
+
+        _sceneMarkerInfoScratch.Clear();
+        for (int s = 0; s < _scenes.Count; s++)
+        {
+            LevelSceneSlot slot = _scenes[s];
+            if (!slot.Visible)
+            {
+                continue;
+            }
+
+            LevelDocument doc = slot.Doc;
+            bool isSelScene = s == _selectedSceneIndex;
+            for (int m = 0; m < doc.Markers.Count; m++)
+            {
+                LevelMarkerData mk = doc.Markers[m];
+                bool isSel = isSelScene && _selectionKind == LevelSelectionKind.Marker && _selectionIndex == m;
+                ReadOnlyMemory<LevelPropertyData> propMem = ReadOnlyMemory<LevelPropertyData>.Empty;
+                if (mk.PropertyCount > 0 && mk.PropertyStart >= 0 && mk.PropertyStart + mk.PropertyCount <= doc.Properties.Count)
+                {
+                    var slice = new LevelPropertyData[mk.PropertyCount];
+                    for (int p = 0; p < mk.PropertyCount; p++)
+                    {
+                        slice[p] = doc.Properties[mk.PropertyStart + p];
+                    }
+
+                    propMem = slice;
+                }
+
+                _sceneMarkerInfoScratch.Add(new EditorSceneMarkerInfo(s, m, isSel, in mk, propMem));
+            }
+        }
+
+        EditorSelectedKind selKind = _selectionKind switch
+        {
+            LevelSelectionKind.Object => EditorSelectedKind.Object,
+            LevelSelectionKind.Collider => EditorSelectedKind.Collider,
+            LevelSelectionKind.Marker => EditorSelectedKind.Marker,
+            _ => EditorSelectedKind.None,
+        };
+
+        bool hasSelObj = false;
+        LevelObjectData selObj = default;
+        bool hasSelMk = false;
+        LevelMarkerData selMk = default;
+        if ((uint)_selectedSceneIndex < (uint)_scenes.Count)
+        {
+            LevelDocument selDoc = _scenes[_selectedSceneIndex].Doc;
+            if (_selectionKind == LevelSelectionKind.Object && (uint)_selectionIndex < (uint)selDoc.Objects.Count)
+            {
+                hasSelObj = true;
+                selObj = selDoc.Objects[_selectionIndex];
+            }
+            else if (_selectionKind == LevelSelectionKind.Marker && (uint)_selectionIndex < (uint)selDoc.Markers.Count)
+            {
+                hasSelMk = true;
+                selMk = selDoc.Markers[_selectionIndex];
+            }
+        }
+
+        EditorPluginContext pluginCtx = _pluginContextProvider();
+        var viewportCtx = new EditorViewportContext(
+            in renderedCam.ViewProjMatrix,
+            renderedCam.ShakenPosition,
+            vpMin,
+            vpSize,
+            draw,
+            pluginCtx,
+            is2DMode: renderedIs2D,
+            selectedKind: selKind,
+            selectedSceneIndex: _selectedSceneIndex,
+            selectedIndex: _selectionIndex,
+            hasSelectedObject: hasSelObj,
+            selectedObject: in selObj,
+            hasSelectedMarker: hasSelMk,
+            selectedMarker: in selMk,
+            markers: _sceneMarkerInfoScratch);
+
+        _pluginHost.DrawSceneGizmos(in viewportCtx, _lastConsoleLog);
     }
 
     public void InsertAssetFromBrowser(ProjectAssetItem item, EditorConsoleLog log)
@@ -5968,6 +6539,18 @@ public sealed unsafe class LevelWorkspace
         Vec2? spritePivotOverride = null,
         SpriteDrawMode? spriteDrawModeOverride = null)
     {
+        Vec3 defaultPos = new Vec3(0f, kind == LevelObjectKind.PointLight ? 2.5f : (kind == LevelObjectKind.Tilemap ? 0f : 0.5f), 0f);
+        AddObjectAt(kind, baseName, assetName, defaultPos, spritePivotOverride, spriteDrawModeOverride);
+    }
+
+    private void AddObjectAt(
+        LevelObjectKind kind,
+        string baseName,
+        string assetName,
+        Vec3 worldPos,
+        Vec2? spritePivotOverride = null,
+        SpriteDrawMode? spriteDrawModeOverride = null)
+    {
         _gizmoDrag = default;
         LevelDocument doc = ActiveScene.Doc;
         int n = doc.Objects.Count + 1;
@@ -5977,7 +6560,7 @@ public sealed unsafe class LevelWorkspace
         obj.Name = FixedString64.From(name);
         obj.Kind = kind;
         obj.AssetName = FixedString256.From(assetName);
-        obj.Position = new Vec3(0f, kind == LevelObjectKind.PointLight ? 2.5f : (kind == LevelObjectKind.Tilemap ? 0f : 0.5f), 0f);
+        obj.Position = worldPos;
         if (kind == LevelObjectKind.Sprite)
         {
             if (spritePivotOverride.HasValue)
@@ -7051,6 +7634,12 @@ public sealed unsafe class LevelWorkspace
                 ImGuiFieldHelpers.TextDisabledUnformatted("Add multiple Tilemap objects per level (each has its own transform, Z depth, and .ldtk/.tmj file).");
                 EditorUi.EndSection();
             }
+            else if (obj.Kind == LevelObjectKind.ParticleEmitter &&
+                     EditorUi.BeginSection("ObjVfxPlayback", EditorIcons.Sparkles, "Live VFX Playback", defaultOpen: true))
+            {
+                DrawParticleEmitterPlaybackSection(ref world, slot, idx, in obj);
+                EditorUi.EndSection();
+            }
 
             doc.Objects[idx] = obj;
             if (parentChanged)
@@ -7137,6 +7726,13 @@ public sealed unsafe class LevelWorkspace
                     commit = true;
                 }
 
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Models3D, requireRig2D: false, requireImage2D: false, assetBrowser, out string droppedModel, out _))
+                {
+                    obj.AssetName = FixedString256.From(droppedModel);
+                    structChanged = true;
+                    commit = true;
+                }
+
                 break;
             }
 
@@ -7184,6 +7780,18 @@ public sealed unsafe class LevelWorkspace
                     commit = true;
                 }
 
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Art2D, requireRig2D: false, requireImage2D: true, assetBrowser, out string droppedSprite, out bool droppedStandalone))
+                {
+                    obj.AssetName = FixedString256.From(droppedSprite);
+                    if (droppedStandalone && obj.SpriteDrawMode != SpriteDrawMode.Simple)
+                    {
+                        obj.SpriteDrawMode = SpriteDrawMode.Simple;
+                    }
+
+                    structChanged = true;
+                    commit = true;
+                }
+
                 break;
             }
 
@@ -7220,6 +7828,13 @@ public sealed unsafe class LevelWorkspace
                 if (res.Changed)
                 {
                     obj.AssetName = FixedString256.From(res.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Art2D, requireRig2D: true, requireImage2D: false, assetBrowser, out string droppedRig, out _))
+                {
+                    obj.AssetName = FixedString256.From(droppedRig);
                     structChanged = true;
                     commit = true;
                 }
@@ -7339,6 +7954,15 @@ public sealed unsafe class LevelWorkspace
                     commit = true;
                 }
 
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Vfx, requireRig2D: false, requireImage2D: false, assetBrowser, out string droppedVfx, out _))
+                {
+                    obj.AssetName = FixedString256.From(NormalizeLookRelativePath(droppedVfx));
+                    InvalidateVfxResolutionCache();
+                    vfxRes = ResolveVfxPreset(obj.AssetName.ToString(), vfxAssets, assetsRev);
+                    structChanged = true;
+                    commit = true;
+                }
+
                 if (res.ActionClicked && vfxRes.CanOpenInVfx)
                 {
                     pendingAction = new LevelInspectorAction(LevelInspectorActionKind.OpenVfxPreset, vfxRes.ResolvedFullPath);
@@ -7379,6 +8003,13 @@ public sealed unsafe class LevelWorkspace
                 if (res.Changed)
                 {
                     obj.AssetName = FixedString256.From(res.NewValue);
+                    structChanged = true;
+                    commit = true;
+                }
+
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Fonts, requireRig2D: false, requireImage2D: false, assetBrowser, out string droppedFont, out _))
+                {
+                    obj.AssetName = FixedString256.From(droppedFont);
                     structChanged = true;
                     commit = true;
                 }
@@ -7430,9 +8061,265 @@ public sealed unsafe class LevelWorkspace
                     commit = true;
                 }
 
+                if (TryAcceptInspectorAssetDrop(AssetCategory.Tilemaps, requireRig2D: false, requireImage2D: false, assetBrowser, out string droppedTilemap, out _))
+                {
+                    obj.AssetName = FixedString256.From(NormalizeLookRelativePath(droppedTilemap));
+                    InvalidateTilemapResolutionCache();
+                    structChanged = true;
+                    commit = true;
+                }
+
                 break;
             }
         }
+    }
+
+    private void DrawParticleEmitterPlaybackSection(
+        ref EngineWorld world,
+        LevelSceneSlot slot,
+        int objectIndex,
+        in LevelObjectData obj)
+    {
+        EntityId ent = (uint)objectIndex < (uint)slot.ObjectEntities.Count
+            ? slot.ObjectEntities[objectIndex]
+            : EntityId.Invalid;
+
+        int emitterCount = 0;
+        int activeParticles = 0;
+        if (ent.IsValid && world.Particles.Emitters != null)
+        {
+            for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+            {
+                if (world.Particles.EmitterAlive[e] != 0 &&
+                    world.Particles.Emitters[e].FollowEntity == ent)
+                {
+                    emitterCount++;
+                    activeParticles += world.Particles.Emitters[e].ActiveParticleCount;
+                }
+            }
+        }
+
+        float scale = EditorTheme.ActiveScale;
+        float btnH = MathF.Round(23f * scale);
+
+        ImGuiFieldHelpers.TextDisabledUnformatted(
+            $"{emitterCount} layer{(emitterCount == 1 ? string.Empty : "s")} · {activeParticles} active particle{(activeParticles == 1 ? string.Empty : "s")}{(_vfxPreviewPaused ? " · Paused" : string.Empty)}");
+
+        if (EditorUi.ToolbarButton(
+            "LvVfxPlayPause",
+            _vfxPreviewPaused ? EditorIcons.Play : EditorIcons.Pause,
+            _vfxPreviewPaused ? "Play" : "Pause",
+            _vfxPreviewPaused ? "Resume live particle simulation in Level Viewport" : "Pause particle simulation in Level Viewport",
+            fill: _vfxPreviewPaused ? EditorTheme.SelectionBg : null,
+            height: btnH))
+        {
+            _vfxPreviewPaused = !_vfxPreviewPaused;
+        }
+
+        ImGui.SameLine(0f, 4f);
+        if (EditorUi.ToolbarButton(
+            "LvVfxStep",
+            EditorIcons.StepForward,
+            "1/60s",
+            "Pause and advance particle simulation by one 1/60s frame",
+            height: btnH))
+        {
+            _vfxPreviewPaused = true;
+            _vfxPendingStepFrame = true;
+        }
+
+        ImGui.SameLine(0f, 4f);
+        string? vfxAssetKey = obj.AssetName.Length > 0 ? obj.AssetName.ToString() : null;
+        if (!string.IsNullOrEmpty(vfxAssetKey) &&
+            vfxAssetKey.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+        {
+            RefreshSelectedVfxShaderNamesCache(vfxAssetKey);
+        }
+        else
+        {
+            _cachedVfxShaderErrorPath = string.Empty;
+            _cachedVfxShaderErrorWriteTicks = long.MinValue;
+            _cachedVfxLayerShaderNames.Clear();
+            _cachedVfxLayerInitialBursts.Clear();
+        }
+
+        if (EditorUi.ToolbarButton(
+            "LvVfxRestart",
+            EditorIcons.Restart,
+            "Restart",
+            "Reset & respawn particles for this emitter object",
+            height: btnH))
+        {
+            if (ent.IsValid && world.Particles.Emitters != null && emitterCount > 0)
+            {
+                int matchedIdx = 0;
+                for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+                {
+                    if (world.Particles.EmitterAlive[e] != 0 &&
+                        world.Particles.Emitters[e].FollowEntity == ent)
+                    {
+                        ref readonly ParticleEmitterData em = ref world.Particles.Emitters[e];
+                        EmitterHandle handle = em.Handle;
+                        uint seed = em.Seed != 0u
+                            ? em.Seed
+                            : (uint)(e + 1);
+                        int burst = matchedIdx < _cachedVfxLayerInitialBursts.Count
+                            ? _cachedVfxLayerInitialBursts[matchedIdx]
+                            : 0;
+                        ParticleSystem.ResetEmitterState(ref world.Particles, handle, seed, burst);
+                        matchedIdx++;
+                    }
+                }
+            }
+            else
+            {
+                _sceneDirty = true;
+            }
+        }
+
+        ImGui.SameLine(0f, 4f);
+        if (EditorUi.ToolbarButton(
+            "LvVfxBurst",
+            EditorIcons.Zap,
+            "Burst",
+            "Emit an immediate burst on all emitter layers of this object",
+            enabled: ent.IsValid && emitterCount > 0,
+            height: btnH))
+        {
+            if (ent.IsValid && world.Particles.Emitters != null)
+            {
+                int matchedIdx = 0;
+                for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+                {
+                    if (world.Particles.EmitterAlive[e] != 0 &&
+                        world.Particles.Emitters[e].FollowEntity == ent)
+                    {
+                        ref readonly ParticleEmitterData em = ref world.Particles.Emitters[e];
+                        int configuredBurst = matchedIdx < _cachedVfxLayerInitialBursts.Count
+                            ? _cachedVfxLayerInitialBursts[matchedIdx]
+                            : 0;
+                        if (configuredBurst <= 0 && em.BurstCount > 0 && em.Bursts[0].Count > 0)
+                        {
+                            configuredBurst = em.Bursts[0].Count;
+                        }
+
+                        int burstCount = configuredBurst > 0 ? configuredBurst : 24;
+                        ParticleSystem.Burst(ref world.Particles, em.Handle, burstCount);
+                        matchedIdx++;
+                    }
+                }
+            }
+        }
+
+        ImGui.Dummy(new Vector2(0f, 3f));
+
+        float timeScale = _vfxPreviewTimeScale;
+        float resetBtnW = EditorUi.MeasureToolbarButtonWidth(EditorIcons.RotateCcw, "1x");
+        float sliderW = MathF.Max(80f, ImGui.GetContentRegionAvail().X - resetBtnW - 6f);
+        ImGui.SetNextItemWidth(sliderW);
+        if (ImGui.SliderFloat("##LvVfxTimeScale", ref timeScale, 0.05f, 2.0f, "Time Scale: %.2fx", ImGuiSliderFlags.ClampOnInput))
+        {
+            _vfxPreviewTimeScale = Math.Clamp(float.IsFinite(timeScale) ? timeScale : 1.0f, 0.05f, 2.0f);
+        }
+
+        ImGui.SameLine(0f, 6f);
+        if (EditorUi.ToolbarButton("LvVfxResetScale", EditorIcons.RotateCcw, "1x", "Reset preview time scale to 1.0x", height: ImGui.GetFrameHeight()))
+        {
+            _vfxPreviewTimeScale = 1.0f;
+        }
+
+        if (_stageAssets != null && _cachedVfxLayerShaderNames.Count > 0)
+        {
+            for (int s = 0; s < _cachedVfxLayerShaderNames.Count; s++)
+            {
+                string shaderName = _cachedVfxLayerShaderNames[s];
+                if (_stageAssets.TryGetParticleShaderCompileError(shaderName, out string compileErr))
+                {
+                    DrawInlineShaderCompileErrorBadge("Particle", shaderName, compileErr);
+                }
+            }
+        }
+    }
+
+    private void RefreshSelectedVfxShaderNamesCache(string vfxAssetKey)
+    {
+        string? fullPath = PreviewStageAssets.ResolveAssetFilePath(_projectRoot, vfxAssetKey);
+        if (string.IsNullOrEmpty(fullPath))
+        {
+            _cachedVfxShaderErrorPath = string.Empty;
+            _cachedVfxShaderErrorWriteTicks = long.MinValue;
+            _cachedVfxLayerShaderNames.Clear();
+            _cachedVfxLayerInitialBursts.Clear();
+            return;
+        }
+
+        long writeTicks = 0L;
+        try
+        {
+            writeTicks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+        }
+        catch
+        {
+            writeTicks = -1L;
+        }
+
+        if (string.Equals(_cachedVfxShaderErrorPath, fullPath, s_pathComparison) &&
+            _cachedVfxShaderErrorWriteTicks == writeTicks)
+        {
+            return;
+        }
+
+        _cachedVfxShaderErrorPath = fullPath;
+        _cachedVfxShaderErrorWriteTicks = writeTicks;
+        _cachedVfxLayerShaderNames.Clear();
+        _cachedVfxLayerInitialBursts.Clear();
+
+        if (!VfxDataSystem.TryLoadCompoundFromFile(fullPath, out VfxCompoundData compound, out _))
+        {
+            return;
+        }
+
+        for (int i = 0; i < compound.LayerCount; i++)
+        {
+            VfxLayerData layer = compound.GetLayer(i);
+            if (layer.Enabled != 0)
+            {
+                _cachedVfxLayerInitialBursts.Add(layer.Preset.InitialBurst);
+            }
+
+            if (layer.Preset.CustomShaderName.Length > 0)
+            {
+                string name = layer.Preset.CustomShaderName.ToString();
+                if (!_cachedVfxLayerShaderNames.Contains(name))
+                {
+                    _cachedVfxLayerShaderNames.Add(name);
+                }
+            }
+        }
+    }
+
+    private static void DrawInlineShaderCompileErrorBadge(string kindLabel, string shaderKey, string errorMessage)
+    {
+        ImGui.Dummy(new Vector2(0f, 3f));
+        ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(EditorTheme.DangerFill.X, EditorTheme.DangerFill.Y, EditorTheme.DangerFill.Z, 0.22f));
+        ImGui.PushStyleColor(ImGuiCol.Border, EditorTheme.Danger);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(8f, 6f));
+        if (ImGui.BeginChild($"##ShaderErr_{kindLabel}_{shaderKey}", new Vector2(0f, 0f), ImGuiChildFlags.Borders | ImGuiChildFlags.AutoResizeY))
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Danger);
+            bool bold = EditorUi.PushSemiBold(12.0f);
+            ImGui.TextUnformatted($"{EditorIcons.AlertTriangle} {kindLabel} Shader Error: {shaderKey}");
+            EditorUi.PopFont(bold);
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted(errorMessage);
+            ImGui.PopTextWrapPos();
+            ImGui.PopStyleColor();
+            ImGuiFieldHelpers.TextDisabledUnformatted("Using built-in fallback shader until fixed.");
+        }
+
+        ImGui.EndChild();
+        ImGui.PopStyleVar();
+        ImGui.PopStyleColor(2);
     }
 
     private static void ResolveCanonicalKeyStatus(
@@ -7569,7 +8456,7 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
-    private void DrawMarkerInspector(int sceneIdx, int idx)
+    private void DrawMarkerInspector(int sceneIdx, int idx, AssetBrowserPanel? assetBrowser)
     {
         ImGui.PushID((int)LevelSelectionKind.Marker);
         ImGui.PushID(idx);
@@ -7578,6 +8465,12 @@ public sealed unsafe class LevelWorkspace
             LevelDocument doc = _scenes[sceneIdx].Doc;
             LevelMarkerData mk = doc.Markers[idx];
             bool commit = false;
+
+            if (_pendingPluginMarkerUndoScene == sceneIdx && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                _pendingPluginMarkerUndoScene = -1;
+                commit = true;
+            }
 
             string mkTitle = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{idx}";
             string mkKind = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
@@ -7631,7 +8524,93 @@ public sealed unsafe class LevelWorkspace
             doc.Markers[idx] = mk;
             ImGui.Dummy(new Vector2(0f, 4f));
 
-            if (EditorUi.BeginSection("MarkerProps", EditorIcons.SlidersHorizontal, $"Custom Properties ({mk.PropertyCount})", defaultOpen: true))
+            // Tier 2 C# Plugin Marker Inspector takes priority over Tier 1 .bschema.json Marker Inspector
+            string activeKindText = mk.KindText.Length > 0 ? mk.KindText.ToString() : string.Empty;
+            bool drewCustomMarkerInspector = false;
+
+            if (!string.IsNullOrEmpty(activeKindText) &&
+                _pluginHost != null &&
+                _pluginHost.HasMarkerInspector(activeKindText) &&
+                _pluginContextProvider != null)
+            {
+                EditorPluginContext pluginCtx = _pluginContextProvider();
+                var markerCtx = new EditorMarkerInspectorContext(
+                    sceneIndex: sceneIdx,
+                    markerIndex: idx,
+                    marker: in mk,
+                    editor: pluginCtx,
+                    getPropertyCount: () => (uint)idx < (uint)doc.Markers.Count ? doc.Markers[idx].PropertyCount : 0,
+                    getPropertyAt: localIdx =>
+                    {
+                        LevelMarkerData curMk = doc.Markers[idx];
+                        return doc.Properties[curMk.PropertyStart + localIdx];
+                    },
+                    setPropertyAt: (localIdx, propVal) =>
+                    {
+                        LevelMarkerData curMk = doc.Markers[idx];
+                        doc.Properties[curMk.PropertyStart + localIdx] = propVal;
+                        doc.IsDirty = true;
+                    },
+                    addProperty: propVal =>
+                    {
+                        doc.AddMarkerProperty(idx, propVal);
+                        doc.IsDirty = true;
+                    },
+                    removePropertyAt: localIdx =>
+                    {
+                        doc.RemoveMarkerProperty(idx, localIdx);
+                        doc.IsDirty = true;
+                    });
+
+                if (_pluginHost.TryDrawMarkerInspector(markerCtx, out bool pluginModified, _lastConsoleLog))
+                {
+                    drewCustomMarkerInspector = true;
+                    if (pluginModified)
+                    {
+                        doc.IsDirty = true;
+                        if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
+                        {
+                            _pendingPluginMarkerUndoScene = sceneIdx;
+                        }
+                        else
+                        {
+                            commit = true;
+                        }
+                    }
+                }
+            }
+
+            if (!drewCustomMarkerInspector &&
+                !string.IsNullOrEmpty(activeKindText) &&
+                _schemaRegistry != null &&
+                _schemaRegistry.HasMarkerSchema(activeKindText))
+            {
+                if (_schemaRegistry.TryDrawMarkerInspector(
+                        doc,
+                        idx,
+                        out bool schemaModified,
+                        out bool schemaCommitUndo,
+                        assetBrowser?.Items,
+                        _lastConsoleLog))
+                {
+                    drewCustomMarkerInspector = true;
+                    if (schemaModified)
+                    {
+                        doc.IsDirty = true;
+                    }
+
+                    if (schemaCommitUndo)
+                    {
+                        commit = true;
+                    }
+                }
+            }
+
+            mk = doc.Markers[idx];
+            string rawPropsTitle = drewCustomMarkerInspector
+                ? $"Raw Properties ({mk.PropertyCount})"
+                : $"Custom Properties ({mk.PropertyCount})";
+            if (EditorUi.BeginSection("MarkerProps", EditorIcons.SlidersHorizontal, rawPropsTitle, defaultOpen: !drewCustomMarkerInspector))
             {
                 if (EditorUi.ToolbarButton("AddMarkerProp", EditorIcons.Plus, "Add Property", "Add custom typed property to marker", height: 22f))
                 {

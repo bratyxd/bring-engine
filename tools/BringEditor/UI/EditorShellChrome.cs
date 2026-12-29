@@ -160,7 +160,8 @@ public static class EditorShellChrome
         in EditorShellState state,
         ref EditorLayoutState layout,
         ref EditorPreferencesData prefs,
-        ref EditorShellActions actions)
+        ref EditorShellActions actions,
+        EditorPluginHost? pluginHost = null)
     {
         float scale = EditorTheme.ActiveScale;
         ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(MathF.Round(8f * scale), MathF.Round(4.5f * scale)));
@@ -171,7 +172,7 @@ public static class EditorShellChrome
             DrawEditMenu(in state, ref actions);
             DrawViewMenu(in state, ref prefs, ref actions);
             DrawWorkspaceMenu(in state, ref actions);
-            DrawWindowMenu(ref layout, ref prefs, ref actions);
+            DrawWindowMenu(ref layout, ref prefs, ref actions, pluginHost);
             DrawToolsMenu(in state, ref actions);
             DrawHelpMenu(ref actions);
 
@@ -907,14 +908,15 @@ public static class EditorShellChrome
     private static void DrawWindowMenu(
         ref EditorLayoutState layout,
         ref EditorPreferencesData prefs,
-        ref EditorShellActions actions)
+        ref EditorShellActions actions,
+        EditorPluginHost? pluginHost)
     {
         if (!ImGui.BeginMenu("Window"))
         {
             return;
         }
 
-        EditorLayoutManager.DrawWindowMenuItems(ref layout, ref prefs, out bool openSaveModal);
+        EditorLayoutManager.DrawWindowMenuItems(ref layout, ref prefs, out bool openSaveModal, pluginHost);
         if (openSaveModal)
         {
             actions.OpenSaveLayoutModal = true;

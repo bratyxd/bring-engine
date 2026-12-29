@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
+using System.Text;
 using BringEditor.ImGuiBackend;
 using BringEditor.UI;
 using BringEngine.Core.Math;
@@ -21,6 +22,7 @@ public enum AssetCategory : byte
     Tilemaps = 7,
     Fonts = 8,
     Shaders = 9,
+    Custom = 10,
 }
 
 public readonly struct ProjectAssetItem
@@ -101,17 +103,21 @@ public enum AssetBrowserActionKind : byte
     EditSpriteSlice = 6,
     AssignLookToLevel = 7,
     AssignToUi = 8,
+    OpenCustomAsset = 9,
+    PluginContextAction = 10,
 }
 
 public readonly struct AssetBrowserAction
 {
     public readonly AssetBrowserActionKind Kind;
     public readonly ProjectAssetItem Item;
+    public readonly string ExtraPayload;
 
-    public AssetBrowserAction(AssetBrowserActionKind kind, ProjectAssetItem item)
+    public AssetBrowserAction(AssetBrowserActionKind kind, ProjectAssetItem item, string extraPayload = "")
     {
         Kind = kind;
         Item = item;
+        ExtraPayload = extraPayload ?? string.Empty;
     }
 }
 
@@ -153,8 +159,9 @@ public readonly struct SearchableAssetInfo
 /// category filters, lazy GPU 2D image thumbnails, and Grid/List views. Top-level compiled <c>bundles/</c>
 /// (<c>.bpack</c>) outputs are not mounted, and any stray <c>.bpack</c> files are ignored by <see cref="TryClassify"/>.
 /// </summary>
-public sealed class AssetBrowserPanel
+public sealed unsafe class AssetBrowserPanel
 {
+    public const string DragDropPayloadType = "BRING_ASSET_PATH";
     public const float ListModeThresholdPx = 52.0f;
     private const float DefaultFolderTreeWidth = 185.0f;
     private const float MinFolderTreeWidth = 130.0f;
@@ -182,6 +189,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps,
         AssetCategory.Fonts,
         AssetCategory.Shaders,
+        AssetCategory.Custom,
     };
 
     private readonly List<ProjectAssetItem> _items = new(128);
@@ -226,6 +234,20 @@ public sealed class AssetBrowserPanel
     private bool _scrollToSelected;
     private string _scrollRevealFolderRel = string.Empty;
     private int _lastVisibleCount;
+    private EditorSchemaRegistry? _schemaRegistry;
+    private EditorPluginHost? _pluginHost;
+    private EditorConsoleLog? _console;
+    private readonly List<EditorPluginAssetContextActionInfo> _pluginContextScratch = new(8);
+
+    public void SetExtensionProviders(
+        EditorSchemaRegistry? schemaRegistry,
+        EditorPluginHost? pluginHost,
+        EditorConsoleLog? console = null)
+    {
+        _schemaRegistry = schemaRegistry;
+        _pluginHost = pluginHost;
+        _console = console;
+    }
 
     public string ProjectRoot => _projectRoot;
 
@@ -1724,6 +1746,10 @@ public sealed class AssetBrowserPanel
             {
                 pending = DefaultActionFor(item);
             }
+            else if (item.Category == AssetCategory.Custom)
+            {
+                pending = new AssetBrowserAction(AssetBrowserActionKind.OpenCustomAsset, item);
+            }
         }
 
         if (_scrollToSelected && selected)
@@ -1739,6 +1765,8 @@ public sealed class AssetBrowserPanel
         bool isImage = item.Category == AssetCategory.Art2D && EditorThumbnailCache.IsSupportedImageFile(item.FullPath);
         EditorThumbnailInfo thumbInfo = default;
         bool hasThumb = isImage && thumbnails != null && renderer != null && thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
+
+        TryBeginAssetDragDropSource(in item, hasThumb, in thumbInfo);
 
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
         {
@@ -1902,6 +1930,10 @@ public sealed class AssetBrowserPanel
             if (clicked)
             {
                 _selectedIndex = i;
+                if (item.Category == AssetCategory.Custom)
+                {
+                    pending = new AssetBrowserAction(AssetBrowserActionKind.OpenCustomAsset, item);
+                }
             }
 
             if (hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
@@ -1909,6 +1941,18 @@ public sealed class AssetBrowserPanel
                 _selectedIndex = i;
                 pending = DefaultActionFor(item);
             }
+
+            bool hasThumb = false;
+            EditorThumbnailInfo thumbInfo = default;
+            if (item.Category == AssetCategory.Art2D &&
+                thumbnails != null &&
+                renderer != null &&
+                EditorThumbnailCache.IsSupportedImageFile(item.FullPath))
+            {
+                hasThumb = thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
+            }
+
+            TryBeginAssetDragDropSource(in item, hasThumb, in thumbInfo);
 
             if (ImGui.BeginPopupContextItem("##cardCtx"))
             {
@@ -1941,16 +1985,6 @@ public sealed class AssetBrowserPanel
                 EditorTheme.ColorU32(catCol, 0.90f),
                 rounding,
                 ImDrawFlags.RoundCornersTop);
-
-            bool hasThumb = false;
-            EditorThumbnailInfo thumbInfo = default;
-            if (item.Category == AssetCategory.Art2D &&
-                thumbnails != null &&
-                renderer != null &&
-                EditorThumbnailCache.IsSupportedImageFile(item.FullPath))
-            {
-                hasThumb = thumbnails.TryGetThumbnail(item.FullPath, renderer, out thumbInfo);
-            }
 
             float previewTop = min.Y + 5f;
             float previewBottom = MathF.Max(previewTop + 16f, max.Y - textAreaH - 2f);
@@ -2139,6 +2173,10 @@ public sealed class AssetBrowserPanel
                     {
                         pending = DefaultActionFor(item);
                     }
+                    else if (item.Category == AssetCategory.Custom)
+                    {
+                        pending = new AssetBrowserAction(AssetBrowserActionKind.OpenCustomAsset, item);
+                    }
                 }
 
                 if (_scrollToSelected && selected)
@@ -2150,6 +2188,8 @@ public sealed class AssetBrowserPanel
                 Vector2 rowMax = ImGui.GetItemRectMax();
                 float itemH = rowMax.Y - rowMin.Y;
                 float midY = (rowMin.Y + rowMax.Y) * 0.5f;
+
+                TryBeginAssetDragDropSource(in item, hasThumb, in thumbInfo);
 
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.DelayShort))
                 {
@@ -2299,11 +2339,71 @@ public sealed class AssetBrowserPanel
         ImGui.PopStyleVar();
     }
 
-    private static AssetBrowserAction DrawItemContextMenu(in ProjectAssetItem item)
+    private static void TryBeginAssetDragDropSource(in ProjectAssetItem item, bool hasThumb, in EditorThumbnailInfo thumbInfo)
+    {
+        if (string.IsNullOrWhiteSpace(item.RelativePath))
+        {
+            return;
+        }
+
+        if (!ImGui.BeginDragDropSource(ImGuiDragDropFlags.None))
+        {
+            return;
+        }
+
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(item.RelativePath.Length);
+        if (maxBytes <= 1024)
+        {
+            byte* stackBuf = stackalloc byte[1024];
+            int written = Encoding.UTF8.GetBytes(item.RelativePath.AsSpan(), new Span<byte>(stackBuf, 1024));
+            ImGui.SetDragDropPayload(DragDropPayloadType, stackBuf, (nuint)written);
+        }
+        else
+        {
+            byte[] heapBuf = Encoding.UTF8.GetBytes(item.RelativePath);
+            fixed (byte* heapPtr = heapBuf)
+            {
+                ImGui.SetDragDropPayload(DragDropPayloadType, heapPtr, (nuint)heapBuf.Length);
+            }
+        }
+
+        if (hasThumb)
+        {
+            Vector2 boxMin = ImGui.GetCursorScreenPos();
+            Vector2 boxMax = boxMin + new Vector2(28f, 28f);
+            ImDrawListPtr draw = ImGui.GetWindowDrawList();
+            EditorThumbnailCache.DrawCheckerboard(draw, boxMin, boxMax, cellSize: 4f);
+            EditorThumbnailCache.ComputeFitRect(boxMin + new Vector2(1f, 1f), boxMax - new Vector2(1f, 1f), thumbInfo.PreviewWidth, thumbInfo.PreviewHeight, out Vector2 fMin, out Vector2 fMax);
+            draw.AddImage(ImGuiSdl3GpuRenderer.MakeTextureRef(thumbInfo.TextureId), fMin, fMax);
+            ImGui.Dummy(new Vector2(28f, 28f));
+            ImGui.SameLine(0f, 8f);
+        }
+        else
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, CategoryColor(item.Category));
+            ImGui.TextUnformatted(CategoryIcon(item.Category));
+            ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 6f);
+        }
+
+        ImGui.BeginGroup();
+        bool bold = EditorUi.PushSemiBold(12.5f);
+        ImGui.TextUnformatted(item.FileName);
+        EditorUi.PopFont(bold);
+        ImGuiFieldHelpers.TextDisabledUnformatted(item.RelativePath);
+        ImGui.EndGroup();
+
+        ImGui.EndDragDropSource();
+    }
+
+    private AssetBrowserAction DrawItemContextMenu(in ProjectAssetItem item)
     {
         AssetBrowserAction act = default;
+        bool drewBuiltInItems = false;
+
         if (item.Category is AssetCategory.Levels or AssetCategory.Vfx or AssetCategory.Look or AssetCategory.Ui)
         {
+            drewBuiltInItems = true;
             if (ImGui.MenuItem(EditorIcons.FolderOpen + " Open Document"))
             {
                 act = new AssetBrowserAction(AssetBrowserActionKind.OpenDocument, item);
@@ -2326,6 +2426,7 @@ public sealed class AssetBrowserPanel
         }
         else if (item.Category == AssetCategory.Tilemaps)
         {
+            drewBuiltInItems = true;
             if (ImGui.MenuItem(EditorIcons.Map + " Import Tilemap to Level"))
             {
                 act = new AssetBrowserAction(AssetBrowserActionKind.ImportTilemap, item);
@@ -2333,6 +2434,7 @@ public sealed class AssetBrowserPanel
         }
         else if (item.Category is AssetCategory.Models3D or AssetCategory.Art2D)
         {
+            drewBuiltInItems = true;
             if (item.Category == AssetCategory.Art2D &&
                 EditorThumbnailCache.IsSupportedImageFile(item.FullPath) &&
                 ImGui.MenuItem(EditorIcons.Grid + " Edit 9-Slice & Pivot (pack.json)..."))
@@ -2364,6 +2466,7 @@ public sealed class AssetBrowserPanel
         }
         else if (item.Category == AssetCategory.Fonts)
         {
+            drewBuiltInItems = true;
             if (item.IsPackIndexed &&
                 ImGui.MenuItem(EditorIcons.LayoutTemplate + " Assign Font to Selected UI Node"))
             {
@@ -2377,6 +2480,7 @@ public sealed class AssetBrowserPanel
         }
         else if (item.Category == AssetCategory.Shaders)
         {
+            drewBuiltInItems = true;
             if (ImGui.MenuItem(EditorIcons.LayoutTemplate + " Assign Shader to Selected UI Node"))
             {
                 act = new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item);
@@ -2385,7 +2489,41 @@ public sealed class AssetBrowserPanel
             ImGuiFieldHelpers.TextDisabledUnformatted($"Shader key: {item.CanonicalKey}");
             ImGuiFieldHelpers.TextDisabledUnformatted("Also selectable in VFX, Post-FX & UI Inspectors");
         }
-        else
+        else if (item.Category == AssetCategory.Custom)
+        {
+            drewBuiltInItems = true;
+            if (ImGui.MenuItem(EditorIcons.FileJson + " Open in Inspector"))
+            {
+                act = new AssetBrowserAction(AssetBrowserActionKind.OpenCustomAsset, item);
+            }
+        }
+
+        bool drewPluginItems = false;
+        if (_pluginHost != null)
+        {
+            _pluginHost.CollectAssetContextActions(item.RelativePath, _pluginContextScratch, _console);
+            if (_pluginContextScratch.Count > 0)
+            {
+                if (drewBuiltInItems)
+                {
+                    ImGui.Separator();
+                }
+
+                for (int i = 0; i < _pluginContextScratch.Count; i++)
+                {
+                    EditorPluginAssetContextActionInfo ctxInfo = _pluginContextScratch[i];
+                    string menuLabel = ImGuiFieldHelpers.AppendId($"{EditorIcons.Zap} {ctxInfo.Label}", $"###PluginCtx_{ctxInfo.Id}");
+                    if (ImGui.MenuItem(menuLabel))
+                    {
+                        act = new AssetBrowserAction(AssetBrowserActionKind.PluginContextAction, item, ctxInfo.Id);
+                    }
+                }
+
+                drewPluginItems = true;
+            }
+        }
+
+        if (!drewBuiltInItems && !drewPluginItems)
         {
             ImGuiFieldHelpers.TextDisabledUnformatted("No actions available");
         }
@@ -2685,8 +2823,36 @@ public sealed class AssetBrowserPanel
             new AssetBrowserAction(AssetBrowserActionKind.InsertIntoLevel, item),
         AssetCategory.Fonts =>
             item.IsPackIndexed ? new AssetBrowserAction(AssetBrowserActionKind.AssignToUi, item) : default,
+        AssetCategory.Custom =>
+            new AssetBrowserAction(AssetBrowserActionKind.OpenCustomAsset, item),
         _ => default,
     };
+
+    private bool TryClassifyWithExtensions(string file, out AssetCategory category)
+    {
+        if (TryClassify(file, out category))
+        {
+            return true;
+        }
+
+        string fileName = Path.GetFileName(file);
+        if (EditorSchemaRegistry.IsSchemaFilePath(fileName) ||
+            string.Equals(fileName, "pack.json", StringComparison.OrdinalIgnoreCase))
+        {
+            category = AssetCategory.All;
+            return false;
+        }
+
+        if ((_pluginHost != null && _pluginHost.HasAssetEditor(fileName)) ||
+            (_schemaRegistry != null && _schemaRegistry.TryFindAssetSchema(fileName, out _)))
+        {
+            category = AssetCategory.Custom;
+            return true;
+        }
+
+        category = AssetCategory.All;
+        return false;
+    }
 
     private void ScanDirectory(string dir, int depth, ProjectAssetIndex? packIndex)
     {
@@ -2699,7 +2865,7 @@ public sealed class AssetBrowserPanel
         {
             foreach (string file in Directory.EnumerateFiles(dir))
             {
-                if (TryClassify(file, out AssetCategory cat))
+                if (TryClassifyWithExtensions(file, out AssetCategory cat))
                 {
                     long len = 0;
                     try
@@ -2953,6 +3119,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps => "Tiles",
         AssetCategory.Fonts => "Fonts",
         AssetCategory.Shaders => "Shaders",
+        AssetCategory.Custom => "Custom",
         _ => "All",
     };
 
@@ -2967,6 +3134,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps => "Tilemaps",
         AssetCategory.Fonts => "Fonts",
         AssetCategory.Shaders => "Shaders",
+        AssetCategory.Custom => "Custom Data Assets",
         _ => "All Assets",
     };
 
@@ -2981,6 +3149,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps => "TILE",
         AssetCategory.Fonts => "FONT",
         AssetCategory.Shaders => "HLSL",
+        AssetCategory.Custom => "DATA",
         _ => "ALL",
     };
 
@@ -2995,6 +3164,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps => EditorIcons.Map,
         AssetCategory.Fonts => EditorIcons.Type,
         AssetCategory.Shaders => EditorIcons.FileCode,
+        AssetCategory.Custom => EditorIcons.FileJson,
         _ => EditorIcons.Folder,
     };
 
@@ -3009,6 +3179,7 @@ public sealed class AssetBrowserPanel
         AssetCategory.Tilemaps => EditorTheme.KindCamera,
         AssetCategory.Fonts => EditorTheme.KindText,
         AssetCategory.Shaders => EditorTheme.AccentBright,
+        AssetCategory.Custom => EditorTheme.KindMarker,
         _ => EditorTheme.TextPrimary,
     };
 

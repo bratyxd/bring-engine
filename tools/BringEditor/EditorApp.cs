@@ -9,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using BringEditor.Core;
 using BringEditor.ImGuiBackend;
+using BringEditor.Sdk;
 using BringEditor.UI;
 using BringEditor.Workspaces;
 using BringEngine;
@@ -114,6 +115,22 @@ public sealed unsafe class EditorApp
     private readonly EditorPackController _packController = new();
     private readonly EditorThumbnailCache _thumbnailCache = new();
     private readonly SpriteSliceEditor _spriteSliceEditor = new();
+    private readonly EditorSchemaRegistry _schemaRegistry = new();
+    private readonly EditorPluginHost _pluginHost = new();
+    private EditorPluginContext? _pluginContext;
+    private string _pluginContextProjectRoot = string.Empty;
+    private bool _pendingPluginAssetRefresh;
+    private string? _pendingPluginOpenAssetPath;
+
+    // Active custom asset opened in Inspector (Tier 2 Plugin Asset Editor or Tier 1 Schema Custom JSON)
+    private CustomJsonAssetDocument? _activeSchemaAssetDoc;
+    private string? _activePluginAssetPath;
+    private string? _activePluginAssetExtension;
+    private string? _activePluginAssetDisplayName;
+    private EditorAssetEditorContext? _activePluginAssetContext;
+    private readonly EditorUndoStack _activePluginAssetUndo = new();
+    private bool _showingCustomAssetInInspector;
+    private bool _focusInspectorNextFrame;
 
     private static readonly string[] s_trackedPanelTitles =
     {
@@ -185,6 +202,7 @@ public sealed unsafe class EditorApp
     private AssetWatchState* _activeWatchPtr;
     private AssetWatchHandle _assetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _rawAssetsWatch = AssetWatchHandle.Invalid;
+    private AssetWatchHandle _editorPluginsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _projectWatch = AssetWatchHandle.Invalid;
     private string _watchedProjectRoot = string.Empty;
     private int _hotReloadEventCount;
@@ -214,6 +232,8 @@ public sealed unsafe class EditorApp
         NewUi = 4,
         UnloadScene = 5,
         OpenDocument = 6,
+        OpenCustomAsset = 7,
+        CloseCustomAsset = 8,
     }
 
     private readonly struct PendingDestructiveAction
@@ -345,7 +365,11 @@ public sealed unsafe class EditorApp
             imguiCtx = ImGui.CreateContext();
             ImGui.SetCurrentContext(imguiCtx);
             imguiCreated = true;
-            ImGuiSdl3Input.ConfigureContext();
+
+            bool enableMultiViewport = !captureMode &&
+                                       !_options.Headless &&
+                                       EditorPreferencesSystem.Current.EnableMultiViewport;
+            ImGuiSdl3Input.Initialize(win.Window, enableMultiViewport: enableMultiViewport);
 
             _lastDisplayDpiScale = captureMode ? 1.0f : ImGuiSdl3Input.GetDisplayScale(win.Window);
             _lastAppliedPlayModeActive = false;
@@ -354,6 +378,7 @@ public sealed unsafe class EditorApp
 
             _imguiRenderer.Initialize(in *gpuPtr);
 
+            _assetBrowser.SetExtensionProviders(_schemaRegistry, _pluginHost, _console);
             _assetBrowser.SetProjectRoot(_projectRoot);
             _stageAssets.RefreshProjectIndex(_projectRoot);
             _stageAssets.LogPendingIndexWarnings(_console);
@@ -361,7 +386,11 @@ public sealed unsafe class EditorApp
 
             _vfxWorkspace.Initialize(ref world, ref alloc, _stageAssets);
             _levelWorkspace.Initialize(ref world, ref alloc, _stageAssets, _projectRoot);
+            _levelWorkspace.SetAssetBrowserReference(_assetBrowser);
+            _levelWorkspace.SetExtensionHosts(_schemaRegistry, _pluginHost, () => EnsurePluginContext(_projectRoot));
             _uiWorkspace.Initialize(ref world, ref alloc, _stageAssets, _projectRoot);
+
+            ReloadSchemasAndPlugins(_projectRoot, buildCsproj: !captureMode && !_options.Headless);
 
             bool openedPrimaryLevel = false;
             if (!string.IsNullOrWhiteSpace(_options.OpenFile))
@@ -437,6 +466,7 @@ public sealed unsafe class EditorApp
                 bridgeData.PixelWidth = win.PixelWidth;
                 bridgeData.PixelHeight = win.PixelHeight;
 
+                ImGuiSdl3Input.ResetFrameCloseFlags();
                 PlatformSystem.PollEvents(ref win, ref world.Input, &ImGuiSdl3Input.OnRawSdlEvent, &bridgeData);
                 bool isWindowFocused = world.Input.IsWindowFocused;
                 if (!_wasWindowFocused && isWindowFocused)
@@ -451,7 +481,10 @@ public sealed unsafe class EditorApp
 
                 _wasWindowFocused = isWindowFocused;
 
-                if (win.Closed != 0)
+                bool mainCloseRequested = ImGuiSdl3Input.IsMultiViewportEnabled
+                    ? ImGuiSdl3Input.MainWindowCloseRequested
+                    : win.Closed != 0;
+                if (mainCloseRequested)
                 {
                     win.Closed = 0;
                     world.Input.QuitRequested = 0;
@@ -505,6 +538,11 @@ public sealed unsafe class EditorApp
 
             _playController.Dispose();
             _packController.Dispose();
+
+            CloseActiveCustomAsset();
+            _pluginHost.UnloadAll(waitForGcCollect: false, console: _console);
+            _pluginHost.Dispose();
+            _schemaRegistry.Clear();
 
             if (watchPtr != null)
             {
@@ -789,6 +827,14 @@ public sealed unsafe class EditorApp
         {
             _levelWorkspace.EnsureSynced(ref world, ref alloc, _stageAssets, projectRoot);
             _levelWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
+            if (_levelWorkspace.IsVfxPreviewPaused)
+            {
+                simDt = _levelWorkspace.ConsumeVfxStepFrame() ? (1f / 60f) : 0f;
+            }
+            else
+            {
+                simDt = dt * _levelWorkspace.VfxPreviewTimeScale;
+            }
         }
         else
         {
@@ -917,6 +963,13 @@ public sealed unsafe class EditorApp
 
         DrawPreferencesPanel();
 
+        if (_pluginHost.Windows.Count > 0)
+        {
+            _pluginHost.DrawWindows(EnsurePluginContext(projectRoot), _console);
+        }
+
+        FlushDeferredPluginRequests(ref world, ref alloc, projectRoot);
+
         if (EditorLayoutManager.DrawSaveLayoutModal(ref _layoutState, ref EditorPreferencesSystem.Current))
         {
             _console.Info($"Saved layout preset '{_layoutState.ActiveLayoutName}'.");
@@ -960,6 +1013,8 @@ public sealed unsafe class EditorApp
             captureWidth: captureToOffscreen ? (uint)_options.VerifyWidth : 0u,
             captureHeight: captureToOffscreen ? (uint)_options.VerifyHeight : 0u,
             waitForFence: waitForFence);
+
+        _imguiRenderer.RenderPlatformWindows(isHeadless: captureToOffscreen || _options.Headless);
     }
 
     private EditorShellState BuildShellState()
@@ -1027,7 +1082,7 @@ public sealed unsafe class EditorApp
         EditorShellActions shellActions = default;
 
         // 1. Main Menu Bar
-        EditorShellChrome.DrawMainMenuBar(in shellState, ref _layoutState, ref EditorPreferencesSystem.Current, ref shellActions);
+        EditorShellChrome.DrawMainMenuBar(in shellState, ref _layoutState, ref EditorPreferencesSystem.Current, ref shellActions, _pluginHost);
 
         // 2. Unity 7 3-Zone Global Main Toolbar directly below menu bar
         float topY = MathF.Max(mainViewport.Pos.Y + ImGui.GetFrameHeight(), mainViewport.WorkPos.Y);
@@ -1627,11 +1682,13 @@ public sealed unsafe class EditorApp
         _projectName = hasNewProj ? newProjectData.Name.ToString() : DeriveProjectNameFromDirectory(newRoot);
 
         _thumbnailCache.InvalidateAll();
+        CloseActiveCustomAsset();
         _assetBrowser.SetProjectRoot(_projectRoot);
         _stageAssets.RefreshProjectIndex(_projectRoot, ref world, reloadLoadedAssets: true);
         _stageAssets.LogPendingIndexWarnings(_console);
         _packController.RefreshStaleStatus(_projectRoot);
         _uiWorkspace.SetProjectRoot(_projectRoot);
+        ReloadSchemasAndPlugins(_projectRoot, buildCsproj: true);
 
         if (_activeWatchPtr != null)
         {
@@ -1685,11 +1742,19 @@ public sealed unsafe class EditorApp
             ref _layoutState,
             ref panels.Preferences,
             prefFlags,
+            _schemaRegistry,
+            _pluginHost,
             out bool themeOrStyleChanged,
             out bool resetLayoutRequested,
             out bool saveLayoutRequested,
             out EditorLayoutPreset? applyPresetRequested,
-            out string? loadUserLayoutRequested);
+            out string? loadUserLayoutRequested,
+            out bool reloadExtensionsRequested);
+
+        if (reloadExtensionsRequested)
+        {
+            ReloadSchemasAndPlugins(_projectRoot, buildCsproj: true);
+        }
 
         if (prevOpen != panels.Preferences)
         {
@@ -1782,9 +1847,12 @@ public sealed unsafe class EditorApp
         _commandPaletteItems.Add(new CommandPaletteItem("act:focus", "Focus Selected in Viewport", "Viewport", CommandPaletteCategory.Actions, EditorIcons.Focus, "F"));
         _commandPaletteItems.Add(new CommandPaletteItem("act:overlays_menu", "Open Viewport Overlays Menu", "Viewport", CommandPaletteCategory.Actions, EditorIcons.Eye, "`"));
         _commandPaletteItems.Add(new CommandPaletteItem("act:hot_reload", "Toggle Live Hot-Reload Watcher", "Tools", CommandPaletteCategory.Actions, EditorIcons.Radio));
+        _commandPaletteItems.Add(new CommandPaletteItem("act:reload_extensions", "Reload Editor Schemas & Plugins", "Extensions", CommandPaletteCategory.Actions, EditorIcons.Refresh));
         _commandPaletteItems.Add(new CommandPaletteItem("act:prefs", "Open Editor Preferences", "Edit", CommandPaletteCategory.Actions, EditorIcons.Settings, "Ctrl+,"));
         _commandPaletteItems.Add(new CommandPaletteItem("act:hist_back", "Selection History Back", "Navigation", CommandPaletteCategory.Actions, EditorIcons.ChevronLeft, "Ctrl+Shift+["));
         _commandPaletteItems.Add(new CommandPaletteItem("act:hist_fwd", "Selection History Forward", "Navigation", CommandPaletteCategory.Actions, EditorIcons.ChevronRight, "Ctrl+Shift+]"));
+
+        EditorCommandPalette.AppendPluginEntries(_commandPaletteItems, _pluginHost);
 
         // 2. Panels & Layouts
         _commandPaletteItems.Add(new CommandPaletteItem("panel:toggle_max", "Maximize / Restore Active Panel", "Window", CommandPaletteCategory.PanelsAndLayouts, EditorIcons.Maximize2, "Shift+Space"));
@@ -2007,6 +2075,26 @@ public sealed unsafe class EditorApp
                 MarkPreferencesModified();
                 break;
 
+            case "act:reload_extensions":
+                ReloadSchemasAndPlugins(projectRoot, buildCsproj: true);
+                break;
+
+            case "plugin:cmd":
+                if (!string.IsNullOrWhiteSpace(item.PayloadString))
+                {
+                    _pluginHost.TryExecuteCommand(item.PayloadString, EnsurePluginContext(projectRoot), _console);
+                }
+
+                break;
+
+            case "plugin:win":
+                if (!string.IsNullOrWhiteSpace(item.PayloadString))
+                {
+                    _pluginHost.ToggleWindow(item.PayloadString);
+                }
+
+                break;
+
             case "act:prefs":
                 OpenPreferencesPanel();
                 break;
@@ -2197,7 +2285,17 @@ public sealed unsafe class EditorApp
 
                     if (_assetBrowser.TrySelectAssetByPath(item.PayloadString, out ProjectAssetItem selectedAsset))
                     {
-                        if (IsSupportedAuthoringExtension(selectedAsset.FullPath))
+                        if (selectedAsset.Category == AssetCategory.Custom ||
+                            IsSupportedCustomAssetPath(selectedAsset.FullPath))
+                        {
+                            RequestGuardedAction(
+                                PendingDestructiveActionKind.OpenCustomAsset,
+                                ref world,
+                                ref alloc,
+                                projectRoot,
+                                targetPath: selectedAsset.FullPath);
+                        }
+                        else if (IsSupportedAuthoringExtension(selectedAsset.FullPath))
                         {
                             RequestGuardedAction(
                                 PendingDestructiveActionKind.OpenDocument,
@@ -2238,6 +2336,12 @@ public sealed unsafe class EditorApp
             _hasLastSelectionEntry = true;
             _lastSelectionEntry = current;
             _selectionHistory.Push(in current);
+
+            // When user selects a workspace object/node while inspecting a clean custom asset, return to Workspace Inspector
+            if (_showingCustomAssetInInspector && !IsCustomAssetDirty())
+            {
+                CloseActiveCustomAsset();
+            }
         }
     }
 
@@ -2350,22 +2454,48 @@ public sealed unsafe class EditorApp
         return null;
     }
 
-    private bool CanActiveWorkspaceUndo() => _activeWorkspace switch
+    private bool CanActiveWorkspaceUndo()
     {
-        EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanUndo : _vfxWorkspace.VfxDoc.Undo.CanUndo,
-        EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanUndo,
-        _ => _uiWorkspace.Doc.Undo.CanUndo,
-    };
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            return CanActiveCustomAssetUndo();
+        }
 
-    private bool CanActiveWorkspaceRedo() => _activeWorkspace switch
+        return _activeWorkspace switch
+        {
+            EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanUndo : _vfxWorkspace.VfxDoc.Undo.CanUndo,
+            EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanUndo,
+            _ => _uiWorkspace.Doc.Undo.CanUndo,
+        };
+    }
+
+    private bool CanActiveWorkspaceRedo()
     {
-        EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanRedo : _vfxWorkspace.VfxDoc.Undo.CanRedo,
-        EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanRedo,
-        _ => _uiWorkspace.Doc.Undo.CanRedo,
-    };
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            return CanActiveCustomAssetRedo();
+        }
+
+        return _activeWorkspace switch
+        {
+            EditorWorkspaceKind.VfxLook => _vfxWorkspace.IsLookTabActive ? _vfxWorkspace.LookDoc.Undo.CanRedo : _vfxWorkspace.VfxDoc.Undo.CanRedo,
+            EditorWorkspaceKind.Level => _levelWorkspace.TargetScene.Doc.Undo.CanRedo,
+            _ => _uiWorkspace.Doc.Undo.CanRedo,
+        };
+    }
 
     private bool IsActiveDocumentDirty()
     {
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            return IsCustomAssetDirty();
+        }
+
+        if (IsCustomAssetDirty())
+        {
+            return true;
+        }
+
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
             return _vfxWorkspace.VfxDoc.IsDirty || _vfxWorkspace.LookDoc.IsDirty;
@@ -2530,8 +2660,18 @@ public sealed unsafe class EditorApp
         if (EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Inspector, panels.Inspector))
         {
             ImGuiWindowFlags inspFlags = EditorLayoutManager.PreparePanelWindow(in _layoutState, EditorPanels.Inspector, _lastDockPos, _lastDockSize);
+            if (_focusInspectorNextFrame)
+            {
+                ImGui.SetNextWindowFocus();
+                _focusInspectorNextFrame = false;
+            }
+
             bool prevOpen = panels.Inspector;
-            if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
+            if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+            {
+                DrawCustomAssetInspectorPanel(ref world, ref alloc, ref panels.Inspector, inspFlags, projectRoot);
+            }
+            else if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
             {
                 _vfxWorkspace.DrawInspectorPanel(ref world, projectRoot, ref alloc, _stageAssets, ref panels.Inspector, _assetBrowser, inspFlags);
             }
@@ -2726,6 +2866,16 @@ public sealed unsafe class EditorApp
 
     private void PerformUndo(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            if (TryUndoActiveCustomAsset())
+            {
+                _console.Info("Undo applied.");
+            }
+
+            return;
+        }
+
         bool ok = _activeWorkspace switch
         {
             EditorWorkspaceKind.VfxLook => _vfxWorkspace.TryUndo(ref world, projectRoot, ref alloc, _stageAssets),
@@ -2741,6 +2891,16 @@ public sealed unsafe class EditorApp
 
     private void PerformRedo(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            if (TryRedoActiveCustomAsset())
+            {
+                _console.Info("Redo applied.");
+            }
+
+            return;
+        }
+
         bool ok = _activeWorkspace switch
         {
             EditorWorkspaceKind.VfxLook => _vfxWorkspace.TryRedo(ref world, projectRoot, ref alloc, _stageAssets),
@@ -2781,6 +2941,12 @@ public sealed unsafe class EditorApp
     internal void SaveActiveDocument(in EngineWorld world, string? projectRoot = null)
     {
         string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : _assetBrowser.ProjectRoot;
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            SaveActiveCustomAsset();
+            return;
+        }
+
         string err;
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
@@ -3117,6 +3283,11 @@ public sealed unsafe class EditorApp
             return true;
         }
 
+        if (IsCustomAssetDirty())
+        {
+            return true;
+        }
+
         for (int i = 0; i < _levelWorkspace.Scenes.Count; i++)
         {
             if (_levelWorkspace.Scenes[i].Doc.IsDirty)
@@ -3164,6 +3335,11 @@ public sealed unsafe class EditorApp
             labels.Add(_spriteSliceEditor.DisplayTargetLabel);
         }
 
+        if (IsCustomAssetDirty())
+        {
+            labels.Add($"Custom Asset: {GetActiveCustomAssetDisplayName()}");
+        }
+
         return labels;
     }
 
@@ -3203,6 +3379,7 @@ public sealed unsafe class EditorApp
         _saveAsSceneSlot = null;
         _saveAsModal = false;
         _spriteSliceEditor.CloseDiscard();
+        CloseActiveCustomAsset();
         _quitRequested = true;
     }
 
@@ -3337,6 +3514,18 @@ public sealed unsafe class EditorApp
             {
                 anyFailed = true;
                 _console.Error($"Save UI Layout failed: {err}");
+            }
+        }
+
+        if (IsCustomAssetDirty())
+        {
+            if (SaveActiveCustomAsset())
+            {
+                savedCount++;
+            }
+            else
+            {
+                anyFailed = true;
             }
         }
 
@@ -3487,6 +3676,23 @@ public sealed unsafe class EditorApp
             {
                 OpenDocumentFile(resolvedPath, ref world, ref alloc, projectRoot);
                 return false;
+            }
+        }
+        else if (kind == PendingDestructiveActionKind.OpenCustomAsset)
+        {
+            if (!TryResolveDocumentFilePath(projectRoot, resolvedPath, out string fullPath, out string pathErr))
+            {
+                _console.Error(pathErr);
+                return false;
+            }
+
+            resolvedPath = fullPath;
+            if (AreSameFilePath(GetActiveCustomAssetFilePath(), resolvedPath))
+            {
+                _showingCustomAssetInInspector = true;
+                _focusInspectorNextFrame = true;
+                EditorPreferencesSystem.Current.Panels.Inspector = true;
+                return true;
             }
         }
         else if (kind == PendingDestructiveActionKind.UnloadScene)
@@ -3652,6 +3858,15 @@ public sealed unsafe class EditorApp
                 }
 
                 break;
+
+            case PendingDestructiveActionKind.OpenCustomAsset:
+            case PendingDestructiveActionKind.CloseCustomAsset:
+                if (IsCustomAssetDirty())
+                {
+                    labels.Add($"Custom Asset: {GetActiveCustomAssetDisplayName()}");
+                }
+
+                break;
         }
 
         return labels;
@@ -3747,6 +3962,22 @@ public sealed unsafe class EditorApp
                 else if (action.TargetPath.EndsWith(".ui.json", StringComparison.OrdinalIgnoreCase))
                 {
                     SaveOrQueueUi(ref savedCount, ref anyFailed);
+                }
+
+                break;
+
+            case PendingDestructiveActionKind.OpenCustomAsset:
+            case PendingDestructiveActionKind.CloseCustomAsset:
+                if (IsCustomAssetDirty())
+                {
+                    if (SaveActiveCustomAsset())
+                    {
+                        savedCount++;
+                    }
+                    else
+                    {
+                        anyFailed = true;
+                    }
                 }
 
                 break;
@@ -3926,6 +4157,13 @@ public sealed unsafe class EditorApp
             case PendingDestructiveActionKind.OpenDocument:
                 return OpenDocumentFile(action.TargetPath, ref world, ref alloc, projectRoot);
 
+            case PendingDestructiveActionKind.OpenCustomAsset:
+                return OpenCustomAssetFile(action.TargetPath, projectRoot);
+
+            case PendingDestructiveActionKind.CloseCustomAsset:
+                CloseActiveCustomAsset();
+                return true;
+
             default:
                 return true;
         }
@@ -3939,6 +4177,8 @@ public sealed unsafe class EditorApp
         PendingDestructiveActionKind.NewUi => "Save changes before creating a new UI Layout?",
         PendingDestructiveActionKind.UnloadScene => "Save changes before unloading this scene?",
         PendingDestructiveActionKind.OpenDocument => "Save changes before opening another document?",
+        PendingDestructiveActionKind.OpenCustomAsset => "Save changes before opening another custom asset?",
+        PendingDestructiveActionKind.CloseCustomAsset => "Save changes before closing this custom asset?",
         _ => "Save changes before continuing?",
     };
 
@@ -4541,6 +4781,27 @@ public sealed unsafe class EditorApp
                 }
 
                 break;
+
+            case AssetBrowserActionKind.OpenCustomAsset:
+                RequestGuardedAction(
+                    PendingDestructiveActionKind.OpenCustomAsset,
+                    ref world,
+                    ref alloc,
+                    projectRoot,
+                    targetPath: action.Item.FullPath);
+                break;
+
+            case AssetBrowserActionKind.PluginContextAction:
+                if (!string.IsNullOrWhiteSpace(action.ExtraPayload))
+                {
+                    _pluginHost.TryExecuteAssetContextAction(
+                        action.ExtraPayload,
+                        EnsurePluginContext(projectRoot),
+                        action.Item.RelativePath,
+                        _console);
+                }
+
+                break;
         }
     }
 
@@ -5036,6 +5297,21 @@ public sealed unsafe class EditorApp
             }
         }
 
+        string editorPluginsDir = Path.Combine(fullRoot, "editor");
+        if (!_editorPluginsWatch.IsValid && Directory.Exists(editorPluginsDir))
+        {
+            _editorPluginsWatch = AssetWatchSystem.WatchDirectory(
+                watchPtr,
+                editorPluginsDir,
+                "*",
+                recursive: true,
+                flags: AssetWatchFlags.SkipBuildAndHiddenDirs);
+            if (_editorPluginsWatch.IsValid)
+            {
+                attachedAny = true;
+            }
+        }
+
         if (_assetsWatch.IsValid || _rawAssetsWatch.IsValid)
         {
             if (_projectWatch.IsValid)
@@ -5080,6 +5356,11 @@ public sealed unsafe class EditorApp
                 AssetWatchSystem.Unwatch(watchPtr, _rawAssetsWatch);
             }
 
+            if (_editorPluginsWatch.IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _editorPluginsWatch);
+            }
+
             if (_projectWatch.IsValid)
             {
                 AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
@@ -5088,6 +5369,7 @@ public sealed unsafe class EditorApp
 
         _assetsWatch = AssetWatchHandle.Invalid;
         _rawAssetsWatch = AssetWatchHandle.Invalid;
+        _editorPluginsWatch = AssetWatchHandle.Invalid;
         _projectWatch = AssetWatchHandle.Invalid;
         _watchedProjectRoot = string.Empty;
     }
@@ -5393,10 +5675,29 @@ public sealed unsafe class EditorApp
 
             if (!string.IsNullOrEmpty(full))
             {
-                if (full.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase) &&
-                    _stageAssets.InvalidateProjectShaderIfAffected(full, ref world))
+                if (full.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase))
                 {
+                    _stageAssets.InvalidateProjectShaderIfAffected(full, ref world);
+                    _vfxWorkspace.MarkAssetsDirty();
+                    _levelWorkspace.MarkSceneDirty();
                     _uiWorkspace.MarkAssetsDirty();
+                }
+
+                if (_schemaRegistry.TryHandleWatchedFileChanged(full, projectRoot, _console))
+                {
+                    RebindActiveSchemaAssetAfterReload();
+                }
+
+                BringProjectData effectiveProj = GetEffectiveProjectData(projectRoot);
+                bool hasEffectiveProj = _hasProjectData || effectiveProj.EditorPluginCount > 0;
+                if (_pluginHost.TryHandleWatchedFileChanged(full, projectRoot, in effectiveProj, hasEffectiveProj, _console))
+                {
+                    if (!string.IsNullOrEmpty(_activePluginAssetPath))
+                    {
+                        CloseActiveCustomAsset();
+                    }
+
+                    _levelWorkspace.MarkSceneDirty();
                 }
 
                 HandleHotReloadFileChanged(full, projectRoot, in world);
@@ -5554,6 +5855,26 @@ public sealed unsafe class EditorApp
             _levelWorkspace.TryRefreshReferencedTilemap(fullPath, projectRoot))
         {
             _console.Info($"[Hot-Reload] Refreshed level viewport from tilemap '{Path.GetFileName(fullPath)}'.");
+        }
+
+        if (_activeSchemaAssetDoc != null &&
+            AreSameFilePath(_activeSchemaAssetDoc.FilePath, fullPath))
+        {
+            if (_activeSchemaAssetDoc.IsDirty)
+            {
+                _console.Warn($"[Hot-Reload] Skipping auto-reload of custom asset '{_activeSchemaAssetDoc.DisplayName}' due to unsaved local edits.");
+            }
+            else if (File.Exists(fullPath))
+            {
+                if (_activeSchemaAssetDoc.TryLoadFromFile(fullPath, _activeSchemaAssetDoc.Schema, out string customErr))
+                {
+                    _console.Info($"[Hot-Reload] Reloaded custom asset '{_activeSchemaAssetDoc.DisplayName}'.");
+                }
+                else
+                {
+                    _console.Error($"[Hot-Reload] Failed to reload custom asset '{_activeSchemaAssetDoc.DisplayName}': {customErr}");
+                }
+            }
         }
     }
 
@@ -5796,6 +6117,14 @@ public sealed unsafe class EditorApp
             }
         }
 
+        if (IsCustomAssetDirty())
+        {
+            if (SaveActiveCustomAsset())
+            {
+                savedCount++;
+            }
+        }
+
         if (savedCount > 0)
         {
             _console.Info($"[Play] Auto-saved {savedCount} dirty document(s) before Play.");
@@ -6030,15 +6359,517 @@ public sealed unsafe class EditorApp
         _packController.StartPackAll(projectRoot, _console);
     }
 
-    private string GetActiveDocumentBanner() => _activeWorkspace switch
+    private string GetActiveDocumentBanner()
     {
-        EditorWorkspaceKind.VfxLook =>
-            $"VFX: {_vfxWorkspace.VfxDoc.DisplayName}{(_vfxWorkspace.VfxDoc.IsDirty ? "*" : "")}  |  Look: {_vfxWorkspace.LookDoc.DisplayName}{(_vfxWorkspace.LookDoc.IsDirty ? "*" : "")}",
-        EditorWorkspaceKind.Level =>
-            GetLevelDocumentBanner(),
-        _ =>
-            $"UI: {_uiWorkspace.Doc.DisplayName}{(_uiWorkspace.Doc.IsDirty ? "*" : "")}",
-    };
+        if (_showingCustomAssetInInspector && HasActiveCustomAsset)
+        {
+            string dirty = IsCustomAssetDirty() ? "*" : string.Empty;
+            return $"Asset: {GetActiveCustomAssetDisplayName()}{dirty}";
+        }
+
+        return _activeWorkspace switch
+        {
+            EditorWorkspaceKind.VfxLook =>
+                $"VFX: {_vfxWorkspace.VfxDoc.DisplayName}{(_vfxWorkspace.VfxDoc.IsDirty ? "*" : "")}  |  Look: {_vfxWorkspace.LookDoc.DisplayName}{(_vfxWorkspace.LookDoc.IsDirty ? "*" : "")}",
+            EditorWorkspaceKind.Level =>
+                GetLevelDocumentBanner(),
+            _ =>
+                $"UI: {_uiWorkspace.Doc.DisplayName}{(_uiWorkspace.Doc.IsDirty ? "*" : "")}",
+        };
+    }
+
+    private bool HasActiveCustomAsset => _activeSchemaAssetDoc != null || !string.IsNullOrEmpty(_activePluginAssetPath);
+
+    private EditorPluginContext EnsurePluginContext(string projectRoot)
+    {
+        string normalized = string.IsNullOrWhiteSpace(projectRoot)
+            ? string.Empty
+            : Path.GetFullPath(projectRoot);
+        if (_pluginContext != null && string.Equals(_pluginContextProjectRoot, normalized, StringComparison.Ordinal))
+        {
+            return _pluginContext;
+        }
+
+        _pluginContextProjectRoot = normalized;
+        _pluginContext = new EditorPluginContext(
+            projectRoot: normalized,
+            logInfo: msg => _console.Info(msg),
+            logWarn: msg => _console.Warn(msg),
+            logError: msg => _console.Error(msg),
+            requestSceneRefresh: () => _levelWorkspace.MarkSceneDirty(),
+            requestAssetBrowserRefresh: () => _pendingPluginAssetRefresh = true,
+            openAsset: relPath => _pendingPluginOpenAssetPath = relPath,
+            pushUndoSnapshot: _ =>
+            {
+                if (_activeWorkspace == EditorWorkspaceKind.Level)
+                {
+                    _levelWorkspace.TargetScene.Doc.CommitUndo();
+                }
+                else if (_activeWorkspace == EditorWorkspaceKind.Ui)
+                {
+                    _uiWorkspace.Doc.CommitUndo();
+                }
+                else
+                {
+                    _vfxWorkspace.VfxDoc.CommitUndo();
+                }
+            });
+        return _pluginContext;
+    }
+
+    private void ReloadSchemasAndPlugins(string projectRoot, bool? buildCsproj = null)
+    {
+        if (!string.IsNullOrEmpty(_activePluginAssetPath))
+        {
+            CloseActiveCustomAsset();
+        }
+
+        _schemaRegistry.Reload(projectRoot, _console);
+        RebindActiveSchemaAssetAfterReload();
+
+        BringProjectData effectiveProj = GetEffectiveProjectData(projectRoot);
+        bool hasEffectiveProj = _hasProjectData || effectiveProj.EditorPluginCount > 0;
+        _pluginHost.LoadForProject(projectRoot, in effectiveProj, hasEffectiveProj, _console, buildCsproj: buildCsproj);
+
+        _ = EnsurePluginContext(projectRoot);
+        _assetBrowser.SetExtensionProviders(_schemaRegistry, _pluginHost, _console);
+        _assetBrowser.Refresh();
+    }
+
+    private void RebindActiveSchemaAssetAfterReload()
+    {
+        if (_activeSchemaAssetDoc == null || string.IsNullOrWhiteSpace(_activeSchemaAssetDoc.FilePath))
+        {
+            return;
+        }
+
+        if (_schemaRegistry.TryFindAssetSchema(_activeSchemaAssetDoc.FilePath, out EditorSchemaDefinition? updated) &&
+            updated != null)
+        {
+            if (!_activeSchemaAssetDoc.IsDirty && File.Exists(_activeSchemaAssetDoc.FilePath))
+            {
+                _activeSchemaAssetDoc.TryLoadFromFile(_activeSchemaAssetDoc.FilePath, updated, out _);
+            }
+        }
+    }
+
+    private void FlushDeferredPluginRequests(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        if (_pendingPluginAssetRefresh)
+        {
+            _pendingPluginAssetRefresh = false;
+            _assetBrowser.Refresh();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_pendingPluginOpenAssetPath))
+        {
+            string target = _pendingPluginOpenAssetPath;
+            _pendingPluginOpenAssetPath = null;
+            if (TryResolveDocumentFilePath(projectRoot, target, out string fullPath, out string pathErr))
+            {
+                if (IsSupportedCustomAssetPath(fullPath))
+                {
+                    RequestGuardedAction(
+                        PendingDestructiveActionKind.OpenCustomAsset,
+                        ref world,
+                        ref alloc,
+                        projectRoot,
+                        targetPath: fullPath);
+                }
+                else
+                {
+                    RequestGuardedAction(
+                        PendingDestructiveActionKind.OpenDocument,
+                        ref world,
+                        ref alloc,
+                        projectRoot,
+                        targetPath: fullPath);
+                }
+            }
+            else
+            {
+                _console.Warn($"Plugin OpenAsset('{target}') failed: {pathErr}");
+            }
+        }
+    }
+
+    private bool IsSupportedCustomAssetPath(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || EditorSchemaRegistry.IsSchemaFilePath(fullPath))
+        {
+            return false;
+        }
+
+        return _pluginHost.HasAssetEditor(fullPath) || _schemaRegistry.TryFindAssetSchema(fullPath, out _);
+    }
+
+    private string? GetActiveCustomAssetFilePath()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.FilePath;
+        }
+
+        return _activePluginAssetPath;
+    }
+
+    private string GetActiveCustomAssetDisplayName()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.DisplayName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+        {
+            return Path.GetFileName(_activePluginAssetPath);
+        }
+
+        return "Custom Asset";
+    }
+
+    private bool IsCustomAssetDirty()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.IsDirty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+        {
+            bool ctxDirty = _activePluginAssetContext?.IsDirty ?? false;
+            bool pluginDirty = _pluginHost.IsAssetEditorDirty(_activePluginAssetExtension ?? _activePluginAssetPath, _console);
+            return ctxDirty || pluginDirty;
+        }
+
+        return false;
+    }
+
+    private bool CanActiveCustomAssetUndo()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.Undo.CanUndo;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+        {
+            return _activePluginAssetUndo.CanUndo;
+        }
+
+        return false;
+    }
+
+    private bool CanActiveCustomAssetRedo()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.Undo.CanRedo;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+        {
+            return _activePluginAssetUndo.CanRedo;
+        }
+
+        return false;
+    }
+
+    private bool TryUndoActiveCustomAsset()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.TryUndo();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath) &&
+            _activePluginAssetUndo.TryUndo(out byte[] snap))
+        {
+            string ext = _activePluginAssetExtension ?? _activePluginAssetPath;
+            if (_pluginHost.TryRestoreAssetEditorUndoSnapshot(ext, snap, _console))
+            {
+                if (_activePluginAssetContext != null)
+                {
+                    _activePluginAssetContext.IsDirty = true;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryRedoActiveCustomAsset()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            return _activeSchemaAssetDoc.TryRedo();
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath) &&
+            _activePluginAssetUndo.TryRedo(out byte[] snap))
+        {
+            string ext = _activePluginAssetExtension ?? _activePluginAssetPath;
+            if (_pluginHost.TryRestoreAssetEditorUndoSnapshot(ext, snap, _console))
+            {
+                if (_activePluginAssetContext != null)
+                {
+                    _activePluginAssetContext.IsDirty = true;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool SaveActiveCustomAsset()
+    {
+        if (_activeSchemaAssetDoc != null)
+        {
+            if (_activeSchemaAssetDoc.Save(out string err))
+            {
+                RecordInternalSave(_activeSchemaAssetDoc.FilePath);
+                _console.Info($"Saved custom asset: '{_activeSchemaAssetDoc.FilePath}'");
+                return true;
+            }
+
+            _console.Error($"Save custom asset failed: {err}");
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath) && _activePluginAssetContext != null)
+        {
+            string ext = _activePluginAssetExtension ?? _activePluginAssetPath;
+            if (_pluginHost.TrySaveAssetEditor(ext, _activePluginAssetContext, _activePluginAssetPath, _console))
+            {
+                _activePluginAssetContext.IsDirty = false;
+                RecordInternalSave(_activePluginAssetPath);
+                _console.Info($"Saved plugin asset: '{_activePluginAssetPath}'");
+                return true;
+            }
+
+            string errMsg = _activePluginAssetContext.LastError ?? "Plugin OnSave returned false.";
+            _console.Error($"Save plugin asset failed: {errMsg}");
+            return false;
+        }
+
+        return false;
+    }
+
+    private void CloseActiveCustomAsset()
+    {
+        if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+        {
+            string ext = _activePluginAssetExtension ?? _activePluginAssetPath;
+            _pluginHost.CloseAssetEditor(ext, _console);
+        }
+
+        _activeSchemaAssetDoc = null;
+        _activePluginAssetPath = null;
+        _activePluginAssetExtension = null;
+        _activePluginAssetDisplayName = null;
+        _activePluginAssetContext = null;
+        _showingCustomAssetInInspector = false;
+    }
+
+    private bool OpenCustomAssetFile(string fullPath, string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+        {
+            _console.Error($"Custom asset file not found: '{fullPath}'.");
+            return false;
+        }
+
+        string normalizedFull = Path.GetFullPath(fullPath);
+
+        // Tier 2 Plugin Asset Editor takes priority over Tier 1 JSON schema
+        if (_pluginHost.TryFindAssetEditor(normalizedFull, out EditorPluginAssetEditorInfo? editorInfo) &&
+            editorInfo != null &&
+            !editorInfo.IsFaulted)
+        {
+            CloseActiveCustomAsset();
+
+            string relPath = normalizedFull;
+            if (TryMakeRelativePathUnderRoot(projectRoot, normalizedFull, out string relPosix))
+            {
+                relPath = relPosix;
+            }
+
+            string ext = editorInfo.Extension;
+            var ctx = new EditorAssetEditorContext(
+                normalizedFull,
+                relPath,
+                EnsurePluginContext(projectRoot),
+                onNotifyModified: commitUndo =>
+                {
+                    if (commitUndo)
+                    {
+                        byte[]? snap = _pluginHost.TryCaptureAssetEditorUndoSnapshot(ext, _console);
+                        if (snap != null)
+                        {
+                            _activePluginAssetUndo.Push(snap);
+                        }
+                    }
+                });
+
+            if (!_pluginHost.TryLoadAssetEditor(ext, ctx, normalizedFull, _console))
+            {
+                string err = ctx.LastError ?? $"Plugin asset editor '{editorInfo.DisplayName}' failed to load '{Path.GetFileName(normalizedFull)}'.";
+                _console.Error(err);
+                return false;
+            }
+
+            byte[]? initSnap = _pluginHost.TryCaptureAssetEditorUndoSnapshot(ext, _console);
+            _activePluginAssetUndo.Reset(initSnap ?? Array.Empty<byte>());
+
+            _activePluginAssetPath = normalizedFull;
+            _activePluginAssetExtension = ext;
+            _activePluginAssetDisplayName = editorInfo.DisplayName;
+            _activePluginAssetContext = ctx;
+            _showingCustomAssetInInspector = true;
+            _focusInspectorNextFrame = true;
+            EditorPreferencesSystem.Current.Panels.Inspector = true;
+            _console.Info($"Opened custom asset '{Path.GetFileName(normalizedFull)}' with plugin editor '{editorInfo.DisplayName}'.");
+            return true;
+        }
+
+        // Tier 1 Declarative .bschema.json Custom JSON Asset Editor
+        if (_schemaRegistry.TryFindAssetSchema(normalizedFull, out EditorSchemaDefinition? schema) && schema != null)
+        {
+            CloseActiveCustomAsset();
+
+            var doc = new CustomJsonAssetDocument(schema);
+            if (!doc.TryLoadFromFile(normalizedFull, schema, out string err))
+            {
+                _console.Error(err);
+                return false;
+            }
+
+            _activeSchemaAssetDoc = doc;
+            _showingCustomAssetInInspector = true;
+            _focusInspectorNextFrame = true;
+            EditorPreferencesSystem.Current.Panels.Inspector = true;
+            _console.Info($"Opened custom JSON asset '{doc.DisplayName}' (schema '{schema.Title}').");
+            return true;
+        }
+
+        _console.Warn($"No custom asset editor or schema found for '{normalizedFull}'.");
+        return false;
+    }
+
+    private void DrawCustomAssetInspectorPanel(
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        ref bool isOpen,
+        ImGuiWindowFlags extraWindowFlags,
+        string projectRoot)
+    {
+        if (!ImGui.Begin(EditorPanels.Inspector, ref isOpen, extraWindowFlags))
+        {
+            ImGui.End();
+            return;
+        }
+
+        try
+        {
+            float scale = EditorTheme.ActiveScale;
+            float barH = MathF.Round(22f * scale);
+            bool dirty = IsCustomAssetDirty();
+
+            ImGui.AlignTextToFramePadding();
+            ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.AccentBright);
+            ImGui.TextUnformatted(EditorIcons.FileJson);
+            ImGui.PopStyleColor();
+            ImGui.SameLine(0f, 6f);
+            ImGui.TextUnformatted($"{GetActiveCustomAssetDisplayName()}{(dirty ? "*" : string.Empty)}");
+
+            float closeW = EditorUi.MeasureToolbarButtonWidth(EditorIcons.Close, "Close");
+            float rightX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - closeW;
+            if (rightX > ImGui.GetCursorPosX() + 6f)
+            {
+                ImGui.SameLine();
+                ImGui.SetCursorPosX(rightX);
+            }
+            else
+            {
+                ImGui.SameLine(0f, 6f);
+            }
+
+            if (EditorUi.ToolbarButton(
+                "CloseCustomAsset",
+                EditorIcons.Close,
+                "Close",
+                "Close custom asset and return to Workspace Inspector",
+                height: barH))
+            {
+                RequestGuardedAction(PendingDestructiveActionKind.CloseCustomAsset, ref world, ref alloc, projectRoot);
+            }
+
+            ImGui.Separator();
+            ImGui.Dummy(new Vector2(0f, 2f));
+
+            if (_activeSchemaAssetDoc != null)
+            {
+                bool wasDirty = _activeSchemaAssetDoc.IsDirty;
+                _schemaRegistry.DrawCustomJsonAssetInspector(_activeSchemaAssetDoc, _assetBrowser.Items, _console);
+                if (wasDirty && !_activeSchemaAssetDoc.IsDirty && !string.IsNullOrEmpty(_activeSchemaAssetDoc.FilePath))
+                {
+                    RecordInternalSave(_activeSchemaAssetDoc.FilePath);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(_activePluginAssetPath) && _activePluginAssetContext != null)
+            {
+                string title = !string.IsNullOrWhiteSpace(_activePluginAssetDisplayName)
+                    ? _activePluginAssetDisplayName
+                    : Path.GetFileName(_activePluginAssetPath);
+                string badge = dirty ? "Modified" : "Plugin Asset";
+                Vector4 badgeCol = dirty ? EditorTheme.Warning : EditorTheme.AccentPrimary;
+                EditorUi.DrawInspectorHeader(
+                    EditorIcons.Zap,
+                    EditorTheme.AccentBright,
+                    title,
+                    badge,
+                    badgeCol,
+                    _activePluginAssetContext.RelativePath);
+
+                if (EditorUi.ToolbarButton("PluginAssetSave", EditorIcons.Save, "Save", "Save custom asset (Ctrl+S)", height: barH))
+                {
+                    SaveActiveCustomAsset();
+                }
+
+                ImGui.SameLine(0f, 4f);
+                if (EditorUi.ToolbarButton("PluginAssetUndo", EditorIcons.Undo, null, "Undo (Ctrl+Z)", enabled: _activePluginAssetUndo.CanUndo, height: barH))
+                {
+                    TryUndoActiveCustomAsset();
+                }
+
+                ImGui.SameLine(0f, 4f);
+                if (EditorUi.ToolbarButton("PluginAssetRedo", EditorIcons.Redo, null, "Redo (Ctrl+Y)", enabled: _activePluginAssetUndo.CanRedo, height: barH))
+                {
+                    TryRedoActiveCustomAsset();
+                }
+
+                if (!string.IsNullOrWhiteSpace(_activePluginAssetContext.LastError))
+                {
+                    ImGui.Dummy(new Vector2(0f, 3f));
+                    ImGui.PushStyleColor(ImGuiCol.Text, EditorTheme.Danger);
+                    ImGui.TextWrapped(_activePluginAssetContext.LastError);
+                    ImGui.PopStyleColor();
+                }
+
+                ImGui.Dummy(new Vector2(0f, 4f));
+                string ext = _activePluginAssetExtension ?? _activePluginAssetPath;
+                _pluginHost.TryDrawAssetEditor(ext, _activePluginAssetContext, _console);
+            }
+        }
+        finally
+        {
+            ImGui.End();
+        }
+    }
 
     private string GetLevelDocumentBanner()
     {
@@ -9493,6 +10324,9 @@ public sealed unsafe class EditorApp
 
                 // 15e. Unity 7 UI Overhaul Self-Test (Preferences JSON/layouts/in-memory safety, Themes/Scale non-compounding, LayoutManager, CommandPalette fuzzy scorer, SelectionHistory, CLI QA flags)
                 RunUnity7UiOverhaulSelfTest(tempDir);
+
+                // 15f. Stage B Extensions, Schema/Plugin Host, Multi-Viewport Headless Gate & Drag-Drop Self-Test
+                RunStageBExtensionsAndMultiViewportSelfTest(tempDir);
 
                 // 16. Optional launch-project headless verification (e.g. BringEditor src/ShowcaseGame/ShowcaseGame.bproj --headless)
                 if (ShouldRunLaunchProjectHeadlessVerification(launchOptions))
@@ -19007,6 +19841,212 @@ public sealed unsafe class EditorApp
         if (liveAfter != liveBefore)
         {
             throw new InvalidOperationException($"RunHierarchicalVisibilitySelfTests leaked native memory (before={liveBefore}, after={liveAfter}).");
+        }
+    }
+
+    private static void RunStageBExtensionsAndMultiViewportSelfTest(string tempRoot)
+    {
+        long liveBefore = NativeMemoryTracker.LiveBytes;
+        string subRoot = Path.Combine(tempRoot, "stage_b_ext_mv");
+        string editorDir = Path.Combine(subRoot, "assets", "editor");
+        string dataDir = Path.Combine(subRoot, "assets", "data");
+        Directory.CreateDirectory(editorDir);
+        Directory.CreateDirectory(dataDir);
+
+        string markerSchemaPath = Path.Combine(editorDir, "spawner.bschema.json");
+        File.WriteAllText(
+            markerSchemaPath,
+            """
+            {
+              "schemaVersion": 1,
+              "id": "enemy_spawner",
+              "title": "Enemy Spawner",
+              "target": "marker",
+              "markerKind": "EnemySpawner",
+              "gizmo": { "shape": "wireSphere", "radiusProperty": "radius", "radius": 3.0 },
+              "fields": [
+                { "key": "radius", "label": "Radius", "type": "float", "default": 4.5, "min": 0.5, "max": 50.0 },
+                { "key": "waveCount", "label": "Waves", "type": "int", "default": 3 }
+              ]
+            }
+            """);
+
+        string assetSchemaPath = Path.Combine(editorDir, "waves.bschema.json");
+        File.WriteAllText(
+            assetSchemaPath,
+            """
+            {
+              "schemaVersion": 1,
+              "id": "wave_table",
+              "title": "Wave Table",
+              "target": "asset",
+              "extensions": [".wave.json"],
+              "fields": [
+                { "key": "title", "label": "Title", "type": "string", "default": "Wave 1" },
+                { "key": "difficulty", "label": "Difficulty", "type": "int", "default": 2 }
+              ]
+            }
+            """);
+
+        string waveFilePath = Path.Combine(dataDir, "arena.wave.json");
+        File.WriteAllText(waveFilePath, """{ "title": "Opening Wave", "difficulty": 1 }""");
+
+        var console = new EditorConsoleLog();
+        var schemaRegistry = new EditorSchemaRegistry();
+        var pluginHost = new EditorPluginHost();
+
+        EngineAllocators alloc = EngineAllocators.Create(
+            persistentBytes: 4 * 1024 * 1024,
+            frameBytes: 1024 * 1024,
+            scratchBytes: 2 * 1024 * 1024,
+            dynamicBytes: 512 * 1024);
+        EngineWorld world = default;
+        var stageAssets = new PreviewStageAssets();
+        var levelWs = new LevelWorkspace();
+
+        ImGuiContextPtr prevCtx = ImGui.GetCurrentContext();
+        ImGuiContextPtr testCtx = ImGui.CreateContext();
+        try
+        {
+            // 1. Multi-viewport must NEVER activate in headless / null-window mode
+            ImGui.SetCurrentContext(testCtx);
+            ImGuiSdl3Input.Initialize(nint.Zero, enableMultiViewport: true);
+            if (ImGuiSdl3Input.IsMultiViewportEnabled)
+            {
+                throw new InvalidOperationException("Stage B: Multi-viewport must stay disabled when mainWindow == nint.Zero.");
+            }
+
+            if (ImGuiSdl3Input.IsVideoDriverMultiViewportCapable("dummy") ||
+                ImGuiSdl3Input.IsVideoDriverMultiViewportCapable("offscreen") ||
+                ImGuiSdl3Input.IsVideoDriverMultiViewportCapable("wayland"))
+            {
+                throw new InvalidOperationException("Stage B: Unsupported video drivers must not report multi-viewport capability.");
+            }
+
+            // 2. Schema Registry load, CustomJsonAssetDocument round-trip + Undo/Redo, and AssetBrowser dynamic recognition
+            int loadedSchemas = schemaRegistry.Reload(subRoot, console);
+            if (loadedSchemas != 2 || !schemaRegistry.HasMarkerSchema("EnemySpawner"))
+            {
+                throw new InvalidOperationException($"Stage B: Expected 2 schemas including EnemySpawner, got {loadedSchemas}.");
+            }
+
+            if (!schemaRegistry.TryFindAssetSchema(waveFilePath, out EditorSchemaDefinition? waveSchema) || waveSchema == null)
+            {
+                throw new InvalidOperationException("Stage B: TryFindAssetSchema failed to match arena.wave.json.");
+            }
+
+            var customDoc = new CustomJsonAssetDocument(waveSchema);
+            if (!customDoc.TryLoadFromFile(waveFilePath, waveSchema, out string loadErr))
+            {
+                throw new InvalidOperationException($"Stage B: CustomJsonAssetDocument.TryLoadFromFile failed: {loadErr}");
+            }
+
+            customDoc.Root["difficulty"] = 5;
+            customDoc.CommitUndo();
+            if (!customDoc.IsDirty || !customDoc.TryUndo() || customDoc.Root["difficulty"]?.GetValue<int>() != 1)
+            {
+                throw new InvalidOperationException("Stage B: CustomJsonAssetDocument Undo failed.");
+            }
+
+            if (!customDoc.TryRedo() || customDoc.Root["difficulty"]?.GetValue<int>() != 5)
+            {
+                throw new InvalidOperationException("Stage B: CustomJsonAssetDocument Redo failed.");
+            }
+
+            if (!customDoc.Save(out string saveErr) || customDoc.IsDirty)
+            {
+                throw new InvalidOperationException($"Stage B: CustomJsonAssetDocument.Save failed: {saveErr}");
+            }
+
+            var assetBrowser = new AssetBrowserPanel();
+            assetBrowser.SetExtensionProviders(schemaRegistry, pluginHost, console);
+            assetBrowser.SetProjectRoot(subRoot);
+            if (!assetBrowser.TrySelectAssetByPath("assets/data/arena.wave.json", out ProjectAssetItem customItem) ||
+                customItem.Category != AssetCategory.Custom)
+            {
+                throw new InvalidOperationException("Stage B: AssetBrowserPanel did not classify arena.wave.json as AssetCategory.Custom.");
+            }
+
+            // 3. PluginHost clean initialization & shutdown on project without plugins
+            BringProjectData emptyProj = BringProjectData.Default;
+            int activePlugins = pluginHost.LoadForProject(subRoot, in emptyProj, hasProjectData: true, console, buildCsproj: false);
+            if (activePlugins != 0 || pluginHost.FaultedPluginCount != 0)
+            {
+                throw new InvalidOperationException($"Stage B: Unexpected plugin counts (active={activePlugins}, faulted={pluginHost.FaultedPluginCount}).");
+            }
+
+            // 4. LevelWorkspace live VFX playback state & drag-drop spawn + Undo verification
+            world = EngineWorld.Create(ref alloc.Persistent, maxEntities: 512, maxParticles: 1024);
+            stageAssets.Initialize(ref world, ref alloc);
+            levelWs.Initialize(ref world, ref alloc, stageAssets, subRoot);
+            levelWs.SetAssetBrowserReference(assetBrowser);
+            levelWs.SetExtensionHosts(schemaRegistry, pluginHost, () => new EditorPluginContext(subRoot));
+
+            levelWs.IsVfxPreviewPaused = true;
+            levelWs.VfxPreviewTimeScale = 0.5f;
+            if (!levelWs.IsVfxPreviewPaused || MathF.Abs(levelWs.VfxPreviewTimeScale - 0.5f) > 1e-4f || levelWs.ConsumeVfxStepFrame())
+            {
+                throw new InvalidOperationException("Stage B: LevelWorkspace VFX preview playback state mismatch.");
+            }
+
+            int beforeCount = levelWs.ActiveScene.Doc.Objects.Count;
+            Vec3 dropPos = new Vec3(3.5f, 0f, -2.0f);
+            if (!levelWs.TrySpawnDroppedAssetAtWorldPos("assets/vfx/spark.vfx.json", dropPos, ref world, assetBrowser, console))
+            {
+                throw new InvalidOperationException("Stage B: TrySpawnDroppedAssetAtWorldPos(.vfx.json) failed.");
+            }
+
+            if (levelWs.ActiveScene.Doc.Objects.Count != beforeCount + 1 ||
+                levelWs.ActiveScene.Doc.Objects[beforeCount].Kind != LevelObjectKind.ParticleEmitter ||
+                Vec3.Distance(levelWs.ActiveScene.Doc.Objects[beforeCount].Position, dropPos) > 1e-4f)
+            {
+                throw new InvalidOperationException("Stage B: Dropped .vfx.json did not spawn ParticleEmitter at expected world position.");
+            }
+
+            if (!levelWs.TryUndo() || levelWs.ActiveScene.Doc.Objects.Count != beforeCount)
+            {
+                throw new InvalidOperationException("Stage B: Undo after drag-drop spawn did not revert spawned object.");
+            }
+
+            if (!levelWs.TrySpawnDroppedAssetAtWorldPos("raw_assets/common/crate.glb", new Vec3(1f, 0f, 2f), ref world, assetBrowser, console) ||
+                levelWs.ActiveScene.Doc.Objects[beforeCount].Kind != LevelObjectKind.GltfModel)
+            {
+                throw new InvalidOperationException("Stage B: Dropped .glb did not spawn GltfModel.");
+            }
+
+            if (!levelWs.TrySpawnDroppedAssetAtWorldPos("raw_assets/common/hero.rig2d.json", new Vec3(2f, 0f, 0f), ref world, assetBrowser, console) ||
+                levelWs.ActiveScene.Doc.Objects[beforeCount + 1].Kind != LevelObjectKind.Rig2D)
+            {
+                throw new InvalidOperationException("Stage B: Dropped .rig2d.json did not spawn Rig2D.");
+            }
+
+            if (!levelWs.TrySpawnDroppedAssetAtWorldPos("raw_assets/common/icon.png", new Vec3(-1f, 0f, 0f), ref world, assetBrowser, console) ||
+                levelWs.ActiveScene.Doc.Objects[beforeCount + 2].Kind != LevelObjectKind.Sprite)
+            {
+                throw new InvalidOperationException("Stage B: Dropped .png did not spawn Sprite.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Stage B extensions, schema/plugin host, multi-viewport headless gate & drag-drop self-test PASSED (0 leaks).");
+        }
+        finally
+        {
+            pluginHost.UnloadAll(waitForGcCollect: false, console: console);
+            pluginHost.Dispose();
+            schemaRegistry.Clear();
+            levelWs.Dispose(ref world, ref alloc);
+            stageAssets.Dispose(ref world);
+            alloc.Dispose();
+            ImGuiSdl3Input.Shutdown();
+            ImGui.SetCurrentContext(testCtx);
+            ImGui.DestroyContext(testCtx);
+            ImGui.SetCurrentContext(prevCtx);
+            EditorTheme.ResetFontRefs();
+        }
+
+        long liveAfter = NativeMemoryTracker.LiveBytes;
+        if (liveAfter != liveBefore)
+        {
+            throw new InvalidOperationException($"RunStageBExtensionsAndMultiViewportSelfTest leaked native memory (before={liveBefore}, after={liveAfter}).");
         }
     }
 
