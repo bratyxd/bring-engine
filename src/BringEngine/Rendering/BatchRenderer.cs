@@ -4485,14 +4485,32 @@ public static unsafe class BatchRenderer
                 Vec4 uv1 = new Vec4(bcUv.X + col1 * bcUv.Z, bcUv.Y + row1 * bcUv.W, bcUv.Z, bcUv.W);
 
                 float blend = DetMath.Clamp01(pt.FrameBlend[p]);
+                ref readonly ParticleEmitterData emInst = ref pt.Emitters[es];
+                float stretchScale = (float.IsFinite(emInst.VelocityStretchScale) && emInst.VelocityStretchScale > 0f)
+                    ? emInst.VelocityStretchScale
+                    : (emInst.StretchedBillboard != 0 ? ParticleSystem.DefaultVelocityStretchScale : 0f);
+
+                float life = pt.Lifetime[p];
+                float safeLife = (float.IsFinite(life) && life > 1e-6f) ? life : 1f;
+                float normAge = DetMath.Clamp01(pt.Age[p] / safeLife);
+
+                float speedMult = (emInst.UseSpeedCurve != 0 && emInst.SpeedCurve.Count > 0)
+                    ? emInst.SpeedCurve.Evaluate(normAge)
+                    : 1f;
+                if (!float.IsFinite(speedMult))
+                {
+                    speedMult = 1f;
+                }
 
                 outParticles.Data[writeAt] = new ParticleGpuInstance
                 {
                     PosSize = new Vec4(pt.PosX[p], pt.PosY[p], pt.PosZ[p], pt.Size[p]),
                     Color = pt.Color[p],
                     UvRect = uv0,
-                    RotExtra = new Vec4(pt.Rotation[p], pt.Emitters[es].StretchedBillboard, blend, 0f),
+                    RotExtra = new Vec4(pt.Rotation[p], stretchScale, blend, 0f),
                     UvRectNext = uv1,
+                    Velocity = new Vec4(pt.VelX[p] * speedMult, pt.VelY[p] * speedMult, pt.VelZ[p] * speedMult, normAge),
+                    CustomParams = emInst.CustomParams,
                 };
             }
 

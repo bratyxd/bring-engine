@@ -107,11 +107,13 @@ public struct Rig2DVertexGpu
 [StructLayout(LayoutKind.Sequential)]
 public struct ParticleGpuInstance
 {
-    public Vec4 PosSize;
-    public ColorF Color;
-    public Vec4 UvRect;
-    public Vec4 RotExtra;   // x = rotation rad, y = stretchX, z = frameBlend [0..1], w = unused
-    public Vec4 UvRectNext; // (u0, v0, uW, vH) next flipbook frame for cross-frame blend
+    public Vec4 PosSize;       // offset 0  (16B): xyz = world position, w = quad size
+    public ColorF Color;       // offset 16 (16B): rgba (HDR rgb > 1.0 supported)
+    public Vec4 UvRect;        // offset 32 (16B): (u0, v0, uW, vH) current flipbook frame
+    public Vec4 RotExtra;      // offset 48 (16B): x = rotation rad, y = velocityStretchScale (0 = off), z = frameBlend [0..1], w = unused
+    public Vec4 UvRectNext;    // offset 64 (16B): (u0, v0, uW, vH) next flipbook frame for cross-frame blend
+    public Vec4 Velocity;      // offset 80 (16B): xyz = world velocity (m/s), w = normalizedAge [0..1]
+    public Vec4 CustomParams;  // offset 96 (16B): per-emitter custom shader params (total 112 bytes)
 }
 
 [StructLayout(LayoutKind.Sequential)]

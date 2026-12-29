@@ -88,6 +88,36 @@ public struct ParticleEmitterData
     public byte FlipbookBlend;         // 1 = compute NextFrameIndex & FrameBlend for smooth GPU cross-frame blend
     public ushort FlipbookFrameCount;  // 0 = AtlasColumns * AtlasRows; > 0 clamped to <= AtlasColumns * AtlasRows
     public float FlipbookFps;          // Used by Loop/Hold/PingPong; <= 0 falls back to frameCount / lifetime
+
+    // v2 Lifecycle, Emission, Stretch, Curves, Gradient & Burst Schedule (all unmanaged inline structs, 0 GC)
+    public Vec3 FollowOffset;          // Local-space offset applied when FollowEntity is valid
+    public float Duration;             // Seconds (<= 0 = infinite/continuous)
+    public byte Looping;               // 1 = loop when Duration > 0, 0 = one-shot
+    public float StartDelay;           // Seconds before emission/bursts begin
+    public byte Prewarm;               // 1 = deterministically fast-forward emitter at spawn
+    public float RateOverDistance;     // Particles emitted per world unit of emitter travel
+    public float DistanceAccumulator;  // Fractional remainder for RateOverDistance
+    public int PerEmitterMaxParticles; // 0 = unlimited within global ParticleTable capacity
+    public int ActiveParticleCount;    // Maintained in O(1) per spawn/remove for this emitter
+    public float StartRotationMin;     // Initial quad rotation min (rad); default 0
+    public float StartRotationMax;     // Initial quad rotation max (rad); default TwoPi
+    public float VelocityStretchScale; // 0 = off; > 0 = velocity-aligned stretch scale (legacy StretchedBillboard=1 -> 2.5)
+    public Vec4 CustomParams;          // Per-emitter custom shader parameters forwarded to ParticleGpuInstance
+
+    public byte UseColorGradient;      // 1 = evaluate ColorGradient over life; 0 = StartColor -> EndColor
+    public ColorGradient8 ColorGradient;
+    public byte UseSizeCurve;          // 1 = StartSize * SizeCurve.Evaluate(t); 0 = StartSize -> EndSize
+    public FloatCurve8 SizeCurve;
+    public byte UseSpeedCurve;         // 1 = multiply integration velocity by SpeedCurve.Evaluate(t)
+    public FloatCurve8 SpeedCurve;
+
+    public int BurstCount;             // Active scheduled burst count [0..8]
+    public ParticleBurstBuffer8 Bursts;
+    public ParticleBurstCursorBuffer8 BurstFiredCycles;
+
+    public float ElapsedTime;          // Total simulated time since emitter start/reset
+    public int LoopCount;              // Current completed loop index for finite looping emitters
+    public uint Seed;                  // Seed used for deterministic resets/scrubbing
 }
 
 /// <summary>
@@ -185,37 +215,68 @@ public unsafe struct ParticleTable
 
 public static unsafe class ParticleSystem
 {
-    public static ParticleEmitterData DefaultEmitter(Vec3 position, ulong seed = 1337) => new ParticleEmitterData
+    /// <summary>
+    /// Default velocity stretch multiplier used when legacy <c>StretchedBillboard = 1</c> is enabled
+    /// without an explicit <see cref="ParticleEmitterData.VelocityStretchScale"/>.
+    /// </summary>
+    public const float DefaultVelocityStretchScale = 2.5f;
+
+    private const int MaxFastForwardSteps = 12000;
+
+    public static ParticleEmitterData DefaultEmitter(Vec3 position, ulong seed = 1337)
     {
-        Shape = ParticleShape.Cone,
-        BlendMode = ParticleBlendMode.Additive,
-        Enabled = 1,
-        WorldSpace = 1,
-        AtlasColumns = 1,
-        AtlasRows = 1,
-        Position = position,
-        ShapeExtents = new Vec3(0.3f, 0.3f, 0.3f),
-        BaseDirection = Vec3.Up,
-        SpreadAngleRad = 0.5f,
-        EmitRate = 30f,
-        LifetimeMin = 0.4f,
-        LifetimeMax = 1.0f,
-        SpeedMin = 1.5f,
-        SpeedMax = 4.0f,
-        StartSizeMin = 0.18f,
-        StartSizeMax = 0.35f,
-        EndSizeMin = 0.02f,
-        EndSizeMax = 0.06f,
-        AngularVelMin = -2f,
-        AngularVelMax = 2f,
-        Gravity = new Vec3(0f, -3.5f, 0f),
-        Drag = 0.4f,
-        Turbulence = 0.25f,
-        StartColor = ColorF.Gold,
-        EndColor = new ColorF(1f, 0.2f, 0.05f, 0f),
-        LayerMask = 1u,
-        Rng = DetRng.Create(seed),
-    };
+        ColorF startColor = ColorF.Gold;
+        ColorF endColor = new ColorF(1f, 0.2f, 0.05f, 0f);
+        return new ParticleEmitterData
+        {
+            Shape = ParticleShape.Cone,
+            BlendMode = ParticleBlendMode.Additive,
+            Enabled = 1,
+            WorldSpace = 1,
+            AtlasColumns = 1,
+            AtlasRows = 1,
+            Position = position,
+            ShapeExtents = new Vec3(0.3f, 0.3f, 0.3f),
+            BaseDirection = Vec3.Up,
+            SpreadAngleRad = 0.5f,
+            EmitRate = 30f,
+            LifetimeMin = 0.4f,
+            LifetimeMax = 1.0f,
+            SpeedMin = 1.5f,
+            SpeedMax = 4.0f,
+            StartSizeMin = 0.18f,
+            StartSizeMax = 0.35f,
+            EndSizeMin = 0.02f,
+            EndSizeMax = 0.06f,
+            AngularVelMin = -2f,
+            AngularVelMax = 2f,
+            Gravity = new Vec3(0f, -3.5f, 0f),
+            Drag = 0.4f,
+            Turbulence = 0.25f,
+            StartColor = startColor,
+            EndColor = endColor,
+            LayerMask = 1u,
+            Rng = DetRng.Create(seed),
+            Duration = 0f,
+            Looping = 1,
+            StartDelay = 0f,
+            Prewarm = 0,
+            RateOverDistance = 0f,
+            PerEmitterMaxParticles = 0,
+            StartRotationMin = 0f,
+            StartRotationMax = DetMath.TwoPi,
+            VelocityStretchScale = 0f,
+            CustomParams = Vec4.Zero,
+            UseColorGradient = 0,
+            ColorGradient = ColorGradient8.DefaultTwoStop(startColor, endColor),
+            UseSizeCurve = 0,
+            SizeCurve = FloatCurve8.DefaultLinear(1f, 0.1f),
+            UseSpeedCurve = 0,
+            SpeedCurve = FloatCurve8.DefaultConstant(1f),
+            BurstCount = 0,
+            Seed = seed != 0UL ? (uint)seed : 1337u,
+        };
+    }
 
     /// <summary>
     /// Configures an emitter to slice a flipbook grid inside a packed atlas SpriteRegionData sub-rectangle.
@@ -256,6 +317,24 @@ public static unsafe class ParticleSystem
                 table.Emitters[i].Handle = h;
                 table.Emitters[i].OwnerScene = scene;
                 table.Emitters[i].PrevPosition = config.Position;
+                table.Emitters[i].ActiveParticleCount = 0;
+                table.Emitters[i].ElapsedTime = 0f;
+                table.Emitters[i].LoopCount = 0;
+                table.Emitters[i].DistanceAccumulator = 0f;
+                for (int b = 0; b < ParticleBurstEvent.MaxBursts; b++)
+                {
+                    table.Emitters[i].BurstFiredCycles[b] = 0;
+                }
+
+                if (table.Emitters[i].BurstCount < 0)
+                {
+                    table.Emitters[i].BurstCount = 0;
+                }
+                else if (table.Emitters[i].BurstCount > ParticleBurstEvent.MaxBursts)
+                {
+                    table.Emitters[i].BurstCount = ParticleBurstEvent.MaxBursts;
+                }
+
                 if (table.Emitters[i].AtlasColumns == 0)
                 {
                     table.Emitters[i].AtlasColumns = 1;
@@ -266,9 +345,19 @@ public static unsafe class ParticleSystem
                     table.Emitters[i].AtlasRows = 1;
                 }
 
+                if (table.Emitters[i].Seed == 0u)
+                {
+                    table.Emitters[i].Seed = (uint)((i + 1) * 7919);
+                }
+
                 if ((table.Emitters[i].Rng.S0 | table.Emitters[i].Rng.S1 | table.Emitters[i].Rng.S2 | table.Emitters[i].Rng.S3) == 0)
                 {
-                    table.Emitters[i].Rng = DetRng.Create((ulong)(i + 1) * 7919UL);
+                    table.Emitters[i].Rng = DetRng.Create(table.Emitters[i].Seed);
+                }
+
+                if (table.Emitters[i].Prewarm != 0 && table.Emitters[i].Enabled != 0)
+                {
+                    PrewarmEmitterInternal(ref table, i, 1f / 60f);
                 }
 
                 return h;
@@ -369,7 +458,240 @@ public static unsafe class ParticleSystem
                 SwapRemoveParticle(ref table, i);
             }
         }
+
+        table.Emitters[slot].ActiveParticleCount = 0;
         return true;
+    }
+
+    /// <summary>
+    /// Removes all live particles belonging to <paramref name="handle"/> without destroying the emitter (0 GC).
+    /// </summary>
+    public static int ClearEmitterParticles(ref ParticleTable table, EmitterHandle handle)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return 0;
+        }
+
+        ushort slot = (ushort)handle.Index;
+        int removed = 0;
+        for (int i = table.ParticleCount - 1; i >= 0; i--)
+        {
+            if (table.EmitterSlot[i] == slot)
+            {
+                SwapRemoveParticle(ref table, i);
+                removed++;
+            }
+        }
+
+        em->ActiveParticleCount = 0;
+        return removed;
+    }
+
+    /// <summary>
+    /// Resets an emitter's RNG, elapsed clock, burst cursors, accumulators, and clears its live particles (0 GC).
+    /// </summary>
+    public static bool ResetEmitterState(ref ParticleTable table, EmitterHandle handle, uint seed, int initialBurst = 0)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        ResetEmitterStateInternal(ref table, (int)handle.Index, seed, initialBurst);
+        return true;
+    }
+
+    /// <summary>
+    /// Deterministically resets <paramref name="handle"/> to <paramref name="seed"/> at t = 0 and fast-forwards
+    /// ONLY that emitter to <paramref name="targetTimeSeconds"/> in fixed increments of <paramref name="fixedStep"/>.
+    /// Does not disturb any other emitters in <paramref name="table"/>. Zero GC allocations.
+    /// </summary>
+    public static bool ReseedAndFastForward(
+        ref ParticleTable table,
+        EmitterHandle handle,
+        uint seed,
+        float targetTimeSeconds,
+        float fixedStep = 1f / 60f,
+        int initialBurst = 0)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        int slot = (int)handle.Index;
+        ResetEmitterStateInternal(ref table, slot, seed, initialBurst);
+        FastForwardEmitterInternal(ref table, slot, targetTimeSeconds, fixedStep);
+        return true;
+    }
+
+    /// <summary>
+    /// Deterministically resets and prewarms <paramref name="handle"/> across one full duration cycle
+    /// (or <c>max(LifetimeMax, 1s)</c> when <see cref="ParticleEmitterData.Duration"/> &lt;= 0). Zero GC allocations.
+    /// </summary>
+    public static bool PrewarmEmitter(ref ParticleTable table, EmitterHandle handle, float fixedStep = 1f / 60f, int initialBurst = 0)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return false;
+        }
+
+        int slot = (int)handle.Index;
+        uint seed = em->Seed != 0u ? em->Seed : 1337u;
+        ResetEmitterStateInternal(ref table, slot, seed, initialBurst);
+        PrewarmEmitterInternal(ref table, slot, fixedStep);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the number of currently alive particles owned by <paramref name="handle"/> in O(1) time.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int GetEmitterActiveParticleCount(in ParticleTable table, EmitterHandle handle)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        return em != null ? em->ActiveParticleCount : 0;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="handle"/> is a finite non-looping emitter whose emission window has completed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsEmitterFinished(in ParticleTable table, EmitterHandle handle)
+    {
+        ParticleEmitterData* em = TryGetEmitter(in table, handle);
+        if (em == null)
+        {
+            return true;
+        }
+
+        if (!float.IsFinite(em->Duration) || em->Duration <= 0f || em->Looping != 0)
+        {
+            return false;
+        }
+
+        float delay = (float.IsFinite(em->StartDelay) && em->StartDelay > 0f) ? em->StartDelay : 0f;
+        return em->ElapsedTime >= delay + em->Duration;
+    }
+
+    private static void ResetEmitterStateInternal(ref ParticleTable table, int slot, uint seed, int initialBurst)
+    {
+        ushort uSlot = (ushort)slot;
+        for (int i = table.ParticleCount - 1; i >= 0; i--)
+        {
+            if (table.EmitterSlot[i] == uSlot)
+            {
+                SwapRemoveParticle(ref table, i);
+            }
+        }
+
+        ref ParticleEmitterData em = ref table.Emitters[slot];
+        uint effectiveSeed = seed != 0u ? seed : 1337u;
+        em.Seed = effectiveSeed;
+        em.Rng = DetRng.Create(effectiveSeed);
+        em.ActiveParticleCount = 0;
+        em.ElapsedTime = 0f;
+        em.LoopCount = 0;
+        em.EmitAccumulator = 0f;
+        em.DistanceAccumulator = 0f;
+        em.PrevPosition = em.Position;
+        em.PendingBurst = initialBurst > 0 ? initialBurst : 0;
+        for (int b = 0; b < ParticleBurstEvent.MaxBursts; b++)
+        {
+            em.BurstFiredCycles[b] = 0;
+        }
+    }
+
+    private static void PrewarmEmitterInternal(ref ParticleTable table, int slot, float fixedStep)
+    {
+        ref ParticleEmitterData em = ref table.Emitters[slot];
+        float delay = (float.IsFinite(em.StartDelay) && em.StartDelay > 0f) ? em.StartDelay : 0f;
+        float fallbackDur = (float.IsFinite(em.LifetimeMax) && em.LifetimeMax > 1f) ? em.LifetimeMax : 1f;
+        float baseDur = (float.IsFinite(em.Duration) && em.Duration > 0f) ? em.Duration : fallbackDur;
+        FastForwardEmitterInternal(ref table, slot, delay + baseDur, fixedStep);
+    }
+
+    private static void FastForwardEmitterInternal(ref ParticleTable table, int slot, float targetTimeSeconds, float fixedStep)
+    {
+        float target = (float.IsFinite(targetTimeSeconds) && targetTimeSeconds > 0f) ? targetTimeSeconds : 0f;
+        if (target <= 0f)
+        {
+            StepSingleEmitter(ref table, slot, 0f);
+            return;
+        }
+
+        float step = (float.IsFinite(fixedStep) && fixedStep >= 1e-4f) ? fixedStep : (1f / 60f);
+        double stepsD = Math.Floor((double)target / (double)step);
+        int fullSteps;
+        float rem;
+        if (!double.IsFinite(stepsD) || stepsD > MaxFastForwardSteps)
+        {
+            fullSteps = MaxFastForwardSteps;
+            step = target / MaxFastForwardSteps;
+            rem = 0f;
+        }
+        else
+        {
+            fullSteps = (int)stepsD;
+            rem = target - fullSteps * step;
+        }
+
+        for (int k = 0; k < fullSteps; k++)
+        {
+            StepSingleEmitter(ref table, slot, step);
+        }
+
+        if (rem > 1e-6f)
+        {
+            StepSingleEmitter(ref table, slot, rem);
+        }
+    }
+
+    private static void StepSingleEmitter(ref ParticleTable t, int slot, float dt)
+    {
+        if (!float.IsFinite(dt) || dt < 0f || slot < 0 || slot >= t.EmitterCapacity || t.EmitterAlive[slot] == 0)
+        {
+            return;
+        }
+
+        ref ParticleEmitterData em = ref t.Emitters[slot];
+        Vec3 pos = em.Position;
+        em.PrevPosition = pos;
+        EmitForEmitter(ref t, (ushort)slot, ref em, dt, pos, pos);
+
+        ushort uSlot = (ushort)slot;
+        int i = 0;
+        while (i < t.ParticleCount)
+        {
+            if (t.EmitterSlot[i] != uSlot)
+            {
+                i++;
+                continue;
+            }
+
+            float age = t.Age[i] + dt;
+            if (age >= t.Lifetime[i])
+            {
+                SwapRemoveParticle(ref t, i);
+                continue;
+            }
+
+            t.Age[i] = age;
+            i++;
+        }
+
+        for (int p = 0; p < t.ParticleCount; p++)
+        {
+            if (t.EmitterSlot[p] == uSlot)
+            {
+                IntegrateSingleParticle(ref t, p, dt);
+            }
+        }
     }
 
     public static void DestroyByScene(ref ParticleTable table, SceneId scene)
@@ -386,6 +708,12 @@ public static unsafe class ParticleSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void SwapRemoveParticle(ref ParticleTable t, int idx)
     {
+        ushort removedSlot = t.EmitterSlot[idx];
+        if (removedSlot < (ushort)t.EmitterCapacity && t.Emitters[removedSlot].ActiveParticleCount > 0)
+        {
+            t.Emitters[removedSlot].ActiveParticleCount--;
+        }
+
         int last = --t.ParticleCount;
         if (idx == last)
         {
@@ -426,14 +754,36 @@ public static unsafe class ParticleSystem
             : gridFrames;
     }
 
-    private static void SpawnParticle(ref ParticleTable t, ushort emitterSlot, ref ParticleEmitterData em)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetEmitterAvailableCapacity(in ParticleTable t, in ParticleEmitterData em)
+    {
+        int avail = t.ParticleCapacity - t.ParticleCount;
+        if (em.PerEmitterMaxParticles > 0)
+        {
+            int localAvail = em.PerEmitterMaxParticles - em.ActiveParticleCount;
+            if (localAvail < avail)
+            {
+                avail = localAvail;
+            }
+        }
+
+        return avail > 0 ? avail : 0;
+    }
+
+    private static void SpawnParticle(ref ParticleTable t, ushort emitterSlot, ref ParticleEmitterData em, Vec3 spawnOrigin)
     {
         if (t.ParticleCount >= t.ParticleCapacity)
         {
             return;
         }
 
+        if (em.PerEmitterMaxParticles > 0 && em.ActiveParticleCount >= em.PerEmitterMaxParticles)
+        {
+            return;
+        }
+
         int idx = t.ParticleCount++;
+        em.ActiveParticleCount++;
 
         Vec3 offset = Vec3.Zero;
         switch (em.Shape)
@@ -468,13 +818,25 @@ public static unsafe class ParticleSystem
             Vec3 randVec = em.Rng.NextUnitSphere();
             dir = Vec3.Lerp(dir, randVec, DetMath.Clamp01(em.SpreadAngleRad / DetMath.Pi)).Normalized();
         }
+
         float speed = em.Rng.NextRange(em.SpeedMin, em.SpeedMax);
         Vec3 vel = dir * speed;
 
-        Vec3 p = em.Position + offset;
+        Vec3 p = spawnOrigin + offset;
         float startSz = em.Rng.NextRange(em.StartSizeMin, em.StartSizeMax);
         float endSz = em.Rng.NextRange(em.EndSizeMin, em.EndSizeMax);
         float life = DetMath.Max(0.02f, em.Rng.NextRange(em.LifetimeMin, em.LifetimeMax));
+
+        float initialSize = startSz;
+        if (em.UseSizeCurve != 0 && em.SizeCurve.Count > 0)
+        {
+            float curveSz = startSz * em.SizeCurve.Evaluate(0f);
+            initialSize = float.IsFinite(curveSz) ? DetMath.Max(0f, curveSz) : DetMath.Max(0f, startSz);
+        }
+
+        ColorF initialColor = (em.UseColorGradient != 0 && em.ColorGradient.Count > 0)
+            ? em.ColorGradient.EvaluateColorF(0f)
+            : em.StartColor;
 
         t.PosX[idx] = p.X;
         t.PosY[idx] = p.Y;
@@ -484,14 +846,14 @@ public static unsafe class ParticleSystem
         t.VelZ[idx] = vel.Z;
         t.StartSize[idx] = startSz;
         t.EndSize[idx] = endSz;
-        t.Size[idx] = startSz;
-        t.Rotation[idx] = em.Rng.NextRange(0f, DetMath.TwoPi);
+        t.Size[idx] = initialSize;
+        t.Rotation[idx] = em.Rng.NextRange(em.StartRotationMin, em.StartRotationMax);
         t.AngularVel[idx] = em.Rng.NextRange(em.AngularVelMin, em.AngularVelMax);
         t.Age[idx] = 0f;
         t.Lifetime[idx] = life;
         t.StartColor[idx] = em.StartColor;
         t.EndColor[idx] = em.EndColor;
-        t.Color[idx] = em.StartColor;
+        t.Color[idx] = initialColor;
         t.EmitterSlot[idx] = emitterSlot;
 
         int activeFrames = ResolveActiveFlipbookFrames(in em);
@@ -531,222 +893,528 @@ public static unsafe class ParticleSystem
 
         for (int i = begin; i < end; i++)
         {
-            float age = t.Age[i];
-            float life = t.Lifetime[i];
-            ushort eslot = t.EmitterSlot[i];
-            ref ParticleEmitterData em = ref t.Emitters[eslot];
+            IntegrateSingleParticle(ref t, i, dt);
+        }
+    }
 
-            float dragFactor = DetMath.Max(0f, 1f - em.Drag * dt);
-            float vx = (t.VelX[i] + em.Gravity.X * dt) * dragFactor;
-            float vy = (t.VelY[i] + em.Gravity.Y * dt) * dragFactor;
-            float vz = (t.VelZ[i] + em.Gravity.Z * dt) * dragFactor;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void IntegrateSingleParticle(ref ParticleTable t, int i, float dt)
+    {
+        float age = t.Age[i];
+        float life = t.Lifetime[i];
+        ushort eslot = t.EmitterSlot[i];
+        ref ParticleEmitterData em = ref t.Emitters[eslot];
 
-            if (em.Turbulence > 0f)
-            {
-                float phase = age * 5.7f + i * 0.37f;
-                vx += DetMath.Sin(phase) * em.Turbulence * dt;
-                vy += DetMath.Cos(phase * 1.3f) * em.Turbulence * dt;
-                vz += DetMath.Sin(phase * 0.8f + 2.1f) * em.Turbulence * dt;
-            }
+        float dragFactor = DetMath.Max(0f, 1f - em.Drag * dt);
+        float vx = (t.VelX[i] + em.Gravity.X * dt) * dragFactor;
+        float vy = (t.VelY[i] + em.Gravity.Y * dt) * dragFactor;
+        float vz = (t.VelZ[i] + em.Gravity.Z * dt) * dragFactor;
 
-            t.VelX[i] = vx;
-            t.VelY[i] = vy;
-            t.VelZ[i] = vz;
+        if (em.Turbulence > 0f)
+        {
+            float phase = age * 5.7f + i * 0.37f;
+            vx += DetMath.Sin(phase) * em.Turbulence * dt;
+            vy += DetMath.Cos(phase * 1.3f) * em.Turbulence * dt;
+            vz += DetMath.Sin(phase * 0.8f + 2.1f) * em.Turbulence * dt;
+        }
 
-            t.PosX[i] += vx * dt;
-            t.PosY[i] += vy * dt;
-            t.PosZ[i] += vz * dt;
-            t.Rotation[i] += t.AngularVel[i] * dt;
+        t.VelX[i] = vx;
+        t.VelY[i] = vy;
+        t.VelZ[i] = vz;
 
-            float safeLife = (float.IsFinite(life) && life > 1e-6f) ? life : 1f;
-            float norm = DetMath.Clamp01(age / safeLife);
+        float safeLife = (float.IsFinite(life) && life > 1e-6f) ? life : 1f;
+        float norm = DetMath.Clamp01(age / safeLife);
+
+        float speedMult = (em.UseSpeedCurve != 0 && em.SpeedCurve.Count > 0)
+            ? em.SpeedCurve.Evaluate(norm)
+            : 1f;
+        if (!float.IsFinite(speedMult))
+        {
+            speedMult = 1f;
+        }
+
+        t.PosX[i] += vx * speedMult * dt;
+        t.PosY[i] += vy * speedMult * dt;
+        t.PosZ[i] += vz * speedMult * dt;
+        t.Rotation[i] += t.AngularVel[i] * dt;
+
+        if (em.UseSizeCurve != 0 && em.SizeCurve.Count > 0)
+        {
+            float curveSz = t.StartSize[i] * em.SizeCurve.Evaluate(norm);
+            t.Size[i] = float.IsFinite(curveSz) ? DetMath.Max(0f, curveSz) : DetMath.Max(0f, t.StartSize[i]);
+        }
+        else
+        {
             t.Size[i] = DetMath.Lerp(t.StartSize[i], t.EndSize[i], norm);
+        }
+
+        if (em.UseColorGradient != 0 && em.ColorGradient.Count > 0)
+        {
+            t.Color[i] = em.ColorGradient.EvaluateColorF(norm);
+        }
+        else
+        {
             t.Color[i] = ColorF.Lerp(t.StartColor[i], t.EndColor[i], norm);
+        }
 
-            int activeFrames = ResolveActiveFlipbookFrames(in em);
-            if (activeFrames > 1)
+        int activeFrames = ResolveActiveFlipbookFrames(in em);
+        if (activeFrames > 1)
+        {
+            bool doBlend = em.FlipbookBlend != 0;
+            int startOff = t.StartFrameOffset[i];
+            int f0 = 0;
+            int f1 = 0;
+            float blend = 0f;
+
+            switch (em.FlipbookMode)
             {
-                bool doBlend = em.FlipbookBlend != 0;
-                int startOff = t.StartFrameOffset[i];
-                int f0 = 0;
-                int f1 = 0;
-                float blend = 0f;
-
-                switch (em.FlipbookMode)
+                case ParticleFlipbookMode.RandomStatic:
                 {
-                    case ParticleFlipbookMode.RandomStatic:
+                    int usable = activeFrames > 256 ? 256 : activeFrames;
+                    f0 = startOff < usable ? startOff : (usable - 1);
+                    f1 = f0;
+                    blend = 0f;
+                    break;
+                }
+                case ParticleFlipbookMode.Hold:
+                {
+                    int usable = activeFrames > 256 ? 256 : activeFrames;
+                    int maxF = usable - 1;
+                    float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
+                        ? em.FlipbookFps
+                        : (usable / safeLife);
+                    double rawD = (double)startOff + (double)age * (double)fps;
+                    if (!double.IsFinite(rawD) || rawD <= 0.0)
                     {
-                        int usable = activeFrames > 256 ? 256 : activeFrames;
-                        f0 = startOff < usable ? startOff : (usable - 1);
-                        f1 = f0;
+                        f0 = 0;
+                        f1 = 0;
                         blend = 0f;
-                        break;
                     }
-                    case ParticleFlipbookMode.Hold:
+                    else if (rawD >= (double)maxF)
+                    {
+                        f0 = maxF;
+                        f1 = maxF;
+                        blend = 0f;
+                    }
+                    else
+                    {
+                        double fl = Math.Floor(rawD);
+                        f0 = (int)fl;
+                        f1 = f0 + 1;
+                        blend = doBlend ? (float)(rawD - fl) : 0f;
+                    }
+                    break;
+                }
+                case ParticleFlipbookMode.Loop:
+                {
+                    int usable = activeFrames > 256 ? 256 : activeFrames;
+                    float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
+                        ? em.FlipbookFps
+                        : (usable / safeLife);
+                    double rawD = (double)startOff + (double)age * (double)fps;
+                    if (!double.IsFinite(rawD))
+                    {
+                        rawD = 0.0;
+                    }
+
+                    double fl = Math.Floor(rawD);
+                    double mod = fl % usable;
+                    if (mod < 0.0)
+                    {
+                        mod += usable;
+                    }
+
+                    f0 = (int)mod;
+                    if (f0 < 0)
+                    {
+                        f0 = 0;
+                    }
+                    else if (f0 >= usable)
+                    {
+                        f0 = usable - 1;
+                    }
+
+                    f1 = (f0 + 1) % usable;
+                    blend = doBlend ? (float)(rawD - fl) : 0f;
+                    break;
+                }
+                case ParticleFlipbookMode.PingPong:
+                {
+                    int usable = activeFrames > 256 ? 256 : activeFrames;
+                    int period = 2 * (usable - 1);
+                    float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
+                        ? em.FlipbookFps
+                        : (usable / safeLife);
+                    double rawD = (double)startOff + (double)age * (double)fps;
+                    if (!double.IsFinite(rawD))
+                    {
+                        rawD = 0.0;
+                    }
+
+                    double fl = Math.Floor(rawD);
+                    double mod = fl % period;
+                    if (mod < 0.0)
+                    {
+                        mod += period;
+                    }
+
+                    int idx0 = (int)mod;
+                    if (idx0 < 0)
+                    {
+                        idx0 = 0;
+                    }
+                    else if (idx0 >= period)
+                    {
+                        idx0 = period - 1;
+                    }
+
+                    int idx1 = (idx0 + 1) % period;
+                    f0 = idx0 < usable ? idx0 : (period - idx0);
+                    f1 = idx1 < usable ? idx1 : (period - idx1);
+                    blend = doBlend ? (float)(rawD - fl) : 0f;
+                    break;
+                }
+                default: // ParticleFlipbookMode.OverLifetime
+                {
+                    if (!doBlend && em.FlipbookRandomStart == 0)
+                    {
+                        int maxFrame = activeFrames - 1;
+                        if (maxFrame > 255)
+                        {
+                            maxFrame = 255;
+                        }
+
+                        int frame = (int)(norm * activeFrames);
+                        if (frame < 0)
+                        {
+                            frame = 0;
+                        }
+                        else if (frame > maxFrame)
+                        {
+                            frame = maxFrame;
+                        }
+
+                        f0 = frame;
+                        f1 = frame;
+                        blend = 0f;
+                    }
+                    else
                     {
                         int usable = activeFrames > 256 ? 256 : activeFrames;
                         int maxF = usable - 1;
-                        float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
-                            ? em.FlipbookFps
-                            : (usable / safeLife);
-                        double rawD = (double)startOff + (double)age * (double)fps;
-                        if (!double.IsFinite(rawD) || rawD <= 0.0)
+                        if (em.FlipbookRandomStart != 0)
                         {
-                            f0 = 0;
-                            f1 = 0;
-                            blend = 0f;
-                        }
-                        else if (rawD >= (double)maxF)
-                        {
-                            f0 = maxF;
-                            f1 = maxF;
-                            blend = 0f;
+                            float scaled = startOff + norm * usable;
+                            float fl = MathF.Floor(scaled);
+                            int i0 = (int)fl;
+                            f0 = ((i0 % usable) + usable) % usable;
+                            f1 = (f0 + 1) % usable;
+                            blend = doBlend ? (scaled - fl) : 0f;
                         }
                         else
                         {
-                            double fl = Math.Floor(rawD);
-                            f0 = (int)fl;
-                            f1 = f0 + 1;
-                            blend = doBlend ? (float)(rawD - fl) : 0f;
+                            float scaled = norm * maxF;
+                            f0 = (int)scaled;
+                            if (f0 < 0)
+                            {
+                                f0 = 0;
+                            }
+                            else if (f0 > maxF)
+                            {
+                                f0 = maxF;
+                            }
+
+                            f1 = f0 < maxF ? f0 + 1 : maxF;
+                            blend = f0 < maxF ? (scaled - f0) : 0f;
                         }
-                        break;
                     }
-                    case ParticleFlipbookMode.Loop:
-                    {
-                        int usable = activeFrames > 256 ? 256 : activeFrames;
-                        float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
-                            ? em.FlipbookFps
-                            : (usable / safeLife);
-                        double rawD = (double)startOff + (double)age * (double)fps;
-                        if (!double.IsFinite(rawD))
-                        {
-                            rawD = 0.0;
-                        }
+                    break;
+                }
+            }
 
-                        double fl = Math.Floor(rawD);
-                        double mod = fl % usable;
-                        if (mod < 0.0)
-                        {
-                            mod += usable;
-                        }
+            t.FrameIndex[i] = (byte)f0;
+            t.NextFrameIndex[i] = (byte)f1;
+            t.FrameBlend[i] = doBlend ? DetMath.Clamp01(blend) : 0f;
+        }
+        else
+        {
+            t.FrameIndex[i] = 0;
+            t.NextFrameIndex[i] = 0;
+            t.FrameBlend[i] = 0f;
+        }
+    }
 
-                        f0 = (int)mod;
-                        if (f0 < 0)
-                        {
-                            f0 = 0;
-                        }
-                        else if (f0 >= usable)
-                        {
-                            f0 = usable - 1;
-                        }
+    private static void FireScheduledBurstsUpTo(
+        ref ParticleTable t,
+        ushort slot,
+        ref ParticleEmitterData em,
+        int burstCount,
+        float limitTime,
+        bool strictLess)
+    {
+        for (int b = 0; b < burstCount; b++)
+        {
+            ParticleBurstEvent ev = em.Bursts[b];
+            if (ev.Count <= 0 || !float.IsFinite(ev.Time) || ev.Time < 0f)
+            {
+                continue;
+            }
 
-                        f1 = (f0 + 1) % usable;
-                        blend = doBlend ? (float)(rawD - fl) : 0f;
-                        break;
-                    }
-                    case ParticleFlipbookMode.PingPong:
-                    {
-                        int usable = activeFrames > 256 ? 256 : activeFrames;
-                        int period = 2 * (usable - 1);
-                        float fps = (float.IsFinite(em.FlipbookFps) && em.FlipbookFps > 0f)
-                            ? em.FlipbookFps
-                            : (usable / safeLife);
-                        double rawD = (double)startOff + (double)age * (double)fps;
-                        if (!double.IsFinite(rawD))
-                        {
-                            rawD = 0.0;
-                        }
+            int maxCycles = ev.Cycles == 0 ? int.MaxValue : (ev.Cycles < 0 ? 0 : ev.Cycles);
+            float interval = (float.IsFinite(ev.Interval) && ev.Interval > 0f) ? ev.Interval : 0f;
+            if (interval <= 0f && maxCycles > 1)
+            {
+                maxCycles = 1;
+            }
 
-                        double fl = Math.Floor(rawD);
-                        double mod = fl % period;
-                        if (mod < 0.0)
-                        {
-                            mod += period;
-                        }
+            int fired = em.BurstFiredCycles[b];
+            if (fired < 0)
+            {
+                fired = 0;
+            }
 
-                        int idx0 = (int)mod;
-                        if (idx0 < 0)
-                        {
-                            idx0 = 0;
-                        }
-                        else if (idx0 >= period)
-                        {
-                            idx0 = period - 1;
-                        }
-
-                        int idx1 = (idx0 + 1) % period;
-                        f0 = idx0 < usable ? idx0 : (period - idx0);
-                        f1 = idx1 < usable ? idx1 : (period - idx1);
-                        blend = doBlend ? (float)(rawD - fl) : 0f;
-                        break;
-                    }
-                    default: // ParticleFlipbookMode.OverLifetime
-                    {
-                        if (!doBlend && em.FlipbookRandomStart == 0)
-                        {
-                            int maxFrame = activeFrames - 1;
-                            if (maxFrame > 255)
-                            {
-                                maxFrame = 255;
-                            }
-
-                            int frame = (int)(norm * activeFrames);
-                            if (frame < 0)
-                            {
-                                frame = 0;
-                            }
-                            else if (frame > maxFrame)
-                            {
-                                frame = maxFrame;
-                            }
-
-                            f0 = frame;
-                            f1 = frame;
-                            blend = 0f;
-                        }
-                        else
-                        {
-                            int usable = activeFrames > 256 ? 256 : activeFrames;
-                            int maxF = usable - 1;
-                            if (em.FlipbookRandomStart != 0)
-                            {
-                                float scaled = startOff + norm * usable;
-                                float fl = MathF.Floor(scaled);
-                                int i0 = (int)fl;
-                                f0 = ((i0 % usable) + usable) % usable;
-                                f1 = (f0 + 1) % usable;
-                                blend = doBlend ? (scaled - fl) : 0f;
-                            }
-                            else
-                            {
-                                float scaled = norm * maxF;
-                                f0 = (int)scaled;
-                                if (f0 < 0)
-                                {
-                                    f0 = 0;
-                                }
-                                else if (f0 > maxF)
-                                {
-                                    f0 = maxF;
-                                }
-
-                                f1 = f0 < maxF ? f0 + 1 : maxF;
-                                blend = f0 < maxF ? (scaled - f0) : 0f;
-                            }
-                        }
-                        break;
-                    }
+            int guard = 0;
+            while (fired < maxCycles && guard < 1024)
+            {
+                float triggerTime = ev.Time + fired * interval;
+                bool ready = strictLess ? (triggerTime < limitTime - 1e-6f) : (triggerTime <= limitTime + 1e-6f);
+                if (!ready)
+                {
+                    break;
                 }
 
-                t.FrameIndex[i] = (byte)f0;
-                t.NextFrameIndex[i] = (byte)f1;
-                t.FrameBlend[i] = doBlend ? DetMath.Clamp01(blend) : 0f;
+                fired++;
+                guard++;
+
+                float prob = float.IsFinite(ev.Probability) ? ev.Probability : 0f;
+                bool shouldFire = prob >= 1f || (prob > 0f && em.Rng.NextFloat01() < prob);
+                if (!shouldFire)
+                {
+                    continue;
+                }
+
+                int avail = GetEmitterAvailableCapacity(in t, in em);
+                int toSpawn = ev.Count > avail ? avail : ev.Count;
+                for (int k = 0; k < toSpawn; k++)
+                {
+                    SpawnParticle(ref t, slot, ref em, em.Position);
+                }
+            }
+
+            em.BurstFiredCycles[b] = fired;
+        }
+    }
+
+    private static void EmitForEmitter(
+        ref ParticleTable t,
+        ushort slot,
+        ref ParticleEmitterData em,
+        float dt,
+        Vec3 prevPos,
+        Vec3 currPos)
+    {
+        float prevTotal = (float.IsFinite(em.ElapsedTime) && em.ElapsedTime >= 0f) ? em.ElapsedTime : 0f;
+        float nextTotal = prevTotal + dt;
+        if (!float.IsFinite(nextTotal))
+        {
+            nextTotal = prevTotal;
+        }
+
+        em.ElapsedTime = nextTotal;
+
+        float delay = (float.IsFinite(em.StartDelay) && em.StartDelay > 0f) ? em.StartDelay : 0f;
+        if (nextTotal < delay - 1e-6f)
+        {
+            return;
+        }
+
+        float activePrev = prevTotal - delay;
+        float activeEnd = nextTotal - delay;
+        if (activeEnd < 0f)
+        {
+            activeEnd = 0f;
+        }
+
+        float dur = (float.IsFinite(em.Duration) && em.Duration > 0f) ? em.Duration : 0f;
+        bool finiteNonLoop = dur > 0f && em.Looping == 0;
+        bool emissionActive = !finiteNonLoop || activePrev < dur;
+
+        float activeDt;
+        if (!emissionActive)
+        {
+            activeDt = 0f;
+        }
+        else if (finiteNonLoop)
+        {
+            float winStart = activePrev > 0f ? activePrev : 0f;
+            float winEnd = activeEnd < dur ? activeEnd : dur;
+            activeDt = winEnd > winStart ? (winEnd - winStart) : 0f;
+        }
+        else
+        {
+            float winStart = activePrev > 0f ? activePrev : 0f;
+            activeDt = activeEnd > winStart ? (activeEnd - winStart) : 0f;
+        }
+
+        // Manual / Initial PendingBurst
+        if (em.PendingBurst > 0)
+        {
+            int burst = em.PendingBurst;
+            em.PendingBurst = 0;
+            int avail = GetEmitterAvailableCapacity(in t, in em);
+            if (burst > avail)
+            {
+                burst = avail;
+            }
+
+            for (int b = 0; b < burst; b++)
+            {
+                SpawnParticle(ref t, slot, ref em, currPos);
+            }
+        }
+
+        if (em.Enabled == 0 || !emissionActive)
+        {
+            return;
+        }
+
+        // Scheduled bursts
+        int burstCount = em.BurstCount;
+        if (burstCount > 0)
+        {
+            if (burstCount > ParticleBurstEvent.MaxBursts)
+            {
+                burstCount = ParticleBurstEvent.MaxBursts;
+            }
+
+            if (dur <= 0f)
+            {
+                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, activeEnd, strictLess: false);
+            }
+            else if (finiteNonLoop)
+            {
+                float winEnd = activeEnd < dur ? activeEnd : dur;
+                FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, winEnd, strictLess: false);
             }
             else
             {
-                t.FrameIndex[i] = 0;
-                t.NextFrameIndex[i] = 0;
-                t.FrameBlend[i] = 0f;
+                int targetLoop = (int)MathF.Floor(activeEnd / dur);
+                if (targetLoop < em.LoopCount)
+                {
+                    em.LoopCount = targetLoop;
+                }
+
+                if (targetLoop - em.LoopCount > 64)
+                {
+                    em.LoopCount = targetLoop - 64;
+                    for (int b = 0; b < burstCount; b++)
+                    {
+                        em.BurstFiredCycles[b] = 0;
+                    }
+                }
+
+                for (int loop = em.LoopCount; loop <= targetLoop; loop++)
+                {
+                    if (loop < targetLoop)
+                    {
+                        FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, dur, strictLess: true);
+                        for (int b = 0; b < burstCount; b++)
+                        {
+                            em.BurstFiredCycles[b] = 0;
+                        }
+                    }
+                    else
+                    {
+                        float localEnd = activeEnd - targetLoop * dur;
+                        if (localEnd < 0f)
+                        {
+                            localEnd = 0f;
+                        }
+
+                        FireScheduledBurstsUpTo(ref t, slot, ref em, burstCount, localEnd, strictLess: false);
+                    }
+                }
+
+                em.LoopCount = targetLoop;
+            }
+        }
+
+        // Rate over time
+        if (activeDt > 0f && float.IsFinite(em.EmitRate) && em.EmitRate > 0f)
+        {
+            if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
+            {
+                em.EmitAccumulator = 0f;
+            }
+
+            em.EmitAccumulator += em.EmitRate * activeDt;
+            if (!float.IsFinite(em.EmitAccumulator))
+            {
+                int avail = GetEmitterAvailableCapacity(in t, in em);
+                em.EmitAccumulator = 0f;
+                for (int k = 0; k < avail; k++)
+                {
+                    SpawnParticle(ref t, slot, ref em, currPos);
+                }
+            }
+            else if (em.EmitAccumulator >= 1f)
+            {
+                int avail = GetEmitterAvailableCapacity(in t, in em);
+                float whole = MathF.Floor(em.EmitAccumulator);
+                int spawnCount = whole > avail ? avail : (int)whole;
+                em.EmitAccumulator = whole > avail ? (em.EmitAccumulator - whole) : (em.EmitAccumulator - spawnCount);
+                if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
+                {
+                    em.EmitAccumulator = 0f;
+                }
+
+                for (int k = 0; k < spawnCount; k++)
+                {
+                    SpawnParticle(ref t, slot, ref em, currPos);
+                }
+            }
+        }
+
+        // Rate over distance
+        if (float.IsFinite(em.RateOverDistance) && em.RateOverDistance > 0f)
+        {
+            float dist = (currPos - prevPos).Length();
+            if (float.IsFinite(dist) && dist > 1e-6f)
+            {
+                float effectiveDist = (dt > 0f && activeDt < dt) ? (dist * (activeDt / dt)) : dist;
+                if (!float.IsFinite(em.DistanceAccumulator) || em.DistanceAccumulator < 0f)
+                {
+                    em.DistanceAccumulator = 0f;
+                }
+
+                em.DistanceAccumulator += em.RateOverDistance * effectiveDist;
+                if (!float.IsFinite(em.DistanceAccumulator))
+                {
+                    int avail = GetEmitterAvailableCapacity(in t, in em);
+                    em.DistanceAccumulator = 0f;
+                    for (int k = 0; k < avail; k++)
+                    {
+                        SpawnParticle(ref t, slot, ref em, currPos);
+                    }
+                }
+                else if (em.DistanceAccumulator >= 1f)
+                {
+                    int avail = GetEmitterAvailableCapacity(in t, in em);
+                    float whole = MathF.Floor(em.DistanceAccumulator);
+                    int spawnCount = whole > avail ? avail : (int)whole;
+                    em.DistanceAccumulator = whole > avail ? (em.DistanceAccumulator - whole) : (em.DistanceAccumulator - spawnCount);
+                    if (!float.IsFinite(em.DistanceAccumulator) || em.DistanceAccumulator < 0f)
+                    {
+                        em.DistanceAccumulator = 0f;
+                    }
+
+                    for (int k = 0; k < spawnCount; k++)
+                    {
+                        float frac = em.WorldSpace != 0 ? ((k + 1f) / spawnCount) : 1f;
+                        Vec3 spawnPos = Vec3.Lerp(prevPos, currPos, frac);
+                        SpawnParticle(ref t, slot, ref em, spawnPos);
+                    }
+                }
             }
         }
     }
@@ -772,13 +1440,21 @@ public static unsafe class ParticleSystem
             }
 
             ref ParticleEmitterData em = ref t.Emitters[s];
+            Vec3 prevPos = em.PrevPosition;
 
             if (em.FollowEntity.IsValid)
             {
                 int td = TransformSystem.GetDenseIndex(in transforms, em.FollowEntity);
                 if (td >= 0)
                 {
-                    em.Position = transforms.WorldPosition[td];
+                    if (em.FollowOffset.X != 0f || em.FollowOffset.Y != 0f || em.FollowOffset.Z != 0f)
+                    {
+                        em.Position = Mat4.TransformPoint(in transforms.WorldMatrix[td], em.FollowOffset);
+                    }
+                    else
+                    {
+                        em.Position = transforms.WorldPosition[td];
+                    }
                 }
             }
 
@@ -786,7 +1462,7 @@ public static unsafe class ParticleSystem
             // (tracks both FollowEntity and manual em->Position updates via PrevPosition)
             if (em.WorldSpace == 0)
             {
-                Vec3 delta = em.Position - em.PrevPosition;
+                Vec3 delta = em.Position - prevPos;
                 if (delta.LengthSq() > 0f)
                 {
                     for (int pIdx = 0; pIdx < t.ParticleCount; pIdx++)
@@ -800,58 +1476,11 @@ public static unsafe class ParticleSystem
                     }
                 }
             }
-            em.PrevPosition = em.Position;
 
-            if (em.PendingBurst > 0)
-            {
-                int burst = em.PendingBurst;
-                em.PendingBurst = 0;
-                int avail = t.ParticleCapacity - t.ParticleCount;
-                if (burst > avail)
-                {
-                    burst = avail;
-                }
+            Vec3 currPos = em.Position;
+            em.PrevPosition = currPos;
 
-                for (int b = 0; b < burst; b++)
-                {
-                    SpawnParticle(ref t, (ushort)s, ref em);
-                }
-            }
-
-            if (em.Enabled != 0 && float.IsFinite(em.EmitRate) && em.EmitRate > 0f)
-            {
-                if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
-                {
-                    em.EmitAccumulator = 0f;
-                }
-
-                em.EmitAccumulator += em.EmitRate * dt;
-                if (!float.IsFinite(em.EmitAccumulator))
-                {
-                    int avail = t.ParticleCapacity - t.ParticleCount;
-                    em.EmitAccumulator = 0f;
-                    for (int k = 0; k < avail; k++)
-                    {
-                        SpawnParticle(ref t, (ushort)s, ref em);
-                    }
-                }
-                else if (em.EmitAccumulator >= 1f)
-                {
-                    int avail = t.ParticleCapacity - t.ParticleCount;
-                    float whole = MathF.Floor(em.EmitAccumulator);
-                    int spawnCount = whole > avail ? avail : (int)whole;
-                    em.EmitAccumulator = whole > avail ? (em.EmitAccumulator - whole) : (em.EmitAccumulator - spawnCount);
-                    if (!float.IsFinite(em.EmitAccumulator) || em.EmitAccumulator < 0f)
-                    {
-                        em.EmitAccumulator = 0f;
-                    }
-
-                    for (int k = 0; k < spawnCount; k++)
-                    {
-                        SpawnParticle(ref t, (ushort)s, ref em);
-                    }
-                }
-            }
+            EmitForEmitter(ref t, (ushort)s, ref em, dt, prevPos, currPos);
         }
 
         // 2. Advance ages & swap-remove expired particles sequentially (preserves exact dense layout)

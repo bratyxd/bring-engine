@@ -10,6 +10,7 @@ using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
+using BringEngine.Rendering.Gpu;
 using BringEngine.Simulation.Camera;
 using BringEngine.Simulation.Particles;
 using BringEngine.Simulation.RenderData;
@@ -482,7 +483,8 @@ public static unsafe class LevelDataSystem
         ref LinearArena tempArena,
         EntityId* outObjectEntities = null,
         int outObjectEntitiesCap = 0,
-        string? baseDir = null)
+        string? baseDir = null,
+        GpuContext* gpu = null)
     {
         LevelInstanceSummary summary = default;
         if (level.Objects == null || level.ObjectCount <= 0)
@@ -691,20 +693,18 @@ public static unsafe class LevelDataSystem
                                 string relStr = obj.AssetName.ToString();
                                 if (PackCompressionSystem.TryResolveSafeRelativePath(baseDir, relStr, out string safePath) &&
                                     File.Exists(safePath) &&
-                                    VfxDataSystem.TryLoadFromFile(safePath, out VfxPresetData preset, out _))
+                                    VfxDataSystem.TryLoadCompoundFromFile(safePath, out VfxCompoundData compound, out _))
                                 {
-                                    if (effectiveVisible == 0)
-                                    {
-                                        preset.Enabled = 0;
-                                        preset.InitialBurst = 0;
-                                    }
-
-                                    if (obj.LayerMask != 0u)
-                                    {
-                                        preset.LayerMask = obj.LayerMask;
-                                    }
-
-                                    VfxDataSystem.SpawnEmitter(ref world, in preset, worldPos, ownerScene, followEntity: entity);
+                                    VfxCompoundInstance spawned = VfxDataSystem.SpawnCompound(
+                                        ref world,
+                                        in compound,
+                                        worldPos,
+                                        ownerScene,
+                                        followEntity: entity,
+                                        gpu: gpu,
+                                        overrideLayerMask: obj.LayerMask,
+                                        forceDisabled: effectiveVisible == 0);
+                                    summary.SpawnedEmitters += spawned.Count;
                                     spawnedFromPreset = true;
                                 }
                             }
@@ -733,9 +733,9 @@ public static unsafe class LevelDataSystem
                             }
 
                             ParticleSystem.CreateEmitter(ref world.Particles, in em, ownerScene);
+                            summary.SpawnedEmitters++;
                         }
 
-                        summary.SpawnedEmitters++;
                         break;
                     }
 
