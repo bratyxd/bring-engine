@@ -19,11 +19,11 @@ Bring Engine separates **visual authoring** from **runtime gameplay simulation**
 
 Namespace: `BringEngine.Assets.Data` ([`VfxLookData.cs`](../../src/BringEngine/Assets/Data/VfxLookData.cs)).
 
-- **`VfxPresetData` & `VfxDataSystem`**:
-  - Maps 1:1 to `ParticleEmitterData` fields plus stable asset keys (`TextureName`, `SpriteRegionName`, `CustomShaderName`).
-  - `TryLoadFromFile` / `TryLoadFromBytes` / `SerializeToUtf8` / `SaveToFile` (atomic `.tmp` + move).
-  - `VfxDataSystem.SpawnEmitter(ref world, in preset, position, ownerScene, followEntity, GpuContext* gpu = null)` resolves `SpriteRegionName` or `TextureName` (and `CustomShaderName` when `gpu != null`) and triggers `InitialBurst`.
-  - `VfxDataSystem.ApplyToEmitter(ref world, emitterHandle, in preset, GpuContext* gpu = null)` updates an active emitter **in-place with 0 GC allocations** (resolving `CustomShaderName` when `gpu != null`) without clobbering `Position`, `FollowEntity`, `OwnerScene`, or `Rng` — ideal for live hot-reload.
+- **`VfxPresetData`, `VfxCompoundData` & `VfxDataSystem`** (`CurrentSchemaVersion = 2`; full details in [`09-particles-and-shaders.md`](09-particles-and-shaders.md)):
+  - Maps 1:1 to Particle System v2 `ParticleEmitterData` fields (HDR `ColorGradient8`, `FloatCurve8` size/speed curves, up to 8 scheduled `ParticleBurstEvent`s, `Duration`/`Looping`/`StartDelay`/`Prewarm`/`RateOverDistance`/`PerEmitterMaxParticles`, `VelocityStretchScale`, `CustomParams`) plus stable asset keys (`TextureName`, `SpriteRegionName`, `CustomShaderName`).
+  - Supports both v1/v2 single-emitter `.vfx.json` and compound multi-emitter `.vfx.json` (`VfxCompoundData` with up to 8 `VfxLayerData` layers under `"layers"` or `"emitters"`, each with `LocalOffset` and `Enabled`).
+  - `TryLoadFromFile` / `TryLoadFromBytes` / `TryLoadCompoundFromFile` / `TryLoadCompoundFromBytes` / `SerializeToUtf8` / `SerializeCompoundToUtf8` / `SaveToFile` / `SaveCompoundToFile` (atomic `.tmp` + move).
+  - Zero-GC runtime APIs: `SpawnEmitter`, `ApplyToEmitter` (in-place hot-update preserving `Position`, `FollowEntity`, `OwnerScene`, and `Rng`), `SpawnCompound`, `SyncCompound`, `DestroyCompound`, and `ReseedAndFastForwardCompound` (deterministic timeline scrubbing).
 - **`LookPresetData` & `LookDataSystem`**:
   - Serializes complete `SceneLighting` (sun direction/color/intensity, sky/ground ambient, fog, directional shadow map parameters, 4 point lights) + `PostFxSettings` (HDR, Bloom, tone-mapping, color grading, vignette, custom post-FX shader key).
   - `LookDataSystem.ApplyTo(in preset, out lighting, out postFx)` (or overload taking `GpuContext*` to resolve `CustomPostFxShaderName`).
@@ -160,11 +160,14 @@ Every Bring Engine game project can declare an Unreal-style root `<ProjectName>.
   "project_file": "ShowcaseGame.csproj",
   "game_exe": "",
   "startup_scene": "assets/scenes/arena.blevel.json",
-  "default_workspace": "level"
+  "default_workspace": "level",
+  "editor_plugins": [
+    "editor/MyGame.Editor/MyGame.Editor.csproj"
+  ]
 }
 ```
 
-- **Unmanaged data struct (`BringProjectData`)**: `[StructLayout(LayoutKind.Sequential)]` struct (`SchemaVersion`, `Name`, normalized `EngineVersion` without leading `'v'`, `ProjectFile`, `GameExe`, `StartupScene`, `DefaultWorkspace` = `Level` | `Vfx` | `Ui`). Legacy v1 `AssetsDir` (`"assets_dir"`) and `RawAssetsDir` (`"raw_assets_dir"`) fields are **deprecated and ignored at runtime**: `TryLoadFromBytes` / `TryLoadFromFile` continue to tolerate them on read for v1 backwards compatibility, while `SerializeToUtf8` omits them so the canonical 3-folder layout (`raw_assets/`, `assets/`, `bundles/`) is the single source of truth.
+- **Unmanaged data struct (`BringProjectData`)**: `[StructLayout(LayoutKind.Sequential)]` struct (`SchemaVersion`, `Name`, normalized `EngineVersion` without leading `'v'`, `ProjectFile`, `GameExe`, `StartupScene`, `DefaultWorkspace` = `Level` | `Vfx` | `Ui`, plus optional `EditorPlugins` / `EditorPluginCount` holding up to `MaxEditorPlugins = 16` `.csproj` or `.dll` paths for Tier 2 C# editor plugins — managed via `TryAddEditorPlugin`, `GetEditorPlugin`, `ClearEditorPlugins`, and `BringProjectSystem.GetEditorPluginPaths`). Legacy v1 `AssetsDir` (`"assets_dir"`) and `RawAssetsDir` (`"raw_assets_dir"`) fields are **deprecated and ignored at runtime**: `TryLoadFromBytes` / `TryLoadFromFile` continue to tolerate them on read for v1 backwards compatibility, while `SerializeToUtf8` omits them (and omits `"editor_plugins"` when empty) so the canonical 3-folder layout (`raw_assets/`, `assets/`, `bundles/`) is the single source of truth.
 - **Zero-reflection API (`BringProjectSystem`)**:
   - `NormalizeEngineVersion(raw)` / `IsValidEngineVersion(normalized)` / `FormatReleaseTag(version)` — normalizes `"v0.18.0"` / `" V1.2.3 "` to bare semver (`"0.18.0"`) or release tag (`"v0.18.0"`), validating path-safe characters (`[0-9A-Za-z._+-]`, no leading `.` or `..`) so `engine_version` can never perform path traversal when mapped to SDK/editor cache folders.
   - `TryLoadFromBytes` / `TryLoadFromFile` / `TryFindInDirectory` — parses UTF-8 JSON (tolerating optional BOM, comments, trailing commas, legacy v1 `assets_dir`/`raw_assets_dir`, and unknown future fields; deterministic `StringComparer.OrdinalIgnoreCase` scan for root `*.bproj`; when a corrupt `.bproj` is found, `TryFindInDirectory` returns `false` with `bprojPath` populated for diagnostics).
@@ -239,8 +242,11 @@ Every tagged code release in `.github/workflows/release.yml` publishes prebuilt,
 
 ### Three Focused Visual Workspaces
 All three workspaces share **`EditorUi.AssetPickerCombo`** — an event-driven, narrow-inspector-safe dropdown with zero per-frame disk I/O, a `(None / Default)` clear entry, preserved custom/missing values (amber warning + tooltip without wiping), and optional adaptive right-side action buttons (`ImGui.CalcTextSize`).
-1. **VFX & Look-Dev (`--workspace vfx`)**: Live 3D PBR stage with orbit/pan/zoom camera, real-time `ParticleEmitterData` inspector (Play/Pause/Burst/Reset + starter presets, kind-filtered pickers for `SpriteRegionName`, standalone `TextureName`, and `.hlsl` `CustomShaderName`), `SceneLighting` & `PostFxSettings` live sliders (including `.hlsl` `CustomPostFxShaderName` picker), saving `.vfx.json` and `.look.json`.
-2. **Level / Scene Placement (`--workspace level`)**: **`2D | 3D` Viewport Mode Toggle** (Level toolbar & `View` menu — `3D` perspective with `RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, XZ ground grid, and full XYZ gizmo; `2D` orthographic facing `-Z` with 1:1 `RMB`/`MMB` XY drag pan, `RMB+WASD` / Arrow pan, clamped smooth wheel ortho-zoom, adaptive XY grid at `Z = 0`, 2D X/Y + XY-plane translate, Z-ring rotate, and X/Y scale gizmo, and `F` XY bounds framing), **Multi-Scene (Additive Sub-Scene) Hierarchy** (collapsible Objects/Colliders/Markers sections per loaded `.blevel.json` with shared disclosure chevrons and count pills; under `Objects`, every parent object with `>= 1` child at any nesting depth up to depth 32 has its own clickable disclosure chevron, double-click/context-menu collapse/expand, collapsed hidden-descendant count badge, aligned leaf slots, visible-row zebra striping, Expand/Collapse All toggle, `Up`/`Down`/`Left`/`Right` tree keyboard navigation, temporary search reveal of matching descendants without clobbering collapsed states, a cycle-guarded Inspector `Parent` dropdown, subtree-preserving `Move to Scene`, and child-promoting parent deletion), interactive gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), **Size-Accurate Cross-Scene Picking & Wireframes** (parallel ortho & perspective ray picking selecting strictly by closest hit depth, and oriented selection wireframes matching `SpriteSize`/`SpritePivot`, loaded `Rig2DAssetData` `BoundsSize`/`OriginOffset`/`PixelsPerUnit`, and `Tilemap` bounds, plus 16:9 `Perspective` frustum and `Orthographic` frame wireframes for `LevelObjectKind.Camera` objects), custom typed marker properties, `.ldtk`/`.tmj` tilemap preview import, **Kind-Filtered Object Asset Pickers** (hiding `AssetName`/`SecondaryAssetName` on `Empty`/`PointLight`/`Camera` and hiding `SecondaryAssetName` on non-`Rig2D` kinds; kind-filtered pickers for `GltfModel`, `Sprite` atlased+standalone with automatic `Simple` clamp on standalone, `Rig2D` + handle-cached `Clip / Skin` picker populated from loaded `Rig2DAssetData`, `ParticleEmitter` `.vfx.json` picker + guarded **`Open in VFX`** button with dirty-VFX guard, same-file focus, and corrupt-file rejection, `Text` `.ttf` fonts, and `Tilemap` `.ldtk`/`.tmj`), **Look Preset `.look.json` Picker & Open in Look-Dev** (with `CustomPostFxShaderName` parity and Asset Browser `Set Look`), and live lighting/Post-FX/VFX/tilemap sync, saving `.blevel.json`.
+1. **Zero-Build VFX & Look-Dev Live View (`--workspace vfx`, `VfxLookWorkspace`)**:
+   - **Zero-Build Live HLSL Compilation & Hot-Reload (`PreviewStageAssets`)**: Selecting or editing a custom particle `.hlsl` (`ShaderVertexLayout.InstancedQuad`) or Post-FX `.hlsl` (`ShaderVertexLayout.FullscreenPostFx`) compiles on demand via `PreviewStageAssets.TryEnsureProjectShaderLoaded` and automatically recompiles live on disk save (`InvalidateProjectShaders` / `InvalidateProjectShaderIfAffected`) without rebuilding the game. Compile errors display an inline badge (`TryGetParticleShaderCompileError` / `TryGetPostFxShaderCompileError`) while safely falling back to the built-in shader.
+   - **Compound Multi-Emitter Layers & Reusable `EditorVfxWidgets`**: Author single-emitter or compound `.vfx.json` v2 effects with up to **8 layers** (`VfxLayerData` with per-layer `Enabled` toggle and `LocalOffset`), editing HDR `ColorGradient8` (`DrawColorGradientEditor` with `0.0..8.0x` HDR Bloom intensity slider), 8-key `FloatCurve8` size/speed curves (`DrawFloatCurveEditor`), interactive flipbook atlas preview (`DrawFlipbookAtlasPreview`), and the playback/burst timeline (`DrawPlaybackTimeline`) — all shared via `BringEditor.Sdk.EditorVfxWidgets`.
+   - **Playback, Scrubbing, Motion Paths & Scene Context**: Live **Time Scale** (`0.05x..2.0x`), **Auto-Replay** (with configurable cooldown interval for finite one-shot effects), **Deterministic Timeline Scrubbing** (`VfxLookWorkspace.ScrubToTime` → `VfxDataSystem.ReseedAndFastForwardCompound`), **Emitter Motion Paths** (`VfxMotionPathMode`: `Stationary`, `Orbit`, `Figure8`, `LinearSweep` with speed/radius controls to preview `RateOverDistance` trails), **`Scene Context` toggle** (`SceneContextEnabled`, rendering a project `.blevel.json` backdrop behind the live emitter), **`LayerMask` parity** (`VfxPresetData.LayerMask` editable as 32-bit hex without being overwritten by preview-stage `StageLayerMask` isolation), and live `SceneLighting` + `PostFxSettings` editing, saving `.vfx.json` and `.look.json`.
+2. **Level / Scene Placement (`--workspace level`, `LevelWorkspace`)**: **`2D | 3D` Viewport Mode Toggle** (Level toolbar & `View` menu — `3D` perspective with `RMB+WASD/QE` fly, `Alt+LMB` orbit, `MMB` pan, wheel zoom, XZ ground grid, and full XYZ gizmo; `2D` orthographic facing `-Z` with 1:1 `RMB`/`MMB` XY drag pan, `RMB+WASD` / Arrow pan, clamped smooth wheel ortho-zoom, adaptive XY grid at `Z = 0`, 2D X/Y + XY-plane translate, Z-ring rotate, and X/Y scale gizmo, and `F` XY bounds framing), **Multi-Scene (Additive Sub-Scene) Hierarchy** (collapsible Objects/Colliders/Markers sections per loaded `.blevel.json` with shared disclosure chevrons and count pills; under `Objects`, every parent object with `>= 1` child at any nesting depth up to depth 32 has its own clickable disclosure chevron, double-click/context-menu collapse/expand, collapsed hidden-descendant count badge, aligned leaf slots, visible-row zebra striping, Expand/Collapse All toggle, `Up`/`Down`/`Left`/`Right` tree keyboard navigation, temporary search reveal of matching descendants without clobbering collapsed states, a cycle-guarded Inspector `Parent` dropdown, subtree-preserving `Move to Scene`, and child-promoting parent deletion), interactive gizmos (`W` Translate, `E` Rotate, `R` Scale + grid snap), **Size-Accurate Cross-Scene Picking & Wireframes** (parallel ortho & perspective ray picking selecting strictly by closest hit depth, and oriented selection wireframes matching `SpriteSize`/`SpritePivot`, loaded `Rig2DAssetData` `BoundsSize`/`OriginOffset`/`PixelsPerUnit`, and `Tilemap` bounds, plus 16:9 `Perspective` frustum and `Orthographic` frame wireframes for `LevelObjectKind.Camera` objects), **Inline Live VFX Playback** for selected `LevelObjectKind.ParticleEmitter` objects (`Play`/`Pause`, `1/60s` single-frame step, `Restart`, `Burst`, `Time Scale` `0.05x..2.0x` + `1x` reset, live layer/particle counts, and inline particle shader compile-error badges), **Asset Browser Drag-and-Drop (`BRING_ASSET_PATH`)** onto the Level Viewport (raycast placement onto ground / `Z = 0` plane with grid snap) and Inspector asset rows, custom typed marker properties + Tier 1 `.bschema.json` / Tier 2 plugin marker inspectors & scene gizmos (Section 11), `.ldtk`/`.tmj` tilemap preview import, **Kind-Filtered Object Asset Pickers** (hiding `AssetName`/`SecondaryAssetName` on `Empty`/`PointLight`/`Camera` and hiding `SecondaryAssetName` on non-`Rig2D` kinds; kind-filtered pickers for `GltfModel`, `Sprite` atlased+standalone with automatic `Simple` clamp on standalone, `Rig2D` + handle-cached `Clip / Skin` picker populated from loaded `Rig2DAssetData`, `ParticleEmitter` `.vfx.json` picker + guarded **`Open in VFX`** button with dirty-VFX guard, same-file focus, and corrupt-file rejection, `Text` `.ttf` fonts, and `Tilemap` `.ldtk`/`.tmj`), **Look Preset `.look.json` Picker & Open in Look-Dev** (with `CustomPostFxShaderName` parity and Asset Browser `Set Look`), and live lighting/Post-FX/VFX/tilemap sync, saving `.blevel.json`.
 3. **UI Layout Designer (`--workspace ui`)**: Live `UiSystem` viewport with resolution presets (`1280×720`, `1920×1080`, `1280×800` Steam Deck, `2560×1080`, Custom), live **Canvas Scaler** (`Ref Width` / `Ref Height`, `Scale Mode`, and `Scale Match` in the Document Inspector driving `UiSystem.ComputeScaledViewport` + `CameraSystem.SyncOrthographicUI`, design picking, overlays, and HUD virtual-resolution readout), **Collapsible Multi-Level UI Tree** (per-parent disclosure chevrons at every nesting depth, collapsed hidden-descendant count pills, Expand/Collapse All toolbar button, visible-row zebra striping, `Up`/`Down`/`Left`/`Right` keyboard navigation, and temporary search reveal of matching descendants), kind-filtered pickers for atlased `AtlasRegionName` and `.ttf` `FontName` (shown on text widgets `Label`/`Button`/`Toggle`/`TextInput`, plus Asset Browser `UI` / `AssignToUi` action for atlased sprites, `.ttf` fonts, and `.hlsl` shaders), **Shaders & Blending** inspector (`Shader` picker listing the 4 `BuiltInUiShaders` + project `assets/shaders/*.hlsl` shaders compiled live on demand with `ShaderVertexLayout.InstancedQuad`, `Text Shader` picker for text widgets, `Blend Mode` combo, and `Shader Params` `X/Y/Z/W` with built-in parameter tooltips), **3×3 Visual Anchor Preset Picker** (`TopLeft..BottomRight` + `Flow` toggle) in the Inspector, **Viewport Anchor Pin & dashed offset overlay**, selection/clip/anchor bounds, `Interactive Preview` mode to test clicking widgets live, saving `.ui.json` (including layouts imported by `tools/BringUiImport/` — see [`31-html-ui-import-and-shaders.md`](31-html-ui-import-and-shaders.md)).
 
 ---
@@ -323,3 +329,123 @@ Every new Bring Engine game MUST structure its folders using the clean **3-folde
 - `Q` / `W` / `E` / `R` — View-Orbit / Translate / Rotate / Scale viewport tool in Level workspace (`F` focuses selected).
 - `File → Save Project (.bproj)` — Creates or updates `<ProjectName>.bproj` atomically (preserves existing manifest fields, updates `default_workspace`, updates `startup_scene` if a primary level is open inside `projectRoot`, fills `engine_version` only when blank, and auto-populates `project_file`/`game_exe` on initial creation).
 - **Unsaved Changes Quit Guard**: Closing the window (`X` / `Alt+F4` / `Cmd+Q`) or choosing `File → Exit` quits immediately when all documents are clean, or prompts a Unity-style **Unsaved Changes** dialog listing all dirty Levels, VFX/Look presets, UI layouts, and open 9-Slice edits with **`Save & Quit`**, **`Don't Save`**, and **`Cancel`** (sequentially prompting `Save As` for new unpathed files before exiting).
+
+---
+
+## 11. Unity-Style Custom Editor Tooling (Schemas, C# Plugins & Drag-and-Drop)
+
+`BringEditor` supports two tiers of game-specific studio extensions without compromising Bring Engine's zero-OOP/zero-ImGui runtime boundary:
+
+### Tier 1 — Declarative Schemas (`assets/editor/*.bschema.json`, `EditorSchemaRegistry`)
+Source: [`EditorSchemaRegistry.cs`](../../tools/BringEditor/Core/EditorSchemaRegistry.cs).
+
+Drop `.bschema.json` files anywhere under `assets/editor/` (automatically hot-reloaded on save) to define custom inspectors and viewport gizmos with **zero C# compilation**:
+- **`"target": "marker"`**: Binds to a `LevelMarkerData.Kind` (`"markerKind"`) to render a structured typed Inspector section (`float`, `int`, `bool`, `string`, `vec3`, `color`, `enum` with `"choices"`, `asset` with `"assetFilter"`, `"min"`/`"max"`/`"step"`, `"default"`, `"tooltip"`, plus one-click Reset to Defaults) and an optional 3D viewport `"gizmo"` (`WireSphere`, `WireBox`, `WireCone`, `WireCircle`, `Arrow`, or `Axis`) whose size/angle/length dynamically tracks marker properties (`radiusProperty`, `extentsProperty`, `angleProperty`, `lengthProperty`) and `"color"`.
+- **`"target": "asset"`**: Binds to custom `assets/*.json` data files via `"extensions"` (longest suffix wins, e.g. `".wave.json"`) or exact `"fileNames"` (e.g. `"tuning.json"`), adding nested `"object"` and `"array"` (`"itemType"` / `"itemFields"`) support. Matched files surface under the Asset Browser's **`Custom`** category and open in a structured `CustomJsonAssetDocument` inspector with snapshot Undo/Redo, Fill Defaults, and atomic save.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "enemy_spawner",
+  "title": "Enemy Spawner",
+  "target": "marker",
+  "markerKind": "EnemySpawner",
+  "gizmo": {
+    "shape": "WireSphere",
+    "color": [1.0, 0.35, 0.2, 0.9],
+    "radiusProperty": "spawnRadius",
+    "radius": 2.5
+  },
+  "fields": [
+    { "key": "enemyType", "label": "Enemy", "type": "enum", "choices": ["Slime", "Archer", "Boss"], "default": "Slime" },
+    { "key": "spawnRadius", "label": "Spawn Radius", "type": "float", "min": 0.5, "max": 20.0, "default": 2.5 },
+    { "key": "vfxPreset", "label": "Spawn VFX", "type": "asset", "assetFilter": ".vfx.json" }
+  ]
+}
+```
+
+### Tier 2 — C# Editor Plugins (`tools/BringEditor.Sdk/`, `EditorPluginHost`)
+Sources: [`tools/BringEditor.Sdk/`](../../tools/BringEditor.Sdk/) & [`EditorPluginHost.cs`](../../tools/BringEditor/Core/EditorPluginHost.cs).
+
+For rich custom studio windows, procedural validators, custom asset editors, or custom gizmos, reference **`BringEditor.Sdk`** in a `.NET 10` class library (ships `BringEngine` + `Hexa.NET.ImGui` types) and annotate the assembly with `[assembly: BringEditorPlugin(typeof(MyPlugin))]`:
+
+```csharp
+using BringEditor.Sdk;
+using BringEngine.Core.Math;
+using Hexa.NET.ImGui;
+
+[assembly: BringEditorPlugin(typeof(MyGameEditorPlugin), DisplayName = "My Game Tools", Version = "1.0.0")]
+
+public static class MyGameEditorPlugin
+{
+    public static void Register(EditorPluginRegistry registry)
+    {
+        registry.RegisterWindow("my_tool", "Wave Designer", "Window/Wave Designer", ctx =>
+        {
+            ImGui.TextUnformatted($"Project: {ctx.ProjectRoot}");
+            if (ImGui.Button("Refresh Scene"))
+            {
+                ctx.RequestSceneRefresh();
+            }
+        });
+
+        registry.RegisterMarkerInspector("EnemySpawner", ctx =>
+        {
+            float radius = ctx.GetFloat("spawnRadius", 2.5f);
+            if (ImGui.DragFloat("Radius", ref radius, 0.1f, 0.5f, 20f))
+            {
+                return ctx.SetFloat("spawnRadius", radius);
+            }
+
+            return false;
+        });
+
+        registry.RegisterSceneGizmo("spawner_rings", vp =>
+        {
+            foreach (EditorSceneMarkerInfo mk in vp.Markers)
+            {
+                if (mk.Kind == "EnemySpawner")
+                {
+                    vp.DrawWireCircleXZ(mk.Marker.Position, mk.GetFloat("spawnRadius", 2.5f), new ColorF(1f, 0.4f, 0.2f, 0.9f));
+                }
+            }
+        });
+
+        registry.RegisterCommand("my.validate", "My Game", "Validate All Spawners", "", ctx => ctx.LogInfo("Validation OK."));
+        registry.RegisterAssetContextAction("my.inspect", "Inspect Custom JSON", p => p.EndsWith(".wave.json"), (ctx, p) => ctx.OpenAsset(p));
+    }
+
+    public static void Unregister()
+    {
+    }
+}
+```
+
+- **`EditorPluginRegistry` Extension Points**:
+  - `RegisterWindow(id, title, menuPath, onDraw, defaultOpen)` — dockable ImGui panels toggled via **`Window → Plugin Windows`** or `Ctrl+K`. Receives `EditorPluginContext` (`ProjectRoot`, `AssetsRoot`, `RawAssetsRoot`, `LogInfo`/`LogWarn`/`LogError`, `RequestSceneRefresh`, `RequestAssetBrowserRefresh`, `OpenAsset`, `PushUndoSnapshot`, `TryResolveProjectPath`).
+  - `RegisterMarkerInspector(markerKind, onDraw)` — custom marker Inspector UI via `EditorMarkerInspectorContext` (`GetFloat`/`SetFloat`, `GetInt`/`SetInt`, `GetBool`/`SetBool`, `GetString`/`SetString`, `RemoveProperty`, `MarkModified`).
+  - `RegisterAssetEditor(extension, EditorAssetEditorCallbacks)` — full custom asset editor (`OnLoad`, `OnSave`, `IsDirty`, `OnDraw`, `CaptureUndoSnapshot`, `RestoreUndoSnapshot`, `OnClose`, `EditorAssetEditorContext`).
+  - `RegisterSceneGizmo(id, onDraw)` — custom Level viewport overlays via `EditorViewportContext` (`WorldToScreen`, `TryProjectClippedSegment`, `DrawLine`, `DrawWireCircle`/`DrawWireCircleXZ`, `DrawWireSphere`, `DrawWireBox`, `DrawWireCone`, `DrawArrow`, `DrawAxisTriad`, `DrawLabel`, plus `Markers` & active selection).
+  - `RegisterCommand(id, category, label, shortcutHint, onExecute)` — surfaced directly in the `Ctrl+K` Command Palette.
+  - `RegisterAssetContextAction(id, label, canApply, onExecute)` — custom right-click actions in the Asset Browser.
+  - Shared ImGui VFX authoring widgets are also available to plugins via `BringEditor.Sdk.EditorVfxWidgets` (`DrawFloatCurveEditor`, `DrawColorGradientEditor`, `DrawPlaybackTimeline`, `DrawFlipbookAtlasPreview`).
+- **Declaration, Collectible Hot-Reload & Fault Isolation**:
+  - Declare relative `.csproj` or `.dll` paths in `.bproj` `"editor_plugins"` (up to `16`), or place built `*.Editor.dll` files under `<projectRoot>/editor/` (auto-discovered by default).
+  - `EditorPluginHost` shadow-copies plugin assemblies to temporary folders (keeping source `.dll` files unlocked on Windows) and loads them inside a collectible `AssemblyLoadContext` (`isCollectible: true`) for clean unload/reclaim on reload or shutdown.
+  - Rebuilt `.dll` assemblies hot-reload automatically; `.cs`/`.csproj` edits flag pending source changes — click **`Reload Schemas & Plugins`** in `Preferences → General → Editor Extensions & Plugins` or run **`Reload Editor Schemas & Plugins`** from `Ctrl+K` (or set `AutoRebuildCsprojOnSourceChange`).
+  - Every plugin callback is wrapped in per-plugin exception isolation: a throwing plugin transitions to `EditorPluginStatus.Faulted` with its error logged to Console and Preferences without crashing `BringEditor` or affecting other plugins.
+
+### Asset Browser → Level Viewport & Inspector Drag-and-Drop (`BRING_ASSET_PATH`)
+- Dragging any item from `AssetBrowserPanel` publishes the ImGui drag-drop payload **`AssetBrowserPanel.DragDropPayloadType`** (`"BRING_ASSET_PATH"`, UTF-8 project-relative path).
+- **Level Viewport drop**: Raycasts into the active 3D ground plane (`Y = 0`) or 2D plane (`Z = 0`) with grid-snap support and live drop-preview position, instantiating the dropped asset (`GltfModel`, `Sprite`, `Rig2D`, `ParticleEmitter`, `Tilemap`, etc.) into the Active Scene.
+- **Inspector field drop**: Dropping onto compatible Inspector asset rows validates `AssetCategory` (e.g., models, sprites, rigs, `.vfx.json`, `.look.json`, `.ttf`, `.ldtk`/`.tmj`) and assigns the canonical packed key or project-relative path automatically.
+
+---
+
+## 12. Multi-Monitor Tear-Off (`EnableMultiViewport`)
+
+Sources: [`EditorPreferences.cs`](../../tools/BringEditor/Core/EditorPreferences.cs), [`ImGuiSdl3Input.cs`](../../tools/BringEditor/ImGui/ImGuiSdl3Input.cs), [`ImGuiSdl3GpuRenderer.cs`](../../tools/BringEditor/ImGui/ImGuiSdl3GpuRenderer.cs).
+
+- **Opt-In Preference**: Enable **`Multi-Monitor Tear-Off (Viewports)`** under **`Preferences → General`** (`EditorPreferencesData.EnableMultiViewport`, persisted as `"enableMultiViewport"` in `preferences.json`; defaults to **`false`**). Restart `BringEditor` after toggling to activate or deactivate tear-off OS windows.
+- **Shared `SDL_GPUDevice` Architecture**: When active, `ImGuiSdl3Input.Initialize(win.Window, enableMultiViewport: true)` enables `ImGuiConfigFlags.ViewportsEnable` and registers SDL3 platform viewport callbacks + live connected-display bounds (`UpdateMonitors()`), while `ImGuiSdl3GpuRenderer.RegisterMultiViewportCallbacks()` / `RenderPlatformWindows()` claims each torn-off secondary OS window onto the **same `SDL_GPUDevice`** (`SDL.ClaimWindowForGPUDevice`), caches swapchain-format pipelines, and syncs present modes.
+- **Automatic Safety Gates**: Multi-viewport is strictly gated off in `--headless`, `--verify-render` (offscreen capture), null-window initialization, and video drivers that lack global window positioning (`wayland`, `dummy`, `offscreen`, `emscripten`, `android`, `uikit`, `kmsdrm`). Supported desktop drivers: **Windows**, **macOS (Cocoa)**, and **Linux X11** (live capability status is displayed in `Preferences → General`).
