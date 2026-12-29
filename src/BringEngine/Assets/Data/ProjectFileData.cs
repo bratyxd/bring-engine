@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using BringEngine.Core.Memory;
@@ -19,6 +20,16 @@ public enum BringProjectWorkspace : byte
 }
 
 /// <summary>
+/// Fixed-capacity unmanaged buffer holding relative or absolute editor plugin paths (<c>.csproj</c> or <c>.dll</c>)
+/// declared in a project's <c>.bproj</c> <c>"editor_plugins"</c> array.
+/// </summary>
+[InlineArray(BringProjectData.MaxEditorPlugins)]
+public struct EditorPluginPathBuffer
+{
+    private FixedString256 _element0;
+}
+
+/// <summary>
 /// Unmanaged Bring Engine project manifest (<c>.bproj</c>) matching Unreal-style per-project descriptors.
 /// Parsed and written via zero-reflection <see cref="Utf8JsonReader"/>/<see cref="Utf8JsonWriter"/>.
 /// </summary>
@@ -26,6 +37,7 @@ public enum BringProjectWorkspace : byte
 public struct BringProjectData
 {
     public const int CurrentSchemaVersion = 1;
+    public const int MaxEditorPlugins = 16;
 
     public int SchemaVersion;
     public FixedString64 Name;
@@ -47,6 +59,8 @@ public struct BringProjectData
     public FixedString256 RawAssetsDir;
     public FixedString256 StartupScene;
     public BringProjectWorkspace DefaultWorkspace;
+    public EditorPluginPathBuffer EditorPlugins;
+    public int EditorPluginCount;
 
     public static BringProjectData Default => new BringProjectData
     {
@@ -59,7 +73,37 @@ public struct BringProjectData
         RawAssetsDir = FixedString256.From("raw_assets"),
         StartupScene = default,
         DefaultWorkspace = BringProjectWorkspace.Level,
+        EditorPlugins = default,
+        EditorPluginCount = 0,
     };
+
+    public bool TryAddEditorPlugin(ReadOnlySpan<char> path)
+    {
+        ReadOnlySpan<char> trimmed = path.Trim();
+        if (trimmed.IsEmpty || trimmed.IndexOf('\0') >= 0 || EditorPluginCount < 0 || EditorPluginCount >= MaxEditorPlugins)
+        {
+            return false;
+        }
+
+        EditorPlugins[EditorPluginCount++] = FixedString256.From(trimmed);
+        return true;
+    }
+
+    public readonly FixedString256 GetEditorPlugin(int index)
+    {
+        if (index < 0 || index >= EditorPluginCount || index >= MaxEditorPlugins)
+        {
+            return default;
+        }
+
+        return EditorPlugins[index];
+    }
+
+    public void ClearEditorPlugins()
+    {
+        EditorPlugins = default;
+        EditorPluginCount = 0;
+    }
 }
 
 /// <summary>
@@ -83,6 +127,7 @@ public static class BringProjectSystem
         "BringEngine.Tests.csproj",
         "SimTests.csproj",
         "BringEditor.csproj",
+        "BringEditor.Sdk.csproj",
         "BringPacker.csproj",
         "BringRig2D.csproj",
     };
@@ -340,6 +385,19 @@ public static class BringProjectSystem
                         return false;
                     }
                 }
+                else if (reader.ValueTextEquals("editor_plugins"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        error = "Unexpected end of project manifest (.bproj) JSON while reading 'editor_plugins'.";
+                        return false;
+                    }
+
+                    if (!TryReadEditorPlugins(ref reader, ref result, out error))
+                    {
+                        return false;
+                    }
+                }
                 else
                 {
                     if (!reader.Read())
@@ -491,6 +549,32 @@ public static class BringProjectSystem
             AuthoringJsonHelper.WriteFixedString256(writer, "game_exe"u8, in data.GameExe);
             AuthoringJsonHelper.WriteFixedString256(writer, "startup_scene"u8, in data.StartupScene);
             writer.WriteString("default_workspace"u8, WorkspaceToUtf8(data.DefaultWorkspace));
+
+            int clampedPluginCount = Math.Clamp(data.EditorPluginCount, 0, BringProjectData.MaxEditorPlugins);
+            int validPluginCount = 0;
+            for (int i = 0; i < clampedPluginCount; i++)
+            {
+                if (data.EditorPlugins[i].Length > 0)
+                {
+                    validPluginCount++;
+                }
+            }
+
+            if (validPluginCount > 0)
+            {
+                writer.WriteStartArray("editor_plugins"u8);
+                for (int i = 0; i < clampedPluginCount; i++)
+                {
+                    FixedString256 pluginPath = data.EditorPlugins[i];
+                    if (pluginPath.Length > 0)
+                    {
+                        writer.WriteStringValue(pluginPath.AsUtf8Span());
+                    }
+                }
+
+                writer.WriteEndArray();
+            }
+
             writer.WriteEndObject();
         }
 
@@ -779,6 +863,84 @@ public static class BringProjectSystem
         }
 
         return TryFindGameCsprojInDirectory(fullRoot, out csprojPath);
+    }
+
+    /// <summary>
+    /// Returns the list of non-empty <c>"editor_plugins"</c> paths configured on <paramref name="data"/>.
+    /// </summary>
+    public static string[] GetEditorPluginPaths(in BringProjectData data)
+    {
+        int count = Math.Clamp(data.EditorPluginCount, 0, BringProjectData.MaxEditorPlugins);
+        if (count <= 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var list = new List<string>(count);
+        for (int i = 0; i < count; i++)
+        {
+            FixedString256 entry = data.EditorPlugins[i];
+            if (entry.Length > 0)
+            {
+                string text = entry.ToString().Trim();
+                if (text.Length > 0)
+                {
+                    list.Add(text);
+                }
+            }
+        }
+
+        return list.Count == 0 ? Array.Empty<string>() : list.ToArray();
+    }
+
+    private static bool TryReadEditorPlugins(ref Utf8JsonReader reader, ref BringProjectData target, out string error)
+    {
+        error = string.Empty;
+        target.ClearEditorPlugins();
+
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return true;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            error = "Invalid 'editor_plugins' in project manifest (.bproj) JSON (expected an array of strings or null).";
+            return false;
+        }
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray)
+            {
+                return true;
+            }
+
+            if (reader.TokenType != JsonTokenType.String)
+            {
+                error = "Invalid entry in 'editor_plugins' array in project manifest (.bproj) JSON (expected non-empty string).";
+                return false;
+            }
+
+            string raw = reader.GetString() ?? string.Empty;
+            ReadOnlySpan<char> trimmed = raw.AsSpan().Trim();
+            if (trimmed.IsEmpty || trimmed.IndexOf('\0') >= 0)
+            {
+                error = "Project manifest (.bproj) 'editor_plugins' entries must be non-empty paths without NUL characters.";
+                return false;
+            }
+
+            if (target.EditorPluginCount >= BringProjectData.MaxEditorPlugins)
+            {
+                error = $"Project manifest (.bproj) 'editor_plugins' exceeds maximum of {BringProjectData.MaxEditorPlugins} entries.";
+                return false;
+            }
+
+            target.EditorPlugins[target.EditorPluginCount++] = FixedString256.From(trimmed);
+        }
+
+        error = "Unexpected end of project manifest (.bproj) JSON while reading 'editor_plugins' array.";
+        return false;
     }
 
     private static bool TryReadWorkspace(ref Utf8JsonReader reader, out BringProjectWorkspace workspace)

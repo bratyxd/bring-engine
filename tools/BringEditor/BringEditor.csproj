@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BringEngine\BringEngine.csproj" />
+    <ProjectReference Include="..\BringEditor.Sdk\BringEditor.Sdk.csproj" />
     <PackageReference Include="Hexa.NET.ImGui" Version="2.2.9" />
   </ItemGroup>
 
