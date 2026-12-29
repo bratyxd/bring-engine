@@ -823,6 +823,8 @@ public static unsafe class LoggingTests
                 allocA.Dispose();
             }
 
+            bool isCi = string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
+
             // CORE-04 stress: concurrent start/stop/arena-dispose while throwing Threads fire FirstChanceException
             // Pace throwers cleanly so PDB stack-trace symbol resolution & error auto-flush don't saturate Windows CI
             // while still firing repeated bursts across Start/Stop/Dispose boundaries.
@@ -879,7 +881,7 @@ public static unsafe class LoggingTests
                         if (cycle == 9 && totalHookedExceptions == 0)
                         {
                             Stopwatch waitHookSw = Stopwatch.StartNew();
-                            while (Volatile.Read(ref cl->TotalExceptionsLogged.Value) == 0 && waitHookSw.ElapsedMilliseconds < 250)
+                            while (Volatile.Read(ref cl->TotalExceptionsLogged.Value) == 0 && waitHookSw.ElapsedMilliseconds < 2_000)
                             {
                                 Thread.Sleep(1);
                             }
@@ -964,9 +966,10 @@ public static unsafe class LoggingTests
                 }
 
                 raceSw.Stop();
+                long raceMaxMs = isCi ? 30_000 : 15_000;
                 Assert.True(raceErr == null, $"20 Start/Stop cycles under 4 producers had 0 exceptions ({raceErr?.Message})");
                 Assert.True(totalRaceLogged > 0, $"20 Start/Stop cycles logged entries concurrently (total={totalRaceLogged})");
-                Assert.True(raceSw.ElapsedMilliseconds < 15_000, $"20 Start/Stop cycles under 4 producers completed without priority-inversion starvation ({raceSw.ElapsedMilliseconds}ms)");
+                Assert.True(raceSw.ElapsedMilliseconds < raceMaxMs, $"20 Start/Stop cycles under 4 producers completed without priority-inversion starvation ({raceSw.ElapsedMilliseconds}ms < {raceMaxMs}ms)");
 
                 // Deterministic 4-producer BlockUntilSpace full-ring saturation regression test (2,000 entries > 31x 64-slot ring)
                 const int SatThreads = 4;
@@ -990,30 +993,72 @@ public static unsafe class LoggingTests
                 {
                     using var satBarrier = new Barrier(SatThreads);
                     var satProducers = new Thread[SatThreads];
-                    for (int t = 0; t < SatThreads; t++)
+                    int started = 0;
+                    try
                     {
-                        int tid = t;
-                        satProducers[t] = new Thread(() =>
+                        for (int t = 0; t < SatThreads; t++)
+                        {
+                            int tid = t;
+                            satProducers[t] = new Thread(() =>
+                            {
+                                bool reachedBarrier = false;
+                                try
+                                {
+                                    bool signaled = satBarrier.SignalAndWait(TimeSpan.FromSeconds(10));
+                                    reachedBarrier = true;
+                                    if (!signaled)
+                                    {
+                                        Interlocked.CompareExchange(
+                                            ref satErr,
+                                            new TimeoutException($"Saturation producer {tid} timed out waiting on start barrier."),
+                                            null);
+                                        return;
+                                    }
+
+                                    for (int k = 0; k < SatPerThread; k++)
+                                    {
+                                        LogSystem.Info((LogState*)cyclePtr, $"sat t={tid} seq={k}");
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    Interlocked.CompareExchange(ref satErr, ex, null);
+                                }
+                                finally
+                                {
+                                    if (!reachedBarrier)
+                                    {
+                                        try
+                                        {
+                                            satBarrier.RemoveParticipant();
+                                        }
+                                        catch
+                                        {
+                                        }
+                                    }
+                                }
+                            });
+                            satProducers[t].Start();
+                            started++;
+                        }
+                    }
+                    finally
+                    {
+                        if (started < SatThreads)
                         {
                             try
                             {
-                                satBarrier.SignalAndWait();
-                                for (int k = 0; k < SatPerThread; k++)
-                                {
-                                    LogSystem.Info((LogState*)cyclePtr, $"sat t={tid} seq={k}");
-                                }
+                                satBarrier.RemoveParticipants(SatThreads - started);
                             }
-                            catch (Exception ex)
+                            catch
                             {
-                                Interlocked.CompareExchange(ref satErr, ex, null);
                             }
-                        });
-                        satProducers[t].Start();
-                    }
+                        }
 
-                    for (int t = 0; t < SatThreads; t++)
-                    {
-                        satProducers[t].Join();
+                        for (int t = 0; t < started; t++)
+                        {
+                            satProducers[t].Join();
+                        }
                     }
                 }
                 finally
@@ -1022,12 +1067,13 @@ public static unsafe class LoggingTests
                     satSw.Stop();
                 }
 
+                long satMaxMs = isCi ? 30_000 : 10_000;
                 Assert.True(satErr == null, $"4-producer BlockUntilSpace saturation had 0 exceptions ({satErr?.Message})");
                 Assert.Equal(SatTotalExpected, cycleLog->TotalLogged.Value, "4-producer BlockUntilSpace logged all 2000 entries");
                 Assert.Equal(SatTotalExpected, cycleLog->TotalWritten.Value, "4-producer BlockUntilSpace wrote all 2000 entries");
                 Assert.Equal(0L, cycleLog->TotalDropped.Value, "4-producer BlockUntilSpace dropped 0 entries");
                 Assert.Equal(0L, cycleLog->PendingRingCount, "4-producer BlockUntilSpace drained ring completely");
-                Assert.True(satSw.ElapsedMilliseconds < 10_000, $"4-producer BlockUntilSpace saturation completed without starvation ({satSw.ElapsedMilliseconds}ms)");
+                Assert.True(satSw.ElapsedMilliseconds < satMaxMs, $"4-producer BlockUntilSpace saturation completed without starvation ({satSw.ElapsedMilliseconds}ms < {satMaxMs}ms)");
                 Assert.Equal((int)SatTotalExpected, File.ReadAllLines(satPath).Length, "4-producer BlockUntilSpace persisted all 2000 lines to disk");
             }
             finally

@@ -1435,7 +1435,11 @@ public static unsafe class LogSystem
 
             if (!shouldBlock || Volatile.Read(ref state->WriterAlive) == 0)
             {
-                Interlocked.Increment(ref state->TotalDropped.Value);
+                if (entry.CommandKind == (byte)LogCommandKind.WriteLine)
+                {
+                    Interlocked.Increment(ref state->TotalDropped.Value);
+                }
+
                 return;
             }
 
@@ -1459,7 +1463,11 @@ public static unsafe class LogSystem
 
                 if (Volatile.Read(ref state->WriterAlive) == 0)
                 {
-                    Interlocked.Increment(ref state->TotalDropped.Value);
+                    if (entry.CommandKind == (byte)LogCommandKind.WriteLine)
+                    {
+                        Interlocked.Increment(ref state->TotalDropped.Value);
+                    }
+
                     return;
                 }
 

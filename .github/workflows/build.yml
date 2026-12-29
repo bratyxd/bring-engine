@@ -143,13 +143,15 @@ jobs:
         run: |
           $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
           "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          "DOTNET_SDK_VERSION=$((dotnet --version).Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Build solution (Desktop CoreCLR Release)
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (WARP D3D12 + Headless)
@@ -217,14 +219,17 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Configure NuGet cache path
-        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+        run: |
+          echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+          echo "DOTNET_SDK_VERSION=$(dotnet --version)" >> "$GITHUB_ENV"
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Install SDL3 runtime, fonts & software Vulkan (lavapipe)
         run: |
           sudo apt-get update
@@ -288,14 +293,17 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Configure NuGet cache path
-        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+        run: |
+          echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+          echo "DOTNET_SDK_VERSION=$(dotnet --version)" >> "$GITHUB_ENV"
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Build solution (Desktop CoreCLR Release)
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (Headless)

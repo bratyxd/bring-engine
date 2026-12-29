@@ -79,13 +79,15 @@ jobs:
         run: |
           $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
           "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          "DOTNET_SDK_VERSION=$((dotnet --version).Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Verify EngineInfo.Version matches tag
         if: github.ref_type == 'tag'
         shell: pwsh
@@ -174,14 +176,17 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Configure NuGet cache path
-        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+        run: |
+          echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+          echo "DOTNET_SDK_VERSION=$(dotnet --version)" >> "$GITHUB_ENV"
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Install SDL3 runtime, fonts & software Vulkan (lavapipe)
         run: |
           sudo apt-get update
@@ -252,14 +257,17 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Configure NuGet cache path
-        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+        run: |
+          echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+          echo "DOTNET_SDK_VERSION=$(dotnet --version)" >> "$GITHUB_ENV"
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Build solution & run CoreCLR headless tests
         run: |
           dotnet build BringEngine.sln -c Release
@@ -326,13 +334,15 @@ jobs:
         run: |
           $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
           "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          "DOTNET_SDK_VERSION=$((dotnet --version).Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-${{ env.DOTNET_SDK_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-nuget-
       - name: Assemble cross-platform Bring Engine SDK archive
         shell: pwsh
         run: |
@@ -455,8 +465,8 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh dist/*.zip
+          test -f "dist/bring-sdk-${{ github.ref_name }}.zip"
           if [ "$DOCS_ONLY" != "true" ]; then
-            test -f "dist/bring-sdk-${{ github.ref_name }}.zip"
             test -f "dist/bring-editor-${{ github.ref_name }}-win-x64.zip"
             test -f "dist/bring-editor-${{ github.ref_name }}-linux-x64.zip"
             test -f "dist/bring-editor-${{ github.ref_name }}-osx-arm64.zip"
