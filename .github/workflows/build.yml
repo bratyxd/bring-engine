@@ -138,6 +138,18 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        shell: pwsh
+        run: |
+          $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
+          "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Build solution (Desktop CoreCLR Release)
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (WARP D3D12 + Headless)
@@ -145,19 +157,18 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
-          dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
       - name: Run BringUiImport Tests (Node.js)
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           node --test tools/BringUiImport/test/dom-to-bring.test.mjs
-      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
+      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (BringEditor ReadyToRun; tools Single-File)
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r win-x64
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r win-x64 -p:PublishReadyToRun=false
           ./tools/BringPacker/bin/Release/net10.0/win-x64/publish/BringPacker.exe --help
-          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r win-x64
+          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r win-x64 -p:PublishReadyToRun=false
           $rig = "./tools/BringRig2D/bin/Release/net10.0/win-x64/publish/BringRig2D.exe"
           & $rig --help
           $smoke = Join-Path $env:RUNNER_TEMP "rig2d_ci_smoke"
@@ -168,18 +179,21 @@ jobs:
           dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64
           $editor = "./tools/BringEditor/bin/Release/net10.0/win-x64/publish/BringEditor.exe"
           & $editor --help
-          & $editor --headless
           & $editor src/ShowcaseGame/ShowcaseGame.bproj --headless
           & $editor --verify-render --workspace level --out build/verify-windows-editor
           & $editor --verify-render --workspace vfx --out build/verify-windows-editor-vfx
-      - name: Publish & verify ShowcaseGame (Self-Contained ReadyToRun + Headless + Render)
+      - name: Publish & verify ShowcaseGame (Self-Contained Single-File + Headless + Render)
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r win-x64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r win-x64 -p:PublishReadyToRun=false
           $exe = "./src/ShowcaseGame/bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe"
           & $exe --headless --ticks 600
           & $exe --verify-render --out build/verify-windows
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -202,6 +216,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Install SDL3 runtime, fonts & software Vulkan (lavapipe)
         run: |
           sudo apt-get update
@@ -211,16 +234,14 @@ jobs:
       - name: Build solution (Desktop CoreCLR Release)
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (lavapipe Vulkan under Xvfb + Headless)
-        run: |
-          xvfb-run -a dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
-          dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
+        run: xvfb-run -a dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
       - name: Run BringUiImport Tests (Node.js)
         run: node --test tools/BringUiImport/test/dom-to-bring.test.mjs
-      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
+      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (BringEditor ReadyToRun; tools Single-File)
         run: |
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64 -p:PublishReadyToRun=false
           ./tools/BringPacker/bin/Release/net10.0/linux-x64/publish/BringPacker --help
-          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r linux-x64
+          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r linux-x64 -p:PublishReadyToRun=false
           RIG=./tools/BringRig2D/bin/Release/net10.0/linux-x64/publish/BringRig2D
           "$RIG" --help
           SMOKE="${RUNNER_TEMP}/rig2d_ci_smoke"
@@ -231,16 +252,19 @@ jobs:
           dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64
           EDITOR=./tools/BringEditor/bin/Release/net10.0/linux-x64/publish/BringEditor
           "$EDITOR" --help
-          "$EDITOR" --headless
           "$EDITOR" src/ShowcaseGame/ShowcaseGame.bproj --headless
           xvfb-run -a "$EDITOR" --verify-render --workspace level --out build/verify-linux-editor
           xvfb-run -a "$EDITOR" --verify-render --workspace vfx --out build/verify-linux-editor-vfx
-      - name: Publish & verify ShowcaseGame (Self-Contained ReadyToRun + Headless + Render)
+      - name: Publish & verify ShowcaseGame (Self-Contained Single-File + Headless + Render)
         run: |
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r linux-x64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r linux-x64 -p:PublishReadyToRun=false
           EXE=./src/ShowcaseGame/bin/Release/net10.0/linux-x64/publish/ShowcaseGame
           "$EXE" --headless --ticks 600
           xvfb-run -a "$EXE" --verify-render --out build/verify-linux
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -257,23 +281,32 @@ jobs:
   macos-arm64:
     needs: [detect-changes]
     if: needs.detect-changes.outputs.run_tests == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Build solution (Desktop CoreCLR Release)
         run: dotnet build BringEngine.sln -c Release
       - name: Run Engine Tests (Headless)
         run: dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
       - name: Run BringUiImport Tests (Node.js)
         run: node --test tools/BringUiImport/test/dom-to-bring.test.mjs
-      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (Self-Contained ReadyToRun)
+      - name: Publish & smoke-test BringPacker, BringRig2D & BringEditor (BringEditor ReadyToRun; tools Single-File)
         run: |
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64 -p:PublishReadyToRun=false
           ./tools/BringPacker/bin/Release/net10.0/osx-arm64/publish/BringPacker --help
-          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r osx-arm64
+          dotnet publish tools/BringRig2D/BringRig2D.csproj -c Release -r osx-arm64 -p:PublishReadyToRun=false
           RIG=./tools/BringRig2D/bin/Release/net10.0/osx-arm64/publish/BringRig2D
           "$RIG" --help
           SMOKE="${RUNNER_TEMP}/rig2d_ci_smoke"
@@ -284,12 +317,15 @@ jobs:
           dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r osx-arm64
           EDITOR=./tools/BringEditor/bin/Release/net10.0/osx-arm64/publish/BringEditor
           "$EDITOR" --help
-          "$EDITOR" --headless
           "$EDITOR" src/ShowcaseGame/ShowcaseGame.bproj --headless
-      - name: Publish & verify ShowcaseGame (Self-Contained ReadyToRun Headless)
+      - name: Publish & verify ShowcaseGame (Self-Contained Single-File Headless)
         run: |
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r osx-arm64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r osx-arm64 -p:PublishReadyToRun=false
           ./src/ShowcaseGame/bin/Release/net10.0/osx-arm64/publish/ShowcaseGame --headless --ticks 600
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
 
   docs-only-release:
     needs: [detect-changes]

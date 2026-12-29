@@ -69,10 +69,10 @@ Games consume released SDK archives (`bring-sdk-vX.Y.Z.zip`) from GitHub Release
 Every push (excluding `v*` tags) and pull request starts with a lightweight `detect-changes` job:
 
 - **Code, project, shader, or workflow changes**:
-  - Runs the full 3-OS Desktop CoreCLR matrix:
-    - **`windows-x64`** (`windows-latest`): `dotnet build`, full `BringEngine.Tests` (WARP D3D12 + Headless), ReadyToRun `BringPacker`, `BringRig2D` (`--help`, `template`, `validate`), and `BringEditor` (`--help`, `--headless`, `--verify-render --workspace level`), plus ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
-    - **`linux-x64`** (`ubuntu-24.04`): `dotnet build`, full `BringEngine.Tests` (lavapipe Vulkan under `xvfb-run` + Headless), ReadyToRun `BringPacker`, `BringRig2D`, and `BringEditor` (`--help`, `--headless`, `xvfb-run -a BringEditor --verify-render --workspace level`), plus ReadyToRun `ShowcaseGame` (`--headless` + `--verify-render`).
-    - **`macos-arm64`** (`macos-latest`): `dotnet build`, headless `BringEngine.Tests`, ReadyToRun `BringPacker`, `BringRig2D`, and `BringEditor` (`--help`, `--headless`), plus ReadyToRun `ShowcaseGame --headless`.
+  - Runs the full 3-OS Desktop CoreCLR matrix (with cross-OS NuGet caching under `RUNNER_TEMP` via `actions/cache@v4` and clean `dotnet build-server shutdown` at job end):
+    - **`windows-x64`** (`windows-latest`): `dotnet build`, single-pass full `BringEngine.Tests` (WARP D3D12 + Headless), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`, `--verify-render --workspace level` & `--workspace vfx`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D` (`--help`, `template`, `validate`), and `ShowcaseGame` (`--headless` + `--verify-render`).
+    - **`linux-x64`** (`ubuntu-24.04`): `dotnet build`, single-pass full `BringEngine.Tests` (lavapipe Vulkan under `xvfb-run` + Headless), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`, `xvfb-run -a BringEditor --verify-render --workspace level` & `--workspace vfx`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D`, and `ShowcaseGame` (`--headless` + `--verify-render`).
+    - **`macos-arm64`** (`macos-15`): `dotnet build`, headless `BringEngine.Tests` (`--headless-only`), Node.js `BringUiImport` tests, full ReadyToRun `BringEditor` (`--help`, `ShowcaseGame.bproj --headless`), plus self-contained single-file (`-p:PublishReadyToRun=false`) `BringPacker`, `BringRig2D`, and `ShowcaseGame --headless`.
 - **Docs / README-only changes (`*.md` and `docs/**` only)**:
   - **Skips all 3 test jobs** (`run_tests=false`) so documentation updates finish in seconds without wasting CI minutes.
 
@@ -126,4 +126,7 @@ Whenever engine, tool, shader, or project code has changed since the last releas
    gh run watch --exit-status
    gh release view vX.Y.Z
    ```
-4. `.github/workflows/release.yml` verifies `EngineInfo.Version == tag`, runs the full Windows/Linux/macOS test matrix, builds and verifies standalone `BringPacker`, `BringRig2D`, `BringEditor`, and `ShowcaseGame` against the extracted `bring-sdk-vX.Y.Z.zip`, and publishes the GitHub Release only if every check passes.
+4. `.github/workflows/release.yml` runs a **single parallel verification & packaging wave** after `detect-changes` (with cross-OS NuGet caching and clean build-server shutdown):
+   - **`verify-and-package-windows`** (`windows-latest`), **`verify-and-package-linux`** (`ubuntu-24.04`), and **`verify-and-package-macos`** (`macos-15`): verify `EngineInfo.Version == tag` (Windows), build and run `BringEngine.Tests` + `ShowcaseGame` verification, and immediately publish, smoke-test, and package full ReadyToRun (`PublishReadyToRun=true`, `PublishSingleFile=true`, `SelfContained=true`) `BringEditor` + `BringPacker` release archives on the same runner.
+   - **`package-and-verify-sdk`** (`windows-latest`, in parallel): assembles `bring-sdk-vX.Y.Z.zip` (including `tools/BringEditor.Sdk` and `tools/BringUiImport`), smoke-tests self-contained single-file `BringPacker`, `BringRig2D`, and `BringEditor` (`ShowcaseGame.bproj --headless`) plus Node.js `BringUiImport` tests against the extracted SDK archive, and verifies a full ReadyToRun (`PublishReadyToRun=true`) `ShowcaseGame` publish from the extracted SDK.
+   - **`publish`**: gated on all 4 jobs succeeding (or `package-sdk-docs-only` for docs-only tags), publishing the GitHub Release only if every OS test, SDK verification, and binary package passes.

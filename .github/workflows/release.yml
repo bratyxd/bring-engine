@@ -63,15 +63,29 @@ jobs:
           echo "docs_only=${DOCS_ONLY}" | tee -a "$GITHUB_OUTPUT"
           echo "prev_tag=${PREV_TAG}" | tee -a "$GITHUB_OUTPUT"
 
-  test-windows:
+  verify-and-package-windows:
     needs: [detect-changes]
     if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        shell: pwsh
+        run: |
+          $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
+          "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Verify EngineInfo.Version matches tag
         if: github.ref_type == 'tag'
         shell: pwsh
@@ -89,20 +103,85 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet build BringEngine.sln -c Release
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r win-x64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r win-x64 -p:PublishReadyToRun=false
           $exe = "./src/ShowcaseGame/bin/Release/net10.0/win-x64/publish/ShowcaseGame.exe"
           & $exe --headless --ticks 600
           & $exe --verify-render --out build/verify-release-win
+      - name: Publish, smoke-test & package BringEditor (win-x64 GUI, Self-Contained ReadyToRun)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = Join-Path $env:RUNNER_TEMP "bring-editor-win-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          New-Item -ItemType Directory -Force "dist" | Out-Null
 
-  test-linux:
+          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64 -p:BringEditorGui=true -p:DebugType=None -p:DebugSymbols=false -o $stage
+          Get-ChildItem -Path $stage -Filter *.pdb -ErrorAction SilentlyContinue | Remove-Item -Force
+
+          $packerStage = Join-Path $env:RUNNER_TEMP "bring-packer-win-x64"
+          if (Test-Path $packerStage) { Remove-Item -Recurse -Force $packerStage }
+          New-Item -ItemType Directory -Force $packerStage | Out-Null
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r win-x64 -p:DebugType=None -p:DebugSymbols=false -o $packerStage
+          Copy-Item (Join-Path $packerStage "BringPacker.exe") (Join-Path $stage "BringPacker.exe") -Force
+
+          $packerExePath = Join-Path $stage "BringPacker.exe"
+          $pPack = Start-Process -FilePath $packerExePath -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($pPack.ExitCode -ne 0) { throw "BringPacker.exe --help exited with $($pPack.ExitCode)." }
+
+          $exePath = Join-Path $stage "BringEditor.exe"
+          $pEditor = Start-Process -FilePath $exePath -ArgumentList "src/ShowcaseGame/ShowcaseGame.bproj", "--headless" -Wait -PassThru
+          if ($pEditor.ExitCode -ne 0) { throw "BringEditor.exe ShowcaseGame.bproj --headless exited with $($pEditor.ExitCode)." }
+
+          [System.IO.File]::WriteAllText((Join-Path $stage "editor-version.txt"), "$env:RELEASE_TAG`n", [System.Text.UTF8Encoding]::new($false))
+
+          $zipPath = Join-Path (Resolve-Path "dist").Path "bring-editor-$env:RELEASE_TAG-win-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            if ($entries -notcontains "BringEditor.exe") { throw "Missing flat-root BringEditor.exe in $zipPath" }
+            if ($entries -notcontains "BringPacker.exe") { throw "Missing flat-root BringPacker.exe in $zipPath" }
+            if ($entries -notcontains "editor-version.txt") { throw "Missing flat-root editor-version.txt in $zipPath" }
+            if (-not ($entries | Where-Object { $_ -match '^[^/]+\.dll$' })) { throw "Missing flat-root native DLLs in $zipPath" }
+            if (-not ($entries | Where-Object { $_ -match '^Shaders/.+\.hlsl$' })) { throw "Missing Shaders/*.hlsl in $zipPath" }
+          }
+          finally {
+            $zip.Dispose()
+          }
+          Get-Item $zipPath
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bring-editor-win-x64
+          path: dist/*.zip
+
+  verify-and-package-linux:
     needs: [detect-changes]
     if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Install SDL3 runtime, fonts & software Vulkan (lavapipe)
         run: |
           sudo apt-get update
@@ -113,29 +192,126 @@ jobs:
         run: |
           dotnet build BringEngine.sln -c Release
           xvfb-run -a dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r linux-x64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r linux-x64 -p:PublishReadyToRun=false
           EXE=./src/ShowcaseGame/bin/Release/net10.0/linux-x64/publish/ShowcaseGame
           "$EXE" --headless --ticks 600
           xvfb-run -a "$EXE" --verify-render --out build/verify-release-linux
+      - name: Publish, smoke-test & package BringEditor (linux-x64, Self-Contained ReadyToRun)
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/bring-editor-linux-x64"
+          rm -rf "${STAGE}" dist
+          mkdir -p "${STAGE}" dist
 
-  test-macos:
+          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64 -p:DebugType=None -p:DebugSymbols=false -o "${STAGE}"
+          rm -f "${STAGE}"/*.pdb
+          chmod +x "${STAGE}/BringEditor"
+
+          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-linux-x64"
+          rm -rf "${PACKER_STAGE}"
+          mkdir -p "${PACKER_STAGE}"
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
+          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
+          chmod +x "${STAGE}/BringPacker"
+
+          "${STAGE}/BringPacker" --help
+          "${STAGE}/BringEditor" --help
+          "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
+
+          printf '%s\n' "${RELEASE_TAG}" > "${STAGE}/editor-version.txt"
+
+          ZIP_PATH="$(pwd)/dist/bring-editor-${RELEASE_TAG}-linux-x64.zip"
+          (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
+
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
+          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.so(\..+)?$'
+          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
+          unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
+          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
+          ls -lh "${ZIP_PATH}"
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bring-editor-linux-x64
+          path: dist/*.zip
+
+  verify-and-package-macos:
     needs: [detect-changes]
     if: needs.detect-changes.outputs.docs_only != 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        run: echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget-packages" >> "$GITHUB_ENV"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Build solution & run CoreCLR headless tests
         run: |
           dotnet build BringEngine.sln -c Release
           dotnet ./tests/BringEngine.Tests/bin/Release/net10.0/BringEngine.Tests.dll --headless-only
-          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r osx-arm64
+          dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r osx-arm64 -p:PublishReadyToRun=false
           ./src/ShowcaseGame/bin/Release/net10.0/osx-arm64/publish/ShowcaseGame --headless --ticks 600
+      - name: Publish, smoke-test & package BringEditor (osx-arm64, Self-Contained ReadyToRun)
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/bring-editor-osx-arm64"
+          rm -rf "${STAGE}" dist
+          mkdir -p "${STAGE}" dist
+
+          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r osx-arm64 -p:DebugType=None -p:DebugSymbols=false -o "${STAGE}"
+          rm -f "${STAGE}"/*.pdb
+          chmod +x "${STAGE}/BringEditor"
+
+          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-osx-arm64"
+          rm -rf "${PACKER_STAGE}"
+          mkdir -p "${PACKER_STAGE}"
+          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
+          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
+          chmod +x "${STAGE}/BringPacker"
+
+          "${STAGE}/BringPacker" --help
+          "${STAGE}/BringEditor" --help
+          "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
+
+          printf '%s\n' "${RELEASE_TAG}" > "${STAGE}/editor-version.txt"
+
+          ZIP_PATH="$(pwd)/dist/bring-editor-${RELEASE_TAG}-osx-arm64.zip"
+          (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
+
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
+          unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
+          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.dylib$'
+          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
+          unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
+          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
+          ls -lh "${ZIP_PATH}"
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bring-editor-osx-arm64
+          path: dist/*.zip
 
   package-and-verify-sdk:
-    needs: [detect-changes, test-windows, test-linux, test-macos]
+    needs: [detect-changes]
     if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: windows-latest
     env:
@@ -145,6 +321,18 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Configure NuGet cache path
+        shell: pwsh
+        run: |
+          $nugetDir = Join-Path $env:RUNNER_TEMP "nuget-packages"
+          "NUGET_PACKAGES=$nugetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('Directory.Build.props', '**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Assemble cross-platform Bring Engine SDK archive
         shell: pwsh
         run: |
@@ -176,7 +364,7 @@ jobs:
 
           Compress-Archive -Path $root -DestinationPath "dist/$env:SDK_NAME.zip" -Force
           Get-Item "dist/$env:SDK_NAME.zip"
-      - name: Verify standalone CoreCLR game, BringPacker, BringRig2D, BringEditor & BringUiImport against extracted SDK archive
+      - name: Verify standalone CoreCLR game (ReadyToRun), BringPacker, BringRig2D, BringEditor & BringUiImport against extracted SDK archive
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -187,188 +375,23 @@ jobs:
           if (-not (Test-Path "$sdkDir/tools/BringEditor.Sdk/BringEditor.Sdk.csproj")) {
             throw "Missing tools/BringEditor.Sdk/BringEditor.Sdk.csproj in SDK archive."
           }
-          dotnet publish "$sdkDir/tools/BringPacker/BringPacker.csproj" -c Release -r win-x64 -o "$verifyDir/packer"
+          dotnet publish "$sdkDir/tools/BringPacker/BringPacker.csproj" -c Release -r win-x64 -p:PublishReadyToRun=false -o "$verifyDir/packer"
           & "$verifyDir/packer/BringPacker.exe" --help
-          dotnet publish "$sdkDir/tools/BringRig2D/BringRig2D.csproj" -c Release -r win-x64 -o "$verifyDir/rig2d"
+          dotnet publish "$sdkDir/tools/BringRig2D/BringRig2D.csproj" -c Release -r win-x64 -p:PublishReadyToRun=false -o "$verifyDir/rig2d"
           & "$verifyDir/rig2d/BringRig2D.exe" --help
-          dotnet publish "$sdkDir/tools/BringEditor/BringEditor.csproj" -c Release -r win-x64 -o "$verifyDir/editor"
+          dotnet publish "$sdkDir/tools/BringEditor/BringEditor.csproj" -c Release -r win-x64 -p:PublishReadyToRun=false -o "$verifyDir/editor"
           & "$verifyDir/editor/BringEditor.exe" --help
-          & "$verifyDir/editor/BringEditor.exe" --headless
           & "$verifyDir/editor/BringEditor.exe" "$sdkDir/src/ShowcaseGame/ShowcaseGame.bproj" --headless
           node --test "$sdkDir/tools/BringUiImport/test/dom-to-bring.test.mjs"
           dotnet publish "$sdkDir/src/ShowcaseGame/ShowcaseGame.csproj" -c Release -r win-x64 -o "$verifyDir/out"
           & "$verifyDir/out/ShowcaseGame.exe" --headless --ticks 600
+      - name: Shut down .NET build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
       - uses: actions/upload-artifact@v4
         with:
           name: bring-sdk
-          path: dist/*.zip
-
-  package-editor-windows:
-    needs: [detect-changes, test-windows, test-linux, test-macos]
-    if: needs.detect-changes.outputs.docs_only != 'true'
-    runs-on: windows-latest
-    env:
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Publish, smoke-test & package BringEditor (win-x64 GUI)
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $stage = Join-Path $env:RUNNER_TEMP "bring-editor-win-x64"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          New-Item -ItemType Directory -Force "dist" | Out-Null
-
-          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r win-x64 -p:BringEditorGui=true -p:DebugType=None -p:DebugSymbols=false -o $stage
-          Get-ChildItem -Path $stage -Filter *.pdb -ErrorAction SilentlyContinue | Remove-Item -Force
-
-          $packerStage = Join-Path $env:RUNNER_TEMP "bring-packer-win-x64"
-          if (Test-Path $packerStage) { Remove-Item -Recurse -Force $packerStage }
-          New-Item -ItemType Directory -Force $packerStage | Out-Null
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r win-x64 -p:DebugType=None -p:DebugSymbols=false -o $packerStage
-          Copy-Item (Join-Path $packerStage "BringPacker.exe") (Join-Path $stage "BringPacker.exe") -Force
-
-          $packerExePath = Join-Path $stage "BringPacker.exe"
-          $pPack = Start-Process -FilePath $packerExePath -ArgumentList "--help" -NoNewWindow -Wait -PassThru
-          if ($pPack.ExitCode -ne 0) { throw "BringPacker.exe --help exited with $($pPack.ExitCode)." }
-
-          $exePath = Join-Path $stage "BringEditor.exe"
-          $p1 = Start-Process -FilePath $exePath -ArgumentList "--headless" -Wait -PassThru
-          if ($p1.ExitCode -ne 0) { throw "BringEditor.exe --headless exited with $($p1.ExitCode)." }
-          $p2 = Start-Process -FilePath $exePath -ArgumentList "src/ShowcaseGame/ShowcaseGame.bproj", "--headless" -Wait -PassThru
-          if ($p2.ExitCode -ne 0) { throw "BringEditor.exe ShowcaseGame.bproj --headless exited with $($p2.ExitCode)." }
-
-          [System.IO.File]::WriteAllText((Join-Path $stage "editor-version.txt"), "$env:RELEASE_TAG`n", [System.Text.UTF8Encoding]::new($false))
-
-          $zipPath = Join-Path (Resolve-Path "dist").Path "bring-editor-$env:RELEASE_TAG-win-x64.zip"
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-          try {
-            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
-            if ($entries -notcontains "BringEditor.exe") { throw "Missing flat-root BringEditor.exe in $zipPath" }
-            if ($entries -notcontains "BringPacker.exe") { throw "Missing flat-root BringPacker.exe in $zipPath" }
-            if ($entries -notcontains "editor-version.txt") { throw "Missing flat-root editor-version.txt in $zipPath" }
-            if (-not ($entries | Where-Object { $_ -match '^[^/]+\.dll$' })) { throw "Missing flat-root native DLLs in $zipPath" }
-            if (-not ($entries | Where-Object { $_ -match '^Shaders/.+\.hlsl$' })) { throw "Missing Shaders/*.hlsl in $zipPath" }
-          }
-          finally {
-            $zip.Dispose()
-          }
-          Get-Item $zipPath
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bring-editor-win-x64
-          path: dist/*.zip
-
-  package-editor-linux:
-    needs: [detect-changes, test-windows, test-linux, test-macos]
-    if: needs.detect-changes.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
-    env:
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Publish, smoke-test & package BringEditor (linux-x64)
-        run: |
-          set -euo pipefail
-          STAGE="${RUNNER_TEMP}/bring-editor-linux-x64"
-          rm -rf "${STAGE}" dist
-          mkdir -p "${STAGE}" dist
-
-          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r linux-x64 -p:DebugType=None -p:DebugSymbols=false -o "${STAGE}"
-          rm -f "${STAGE}"/*.pdb
-          chmod +x "${STAGE}/BringEditor"
-
-          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-linux-x64"
-          rm -rf "${PACKER_STAGE}"
-          mkdir -p "${PACKER_STAGE}"
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r linux-x64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
-          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
-          chmod +x "${STAGE}/BringPacker"
-
-          "${STAGE}/BringPacker" --help
-          "${STAGE}/BringEditor" --help
-          "${STAGE}/BringEditor" --headless
-          "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
-
-          printf '%s\n' "${RELEASE_TAG}" > "${STAGE}/editor-version.txt"
-
-          ZIP_PATH="$(pwd)/dist/bring-editor-${RELEASE_TAG}-linux-x64.zip"
-          (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
-
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
-          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.so(\..+)?$'
-          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
-          unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
-          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
-          ls -lh "${ZIP_PATH}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bring-editor-linux-x64
-          path: dist/*.zip
-
-  package-editor-macos:
-    needs: [detect-changes, test-windows, test-linux, test-macos]
-    if: needs.detect-changes.outputs.docs_only != 'true'
-    runs-on: macos-latest
-    env:
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Publish, smoke-test & package BringEditor (osx-arm64)
-        run: |
-          set -euo pipefail
-          STAGE="${RUNNER_TEMP}/bring-editor-osx-arm64"
-          rm -rf "${STAGE}" dist
-          mkdir -p "${STAGE}" dist
-
-          dotnet publish tools/BringEditor/BringEditor.csproj -c Release -r osx-arm64 -p:DebugType=None -p:DebugSymbols=false -o "${STAGE}"
-          rm -f "${STAGE}"/*.pdb
-          chmod +x "${STAGE}/BringEditor"
-
-          PACKER_STAGE="${RUNNER_TEMP}/bring-packer-osx-arm64"
-          rm -rf "${PACKER_STAGE}"
-          mkdir -p "${PACKER_STAGE}"
-          dotnet publish tools/BringPacker/BringPacker.csproj -c Release -r osx-arm64 -p:DebugType=None -p:DebugSymbols=false -o "${PACKER_STAGE}"
-          cp "${PACKER_STAGE}/BringPacker" "${STAGE}/BringPacker"
-          chmod +x "${STAGE}/BringPacker"
-
-          "${STAGE}/BringPacker" --help
-          "${STAGE}/BringEditor" --help
-          "${STAGE}/BringEditor" --headless
-          "${STAGE}/BringEditor" src/ShowcaseGame/ShowcaseGame.bproj --headless
-
-          printf '%s\n' "${RELEASE_TAG}" > "${STAGE}/editor-version.txt"
-
-          ZIP_PATH="$(pwd)/dist/bring-editor-${RELEASE_TAG}-osx-arm64.zip"
-          (cd "${STAGE}" && zip -qr "${ZIP_PATH}" *)
-
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringEditor'
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'BringPacker'
-          unzip -Z1 "${ZIP_PATH}" | grep -qx 'editor-version.txt'
-          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^[^/]+\.dylib$'
-          unzip -Z1 "${ZIP_PATH}" | grep -Eq '^Shaders/.+\.hlsl$'
-          unzip -Z "${ZIP_PATH}" BringEditor | grep -q '^-rwx'
-          unzip -Z "${ZIP_PATH}" BringPacker | grep -q '^-rwx'
-          ls -lh "${ZIP_PATH}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bring-editor-osx-arm64
           path: dist/*.zip
 
   package-sdk-docs-only:
@@ -408,13 +431,15 @@ jobs:
   publish:
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' && (
-        (needs.package-and-verify-sdk.result == 'success' &&
-         needs.package-editor-windows.result == 'success' &&
-         needs.package-editor-linux.result == 'success' &&
-         needs.package-editor-macos.result == 'success') ||
-        needs.package-sdk-docs-only.result == 'success'
+        (needs.detect-changes.result == 'success' &&
+         needs.verify-and-package-windows.result == 'success' &&
+         needs.verify-and-package-linux.result == 'success' &&
+         needs.verify-and-package-macos.result == 'success' &&
+         needs.package-and-verify-sdk.result == 'success') ||
+        (needs.detect-changes.result == 'success' &&
+         needs.package-sdk-docs-only.result == 'success')
       )
-    needs: [detect-changes, package-and-verify-sdk, package-sdk-docs-only, package-editor-windows, package-editor-linux, package-editor-macos]
+    needs: [detect-changes, verify-and-package-windows, verify-and-package-linux, verify-and-package-macos, package-and-verify-sdk, package-sdk-docs-only]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
