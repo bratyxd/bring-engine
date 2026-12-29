@@ -166,18 +166,26 @@ public sealed unsafe class EditorPluginHost : IDisposable
         "SDL3-CS",
     };
 
-    private static readonly string[] s_shadowSkipPrefixes =
+    private static readonly HashSet<string> s_shadowSkipExactStems = new(StringComparer.OrdinalIgnoreCase)
     {
-        "BringEngine.",
-        "BringEditor.",
-        "Hexa.NET.ImGui.",
-        "HexaGen.Runtime.",
+        "BringEngine",
+        "BringEditor",
+        "BringEditor.Sdk",
+        "Hexa.NET.ImGui",
+        "HexaGen.Runtime",
+        "SDL3-CS",
         "SDL3",
-        "cimgui.",
-        "StbImage",
-        "StbTrueType",
-        "NVorbis.",
+        "libSDL3",
+        "SDL3_shadercross",
+        "libSDL3_shadercross",
+        "cimgui",
+        "libcimgui",
+        "StbImageSharp",
+        "StbTrueTypeSharp",
+        "NVorbis",
     };
+
+    private static bool s_prunedStaleShadowDirs;
 
     private sealed class PluginAssemblyLoadContext : AssemblyLoadContext
     {
@@ -1169,6 +1177,124 @@ public sealed unsafe class EditorPluginHost : IDisposable
         return false;
     }
 
+    public void GetWatchedPluginOutputDirectories(List<string> destination)
+    {
+        if (destination == null)
+        {
+            return;
+        }
+
+        destination.Clear();
+        var seen = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < _assemblySlots.Count; i++)
+        {
+            string? dir = Path.GetDirectoryName(_assemblySlots[i].SourceAssemblyPath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                string fullDir = Path.GetFullPath(dir);
+                if (seen.Add(fullDir))
+                {
+                    destination.Add(fullDir);
+                }
+            }
+        }
+    }
+
+    public bool IsLoadedPluginOutputAssemblyPath(string? changedPath)
+    {
+        if (string.IsNullOrWhiteSpace(changedPath) || _assemblySlots.Count == 0)
+        {
+            return false;
+        }
+
+        string fullChanged;
+        try
+        {
+            fullChanged = Path.GetFullPath(changedPath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _assemblySlots.Count; i++)
+        {
+            if (string.Equals(_assemblySlots[i].SourceAssemblyPath, fullChanged, s_pathComparison))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool WillWatchedFileTriggerPluginReload(string? changedPath, string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(changedPath))
+        {
+            return false;
+        }
+
+        string fullChanged;
+        try
+        {
+            fullChanged = Path.GetFullPath(changedPath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        string effectiveRoot = !string.IsNullOrWhiteSpace(projectRoot)
+            ? Path.GetFullPath(projectRoot)
+            : _loadedProjectRoot;
+
+        string normalizedChanged = fullChanged.Replace('\\', '/');
+        if (normalizedChanged.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (fullChanged.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < _assemblySlots.Count; i++)
+            {
+                if (string.Equals(_assemblySlots[i].SourceAssemblyPath, fullChanged, s_pathComparison))
+                {
+                    return true;
+                }
+            }
+
+            if (AutoDiscoverEditorDlls &&
+                !string.IsNullOrEmpty(effectiveRoot) &&
+                fullChanged.EndsWith(".Editor.dll", StringComparison.OrdinalIgnoreCase))
+            {
+                string editorDir = Path.GetFullPath(Path.Combine(effectiveRoot, "editor"));
+                string? changedDir = Path.GetDirectoryName(fullChanged);
+                if (!string.IsNullOrEmpty(changedDir) && string.Equals(changedDir, editorDir, s_pathComparison))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (AutoRebuildCsprojOnSourceChange &&
+            (fullChanged.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
+             fullChanged.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)))
+        {
+            for (int i = 0; i < _assemblySlots.Count; i++)
+            {
+                string? projDir = _assemblySlots[i].SourceProjectDir;
+                if (!string.IsNullOrEmpty(projDir) && IsPathInsideDirectory(fullChanged, projDir))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     public bool TryHandleWatchedFileChanged(
         string? changedPath,
         string? projectRoot,
@@ -1243,8 +1369,7 @@ public sealed unsafe class EditorPluginHost : IDisposable
             for (int i = 0; i < _assemblySlots.Count; i++)
             {
                 string? projDir = _assemblySlots[i].SourceProjectDir;
-                if (!string.IsNullOrEmpty(projDir) &&
-                    fullChanged.StartsWith(projDir, s_pathComparison))
+                if (!string.IsNullOrEmpty(projDir) && IsPathInsideDirectory(fullChanged, projDir))
                 {
                     if (AutoRebuildCsprojOnSourceChange)
                     {
@@ -1275,7 +1400,8 @@ public sealed unsafe class EditorPluginHost : IDisposable
         }
 
         _disposed = true;
-        UnloadAll(waitForGcCollect: false);
+        bool hasContextsToReclaim = _assemblySlots.Count > 0 || _unloadingContexts.Count > 0;
+        UnloadAll(waitForGcCollect: hasContextsToReclaim, maxGcIterations: 3);
     }
 
     private void LoadConfiguredPluginSpec(
@@ -1285,9 +1411,9 @@ public sealed unsafe class EditorPluginHost : IDisposable
         HashSet<string> loadedAssemblyPaths,
         EditorConsoleLog? console)
     {
-        if (!BringProjectSystem.TryResolveProjectPath(projectRoot, spec.AsSpan(), out string resolvedPath))
+        if (!TryResolveContainedPluginPath(projectRoot, spec, out string resolvedPath, out string resolveErr))
         {
-            RecordLoadFailure(spec, spec, $"Could not resolve plugin path '{spec}'.", console);
+            RecordLoadFailure(spec, spec, resolveErr, console);
             return;
         }
 
@@ -1308,6 +1434,150 @@ public sealed unsafe class EditorPluginHost : IDisposable
         {
             RecordLoadFailure(spec, resolvedPath, $"Unsupported editor plugin entry '{spec}' (expected .csproj or .dll).", console);
         }
+    }
+
+    private static bool IsPathInsideDirectory(string candidateFullPath, string directoryPath)
+    {
+        string normalizedDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        string dirPrefix = normalizedDir + Path.DirectorySeparatorChar;
+        return candidateFullPath.StartsWith(dirPrefix, s_pathComparison);
+    }
+
+    private static string ResolveCanonicalDirectoryPath(string fullDir)
+    {
+        string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(fullDir));
+        try
+        {
+            if (Directory.Exists(normalized))
+            {
+                FileSystemInfo? target = Directory.ResolveLinkTarget(normalized, returnFinalTarget: true);
+                if (target != null && !string.IsNullOrEmpty(target.FullName))
+                {
+                    return Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.FullName));
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return normalized;
+    }
+
+    private static bool TryResolveContainedPluginPath(
+        string projectRoot,
+        string spec,
+        out string resolvedPath,
+        out string error)
+    {
+        resolvedPath = string.Empty;
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(projectRoot) || string.IsNullOrWhiteSpace(spec))
+        {
+            error = $"Could not resolve plugin path '{spec}'.";
+            return false;
+        }
+
+        string trimmed = spec.Trim();
+        if (trimmed.IndexOf('\0') >= 0)
+        {
+            error = $"Rejected editor plugin path '{spec}': contains null character.";
+            return false;
+        }
+
+        // Reject absolute, rooted, UNC, or drive-qualified specs outright.
+        if (Path.IsPathRooted(trimmed) ||
+            trimmed.StartsWith("/", StringComparison.Ordinal) ||
+            trimmed.StartsWith("\\", StringComparison.Ordinal) ||
+            (trimmed.Length >= 2 && trimmed[1] == ':'))
+        {
+            error = $"Rejected editor plugin path '{spec}': plugin paths must be relative to the project root.";
+            return false;
+        }
+
+        string osRelative = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+            ? trimmed.Replace('\\', '/')
+            : trimmed;
+
+        string fullProjectRoot;
+        string canonicalRoot;
+        string candidateFull;
+        try
+        {
+            fullProjectRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
+            canonicalRoot = ResolveCanonicalDirectoryPath(fullProjectRoot);
+            candidateFull = Path.GetFullPath(Path.Combine(fullProjectRoot, osRelative));
+        }
+        catch (Exception ex)
+        {
+            error = $"Could not resolve plugin path '{spec}': {ex.Message}";
+            return false;
+        }
+
+        if (!IsPathInsideDirectory(candidateFull, fullProjectRoot))
+        {
+            error = $"Rejected editor plugin path '{spec}': resolved path escapes the project root.";
+            return false;
+        }
+
+        // Verify neither the target file nor any existing ancestor directory inside the project is a symlink escaping the root.
+        try
+        {
+            if (File.Exists(candidateFull))
+            {
+                FileSystemInfo? fileTarget = File.ResolveLinkTarget(candidateFull, returnFinalTarget: true);
+                if (fileTarget != null && !string.IsNullOrEmpty(fileTarget.FullName))
+                {
+                    string targetFull = Path.GetFullPath(fileTarget.FullName);
+                    if (!IsPathInsideDirectory(targetFull, canonicalRoot) &&
+                        !IsPathInsideDirectory(targetFull, fullProjectRoot))
+                    {
+                        error = $"Rejected editor plugin path '{spec}': symlink target escapes the project root.";
+                        return false;
+                    }
+                }
+            }
+
+            string? curDir = Path.GetDirectoryName(candidateFull);
+            while (!string.IsNullOrEmpty(curDir) &&
+                   IsPathInsideDirectory(curDir, fullProjectRoot))
+            {
+                if (Directory.Exists(curDir))
+                {
+                    FileSystemInfo? dirTarget = Directory.ResolveLinkTarget(curDir, returnFinalTarget: true);
+                    if (dirTarget != null && !string.IsNullOrEmpty(dirTarget.FullName))
+                    {
+                        string targetDirFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dirTarget.FullName));
+                        bool insideCanonical = string.Equals(targetDirFull, canonicalRoot, s_pathComparison) ||
+                            IsPathInsideDirectory(targetDirFull, canonicalRoot);
+                        bool insideLogical = string.Equals(targetDirFull, fullProjectRoot, s_pathComparison) ||
+                            IsPathInsideDirectory(targetDirFull, fullProjectRoot);
+                        if (!insideCanonical && !insideLogical)
+                        {
+                            error = $"Rejected editor plugin path '{spec}': directory symlink escapes the project root.";
+                            return false;
+                        }
+                    }
+                }
+
+                string? parent = Path.GetDirectoryName(curDir);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, curDir, s_pathComparison))
+                {
+                    break;
+                }
+
+                curDir = parent;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"Rejected editor plugin path '{spec}': failed symlink containment check ({ex.Message}).";
+            return false;
+        }
+
+        resolvedPath = candidateFull;
+        return true;
     }
 
     private bool LoadCsprojPluginInternal(
@@ -1384,6 +1654,14 @@ public sealed unsafe class EditorPluginHost : IDisposable
         PluginAssemblyLoadContext? alc = new PluginAssemblyLoadContext(alcName, shadowDll, shadowDir);
         bool keepAlc = false;
 
+        int pluginsBefore = _plugins.Count;
+        int windowsBefore = _windows.Count;
+        int markerInspectorsBefore = _markerInspectors.Count;
+        int assetEditorsBefore = _assetEditors.Count;
+        int sceneGizmosBefore = _sceneGizmos.Count;
+        int commandsBefore = _commands.Count;
+        int assetContextActionsBefore = _assetContextActions.Count;
+
         try
         {
             Assembly assembly = alc.LoadFromAssemblyPath(shadowDll);
@@ -1399,6 +1677,7 @@ public sealed unsafe class EditorPluginHost : IDisposable
             }
 
             int registeredPluginCount = 0;
+            bool allEntriesSucceeded = true;
             for (int i = 0; i < attrs.Length; i++)
             {
                 BringEditorPluginAttribute attr = attrs[i];
@@ -1406,9 +1685,13 @@ public sealed unsafe class EditorPluginHost : IDisposable
                 {
                     registeredPluginCount++;
                 }
+                else
+                {
+                    allEntriesSucceeded = false;
+                }
             }
 
-            if (registeredPluginCount > 0)
+            if (allEntriesSucceeded && registeredPluginCount == attrs.Length && registeredPluginCount > 0)
             {
                 _assemblySlots.Add(new LoadedAssemblySlot(
                     sourceSpec,
@@ -1432,10 +1715,85 @@ public sealed unsafe class EditorPluginHost : IDisposable
         {
             if (!keepAlc)
             {
+                RollbackRegistrationsForFailedAssembly(
+                    pluginsBefore,
+                    windowsBefore,
+                    markerInspectorsBefore,
+                    assetEditorsBefore,
+                    sceneGizmosBefore,
+                    commandsBefore,
+                    assetContextActionsBefore,
+                    console);
+
                 _unloadingContexts.Add(new WeakReference(alc));
                 _shadowDirsPendingCleanup.Add(shadowDir);
                 alc.Unload();
                 alc = null;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RollbackRegistrationsForFailedAssembly(
+        int pluginsBefore,
+        int windowsBefore,
+        int markerInspectorsBefore,
+        int assetEditorsBefore,
+        int sceneGizmosBefore,
+        int commandsBefore,
+        int assetContextActionsBefore,
+        EditorConsoleLog? console)
+    {
+        if (_windows.Count > windowsBefore)
+        {
+            _windows.RemoveRange(windowsBefore, _windows.Count - windowsBefore);
+        }
+
+        if (_markerInspectors.Count > markerInspectorsBefore)
+        {
+            _markerInspectors.RemoveRange(markerInspectorsBefore, _markerInspectors.Count - markerInspectorsBefore);
+        }
+
+        if (_assetEditors.Count > assetEditorsBefore)
+        {
+            _assetEditors.RemoveRange(assetEditorsBefore, _assetEditors.Count - assetEditorsBefore);
+        }
+
+        if (_sceneGizmos.Count > sceneGizmosBefore)
+        {
+            _sceneGizmos.RemoveRange(sceneGizmosBefore, _sceneGizmos.Count - sceneGizmosBefore);
+        }
+
+        if (_commands.Count > commandsBefore)
+        {
+            _commands.RemoveRange(commandsBefore, _commands.Count - commandsBefore);
+        }
+
+        if (_assetContextActions.Count > assetContextActionsBefore)
+        {
+            _assetContextActions.RemoveRange(assetContextActionsBefore, _assetContextActions.Count - assetContextActionsBefore);
+        }
+
+        for (int i = _plugins.Count - 1; i >= pluginsBefore; i--)
+        {
+            PluginRecord rec = _plugins[i];
+            if (rec.UnregisterCallback != null)
+            {
+                try
+                {
+                    rec.UnregisterCallback();
+                }
+                catch (Exception ex)
+                {
+                    console?.Warn($"Plugin '{rec.DisplayName}' threw in Unregister() during rollback: {ex.Message}");
+                }
+
+                rec.UnregisterCallback = null;
+            }
+
+            if (rec.Status != EditorPluginStatus.LoadFailed)
+            {
+                _plugins.RemoveAt(i);
             }
         }
     }
@@ -1460,7 +1818,20 @@ public sealed unsafe class EditorPluginHost : IDisposable
         string shadowDll,
         EditorConsoleLog? console)
     {
-        Type entryType = attr.EntryType;
+        Type? entryType = attr.EntryType;
+        if (entryType == null || entryType.ContainsGenericParameters)
+        {
+            string badId = entryType?.FullName ?? entryType?.Name ?? Path.GetFileNameWithoutExtension(fullDll);
+            RecordLoadFailure(
+                sourceSpec,
+                fullDll,
+                $"Plugin entry type '{badId}' must be a non-generic concrete type.",
+                console,
+                badId,
+                badId);
+            return false;
+        }
+
         string pluginId = entryType.FullName ?? entryType.Name;
         string displayName = !string.IsNullOrWhiteSpace(attr.DisplayName) ? attr.DisplayName.Trim() : entryType.Name;
         string version = !string.IsNullOrWhiteSpace(attr.Version) ? attr.Version.Trim() : "1.0.0";
@@ -1473,7 +1844,9 @@ public sealed unsafe class EditorPluginHost : IDisposable
             types: new[] { typeof(EditorPluginRegistry) },
             modifiers: null);
 
-        if (registerMethod == null)
+        if (registerMethod == null ||
+            registerMethod.ReturnType != typeof(void) ||
+            registerMethod.ContainsGenericParameters)
         {
             RecordLoadFailure(
                 sourceSpec,
@@ -1491,9 +1864,37 @@ public sealed unsafe class EditorPluginHost : IDisposable
             binder: null,
             types: Type.EmptyTypes,
             modifiers: null);
-        Action? unregisterCallback = unregisterMethod != null
-            ? (Action)Delegate.CreateDelegate(typeof(Action), unregisterMethod)
-            : null;
+        Action? unregisterCallback = null;
+        if (unregisterMethod != null)
+        {
+            if (unregisterMethod.ReturnType != typeof(void) || unregisterMethod.ContainsGenericParameters)
+            {
+                RecordLoadFailure(
+                    sourceSpec,
+                    fullDll,
+                    $"Plugin entry type '{pluginId}' defines invalid 'Unregister()' (must be non-generic 'public static void Unregister()').",
+                    console,
+                    pluginId,
+                    displayName);
+                return false;
+            }
+
+            try
+            {
+                unregisterCallback = (Action)Delegate.CreateDelegate(typeof(Action), unregisterMethod);
+            }
+            catch (Exception ex)
+            {
+                RecordLoadFailure(
+                    sourceSpec,
+                    fullDll,
+                    $"Plugin entry type '{pluginId}' failed binding 'Unregister()': {ex.Message}",
+                    console,
+                    pluginId,
+                    displayName);
+                return false;
+            }
+        }
 
         var registry = new EditorPluginRegistry(pluginId);
         try
@@ -1866,10 +2267,47 @@ public sealed unsafe class EditorPluginHost : IDisposable
         }
     }
 
+    private static void PruneStaleShadowRootDirectories(string shadowRoot)
+    {
+        if (s_prunedStaleShadowDirs)
+        {
+            return;
+        }
+
+        s_prunedStaleShadowDirs = true;
+        if (!Directory.Exists(shadowRoot))
+        {
+            return;
+        }
+
+        try
+        {
+            DateTime cutoffUtc = DateTime.UtcNow.AddHours(-1);
+            string[] dirs = Directory.GetDirectories(shadowRoot);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                try
+                {
+                    if (Directory.GetLastWriteTimeUtc(dirs[i]) < cutoffUtc)
+                    {
+                        Directory.Delete(dirs[i], recursive: true);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private static string CreateShadowCopyDirectory(string sourceDllPath, out string shadowDllPath)
     {
         string stem = SanitizeFileNameSegment(Path.GetFileNameWithoutExtension(sourceDllPath));
         string shadowRoot = Path.Combine(Path.GetTempPath(), "BringEditorPlugins");
+        PruneStaleShadowRootDirectories(shadowRoot);
         string shadowDir = Path.Combine(shadowRoot, $"{stem}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(shadowDir);
 
@@ -1925,23 +2363,10 @@ public sealed unsafe class EditorPluginHost : IDisposable
         return shadowDir;
     }
 
-    private static bool ShouldSkipShadowCopyFile(string fileName)
+    public static bool ShouldSkipShadowCopyFile(string fileName)
     {
         string stem = Path.GetFileNameWithoutExtension(fileName);
-        if (s_sharedHostAssemblies.Contains(stem))
-        {
-            return true;
-        }
-
-        for (int i = 0; i < s_shadowSkipPrefixes.Length; i++)
-        {
-            if (fileName.StartsWith(s_shadowSkipPrefixes[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return s_sharedHostAssemblies.Contains(stem) || s_shadowSkipExactStems.Contains(stem);
     }
 
     private static string ReadAssemblyNameFromCsproj(string csprojPath)
@@ -1980,16 +2405,21 @@ public sealed unsafe class EditorPluginHost : IDisposable
 
         try
         {
+            string fullCsproj = Path.GetFullPath(csprojPath);
             var psi = new ProcessStartInfo
             {
                 FileName = "dotnet",
-                Arguments = $"build \"{csprojPath}\" -c Debug --nologo",
-                WorkingDirectory = Path.GetDirectoryName(csprojPath) ?? Directory.GetCurrentDirectory(),
+                WorkingDirectory = Path.GetDirectoryName(fullCsproj) ?? Directory.GetCurrentDirectory(),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
+            psi.ArgumentList.Add("build");
+            psi.ArgumentList.Add(fullCsproj);
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("Debug");
+            psi.ArgumentList.Add("--nologo");
 
             using Process? proc = Process.Start(psi);
             if (proc == null)

@@ -1127,6 +1127,16 @@ public sealed unsafe class EditorSchemaRegistry
         IReadOnlyList<ProjectAssetItem>? projectAssets = null,
         EditorConsoleLog? console = null)
     {
+        return DrawCustomJsonAssetInspector(document, out _, projectAssets, console);
+    }
+
+    public bool DrawCustomJsonAssetInspector(
+        CustomJsonAssetDocument document,
+        out bool saved,
+        IReadOnlyList<ProjectAssetItem>? projectAssets = null,
+        EditorConsoleLog? console = null)
+    {
+        saved = false;
         if (document == null)
         {
             return false;
@@ -1149,6 +1159,7 @@ public sealed unsafe class EditorSchemaRegistry
         {
             if (document.Save(out string saveErr))
             {
+                saved = true;
                 console?.Info($"Saved '{document.DisplayName}'.");
             }
             else
@@ -1915,10 +1926,14 @@ public sealed unsafe class EditorSchemaRegistry
                         committed = true;
                     }
                 }
-                else if (ImGui.InputText("##v", ref s, 256u))
+                else
                 {
-                    arr[idx] = JsonValue.Create(s);
-                    changed = true;
+                    if (ImGui.InputText("##v", ref s, 256u))
+                    {
+                        arr[idx] = JsonValue.Create(s);
+                        changed = true;
+                    }
+
                     committed = ImGui.IsItemDeactivatedAfterEdit();
                 }
 
@@ -2440,6 +2455,10 @@ public sealed unsafe class EditorSchemaRegistry
         string section = TryGetStringProperty(elem, "section", out string sec) ? sec.Trim() : string.Empty;
         bool hasMin = TryGetFloatProperty(elem, "min", out float minVal);
         bool hasMax = TryGetFloatProperty(elem, "max", out float maxVal);
+        if (hasMin && hasMax && minVal > maxVal)
+        {
+            (minVal, maxVal) = (maxVal, minVal);
+        }
         float step = TryGetFloatProperty(elem, "step", out float stepVal) && stepVal > 0f
             ? stepVal
             : (fieldType == EditorSchemaFieldType.Int ? 1f : 0.05f);

@@ -788,6 +788,7 @@ public sealed class VfxDocument
 
         if (!VfxDataSystem.TryLoadCompoundFromBytes(snap, out VfxCompoundData loaded, out _))
         {
+            _ = Undo.TryRedo(out _);
             return false;
         }
 
@@ -807,6 +808,7 @@ public sealed class VfxDocument
 
         if (!VfxDataSystem.TryLoadCompoundFromBytes(snap, out VfxCompoundData loaded, out _))
         {
+            _ = Undo.TryUndo(out _);
             return false;
         }
 
@@ -1169,7 +1171,7 @@ public sealed class VfxDocument
 
         if (loaded.IsCompound == 0 && loaded.LayerCount == 1)
         {
-            loaded.Layers[0].Enabled = 1;
+            loaded.Layers[0].Enabled = loaded.Layers[0].Preset.Enabled;
             loaded.Name = loaded.Layers[0].Preset.Name;
         }
     }
@@ -1304,7 +1306,10 @@ public sealed unsafe class LevelDocument
     public readonly List<LevelPropertyData> Properties = new();
     public string? FilePath;
     public bool IsDirty;
-    public int LoadRevision { get; private set; }
+    public int LoadRevision
+    {
+        get; private set;
+    }
     public readonly EditorUndoStack Undo = new();
 
     public LevelDocument()
@@ -1859,7 +1864,10 @@ public sealed unsafe class UiDocument
     public readonly List<UiLayoutNodeData> Nodes = new();
     public string? FilePath;
     public bool IsDirty;
-    public int LoadRevision { get; private set; }
+    public int LoadRevision
+    {
+        get; private set;
+    }
     public readonly EditorUndoStack Undo = new();
 
     public UiDocument()

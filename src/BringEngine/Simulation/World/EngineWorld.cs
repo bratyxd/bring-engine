@@ -159,6 +159,24 @@ public static unsafe class EngineWorldSystem
         float viewportHeight = 720f,
         JobScheduler* jobs = null)
     {
+        StepCoreSystems(ref world, ref alloc, dt, dt, viewportWidth, viewportHeight, jobs);
+    }
+
+    /// <summary>
+    /// Advances core engine simulation systems with an independent <paramref name="particleDt"/> for
+    /// <see cref="ParticleSystem.Step"/> so tooling/viewports can pause or time-scale particles without
+    /// freezing or time-warping Tweens, Transforms, Animations, Rig2D, Cameras, or Text clocks.
+    /// Completely headless and zero-GC.
+    /// </summary>
+    public static void StepCoreSystems(
+        ref EngineWorld world,
+        ref EngineAllocators alloc,
+        float dt,
+        float particleDt,
+        float viewportWidth,
+        float viewportHeight,
+        JobScheduler* jobs = null)
+    {
         TweenSystem.StepAll(ref world.Tweens, ref world.Transforms, ref world.Cameras, ref world.RenderComponents, ref world.Assets, dt);
         TransformSystem.PropagateHierarchy(ref world.Transforms, jobs);
         fixed (RenderComponentTables* rcPtr = &world.RenderComponents)
@@ -166,7 +184,7 @@ public static unsafe class EngineWorldSystem
             AnimationSystem.StepAll(ref world.Animations, dt, ref alloc.Frame, ref alloc.Scratch, rcPtr);
         }
         Rig2DSystem.StepAll(ref world.Rigs, in world.Transforms, dt, ref alloc.Frame, ref alloc.Scratch);
-        ParticleSystem.Step(ref world.Particles, in world.Transforms, dt, jobs);
+        ParticleSystem.Step(ref world.Particles, in world.Transforms, particleDt, jobs);
         CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, dt, viewportWidth, viewportHeight);
         RenderComponentSystem.StepTextAnimClocks(ref world.RenderComponents, dt);
         world.TickCount++;

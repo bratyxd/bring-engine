@@ -211,7 +211,17 @@ public sealed unsafe class VfxLookWorkspace
 
     public void SetImGuiRenderer(ImGuiSdl3GpuRenderer? renderer)
     {
-        _imguiRenderer = renderer;
+        if (!ReferenceEquals(_imguiRenderer, renderer))
+        {
+            ClearFlipbookPreviewTexture(_imguiRenderer);
+            _imguiRenderer = renderer;
+            ClearFlipbookPreviewTexture(_imguiRenderer);
+        }
+    }
+
+    private static void ClearFlipbookPreviewTexture(ImGuiSdl3GpuRenderer? renderer)
+    {
+        renderer?.SetExternalTexture(FlipbookPreviewTextureId, nint.Zero, 0, 0);
     }
 
     public string GetCurrentSelectionSummary()
@@ -305,6 +315,7 @@ public sealed unsafe class VfxLookWorkspace
 
     public void MarkAssetsDirty()
     {
+        ClearFlipbookPreviewTexture(_imguiRenderer);
         _assetsDirty = true;
         _pendingLookShaderSync = true;
         if (_sceneContextEnabled)
@@ -383,11 +394,14 @@ public sealed unsafe class VfxLookWorkspace
 
     public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
     {
-        if (_contextScene.IsValid && _sceneContextLoaded)
+        ClearFlipbookPreviewTexture(_imguiRenderer);
+
+        if (_contextScene.IsValid && world.Entities.Capacity > 0)
         {
             EngineWorldSystem.DestroySceneObjects(ref world, _contextScene, ref alloc.Scratch);
-            _sceneContextLoaded = false;
         }
+
+        _sceneContextLoaded = false;
 
         if (_stageBuilt && _stageScene.IsValid)
         {
@@ -663,11 +677,16 @@ public sealed unsafe class VfxLookWorkspace
 
     public void RebuildStage(ref EngineWorld world, ref EngineAllocators alloc, PreviewStageAssets stageAssets)
     {
-        if (_contextScene.IsValid && _sceneContextLoaded)
+        ClearFlipbookPreviewTexture(_imguiRenderer);
+
+        if (_contextScene.IsValid && world.Entities.Capacity > 0)
         {
             EngineWorldSystem.DestroySceneObjects(ref world, _contextScene, ref alloc.Scratch);
-            _sceneContextLoaded = false;
         }
+
+        _sceneContextLoaded = false;
+        _loadedSceneContextPath = null;
+        _hasSceneContextLook = false;
 
         if (_stageBuilt)
         {
@@ -3244,7 +3263,7 @@ public sealed unsafe class VfxLookWorkspace
         EditorUi.DrawPillBadge($"{EditorIcons.Check}  {message}", bg, EditorTheme.Success, padX: 8f, padY: 2f);
     }
 
-    private ImTextureID ResolveFlipbookPreviewTexture(
+    internal ImTextureID ResolveFlipbookPreviewTexture(
         in EngineWorld world,
         PreviewStageAssets stageAssets,
         in VfxPresetData preset,
@@ -3280,6 +3299,7 @@ public sealed unsafe class VfxLookWorkspace
 
         if (_imguiRenderer == null || !_imguiRenderer.IsInitialized || !stageAssets.HasAttachedGpu || !texHandle.IsValid)
         {
+            ClearFlipbookPreviewTexture(_imguiRenderer);
             return default;
         }
 
@@ -3287,12 +3307,14 @@ public sealed unsafe class VfxLookWorkspace
         GpuContext* gpu = stageAssets.AttachedGpu;
         if (texAsset == null || gpu == null || texAsset->GpuSlot < 0 || texAsset->GpuSlot >= gpu->MaxTextures)
         {
+            ClearFlipbookPreviewTexture(_imguiRenderer);
             return default;
         }
 
         GpuTextureSlot gpuSlot = gpu->Textures[texAsset->GpuSlot];
         if (gpuSlot.Alive == 0 || gpuSlot.Texture == nint.Zero)
         {
+            ClearFlipbookPreviewTexture(_imguiRenderer);
             return default;
         }
 
@@ -3351,14 +3373,15 @@ public sealed unsafe class VfxLookWorkspace
         PreviewStageAssets stageAssets,
         EditorConsoleLog? console)
     {
-        // Always tear down previous scene context cleanly to guarantee zero leaks
-        if (_contextScene.IsValid && _sceneContextLoaded)
+        // Always tear down previous scene context cleanly to guarantee zero leaks (even after partial instantiation failure)
+        if (_contextScene.IsValid && world.Entities.Capacity > 0)
         {
             EngineWorldSystem.DestroySceneObjects(ref world, _contextScene, ref alloc.Scratch);
-            _sceneContextLoaded = false;
-            _loadedSceneContextPath = null;
-            _hasSceneContextLook = false;
         }
+
+        _sceneContextLoaded = false;
+        _loadedSceneContextPath = null;
+        _hasSceneContextLook = false;
 
         if (!_sceneContextEnabled)
         {
@@ -3423,6 +3446,18 @@ public sealed unsafe class VfxLookWorkspace
             _sceneContextLoaded = true;
             _loadedSceneContextPath = levelPath;
             console?.Info($"[VFX Scene Context] Loaded '{Path.GetFileName(levelPath)}' behind live VFX stage.");
+        }
+        catch (Exception ex)
+        {
+            if (_contextScene.IsValid && world.Entities.Capacity > 0)
+            {
+                EngineWorldSystem.DestroySceneObjects(ref world, _contextScene, ref alloc.Scratch);
+            }
+
+            _sceneContextLoaded = false;
+            _loadedSceneContextPath = null;
+            _hasSceneContextLook = false;
+            console?.Warn($"[VFX Scene Context] Failed instantiating '{levelPath}': {ex.Message}");
         }
         finally
         {
@@ -3737,8 +3772,17 @@ public sealed unsafe class VfxLookWorkspace
             bool layerActive = _isActive && _playing && layer.Enabled != 0 && layer.Preset.Enabled != 0;
             uint seed = layer.Preset.Seed != 0u ? layer.Preset.Seed : 1337u;
             int burst = (layerActive && layer.Preset.InitialBurst > 0) ? layer.Preset.InitialBurst : 0;
-            ParticleSystem.ResetEmitterState(ref world.Particles, h, seed, burst);
-            em->Enabled = (byte)(layerActive ? 1 : 0);
+            if (layerActive && layer.Preset.Prewarm != 0)
+            {
+                em->Seed = seed;
+                em->Enabled = 1;
+                ParticleSystem.PrewarmEmitter(ref world.Particles, h, fixedStep: 1f / 60f, initialBurst: burst);
+            }
+            else
+            {
+                ParticleSystem.ResetEmitterState(ref world.Particles, h, seed, burst);
+                em->Enabled = (byte)(layerActive ? 1 : 0);
+            }
         }
     }
 

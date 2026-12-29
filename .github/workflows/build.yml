@@ -171,6 +171,7 @@ jobs:
           & $editor --headless
           & $editor src/ShowcaseGame/ShowcaseGame.bproj --headless
           & $editor --verify-render --workspace level --out build/verify-windows-editor
+          & $editor --verify-render --workspace vfx --out build/verify-windows-editor-vfx
       - name: Publish & verify ShowcaseGame (Self-Contained ReadyToRun + Headless + Render)
         shell: pwsh
         run: |
@@ -186,6 +187,7 @@ jobs:
           path: |
             build/verify-windows/*.png
             build/verify-windows-editor/*.png
+            build/verify-windows-editor-vfx/*.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_engine_test.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_nineslice_bc3_test.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_rig2d_test.png
@@ -232,6 +234,7 @@ jobs:
           "$EDITOR" --headless
           "$EDITOR" src/ShowcaseGame/ShowcaseGame.bproj --headless
           xvfb-run -a "$EDITOR" --verify-render --workspace level --out build/verify-linux-editor
+          xvfb-run -a "$EDITOR" --verify-render --workspace vfx --out build/verify-linux-editor-vfx
       - name: Publish & verify ShowcaseGame (Self-Contained ReadyToRun + Headless + Render)
         run: |
           dotnet publish src/ShowcaseGame/ShowcaseGame.csproj -c Release -r linux-x64
@@ -245,6 +248,7 @@ jobs:
           path: |
             build/verify-linux/*.png
             build/verify-linux-editor/*.png
+            build/verify-linux-editor-vfx/*.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_engine_test.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_nineslice_bc3_test.png
             tests/BringEngine.Tests/bin/Release/net10.0/verify_rig2d_test.png
@@ -314,11 +318,13 @@ jobs:
           rsync -a --exclude='bin/' --exclude='obj/' src/ShowcaseGame/ "${ROOT}/src/ShowcaseGame/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringPacker/ "${ROOT}/tools/BringPacker/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringRig2D/ "${ROOT}/tools/BringRig2D/"
+          rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor.Sdk/ "${ROOT}/tools/BringEditor.Sdk/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor/ "${ROOT}/tools/BringEditor/"
           rsync -a --exclude='node_modules/' tools/BringUiImport/ "${ROOT}/tools/BringUiImport/"
           (cd dist && zip -qr "${SDK_NAME}.zip" "${SDK_NAME}")
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/AGENTS.md"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/src/BringEngine/BringEngine.csproj"
+          unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/tools/BringEditor.Sdk/BringEditor.Sdk.csproj"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/tools/BringUiImport/bring-ui-import.mjs"
           ls -lh "dist/${SDK_NAME}.zip"
       - name: Bump tag and publish docs-only GitHub Release

@@ -201,6 +201,7 @@ public sealed class LevelSceneSlot
     public readonly SceneId RuntimeSceneId;
     public readonly List<EntityId> ObjectEntities = new();
     public readonly List<(bool HasBounds, Vec3 Min, Vec3 Max)> ObjectLocalBounds = new();
+    public readonly Dictionary<int, (VfxCompoundInstance Instance, int[] InitialBursts)> ObjectVfxInstances = new();
     public readonly HashSet<int> CollapsedObjectIndices = new();
     public bool SceneCollapsed;
     public bool ObjectsSectionCollapsed;
@@ -291,6 +292,7 @@ public sealed unsafe class LevelWorkspace
     private Func<EditorPluginContext>? _pluginContextProvider;
     private readonly List<EditorSceneMarkerInfo> _sceneMarkerInfoScratch = new(32);
     private int _pendingPluginMarkerUndoScene = -1;
+    private int _pendingPluginMarkerUndoMarkerIndex = -1;
 
     // Live VFX playback controls for selected ParticleEmitter objects
     private bool _vfxPreviewPaused;
@@ -430,6 +432,17 @@ public sealed unsafe class LevelWorkspace
     {
         get => _vfxPreviewTimeScale;
         set => _vfxPreviewTimeScale = float.IsFinite(value) ? Math.Clamp(value, 0.05f, 2.0f) : 1.0f;
+    }
+
+    internal float ComputeVfxPreviewStepDt(float rawDt)
+    {
+        float safeDt = float.IsFinite(rawDt) && rawDt > 0f ? rawDt : 0f;
+        if (_vfxPreviewPaused)
+        {
+            return ConsumeVfxStepFrame() ? (1f / 60f) : 0f;
+        }
+
+        return safeDt * _vfxPreviewTimeScale;
     }
 
     public bool ConsumeVfxStepFrame()
@@ -1521,6 +1534,8 @@ public sealed unsafe class LevelWorkspace
 
     public void Dispose(ref EngineWorld world, ref EngineAllocators alloc)
     {
+        _pendingPluginMarkerUndoScene = -1;
+        _pendingPluginMarkerUndoMarkerIndex = -1;
         _gizmoDrag = default;
         _isPanning2D = false;
         _visibleHierarchyRows.Clear();
@@ -1534,6 +1549,7 @@ public sealed unsafe class LevelWorkspace
             {
                 _scenes[i].ObjectEntities.Clear();
                 _scenes[i].ObjectLocalBounds.Clear();
+                _scenes[i].ObjectVfxInstances.Clear();
             }
 
             _editorCamera = CameraHandle.Invalid;
@@ -1565,6 +1581,7 @@ public sealed unsafe class LevelWorkspace
 
             slot.ObjectEntities.Clear();
             slot.ObjectLocalBounds.Clear();
+            slot.ObjectVfxInstances.Clear();
         }
 
         _editorCamera = CameraHandle.Invalid;
@@ -1733,6 +1750,8 @@ public sealed unsafe class LevelWorkspace
 
         LevelSceneSlot slot = _scenes[sceneIndex];
         unloadedName = slot.Doc.DisplayName;
+        _pendingPluginMarkerUndoScene = -1;
+        _pendingPluginMarkerUndoMarkerIndex = -1;
         if (world.Entities.Capacity > 0 && slot.RuntimeSceneId.IsValid)
         {
             EngineWorldSystem.DestroySceneObjects(ref world, slot.RuntimeSceneId, ref alloc.Scratch);
@@ -1740,6 +1759,7 @@ public sealed unsafe class LevelWorkspace
 
         slot.ObjectEntities.Clear();
         slot.ObjectLocalBounds.Clear();
+        slot.ObjectVfxInstances.Clear();
         _visibleHierarchyRows.Clear();
         _gizmoDrag = default;
 
@@ -3396,6 +3416,7 @@ public sealed unsafe class LevelWorkspace
 
             slot.ObjectEntities.Clear();
             slot.ObjectLocalBounds.Clear();
+            slot.ObjectVfxInstances.Clear();
         }
 
         _editorCamera = CameraSystem.CreatePerspective(
@@ -3649,6 +3670,58 @@ public sealed unsafe class LevelWorkspace
                         }
                     }
                 }
+                else if (obj.Kind == LevelObjectKind.ParticleEmitter &&
+                         obj.AssetName.Length > 0 &&
+                         !string.IsNullOrEmpty(projectRoot))
+                {
+                    string vfxKey = obj.AssetName.ToString();
+                    if (vfxKey.EndsWith(".vfx.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? vfxFullPath = PreviewStageAssets.ResolveAssetFilePath(projectRoot, vfxKey);
+                        if (!string.IsNullOrEmpty(vfxFullPath) &&
+                            VfxDataSystem.TryLoadCompoundFromFile(vfxFullPath, out VfxCompoundData compound, out _))
+                        {
+                            // Re-spawn via SpawnCompound so slot.ObjectVfxInstances tracks exact layer-order handles
+                            // regardless of ParticleTable slot reuse.
+                            if (world.Particles.Emitters != null)
+                            {
+                                for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+                                {
+                                    if (world.Particles.EmitterAlive[e] != 0 &&
+                                        world.Particles.Emitters[e].OwnerScene == runtimeScene &&
+                                        world.Particles.Emitters[e].FollowEntity == ent)
+                                    {
+                                        ParticleSystem.DestroyEmitter(ref world.Particles, world.Particles.Emitters[e].Handle);
+                                    }
+                                }
+                            }
+
+                            Vec3 worldPos = TransformSystem.GetWorldPosition(in world.Transforms, ent);
+                            VfxCompoundInstance compoundInst = VfxDataSystem.SpawnCompound(
+                                ref world,
+                                in compound,
+                                worldPos,
+                                runtimeScene,
+                                followEntity: ent,
+                                gpu: stageAssets.AttachedGpu,
+                                overrideLayerMask: obj.LayerMask,
+                                forceDisabled: effectiveVisible == 0);
+
+                            var bursts = new int[compoundInst.Count];
+                            int bIdx = 0;
+                            for (int l = 0; l < compound.LayerCount && bIdx < bursts.Length; l++)
+                            {
+                                VfxLayerData layer = compound.GetLayer(l);
+                                if (layer.Enabled != 0)
+                                {
+                                    bursts[bIdx++] = layer.Preset.InitialBurst;
+                                }
+                            }
+
+                            slot.ObjectVfxInstances[i] = (compoundInst, bursts);
+                        }
+                    }
+                }
                 else if (obj.Kind == LevelObjectKind.Tilemap)
                 {
                     SpawnTilemapPreviewChildren(
@@ -3776,9 +3849,13 @@ public sealed unsafe class LevelWorkspace
         };
         string spaceHint = _coordinateSpace == GizmoCoordinateSpace.Local ? "Local" : "World";
         string snapHint = Gizmos.SnapEnabled ? $" · Snap {Gizmos.SnapTranslate:0.##}" : string.Empty;
+        bool hasNonDefaultVfxPlayback = _vfxPreviewPaused || MathF.Abs(_vfxPreviewTimeScale - 1.0f) > 1e-3f;
+        string vfxHint = _vfxPreviewPaused
+            ? " · VFX Paused"
+            : (MathF.Abs(_vfxPreviewTimeScale - 1.0f) > 1e-3f ? $" · VFX {_vfxPreviewTimeScale:0.##}x" : string.Empty);
         string statsHint = renderedIs2D
-            ? $"{toolHint} · {spaceHint} · 2D Ortho (H={renderedOrthoHeight:F1}){snapHint}"
-            : $"{toolHint} · {spaceHint} · RMB+WASD Fly · Alt+LMB Orbit{snapHint}";
+            ? $"{toolHint} · {spaceHint} · 2D Ortho (H={renderedOrthoHeight:F1}){snapHint}{vfxHint}"
+            : $"{toolHint} · {spaceHint} · RMB+WASD Fly · Alt+LMB Orbit{snapHint}{vfxHint}";
 
         LevelOverlayState ovState = new()
         {
@@ -3792,7 +3869,7 @@ public sealed unsafe class LevelWorkspace
             SnapRotateDeg = Gizmos.SnapRotateDeg,
             SnapScale = Gizmos.SnapScale,
             StatsText = statsHint,
-            StatsAccentDot = Gizmos.SnapEnabled ? EditorTheme.Warning : EditorTheme.AccentBright,
+            StatsAccentDot = (Gizmos.SnapEnabled || hasNonDefaultVfxPlayback) ? EditorTheme.Warning : EditorTheme.AccentBright,
             ViewMatrix = renderedCam.ViewMatrix,
         };
 
@@ -5357,12 +5434,53 @@ public sealed unsafe class LevelWorkspace
                 inspectedIdx = hasTarget ? _selectionIndex : -1;
             }
 
+            if (_pendingPluginMarkerUndoScene >= 0)
+            {
+                bool targetChanged = !hasTarget ||
+                    inspectedKind != LevelSelectionKind.Marker ||
+                    inspectedSceneIdx != _pendingPluginMarkerUndoScene ||
+                    inspectedIdx != _pendingPluginMarkerUndoMarkerIndex;
+                FlushPendingPluginMarkerUndo(forceCommit: targetChanged);
+            }
+
             LevelSceneSlot inspectedSlot = _scenes[inspectedSceneIdx];
             LevelDocument inspectedDoc = inspectedSlot.Doc;
 
             ImGui.PushID((int)inspectedSlot.RuntimeSceneId.Raw);
             try
             {
+                bool inspectingParticleEmitter = hasTarget &&
+                    inspectedKind == LevelSelectionKind.Object &&
+                    (uint)inspectedIdx < (uint)inspectedDoc.Objects.Count &&
+                    inspectedDoc.Objects[inspectedIdx].Kind == LevelObjectKind.ParticleEmitter;
+                if (!inspectingParticleEmitter &&
+                    (_vfxPreviewPaused || MathF.Abs(_vfxPreviewTimeScale - 1.0f) > 1e-3f))
+                {
+                    float vfxBarH = MathF.Round(21f * EditorTheme.ActiveScale);
+                    string vfxStateLabel = _vfxPreviewPaused
+                        ? "Level VFX Paused"
+                        : $"Level VFX {_vfxPreviewTimeScale:0.##}x";
+                    EditorUi.DrawPillBadge(
+                        vfxStateLabel,
+                        new Vector4(EditorTheme.WarningFill.X, EditorTheme.WarningFill.Y, EditorTheme.WarningFill.Z, 0.28f),
+                        EditorTheme.Warning,
+                        padX: 7f,
+                        padY: 1f,
+                        containerHeight: vfxBarH);
+                    ImGui.SameLine(0f, 6f);
+                    if (EditorUi.ToolbarButton(
+                        "LvVfxBannerReset",
+                        _vfxPreviewPaused ? EditorIcons.Play : EditorIcons.RotateCcw,
+                        _vfxPreviewPaused ? "Resume" : "Reset 1x",
+                        "Resume Level particle simulation at 1.0x speed",
+                        height: vfxBarH))
+                    {
+                        _vfxPreviewPaused = false;
+                        _vfxPreviewTimeScale = 1.0f;
+                    }
+
+                    ImGui.Dummy(new Vector2(0f, 2f));
+                }
                 // Owning scene breadcrumb row + right-aligned Unity 7 Inspector Lock padlock
                 bool isActiveScene = inspectedSceneIdx == _activeSceneIndex;
                 string dirtyMark = inspectedDoc.IsDirty ? "*" : string.Empty;
@@ -5797,7 +5915,7 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
-    private Vec3 ComputeDropWorldPosition(
+    public Vec3 ComputeDropWorldPosition(
         in CameraData renderedCam,
         Vector2 mousePos,
         Vector2 vpMin,
@@ -5805,35 +5923,78 @@ public sealed unsafe class LevelWorkspace
         bool renderedIs2D)
     {
         ViewportGizmos.ScreenToWorldRay(in renderedCam, mousePos, vpMin, vpSize, out Vec3 rayOrigin, out Vec3 rayDir);
+        Vec3 fallbackTarget = renderedIs2D && IsFiniteVec3(renderedCam.Position)
+            ? new Vec3(renderedCam.Position.X, renderedCam.Position.Y, 0f)
+            : Vec3.Zero;
+        return ComputeDropWorldPositionFromRay(
+            rayOrigin,
+            rayDir,
+            renderedIs2D,
+            _orbitDist,
+            fallbackTarget,
+            Gizmos.SnapEnabled,
+            Gizmos.SnapTranslate);
+    }
+
+    public static Vec3 ComputeDropWorldPositionFromRay(
+        Vec3 rayOrigin,
+        Vec3 rayDir,
+        bool renderedIs2D,
+        float orbitDist,
+        Vec3 fallbackTarget,
+        bool snapEnabled,
+        float snapTranslate)
+    {
+        Vec3 safeFallback = IsFiniteVec3(fallbackTarget)
+            ? (renderedIs2D ? new Vec3(fallbackTarget.X, fallbackTarget.Y, 0f) : fallbackTarget)
+            : Vec3.Zero;
+
+        if (!IsFiniteVec3(rayOrigin) || !IsFiniteVec3(rayDir) || rayDir.LengthSq() <= 1e-10f)
+        {
+            return safeFallback;
+        }
+
         Vec3 hit;
         if (renderedIs2D)
         {
+            const float Max2DRayT = 10000f;
             if (MathF.Abs(rayDir.Z) > 1e-5f)
             {
                 float t = -rayOrigin.Z / rayDir.Z;
-                hit = rayOrigin + rayDir * t;
-                hit.Z = 0f;
+                if (float.IsFinite(t) && MathF.Abs(t) <= Max2DRayT)
+                {
+                    hit = rayOrigin + rayDir * t;
+                    hit.Z = 0f;
+                }
+                else
+                {
+                    hit = new Vec3(rayOrigin.X, rayOrigin.Y, 0f);
+                }
             }
             else
             {
                 hit = new Vec3(rayOrigin.X, rayOrigin.Y, 0f);
             }
 
-            if (Gizmos.SnapEnabled && Gizmos.SnapTranslate > 1e-4f)
+            if (!IsFiniteVec3(hit))
             {
-                float step = Gizmos.SnapTranslate;
-                hit.X = MathF.Round(hit.X / step) * step;
-                hit.Y = MathF.Round(hit.Y / step) * step;
+                return safeFallback;
+            }
+
+            if (snapEnabled && float.IsFinite(snapTranslate) && snapTranslate > 1e-4f)
+            {
+                hit.X = MathF.Round(hit.X / snapTranslate) * snapTranslate;
+                hit.Y = MathF.Round(hit.Y / snapTranslate) * snapTranslate;
             }
         }
         else
         {
             bool hitGround = false;
-            hit = Vec3.Zero;
+            hit = safeFallback;
             if (MathF.Abs(rayDir.Y) > 1e-5f)
             {
                 float t = -rayOrigin.Y / rayDir.Y;
-                if (t > 0.05f && t < 200f)
+                if (float.IsFinite(t) && t > 0.05f && t < 200f)
                 {
                     hit = rayOrigin + rayDir * t;
                     hit.Y = 0f;
@@ -5843,19 +6004,29 @@ public sealed unsafe class LevelWorkspace
 
             if (!hitGround)
             {
-                float fallbackDist = Math.Clamp(_orbitDist * 0.6f, 2f, 12f);
+                float safeOrbitDist = float.IsFinite(orbitDist) ? orbitDist : 8f;
+                float fallbackDist = Math.Clamp(safeOrbitDist * 0.6f, 2f, 12f);
                 hit = rayOrigin + rayDir * fallbackDist;
             }
 
-            if (Gizmos.SnapEnabled && Gizmos.SnapTranslate > 1e-4f)
+            if (!IsFiniteVec3(hit))
             {
-                float step = Gizmos.SnapTranslate;
-                hit.X = MathF.Round(hit.X / step) * step;
-                hit.Z = MathF.Round(hit.Z / step) * step;
+                return safeFallback;
+            }
+
+            if (snapEnabled && float.IsFinite(snapTranslate) && snapTranslate > 1e-4f)
+            {
+                hit.X = MathF.Round(hit.X / snapTranslate) * snapTranslate;
+                hit.Z = MathF.Round(hit.Z / snapTranslate) * snapTranslate;
             }
         }
 
-        return hit;
+        return IsFiniteVec3(hit) ? hit : safeFallback;
+    }
+
+    private static bool IsFiniteVec3(Vec3 v)
+    {
+        return float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
     }
 
     private static bool TryFindAssetItemByPath(AssetBrowserPanel? assetBrowser, string normalizedRelPath, out ProjectAssetItem matched)
@@ -8150,7 +8321,25 @@ public sealed unsafe class LevelWorkspace
             "Reset & respawn particles for this emitter object",
             height: btnH))
         {
-            if (ent.IsValid && world.Particles.Emitters != null && emitterCount > 0)
+            if (slot.ObjectVfxInstances.TryGetValue(objectIndex, out (VfxCompoundInstance Instance, int[] InitialBursts) vfxRec) &&
+                vfxRec.Instance.Count > 0 &&
+                world.Particles.Emitters != null)
+            {
+                for (int l = 0; l < vfxRec.Instance.Count; l++)
+                {
+                    EmitterHandle handle = vfxRec.Instance.GetEmitter(l);
+                    ParticleEmitterData* emPtr = ParticleSystem.TryGetEmitter(in world.Particles, handle);
+                    if (emPtr == null)
+                    {
+                        continue;
+                    }
+
+                    uint seed = emPtr->Seed != 0u ? emPtr->Seed : (uint)(l + 1);
+                    int burst = l < vfxRec.InitialBursts.Length ? vfxRec.InitialBursts[l] : 0;
+                    ParticleSystem.ResetEmitterState(ref world.Particles, handle, seed, burst);
+                }
+            }
+            else if (ent.IsValid && world.Particles.Emitters != null && emitterCount > 0)
             {
                 int matchedIdx = 0;
                 for (int e = 0; e < world.Particles.EmitterCapacity; e++)
@@ -8186,7 +8375,30 @@ public sealed unsafe class LevelWorkspace
             enabled: ent.IsValid && emitterCount > 0,
             height: btnH))
         {
-            if (ent.IsValid && world.Particles.Emitters != null)
+            if (slot.ObjectVfxInstances.TryGetValue(objectIndex, out (VfxCompoundInstance Instance, int[] InitialBursts) vfxRec) &&
+                vfxRec.Instance.Count > 0 &&
+                world.Particles.Emitters != null)
+            {
+                for (int l = 0; l < vfxRec.Instance.Count; l++)
+                {
+                    EmitterHandle handle = vfxRec.Instance.GetEmitter(l);
+                    ParticleEmitterData* emPtr = ParticleSystem.TryGetEmitter(in world.Particles, handle);
+                    if (emPtr == null)
+                    {
+                        continue;
+                    }
+
+                    int configuredBurst = l < vfxRec.InitialBursts.Length ? vfxRec.InitialBursts[l] : 0;
+                    if (configuredBurst <= 0 && emPtr->BurstCount > 0 && emPtr->Bursts[0].Count > 0)
+                    {
+                        configuredBurst = emPtr->Bursts[0].Count;
+                    }
+
+                    int burstCount = configuredBurst > 0 ? configuredBurst : 24;
+                    ParticleSystem.Burst(ref world.Particles, handle, burstCount);
+                }
+            }
+            else if (ent.IsValid && world.Particles.Emitters != null)
             {
                 int matchedIdx = 0;
                 for (int e = 0; e < world.Particles.EmitterCapacity; e++)
@@ -8456,6 +8668,28 @@ public sealed unsafe class LevelWorkspace
         }
     }
 
+    private void FlushPendingPluginMarkerUndo(bool forceCommit)
+    {
+        if (_pendingPluginMarkerUndoScene < 0)
+        {
+            return;
+        }
+
+        if (!forceCommit && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
+            return;
+        }
+
+        int sceneIdx = _pendingPluginMarkerUndoScene;
+        _pendingPluginMarkerUndoScene = -1;
+        _pendingPluginMarkerUndoMarkerIndex = -1;
+
+        if ((uint)sceneIdx < (uint)_scenes.Count)
+        {
+            _scenes[sceneIdx].Doc.CommitUndo();
+        }
+    }
+
     private void DrawMarkerInspector(int sceneIdx, int idx, AssetBrowserPanel? assetBrowser)
     {
         ImGui.PushID((int)LevelSelectionKind.Marker);
@@ -8465,12 +8699,6 @@ public sealed unsafe class LevelWorkspace
             LevelDocument doc = _scenes[sceneIdx].Doc;
             LevelMarkerData mk = doc.Markers[idx];
             bool commit = false;
-
-            if (_pendingPluginMarkerUndoScene == sceneIdx && !ImGui.IsMouseDown(ImGuiMouseButton.Left))
-            {
-                _pendingPluginMarkerUndoScene = -1;
-                commit = true;
-            }
 
             string mkTitle = mk.Name.Length > 0 ? mk.Name.ToString() : $"Marker_{idx}";
             string mkKind = mk.KindText.Length > 0 ? mk.KindText.ToString() : "Marker";
@@ -8571,6 +8799,7 @@ public sealed unsafe class LevelWorkspace
                         if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
                         {
                             _pendingPluginMarkerUndoScene = sceneIdx;
+                            _pendingPluginMarkerUndoMarkerIndex = idx;
                         }
                         else
                         {
@@ -9784,6 +10013,8 @@ public sealed unsafe class LevelWorkspace
 
     private void QueueAllScenesForDestroy()
     {
+        _pendingPluginMarkerUndoScene = -1;
+        _pendingPluginMarkerUndoMarkerIndex = -1;
         for (int i = 0; i < _scenes.Count; i++)
         {
             SceneId sid = _scenes[i].RuntimeSceneId;
@@ -9794,6 +10025,7 @@ public sealed unsafe class LevelWorkspace
 
             _scenes[i].ObjectEntities.Clear();
             _scenes[i].ObjectLocalBounds.Clear();
+            _scenes[i].ObjectVfxInstances.Clear();
         }
     }
 

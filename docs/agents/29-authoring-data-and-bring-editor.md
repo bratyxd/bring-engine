@@ -367,7 +367,7 @@ Drop `.bschema.json` files anywhere under `assets/editor/` (automatically hot-re
 ### Tier 2 — C# Editor Plugins (`tools/BringEditor.Sdk/`, `EditorPluginHost`)
 Sources: [`tools/BringEditor.Sdk/`](../../tools/BringEditor.Sdk/) & [`EditorPluginHost.cs`](../../tools/BringEditor/Core/EditorPluginHost.cs).
 
-For rich custom studio windows, procedural validators, custom asset editors, or custom gizmos, reference **`BringEditor.Sdk`** in a `.NET 10` class library (ships `BringEngine` + `Hexa.NET.ImGui` types) and annotate the assembly with `[assembly: BringEditorPlugin(typeof(MyPlugin))]`:
+For rich custom studio windows, procedural validators, custom asset editors, or custom gizmos, reference **`tools/BringEditor.Sdk/BringEditor.Sdk.csproj`** (included in `bring-sdk-*.zip`) from a `.NET 10` class library (ships `BringEngine` + `Hexa.NET.ImGui` types) and annotate the assembly with `[assembly: BringEditorPlugin(typeof(MyPlugin))]`:
 
 ```csharp
 using BringEditor.Sdk;
@@ -429,8 +429,9 @@ public static class MyGameEditorPlugin
   - `RegisterCommand(id, category, label, shortcutHint, onExecute)` — surfaced directly in the `Ctrl+K` Command Palette.
   - `RegisterAssetContextAction(id, label, canApply, onExecute)` — custom right-click actions in the Asset Browser.
   - Shared ImGui VFX authoring widgets are also available to plugins via `BringEditor.Sdk.EditorVfxWidgets` (`DrawFloatCurveEditor`, `DrawColorGradientEditor`, `DrawPlaybackTimeline`, `DrawFlipbookAtlasPreview`).
-- **Declaration, Collectible Hot-Reload & Fault Isolation**:
+- **Declaration, Strict Project-Root Containment, Collectible Hot-Reload & Fault Isolation**:
   - Declare relative `.csproj` or `.dll` paths in `.bproj` `"editor_plugins"` (up to `16`), or place built `*.Editor.dll` files under `<projectRoot>/editor/` (auto-discovered by default).
+  - **Strict project-root containment**: Every `.bproj` `"editor_plugins"` entry MUST resolve strictly inside the open project root. Rooted/absolute/UNC paths, `../` traversals escaping the project root, and symlinks resolving outside the project root are rejected with `EditorPluginStatus.LoadFailed` without running `dotnet build` or loading the assembly.
   - `EditorPluginHost` shadow-copies plugin assemblies to temporary folders (keeping source `.dll` files unlocked on Windows) and loads them inside a collectible `AssemblyLoadContext` (`isCollectible: true`) for clean unload/reclaim on reload or shutdown.
   - Rebuilt `.dll` assemblies hot-reload automatically; `.cs`/`.csproj` edits flag pending source changes — click **`Reload Schemas & Plugins`** in `Preferences → General → Editor Extensions & Plugins` or run **`Reload Editor Schemas & Plugins`** from `Ctrl+K` (or set `AutoRebuildCsprojOnSourceChange`).
   - Every plugin callback is wrapped in per-plugin exception isolation: a throwing plugin transitions to `EditorPluginStatus.Faulted` with its error logged to Console and Preferences without crashing `BringEditor` or affecting other plugins.

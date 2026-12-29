@@ -22,9 +22,16 @@ public static unsafe class EditorVfxWidgets
 
     private static readonly string[] s_interpModeLabels = { "Linear", "Smooth", "Step" };
 
-    // Preserves hue when HDR intensity is dragged down to 0 and back up within a drag gesture.
-    private static uint s_lastIntensityWidgetId;
-    private static Vector3 s_lastNonZeroHue = Vector3.One;
+    private static float SanitizeFinite(float value, float fallback = 0f)
+    {
+        return float.IsFinite(value) ? value : fallback;
+    }
+
+    private static float ClampFinite(float value, float min, float max, float fallback)
+    {
+        float safe = float.IsFinite(value) ? value : fallback;
+        return Math.Clamp(safe, min, max);
+    }
 
     /// <summary>
     /// Renders an interactive 8-key <see cref="FloatCurve8"/> curve editor with grid canvas,
@@ -377,7 +384,7 @@ public static unsafe class EditorVfxWidgets
         for (int s = 0; s <= CurveSampleCount; s++)
         {
             float t = (float)s / CurveSampleCount;
-            float v = Math.Clamp(curve.Evaluate(t), safeMin, safeMax);
+            float v = ClampFinite(curve.Evaluate(t), safeMin, safeMax, safeMin);
             Vector2 pt = CurveToScreen(t, v, safeMin, valSpan, plotMin, plotW, plotH);
             if (s > 0)
             {
@@ -457,8 +464,8 @@ public static unsafe class EditorVfxWidgets
         // Selected key numeric controls
         selectedKey = Math.Clamp(selectedKey, 0, count - 1);
         FloatCurveKey selK = curve.GetKey(selectedKey);
-        float editT = selK.Time;
-        float editV = selK.Value;
+        float editT = ClampFinite(selK.Time, 0f, 1f, 0f);
+        float editV = ClampFinite(selK.Value, safeMin, safeMax, safeMin);
 
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 3f));
         float rowAvail = MathF.Max(110f, ImGui.GetContentRegionAvail().X);
@@ -471,7 +478,10 @@ public static unsafe class EditorVfxWidgets
         ImGui.SetNextItemWidth(fieldW);
         if (ImGui.DragFloat("##key_t", ref editT, 0.005f, 0f, 1f, "t %.3f", ImGuiSliderFlags.ClampOnInput))
         {
-            curve.SetKey(selectedKey, Math.Clamp(editT, 0f, 1f), editV, selK.InTangent, selK.OutTangent);
+            float safeT = ClampFinite(editT, 0f, 1f, 0f);
+            float safeIn = ClampFinite(selK.InTangent, -12f, 12f, 0f);
+            float safeOut = ClampFinite(selK.OutTangent, -12f, 12f, 0f);
+            curve.SetKey(selectedKey, safeT, editV, safeIn, safeOut);
             selectedKey = ReorderCurveKeyTracked(ref curve, selectedKey);
             modified = true;
         }
@@ -486,7 +496,10 @@ public static unsafe class EditorVfxWidgets
         if (ImGui.DragFloat("##key_v", ref editV, MathF.Max(0.005f, valSpan * 0.005f), safeMin, safeMax, "v %.2f", ImGuiSliderFlags.ClampOnInput))
         {
             FloatCurveKey latest = curve.GetKey(selectedKey);
-            curve.SetKey(selectedKey, latest.Time, Math.Clamp(editV, safeMin, safeMax), latest.InTangent, latest.OutTangent);
+            float safeV = ClampFinite(editV, safeMin, safeMax, safeMin);
+            float safeIn = ClampFinite(latest.InTangent, -12f, 12f, 0f);
+            float safeOut = ClampFinite(latest.OutTangent, -12f, 12f, 0f);
+            curve.SetKey(selectedKey, ClampFinite(latest.Time, 0f, 1f, 0f), safeV, safeIn, safeOut);
             modified = true;
         }
 
@@ -498,8 +511,8 @@ public static unsafe class EditorVfxWidgets
         if (curve.InterpMode == FloatCurveInterpMode.Smooth)
         {
             FloatCurveKey latest = curve.GetKey(selectedKey);
-            float inTan = latest.InTangent;
-            float outTan = latest.OutTangent;
+            float inTan = ClampFinite(latest.InTangent, -12f, 12f, 0f);
+            float outTan = ClampFinite(latest.OutTangent, -12f, 12f, 0f);
             float tanW = MathF.Max(48f, (rowAvail - 56f) * 0.5f);
 
             ImGui.AlignTextToFramePadding();
@@ -509,7 +522,8 @@ public static unsafe class EditorVfxWidgets
             ImGui.SetNextItemWidth(tanW);
             if (ImGui.DragFloat("##key_in", ref inTan, 0.05f, -12f, 12f, "in %.2f", ImGuiSliderFlags.ClampOnInput))
             {
-                curve.SetKey(selectedKey, latest.Time, latest.Value, inTan, outTan);
+                float safeIn = ClampFinite(inTan, -12f, 12f, 0f);
+                curve.SetKey(selectedKey, ClampFinite(latest.Time, 0f, 1f, 0f), ClampFinite(latest.Value, safeMin, safeMax, safeMin), safeIn, outTan);
                 modified = true;
             }
 
@@ -523,7 +537,8 @@ public static unsafe class EditorVfxWidgets
             if (ImGui.DragFloat("##key_out", ref outTan, 0.05f, -12f, 12f, "out %.2f", ImGuiSliderFlags.ClampOnInput))
             {
                 FloatCurveKey curLatest = curve.GetKey(selectedKey);
-                curve.SetKey(selectedKey, curLatest.Time, curLatest.Value, curLatest.InTangent, outTan);
+                float safeOut = ClampFinite(outTan, -12f, 12f, 0f);
+                curve.SetKey(selectedKey, ClampFinite(curLatest.Time, 0f, 1f, 0f), ClampFinite(curLatest.Value, safeMin, safeMax, safeMin), ClampFinite(curLatest.InTangent, -12f, 12f, 0f), safeOut);
                 modified = true;
             }
 
@@ -700,7 +715,7 @@ public static unsafe class EditorVfxWidgets
             float bestDist = StopHitRadiusX;
             for (int i = 0; i < count; i++)
             {
-                float sx = barMin.X + Math.Clamp(gradient.GetStop(i).Time, 0f, 1f) * barW;
+                float sx = barMin.X + ClampFinite(gradient.GetStop(i).Time, 0f, 1f, 0f) * barW;
                 float dx = MathF.Abs(mouse.X - sx);
                 if (dx <= bestDist)
                 {
@@ -791,10 +806,12 @@ public static unsafe class EditorVfxWidgets
             draw.AddRectFilledMultiColor(new Vector2(x0, barMin.Y), new Vector2(x1, barMax.Y), u0, u1, u1, u0);
 
             // Subtle top HDR Bloom indicator bar whenever intensity > 1.05
-            float peak = MathF.Max(MathF.Max(c0.X, c0.Y), MathF.Max(c0.Z, MathF.Max(c1.X, MathF.Max(c1.Y, c1.Z))));
-            if (peak > 1.05f)
+            float peak = MathF.Max(
+                MathF.Max(SanitizeFinite(c0.X), SanitizeFinite(c0.Y)),
+                MathF.Max(SanitizeFinite(c0.Z), MathF.Max(SanitizeFinite(c1.X), MathF.Max(SanitizeFinite(c1.Y), SanitizeFinite(c1.Z)))));
+            if (float.IsFinite(peak) && peak > 1.05f)
             {
-                float glowA = Math.Clamp((peak - 1.0f) * 0.45f, 0.25f, 1.0f);
+                float glowA = ClampFinite((peak - 1.0f) * 0.45f, 0.25f, 1.0f, 0.25f);
                 draw.AddRectFilled(
                     new Vector2(x0, barMin.Y),
                     new Vector2(x1, barMin.Y + 2.5f),
@@ -808,7 +825,7 @@ public static unsafe class EditorVfxWidgets
         for (int i = 0; i < count; i++)
         {
             ColorGradientStop st = gradient.GetStop(i);
-            float sx = barMin.X + Math.Clamp(st.Time, 0f, 1f) * barW;
+            float sx = barMin.X + ClampFinite(st.Time, 0f, 1f, 0f) * barW;
             bool isSel = i == selectedStop;
             bool isHov = i == hoveredStop || i == dragStop;
 
@@ -846,8 +863,12 @@ public static unsafe class EditorVfxWidgets
         // Selected stop controls: ColorEdit4 (HDR) + HDR Intensity (0..8) + Time
         selectedStop = Math.Clamp(selectedStop, 0, count - 1);
         ColorGradientStop selS = gradient.GetStop(selectedStop);
-        Vector4 editColor = new(selS.Color.X, selS.Color.Y, selS.Color.Z, selS.Color.W);
-        float stopTime = selS.Time;
+        Vector4 editColor = new(
+            MathF.Max(0f, SanitizeFinite(selS.Color.X)),
+            MathF.Max(0f, SanitizeFinite(selS.Color.Y)),
+            MathF.Max(0f, SanitizeFinite(selS.Color.Z)),
+            ClampFinite(selS.Color.W, 0f, 1f, 1f));
+        float stopTime = ClampFinite(selS.Time, 0f, 1f, 0f);
 
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4f, 3f));
 
@@ -860,10 +881,10 @@ public static unsafe class EditorVfxWidgets
         if (ImGui.ColorEdit4("##stop_col", ref editColor, colFlags))
         {
             Vec4 sanitized = new(
-                MathF.Max(0f, float.IsFinite(editColor.X) ? editColor.X : 0f),
-                MathF.Max(0f, float.IsFinite(editColor.Y) ? editColor.Y : 0f),
-                MathF.Max(0f, float.IsFinite(editColor.Z) ? editColor.Z : 0f),
-                Math.Clamp(float.IsFinite(editColor.W) ? editColor.W : 1f, 0f, 1f));
+                MathF.Max(0f, SanitizeFinite(editColor.X)),
+                MathF.Max(0f, SanitizeFinite(editColor.Y)),
+                MathF.Max(0f, SanitizeFinite(editColor.Z)),
+                ClampFinite(editColor.W, 0f, 1f, 1f));
             gradient.SetStop(selectedStop, stopTime, sanitized);
             selS = gradient.GetStop(selectedStop);
             modified = true;
@@ -878,7 +899,7 @@ public static unsafe class EditorVfxWidgets
         ImGui.SetNextItemWidth(72f);
         if (ImGui.DragFloat("##stop_t", ref stopTime, 0.005f, 0f, 1f, "t %.2f", ImGuiSliderFlags.ClampOnInput))
         {
-            gradient.SetStop(selectedStop, Math.Clamp(stopTime, 0f, 1f), selS.Color);
+            gradient.SetStop(selectedStop, ClampFinite(stopTime, 0f, 1f, 0f), selS.Color);
             selectedStop = ReorderGradientStopTracked(ref gradient, selectedStop);
             selS = gradient.GetStop(selectedStop);
             modified = true;
@@ -889,25 +910,53 @@ public static unsafe class EditorVfxWidgets
             commitUndo = true;
         }
 
-        // Dedicated HDR Intensity slider (0.0..8.0) scaling RGB cleanly for Bloom
-        float peakRgb = MathF.Max(selS.Color.X, MathF.Max(selS.Color.Y, selS.Color.Z));
-        float intensity = Math.Clamp(peakRgb, 0f, 8f);
-        uint intensityWidgetId = ImGui.GetID("##hdr_int");
+        // Dedicated HDR Intensity slider (0.0..8.0) scaling RGB cleanly for Bloom.
+        // Preserved hue is stored per widget + stop index in ImGuiStorage so multiple editors never collide.
+        float safeR = MathF.Max(0f, SanitizeFinite(selS.Color.X));
+        float safeG = MathF.Max(0f, SanitizeFinite(selS.Color.Y));
+        float safeB = MathF.Max(0f, SanitizeFinite(selS.Color.Z));
+        float safeA = ClampFinite(selS.Color.W, 0f, 1f, 1f);
+        float peakRgb = MathF.Max(safeR, MathF.Max(safeG, safeB));
+        float intensity = ClampFinite(peakRgb, 0f, 8f, 0f);
+
+        ImGui.PushID(selectedStop);
+        uint hueSetId = ImGui.GetID("##hdr_hue_set");
+        uint hueRId = ImGui.GetID("##hdr_hue_r");
+        uint hueGId = ImGui.GetID("##hdr_hue_g");
+        uint hueBId = ImGui.GetID("##hdr_hue_b");
+        ImGui.PopID();
+
         if (peakRgb > 1e-4f)
         {
-            s_lastIntensityWidgetId = intensityWidgetId;
-            s_lastNonZeroHue = new Vector3(selS.Color.X / peakRgb, selS.Color.Y / peakRgb, selS.Color.Z / peakRgb);
+            storage.SetInt(hueSetId, 1);
+            storage.SetFloat(hueRId, safeR / peakRgb);
+            storage.SetFloat(hueGId, safeG / peakRgb);
+            storage.SetFloat(hueBId, safeB / peakRgb);
         }
 
         ImGui.SetNextItemWidth(MathF.Max(100f, ImGui.GetContentRegionAvail().X));
         if (ImGui.SliderFloat("##hdr_int", ref intensity, 0f, 8f, "HDR Intensity %.2fx", ImGuiSliderFlags.ClampOnInput))
         {
-            float clampedInt = Math.Clamp(float.IsFinite(intensity) ? intensity : 1f, 0f, 8f);
-            Vector3 hue = peakRgb > 1e-4f
-                ? new Vector3(selS.Color.X / peakRgb, selS.Color.Y / peakRgb, selS.Color.Z / peakRgb)
-                : (s_lastIntensityWidgetId == intensityWidgetId ? s_lastNonZeroHue : Vector3.One);
-            Vec4 scaled = new(hue.X * clampedInt, hue.Y * clampedInt, hue.Z * clampedInt, selS.Color.W);
-            gradient.SetStop(selectedStop, selS.Time, scaled);
+            float clampedInt = ClampFinite(intensity, 0f, 8f, 1f);
+            Vector3 hue;
+            if (peakRgb > 1e-4f)
+            {
+                hue = new Vector3(safeR / peakRgb, safeG / peakRgb, safeB / peakRgb);
+            }
+            else if (storage.GetInt(hueSetId, 0) != 0)
+            {
+                hue = new Vector3(
+                    ClampFinite(storage.GetFloat(hueRId, 1f), 0f, 1f, 1f),
+                    ClampFinite(storage.GetFloat(hueGId, 1f), 0f, 1f, 1f),
+                    ClampFinite(storage.GetFloat(hueBId, 1f), 0f, 1f, 1f));
+            }
+            else
+            {
+                hue = Vector3.One;
+            }
+
+            Vec4 scaled = new(hue.X * clampedInt, hue.Y * clampedInt, hue.Z * clampedInt, safeA);
+            gradient.SetStop(selectedStop, ClampFinite(selS.Time, 0f, 1f, 0f), scaled);
             modified = true;
         }
 
@@ -1083,8 +1132,8 @@ public static unsafe class EditorVfxWidgets
             float bestDistSq = BurstHitRadiusSq;
             for (int b = 0; b < burstCount; b++)
             {
-                float bt = startDelay + MathF.Max(0f, preset.Bursts[b].Time);
-                float bx = innerMinX + Math.Clamp(bt / displayDuration, 0f, 1f) * innerW;
+                float bt = startDelay + MathF.Max(0f, SanitizeFinite(preset.Bursts[b].Time));
+                float bx = innerMinX + ClampFinite(bt / displayDuration, 0f, 1f, 0f) * innerW;
                 float dSq = Vector2.DistanceSquared(mouse, new Vector2(bx, diamondY));
                 if (dSq <= bestDistSq)
                 {
@@ -1217,8 +1266,8 @@ public static unsafe class EditorVfxWidgets
         for (int b = 0; b < burstCount; b++)
         {
             ParticleBurstEvent ev = preset.Bursts[b];
-            float bt = startDelay + MathF.Max(0f, ev.Time);
-            float bx = innerMinX + Math.Clamp(bt / displayDuration, 0f, 1f) * innerW;
+            float bt = startDelay + MathF.Max(0f, SanitizeFinite(ev.Time));
+            float bx = innerMinX + ClampFinite(bt / displayDuration, 0f, 1f, 0f) * innerW;
             Vector2 pt = new(bx, diamondY);
             bool isSel = b == selectedBurst;
             bool isHov = b == hoveredBurst || b == dragBurst;
@@ -1231,7 +1280,7 @@ public static unsafe class EditorVfxWidgets
         }
 
         // Playhead line + cap
-        float phX = innerMinX + Math.Clamp(playheadTime / displayDuration, 0f, 1f) * innerW;
+        float phX = innerMinX + ClampFinite(playheadTime / displayDuration, 0f, 1f, 0f) * innerW;
         uint phCol = isPlaying ? PackRgba(92, 214, 255, 255) : PackRgba(255, 196, 72, 255);
         draw.AddLine(new Vector2(phX, trackMin.Y + 1f), new Vector2(phX, trackMax.Y - 1f), phCol, 2.0f);
         draw.AddTriangleFilled(
@@ -1431,9 +1480,13 @@ public static unsafe class EditorVfxWidgets
 
     private static Vector2 CurveToScreen(float t, float v, float minVal, float valSpan, Vector2 plotMin, float plotW, float plotH)
     {
-        float nx = Math.Clamp(t, 0f, 1f);
-        float ny = Math.Clamp((v - minVal) / valSpan, 0f, 1f);
-        return new Vector2(plotMin.X + nx * plotW, plotMin.Y + (1f - ny) * plotH);
+        float safeSpan = float.IsFinite(valSpan) && valSpan > 1e-6f ? valSpan : 1f;
+        float safeMin = SanitizeFinite(minVal);
+        float nx = ClampFinite(t, 0f, 1f, 0f);
+        float ny = ClampFinite((SanitizeFinite(v, safeMin) - safeMin) / safeSpan, 0f, 1f, 0f);
+        float x = SanitizeFinite(plotMin.X) + nx * MathF.Max(0f, SanitizeFinite(plotW));
+        float y = SanitizeFinite(plotMin.Y) + (1f - ny) * MathF.Max(0f, SanitizeFinite(plotH));
+        return new Vector2(x, y);
     }
 
     private static void DrawDiamond(ImDrawListPtr draw, Vector2 center, float radius, uint fillCol, uint borderCol, float thickness)
@@ -1650,10 +1703,10 @@ public static unsafe class EditorVfxWidgets
 
     private static uint PackHdrClampedRgba(Vec4 color)
     {
-        byte r = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(color.X, 0f, 1f) * 255f), 0, 255);
-        byte g = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(color.Y, 0f, 1f) * 255f), 0, 255);
-        byte b = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(color.Z, 0f, 1f) * 255f), 0, 255);
-        byte a = (byte)Math.Clamp((int)MathF.Round(Math.Clamp(color.W, 0f, 1f) * 255f), 0, 255);
+        byte r = (byte)Math.Clamp((int)MathF.Round(ClampFinite(color.X, 0f, 1f, 0f) * 255f), 0, 255);
+        byte g = (byte)Math.Clamp((int)MathF.Round(ClampFinite(color.Y, 0f, 1f, 0f) * 255f), 0, 255);
+        byte b = (byte)Math.Clamp((int)MathF.Round(ClampFinite(color.Z, 0f, 1f, 0f) * 255f), 0, 255);
+        byte a = (byte)Math.Clamp((int)MathF.Round(ClampFinite(color.W, 0f, 1f, 0f) * 255f), 0, 255);
         return PackRgba(r, g, b, a);
     }
 

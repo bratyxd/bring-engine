@@ -170,6 +170,7 @@ jobs:
           Copy-CleanTree src/ShowcaseGame "$root/src/ShowcaseGame"
           Copy-CleanTree tools/BringPacker "$root/tools/BringPacker"
           Copy-CleanTree tools/BringRig2D "$root/tools/BringRig2D"
+          Copy-CleanTree tools/BringEditor.Sdk "$root/tools/BringEditor.Sdk"
           Copy-CleanTree tools/BringEditor "$root/tools/BringEditor"
           Copy-CleanTree tools/BringUiImport "$root/tools/BringUiImport"
 
@@ -183,6 +184,9 @@ jobs:
           if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
           Expand-Archive -Path "dist/$env:SDK_NAME.zip" -DestinationPath $verifyDir -Force
           $sdkDir = Join-Path $verifyDir $env:SDK_NAME
+          if (-not (Test-Path "$sdkDir/tools/BringEditor.Sdk/BringEditor.Sdk.csproj")) {
+            throw "Missing tools/BringEditor.Sdk/BringEditor.Sdk.csproj in SDK archive."
+          }
           dotnet publish "$sdkDir/tools/BringPacker/BringPacker.csproj" -c Release -r win-x64 -o "$verifyDir/packer"
           & "$verifyDir/packer/BringPacker.exe" --help
           dotnet publish "$sdkDir/tools/BringRig2D/BringRig2D.csproj" -c Release -r win-x64 -o "$verifyDir/rig2d"
@@ -387,11 +391,13 @@ jobs:
           rsync -a --exclude='bin/' --exclude='obj/' src/ShowcaseGame/ "${ROOT}/src/ShowcaseGame/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringPacker/ "${ROOT}/tools/BringPacker/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringRig2D/ "${ROOT}/tools/BringRig2D/"
+          rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor.Sdk/ "${ROOT}/tools/BringEditor.Sdk/"
           rsync -a --exclude='bin/' --exclude='obj/' tools/BringEditor/ "${ROOT}/tools/BringEditor/"
           rsync -a --exclude='node_modules/' tools/BringUiImport/ "${ROOT}/tools/BringUiImport/"
           (cd dist && zip -qr "${SDK_NAME}.zip" "${SDK_NAME}")
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/AGENTS.md"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/src/BringEngine/BringEngine.csproj"
+          unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/tools/BringEditor.Sdk/BringEditor.Sdk.csproj"
           unzip -l "dist/${SDK_NAME}.zip" | grep -q "${SDK_NAME}/tools/BringUiImport/bring-ui-import.mjs"
           ls -lh "dist/${SDK_NAME}.zip"
       - uses: actions/upload-artifact@v4

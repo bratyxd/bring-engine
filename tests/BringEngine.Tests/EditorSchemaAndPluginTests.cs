@@ -6,11 +6,14 @@ using System.Runtime.CompilerServices;
 using System.Security;
 using System.Text;
 using System.Text.Json.Nodes;
+using BringEditor;
 using BringEditor.Core;
 using BringEditor.Sdk;
+using BringEditor.Workspaces;
 using BringEngine.Assets.Data;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
+using BringEngine.Simulation.Camera;
 using Hexa.NET.ImGui;
 
 namespace BringEngine.Tests;
@@ -23,6 +26,10 @@ public static unsafe class EditorSchemaAndPluginTests
         Assert.Run("Bproj_EditorPlugins_RoundTripBackwardCompatAndValidation", &TestBprojEditorPluginsRoundTripAndCompat);
         Assert.Run("Tier1_SchemaRegistry_MarkersAssetsDefaultsUndoSaveAndErrorHandling", &TestSchemaRegistryMarkersAssetsAndErrors);
         Assert.Run("Tier2_PluginHost_CsprojBuildShadowCopyIsolationAndCollectibleUnload", &TestPluginHostEndToEnd);
+        Assert.Run("Tier2_PluginHost_B2_ContainmentRejectsTraversalAndAbsolutePaths", &TestPluginContainmentSecurity);
+        Assert.Run("Tier2_PluginHost_B3_MultiAttributePartialFailureRollbackAndAlcUnload", &TestMultiAttributePartialFailureRollback);
+        Assert.Run("Tier2_PluginHost_I2_ShadowCopyCleanupOnDisposeAndHelperNaming", &TestShadowCopyCleanupAndHelperNaming);
+        Assert.Run("LevelWorkspace_I7_DropWorldPositionFiniteAndDegenerateGuards", &TestLevelDropWorldPositionGuards);
     }
 
     private static string CreateTempDir(string prefix)
@@ -206,6 +213,7 @@ public static unsafe class EditorSchemaAndPluginTests
                 "  },\n" +
                 "  \"fields\": [\n" +
                 "    { \"key\": \"spawnRadius\", \"label\": \"Radius\", \"type\": \"float\", \"default\": 4.25, \"min\": 0.5, \"max\": 25.0, \"step\": 0.25, \"tooltip\": \"Spawn radius\" },\n" +
+                "    { \"key\": \"invertedRange\", \"label\": \"Inverted\", \"type\": \"float\", \"default\": 5.0, \"min\": 25.0, \"max\": 2.5 },\n" +
                 "    { \"key\": \"waveCount\", \"label\": \"Waves\", \"type\": \"int\", \"default\": 3, \"min\": 1, \"max\": 20 },\n" +
                 "    { \"key\": \"elite\", \"label\": \"Elite\", \"type\": \"bool\", \"default\": true },\n" +
                 "    { \"key\": \"enemyType\", \"label\": \"Enemy\", \"type\": \"enum\", \"default\": \"archer\", \"choices\": [\"goblin\", \"archer\", \"boss\"] },\n" +
@@ -297,7 +305,11 @@ public static unsafe class EditorSchemaAndPluginTests
             Assert.Equal((byte)EditorSchemaGizmoShape.WireSphere, (byte)spawnerSchema.Gizmo!.Shape, "Gizmo shape is WireSphere");
             Assert.Equal("spawnRadius", spawnerSchema.Gizmo.RadiusProperty, "Gizmo radiusProperty matches");
             Assert.Near(3.5f, spawnerSchema.Gizmo.Radius, 1e-4f, "Gizmo fallback radius matches");
-            Assert.Equal(7, spawnerSchema.Fields.Count, "EnemySpawner has 7 fields");
+            Assert.Equal(8, spawnerSchema.Fields.Count, "EnemySpawner has 8 fields");
+            EditorSchemaFieldDefinition invertedField = spawnerSchema.Fields[1];
+            Assert.True(invertedField.HasMin && invertedField.HasMax, "Inverted min>max field preserves HasMin & HasMax");
+            Assert.Near(2.5f, invertedField.Min, 1e-4f, "Inverted min>max field normalizes Min to smaller bound");
+            Assert.Near(25.0f, invertedField.Max, 1e-4f, "Inverted min>max field normalizes Max to larger bound");
 
             Assert.True(registry.TryFindAssetSchema("assets/data/level1.wave.json", out EditorSchemaDefinition? waveSchema) && waveSchema != null, "TryFindAssetSchema matches .wave.json");
             Assert.True(registry.TryFindAssetSchema("assets/config/tuning.json", out EditorSchemaDefinition? tuningSchema) && tuningSchema != null, "TryFindAssetSchema matches tuning.json");
@@ -337,7 +349,7 @@ public static unsafe class EditorSchemaAndPluginTests
             });
 
             Assert.True(registry.ApplyMarkerSchemaDefaults(levelDoc, 0, overwriteExisting: false), "ApplyMarkerSchemaDefaults populates marker 0");
-            Assert.Equal(7, levelDoc.Markers[0].PropertyCount, "Marker 0 has 7 default properties");
+            Assert.Equal(8, levelDoc.Markers[0].PropertyCount, "Marker 0 has 8 default properties");
             Assert.Equal(1, levelDoc.Markers[1].PropertyCount, "Marker 1 preserved 1 property");
             Assert.Equal(77, levelDoc.Properties[levelDoc.Markers[1].PropertyStart].IntValue, "Marker 1 property value intact after marker 0 slice expansion");
 
@@ -609,6 +621,26 @@ public static unsafe class EditorSchemaAndPluginTests
         Assert.Equal(2, host.ActivePluginCount, "Reload restored both plugins to Loaded state");
         Assert.Equal(0, host.FaultedPluginCount, "Reload cleared previous fault state");
 
+        // 7b. [I1] Hot-reload path filtering exempts loaded plugin output DLL under bin/ while still ignoring obj/ and unrelated bin/
+        Assert.True(
+            !EditorApp.IsIgnoredHotReloadPath(builtSampleDll, projectRoot, host),
+            "Loaded .csproj plugin output DLL under bin/ is NOT ignored by IsIgnoredHotReloadPath");
+        Assert.True(
+            EditorApp.IsIgnoredHotReloadPath(Path.Combine(Path.GetDirectoryName(sampleProjPath)!, "obj", "Debug", "Sample.Editor.dll"), projectRoot, host),
+            "Intermediate obj/ DLL remains ignored by IsIgnoredHotReloadPath");
+        Assert.True(
+            EditorApp.IsIgnoredHotReloadPath(Path.Combine(projectRoot, "bin", "Debug", "Unrelated.dll"), projectRoot, host),
+            "Unrelated bin/ DLL remains ignored by IsIgnoredHotReloadPath");
+
+        // 7c. [I1] Sibling-directory prefix must NOT match SourceProjectDir (editor/SamplePlugin2 vs editor/SamplePlugin)
+        string siblingCs = Path.Combine(projectRoot, "editor", "SamplePlugin2", "Plugin.cs");
+        Assert.True(
+            !host.TryHandleWatchedFileChanged(siblingCs, projectRoot, in projData, hasProjectData: true, console: console),
+            "Sibling-dir .cs change returns false");
+        Assert.True(
+            !host.HasPendingSourceChanges,
+            "Sibling-dir prefix (editor/SamplePlugin2) must not trigger HasPendingSourceChanges for editor/SamplePlugin");
+
         // 8. Source .cs change marks HasPendingSourceChanges when AutoRebuildCsprojOnSourceChange == false
         string faultyCs = Path.Combine(Path.GetDirectoryName(faultyProjPath)!, "Plugin.cs");
         Assert.True(
@@ -810,5 +842,338 @@ public static unsafe class EditorSchemaAndPluginTests
             "            _ => throw new InvalidOperationException(\"Simulated command crash\"));\n" +
             "    }\n" +
             "}\n";
+    }
+
+    // =========================================================================
+    // 4. [B2] Strict Project-Root Containment Security Tests
+    // =========================================================================
+
+    private static void TestPluginContainmentSecurity()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string outerRoot = CreateTempDir("plugin_sec_outer");
+        string projectRoot = Path.Combine(outerRoot, "GameProject");
+        string outsideDir = Path.Combine(outerRoot, "OutsidePlugin");
+        Directory.CreateDirectory(projectRoot);
+
+        try
+        {
+            string baseDir = AppContext.BaseDirectory;
+            string sdkDll = Path.Combine(baseDir, "BringEditor.Sdk.dll");
+            string engineDll = Path.Combine(baseDir, "BringEngine.dll");
+            string imguiDll = Path.Combine(baseDir, "Hexa.NET.ImGui.dll");
+            string hexaGenDll = Path.Combine(baseDir, "HexaGen.Runtime.dll");
+
+            // Create a valid plugin .csproj outside projectRoot (never built!) and a dummy .dll outside projectRoot
+            string outsideCsproj = WriteTestPluginProject(
+                outsideDir,
+                "Outside.Editor",
+                sdkDll,
+                engineDll,
+                imguiDll,
+                hexaGenDll,
+                BuildSamplePluginSource());
+            string outsideDll = Path.Combine(outsideDir, "Outside.Editor.dll");
+            File.WriteAllBytes(outsideDll, Array.Empty<byte>());
+
+            BringProjectData projData = BringProjectData.Default;
+            projData.Name = FixedString64.From("SecurityTestGame");
+            Assert.True(projData.TryAddEditorPlugin("../OutsidePlugin/Outside.Editor.csproj"), "Add ../ traversal .csproj");
+            Assert.True(projData.TryAddEditorPlugin("../OutsidePlugin/Outside.Editor.dll"), "Add ../ traversal .dll");
+            Assert.True(projData.TryAddEditorPlugin(outsideCsproj), "Add absolute .csproj");
+            Assert.True(projData.TryAddEditorPlugin(outsideDll), "Add absolute .dll");
+
+            var console = new EditorConsoleLog();
+            using var host = new EditorPluginHost();
+            int active = host.LoadForProject(projectRoot, in projData, hasProjectData: true, console: console, buildCsproj: true);
+
+            Assert.Equal(0, active, "No escaping or absolute editor_plugins entries may load");
+            Assert.Equal(4, host.LoadedPlugins.Count, "All 4 escaping/absolute entries recorded as LoadFailed");
+            for (int i = 0; i < host.LoadedPlugins.Count; i++)
+            {
+                Assert.Equal((byte)EditorPluginStatus.LoadFailed, (byte)host.LoadedPlugins[i].Status, $"Entry #{i} status is LoadFailed");
+            }
+
+            Assert.True(
+                !Directory.Exists(Path.Combine(outsideDir, "bin")),
+                "dotnet build MUST NOT be executed for .csproj outside project root");
+        }
+        finally
+        {
+            TryDeleteDir(outerRoot);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "B2 containment security test leaves 0 native bytes");
+    }
+
+    // =========================================================================
+    // 5. [B3] Multi-Attribute Partial Failure Rollback & ALC Unload Test
+    // =========================================================================
+
+    private static void TestMultiAttributePartialFailureRollback()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempDir("plugin_b3_rollback");
+
+        try
+        {
+            string baseDir = AppContext.BaseDirectory;
+            string sdkDll = Path.Combine(baseDir, "BringEditor.Sdk.dll");
+            string engineDll = Path.Combine(baseDir, "BringEngine.dll");
+            string imguiDll = Path.Combine(baseDir, "Hexa.NET.ImGui.dll");
+            string hexaGenDll = Path.Combine(baseDir, "HexaGen.Runtime.dll");
+
+            _ = WriteTestPluginProject(
+                Path.Combine(tempDir, "editor", "DualAttrPlugin"),
+                "DualAttr.Editor",
+                sdkDll,
+                engineDll,
+                imguiDll,
+                hexaGenDll,
+                BuildDualAttributePartialFailurePluginSource());
+
+            BringProjectData projData = BringProjectData.Default;
+            projData.Name = FixedString64.From("DualAttrRollbackGame");
+            Assert.True(projData.TryAddEditorPlugin("editor/DualAttrPlugin/DualAttr.Editor.csproj"), "Add dual-attribute plugin");
+
+            var console = new EditorConsoleLog();
+            using var host = new EditorPluginHost();
+
+            LoadDualAttributeAndAssertRollback(host, tempDir, in projData, console);
+
+            bool reclaimed = host.UnloadAll(waitForGcCollect: true, maxGcIterations: 15, console: console);
+            Assert.True(reclaimed, "Collectible ALC reclaimed cleanly after partial-failure rollback");
+            Assert.Equal(0, host.LiveUnloadingContextCount, "LiveUnloadingContextCount == 0 after partial-failure rollback");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "B3 multi-attribute rollback test leaves 0 native bytes");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void LoadDualAttributeAndAssertRollback(
+        EditorPluginHost host,
+        string projectRoot,
+        in BringProjectData projData,
+        EditorConsoleLog console)
+    {
+        int active = host.LoadForProject(projectRoot, in projData, hasProjectData: true, console: console, buildCsproj: true);
+        Assert.Equal(0, active, "Dual-attribute assembly with invalid 2nd Unregister() must roll back to 0 active plugins");
+        Assert.Equal(0, host.Windows.Count, "Entry #1 window registration rolled back");
+        Assert.Equal(0, host.Commands.Count, "Entry #1 command registration rolled back");
+        Assert.Equal(0, host.AssetEditors.Count, "Entry #1 asset editor registration rolled back");
+        Assert.Equal(0, host.AssetContextActions.Count, "Entry #1 context action registration rolled back");
+        Assert.Equal(0, host.MarkerInspectorCount, "Entry #1 marker inspector registration rolled back");
+        Assert.Equal(0, host.SceneGizmoCount, "Entry #1 scene gizmo registration rolled back");
+        Assert.True(host.LoadedPlugins.Count >= 1, "LoadFailed diagnostic recorded for bad entry #2");
+        for (int i = 0; i < host.LoadedPlugins.Count; i++)
+        {
+            Assert.Equal((byte)EditorPluginStatus.LoadFailed, (byte)host.LoadedPlugins[i].Status, $"Plugin record #{i} must be LoadFailed (no lingering Loaded entry)");
+        }
+    }
+
+    private static string BuildDualAttributePartialFailurePluginSource()
+    {
+        return
+            "using BringEditor.Sdk;\n" +
+            "\n" +
+            "[assembly: BringEditorPlugin(typeof(DualAttrNs.GoodFirstPlugin), DisplayName = \"Good First\")]\n" +
+            "[assembly: BringEditorPlugin(typeof(DualAttrNs.BadUnregisterPlugin), DisplayName = \"Bad Second\")]\n" +
+            "\n" +
+            "namespace DualAttrNs;\n" +
+            "\n" +
+            "public static class GoodFirstPlugin\n" +
+            "{\n" +
+            "    public static void Register(EditorPluginRegistry registry)\n" +
+            "    {\n" +
+            "        registry.RegisterWindow(\"dual.win\", \"Dual Win\", \"Tools/Dual Win\", _ => { });\n" +
+            "        registry.RegisterCommand(\"dual.cmd\", \"Dual\", \"Dual Cmd\", string.Empty, _ => { });\n" +
+            "        registry.RegisterMarkerInspector(\"DualMarker\", _ => false);\n" +
+            "        registry.RegisterSceneGizmo(\"dual.gizmo\", _ => { });\n" +
+            "        registry.RegisterAssetEditor(\".dual.json\", new EditorAssetEditorCallbacks { DisplayName = \"Dual\" });\n" +
+            "        registry.RegisterAssetContextAction(\"dual.ctx\", \"Dual Ctx\", _ => true, (_, _) => { });\n" +
+            "    }\n" +
+            "\n" +
+            "    public static void Unregister()\n" +
+            "    {\n" +
+            "    }\n" +
+            "}\n" +
+            "\n" +
+            "public static class BadUnregisterPlugin\n" +
+            "{\n" +
+            "    public static void Register(EditorPluginRegistry registry)\n" +
+            "    {\n" +
+            "    }\n" +
+            "\n" +
+            "    public static int Unregister() => 42;\n" +
+            "}\n";
+    }
+
+    // =========================================================================
+    // 6. [I2] Shadow-Copy Cleanup on Dispose() & Helper DLL Naming Test
+    // =========================================================================
+
+    private static void TestShadowCopyCleanupAndHelperNaming()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string tempDir = CreateTempDir("plugin_i2_shadow");
+
+        try
+        {
+            // Verify exact host stem filtering does not skip user helpers prefixed with BringEditor. / BringEngine.
+            Assert.True(!EditorPluginHost.ShouldSkipShadowCopyFile("BringEditor.CustomHelper.dll"), "User helper BringEditor.CustomHelper.dll must be shadow-copied");
+            Assert.True(!EditorPluginHost.ShouldSkipShadowCopyFile("BringEngine.MyGameHelpers.dll"), "User helper BringEngine.MyGameHelpers.dll must be shadow-copied");
+            Assert.True(EditorPluginHost.ShouldSkipShadowCopyFile("BringEditor.dll"), "Host BringEditor.dll skipped");
+            Assert.True(EditorPluginHost.ShouldSkipShadowCopyFile("BringEditor.Sdk.dll"), "Host BringEditor.Sdk.dll skipped");
+            Assert.True(EditorPluginHost.ShouldSkipShadowCopyFile("BringEngine.dll"), "Host BringEngine.dll skipped");
+
+            string baseDir = AppContext.BaseDirectory;
+            string sdkDll = Path.Combine(baseDir, "BringEditor.Sdk.dll");
+            string engineDll = Path.Combine(baseDir, "BringEngine.dll");
+            string imguiDll = Path.Combine(baseDir, "Hexa.NET.ImGui.dll");
+            string hexaGenDll = Path.Combine(baseDir, "HexaGen.Runtime.dll");
+
+            string projDir = Path.Combine(tempDir, "editor", "HelperPlugin");
+            _ = WriteTestPluginProject(
+                projDir,
+                "Helper.Editor",
+                sdkDll,
+                engineDll,
+                imguiDll,
+                hexaGenDll,
+                BuildSamplePluginSource());
+
+            BringProjectData projData = BringProjectData.Default;
+            projData.Name = FixedString64.From("ShadowCleanupTest");
+            Assert.True(projData.TryAddEditorPlugin("editor/HelperPlugin/Helper.Editor.csproj"), "Add Helper.Editor.csproj");
+
+            var console = new EditorConsoleLog();
+
+            // Build once, place sibling BringEditor.CustomHelper.dll beside built output, then reload & Dispose()
+            string shadowDirToCheck = RunShadowCopyAndDisposeCycle(tempDir, projDir, in projData, console);
+            Assert.True(!string.IsNullOrEmpty(shadowDirToCheck), "Shadow directory path was captured");
+            Assert.True(!Directory.Exists(shadowDirToCheck), $"Shadow directory '{shadowDirToCheck}' must be deleted on Dispose()");
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "I2 shadow-copy cleanup test leaves 0 native bytes");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string RunShadowCopyAndDisposeCycle(
+        string projectRoot,
+        string projDir,
+        in BringProjectData projData,
+        EditorConsoleLog console)
+    {
+        using (var buildHost = new EditorPluginHost())
+        {
+            int built = buildHost.LoadForProject(projectRoot, in projData, hasProjectData: true, console: console, buildCsproj: true);
+            Assert.Equal(1, built, "Initial plugin build succeeded");
+        }
+
+        string outDir = Path.Combine(projDir, "bin", "Debug", "net10.0");
+        string helperDll = Path.Combine(outDir, "BringEditor.CustomHelper.dll");
+        File.WriteAllBytes(helperDll, new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+
+        string shadowDir;
+        using (var host = new EditorPluginHost())
+        {
+            int active = host.LoadForProject(projectRoot, in projData, hasProjectData: true, console: console, buildCsproj: false);
+            Assert.Equal(1, active, "Reloaded plugin with sibling helper DLL");
+            shadowDir = Path.GetDirectoryName(host.LoadedPlugins[0].ShadowAssemblyPath) ?? string.Empty;
+            Assert.True(Directory.Exists(shadowDir), "Shadow directory exists while plugin is loaded");
+            Assert.True(
+                File.Exists(Path.Combine(shadowDir, "BringEditor.CustomHelper.dll")),
+                "BringEditor.CustomHelper.dll was shadow-copied into shadow directory");
+        }
+
+        return shadowDir;
+    }
+
+    // =========================================================================
+    // 7. [I7] LevelWorkspace.ComputeDropWorldPosition Finite & 2D-t Guards
+    // =========================================================================
+
+    private static void TestLevelDropWorldPositionGuards()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var levelWs = new LevelWorkspace();
+
+        // Degenerate zero-matrix camera must never return NaN/Infinity
+        CameraData zeroCam = default;
+        Vec3 z3 = levelWs.ComputeDropWorldPosition(in zeroCam, new Vector2(640f, 360f), Vector2.Zero, new Vector2(1280f, 720f), renderedIs2D: false);
+        Vec3 z2 = levelWs.ComputeDropWorldPosition(in zeroCam, new Vector2(640f, 360f), Vector2.Zero, new Vector2(1280f, 720f), renderedIs2D: true);
+        Assert.True(float.IsFinite(z3.X) && float.IsFinite(z3.Y) && float.IsFinite(z3.Z), "3D zero-matrix camera produces finite drop position");
+        Assert.True(float.IsFinite(z2.X) && float.IsFinite(z2.Y) && float.IsFinite(z2.Z), "2D zero-matrix camera produces finite drop position");
+
+        // Parallel 2D ray (rayDir.Z == 0)
+        Vec3 p2 = LevelWorkspace.ComputeDropWorldPositionFromRay(
+            new Vec3(4.5f, -2.25f, 8f),
+            new Vec3(1f, 0f, 0f),
+            renderedIs2D: true,
+            orbitDist: 10f,
+            fallbackTarget: Vec3.Zero,
+            snapEnabled: false,
+            snapTranslate: 1f);
+        Assert.Near(4.5f, p2.X, 1e-4f, "Parallel 2D ray preserves X");
+        Assert.Near(-2.25f, p2.Y, 1e-4f, "Parallel 2D ray preserves Y");
+        Assert.Near(0f, p2.Z, 1e-4f, "Parallel 2D ray projects onto Z=0");
+
+        // Extreme 2D |t| > 10000f falls back to (rayOrigin.X, rayOrigin.Y, 0)
+        Vec3 ext2 = LevelWorkspace.ComputeDropWorldPositionFromRay(
+            new Vec3(1.5f, 2.5f, 50f),
+            new Vec3(1f, 0f, 1e-4f),
+            renderedIs2D: true,
+            orbitDist: 10f,
+            fallbackTarget: Vec3.Zero,
+            snapEnabled: false,
+            snapTranslate: 1f);
+        Assert.Near(1.5f, ext2.X, 1e-4f, "Extreme 2D t falls back to origin X");
+        Assert.Near(2.5f, ext2.Y, 1e-4f, "Extreme 2D t falls back to origin Y");
+        Assert.Near(0f, ext2.Z, 1e-4f, "Extreme 2D t clamps Z=0");
+
+        // Parallel 3D ray (rayDir.Y == 0) uses bounded fallback distance
+        Vec3 p3 = LevelWorkspace.ComputeDropWorldPositionFromRay(
+            new Vec3(0f, 3f, 0f),
+            new Vec3(0f, 0f, -1f),
+            renderedIs2D: false,
+            orbitDist: 10f,
+            fallbackTarget: Vec3.Zero,
+            snapEnabled: false,
+            snapTranslate: 1f);
+        Assert.Near(3f, p3.Y, 1e-4f, "Parallel 3D ray stays at ray height");
+        Assert.Near(-6f, p3.Z, 1e-4f, "Parallel 3D ray places at clamped fallback distance");
+
+        // Behind-camera negative t in 3D (ray pointing up from above Y=0)
+        Vec3 neg3 = LevelWorkspace.ComputeDropWorldPositionFromRay(
+            new Vec3(0f, 5f, 0f),
+            new Vec3(0f, 1f, 0f),
+            renderedIs2D: false,
+            orbitDist: 10f,
+            fallbackTarget: Vec3.Zero,
+            snapEnabled: false,
+            snapTranslate: 1f);
+        Assert.True(float.IsFinite(neg3.Y) && neg3.Y > 5f, "Behind-camera negative t falls back in front of ray");
+
+        // Non-finite NaN ray falls back cleanly to finite fallbackTarget
+        Vec3 nanHit = LevelWorkspace.ComputeDropWorldPositionFromRay(
+            new Vec3(float.NaN, 0f, 0f),
+            new Vec3(0f, float.PositiveInfinity, 0f),
+            renderedIs2D: false,
+            orbitDist: 10f,
+            fallbackTarget: new Vec3(7f, 0f, -3f),
+            snapEnabled: false,
+            snapTranslate: 1f);
+        Assert.Near(7f, nanHit.X, 1e-4f, "NaN ray falls back to target X");
+        Assert.Near(-3f, nanHit.Z, 1e-4f, "NaN ray falls back to target Z");
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "I7 drop world position test leaves 0 native bytes");
     }
 }

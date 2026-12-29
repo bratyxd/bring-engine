@@ -1,8 +1,10 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -31,6 +33,7 @@ using BringEngine.Simulation.Input;
 using BringEngine.Simulation.Particles;
 using BringEngine.Simulation.RenderData;
 using BringEngine.Simulation.Rig2D;
+using BringEngine.Simulation.Tween;
 using BringEngine.Simulation.Ui;
 using BringEngine.Simulation.World;
 using Hexa.NET.ImGui;
@@ -203,6 +206,8 @@ public sealed unsafe class EditorApp
     private AssetWatchHandle _assetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _rawAssetsWatch = AssetWatchHandle.Invalid;
     private AssetWatchHandle _editorPluginsWatch = AssetWatchHandle.Invalid;
+    private readonly List<AssetWatchHandle> _pluginOutputWatches = new();
+    private readonly List<string> _pluginOutputDirsScratch = new();
     private AssetWatchHandle _projectWatch = AssetWatchHandle.Invalid;
     private string _watchedProjectRoot = string.Empty;
     private int _hotReloadEventCount;
@@ -234,6 +239,7 @@ public sealed unsafe class EditorApp
         OpenDocument = 6,
         OpenCustomAsset = 7,
         CloseCustomAsset = 8,
+        ReloadExtensions = 9,
     }
 
     private readonly struct PendingDestructiveAction
@@ -806,6 +812,7 @@ public sealed unsafe class EditorApp
         SceneLighting lighting;
         PostFxSettings postFx;
         float simDt = dt;
+        float particleDt = dt;
 
         if (_activeWorkspace == EditorWorkspaceKind.VfxLook)
         {
@@ -813,20 +820,14 @@ public sealed unsafe class EditorApp
             _vfxWorkspace.StepCamera(ref world);
             _vfxWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
             simDt = _vfxWorkspace.PrepareSimulationStep(ref world, dt, _pendingVfxStepFrame);
+            particleDt = simDt;
             _pendingVfxStepFrame = false;
         }
         else if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
             _levelWorkspace.EnsureSynced(ref world, ref alloc, _stageAssets, projectRoot);
             _levelWorkspace.GetActiveLightingAndPostFx(gpuPtr, out lighting, out postFx);
-            if (_levelWorkspace.IsVfxPreviewPaused)
-            {
-                simDt = _levelWorkspace.ConsumeVfxStepFrame() ? (1f / 60f) : 0f;
-            }
-            else
-            {
-                simDt = dt * _levelWorkspace.VfxPreviewTimeScale;
-            }
+            particleDt = _levelWorkspace.ComputeVfxPreviewStepDt(dt);
         }
         else
         {
@@ -834,7 +835,7 @@ public sealed unsafe class EditorApp
             _uiWorkspace.GetActiveLightingAndPostFx(out lighting, out postFx);
         }
 
-        EngineWorldSystem.StepCoreSystems(ref world, ref alloc, simDt, vpW, vpH);
+        EngineWorldSystem.StepCoreSystems(ref world, ref alloc, simDt, particleDt, vpW, vpH);
 
         BatchRenderer.UploadPendingAssets(ref *gpuPtr, ref world);
         BatchRenderer.ExtractRenderPacket(
@@ -953,7 +954,7 @@ public sealed unsafe class EditorApp
             }
         }
 
-        DrawPreferencesPanel();
+        DrawPreferencesPanel(ref world, ref alloc, projectRoot);
 
         if (_pluginHost.Windows.Count > 0)
         {
@@ -1716,7 +1717,7 @@ public sealed unsafe class EditorApp
         _console.Info($"Opened project '{_projectName}' ('{_projectRoot}').");
     }
 
-    private void DrawPreferencesPanel()
+    private void DrawPreferencesPanel(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
         ref EditorPanelVisibility panels = ref EditorPreferencesSystem.Current.Panels;
         if (!EditorLayoutManager.ShouldRenderPanel(in _layoutState, EditorPanels.Preferences, panels.Preferences))
@@ -1761,7 +1762,7 @@ public sealed unsafe class EditorApp
 
         if (reloadExtensionsRequested)
         {
-            ReloadSchemasAndPlugins(_projectRoot, buildCsproj: true);
+            RequestReloadSchemasAndPlugins(ref world, ref alloc, projectRoot);
         }
 
         if (prevOpen != panels.Preferences)
@@ -2084,7 +2085,7 @@ public sealed unsafe class EditorApp
                 break;
 
             case "act:reload_extensions":
-                ReloadSchemasAndPlugins(projectRoot, buildCsproj: true);
+                RequestReloadSchemasAndPlugins(ref world, ref alloc, projectRoot);
                 break;
 
             case "plugin:cmd":
@@ -3936,6 +3937,14 @@ public sealed unsafe class EditorApp
                 }
 
                 break;
+
+            case PendingDestructiveActionKind.ReloadExtensions:
+                if (!string.IsNullOrEmpty(_activePluginAssetPath) && IsCustomAssetDirty())
+                {
+                    labels.Add($"Plugin Asset: {GetActiveCustomAssetDisplayName()}");
+                }
+
+                break;
         }
 
         return labels;
@@ -4037,6 +4046,7 @@ public sealed unsafe class EditorApp
 
             case PendingDestructiveActionKind.OpenCustomAsset:
             case PendingDestructiveActionKind.CloseCustomAsset:
+            case PendingDestructiveActionKind.ReloadExtensions:
                 if (IsCustomAssetDirty())
                 {
                     if (SaveActiveCustomAsset())
@@ -4236,6 +4246,10 @@ public sealed unsafe class EditorApp
                 CloseActiveCustomAsset();
                 return true;
 
+            case PendingDestructiveActionKind.ReloadExtensions:
+                ReloadSchemasAndPlugins(projectRoot, buildCsproj: true);
+                return true;
+
             default:
                 return true;
         }
@@ -4251,6 +4265,7 @@ public sealed unsafe class EditorApp
         PendingDestructiveActionKind.OpenDocument => "Save changes before opening another document?",
         PendingDestructiveActionKind.OpenCustomAsset => "Save changes before opening another custom asset?",
         PendingDestructiveActionKind.CloseCustomAsset => "Save changes before closing this custom asset?",
+        PendingDestructiveActionKind.ReloadExtensions => "Save plugin asset changes before reloading Editor Schemas & Plugins?",
         _ => "Save changes before continuing?",
     };
 
@@ -4378,6 +4393,27 @@ public sealed unsafe class EditorApp
 
     private void ReloadActiveDocument(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
     {
+        if (_showingCustomAssetInInspector)
+        {
+            if (_activeSchemaAssetDoc != null)
+            {
+                if (string.IsNullOrEmpty(_activeSchemaAssetDoc.FilePath))
+                {
+                    _console.Warn("Current custom JSON asset has not been saved to disk yet.");
+                    return;
+                }
+
+                OpenCustomAssetFile(_activeSchemaAssetDoc.FilePath, projectRoot);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_activePluginAssetPath))
+            {
+                OpenCustomAssetFile(_activePluginAssetPath, projectRoot);
+                return;
+            }
+        }
+
         if (_activeWorkspace == EditorWorkspaceKind.Level)
         {
             ReloadLevelScene(_levelWorkspace.TargetSceneIndex);
@@ -5415,9 +5451,51 @@ public sealed unsafe class EditorApp
             }
         }
 
+        if (SyncPluginOutputWatches(watchPtr))
+        {
+            attachedAny = true;
+        }
+
         if (_assetsWatch.IsValid || _rawAssetsWatch.IsValid || _projectWatch.IsValid)
         {
             _watchedProjectRoot = fullRoot;
+        }
+
+        return attachedAny;
+    }
+
+    private bool SyncPluginOutputWatches(AssetWatchState* watchPtr)
+    {
+        if (watchPtr == null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _pluginOutputWatches.Count; i++)
+        {
+            if (_pluginOutputWatches[i].IsValid)
+            {
+                AssetWatchSystem.Unwatch(watchPtr, _pluginOutputWatches[i]);
+            }
+        }
+
+        _pluginOutputWatches.Clear();
+        _pluginHost.GetWatchedPluginOutputDirectories(_pluginOutputDirsScratch);
+
+        bool attachedAny = false;
+        for (int i = 0; i < _pluginOutputDirsScratch.Count; i++)
+        {
+            AssetWatchHandle handle = AssetWatchSystem.WatchDirectory(
+                watchPtr,
+                _pluginOutputDirsScratch[i],
+                "*.dll",
+                recursive: false,
+                flags: AssetWatchFlags.None);
+            if (handle.IsValid)
+            {
+                _pluginOutputWatches.Add(handle);
+                attachedAny = true;
+            }
         }
 
         return attachedAny;
@@ -5442,6 +5520,14 @@ public sealed unsafe class EditorApp
                 AssetWatchSystem.Unwatch(watchPtr, _editorPluginsWatch);
             }
 
+            for (int i = 0; i < _pluginOutputWatches.Count; i++)
+            {
+                if (_pluginOutputWatches[i].IsValid)
+                {
+                    AssetWatchSystem.Unwatch(watchPtr, _pluginOutputWatches[i]);
+                }
+            }
+
             if (_projectWatch.IsValid)
             {
                 AssetWatchSystem.Unwatch(watchPtr, _projectWatch);
@@ -5451,6 +5537,7 @@ public sealed unsafe class EditorApp
         _assetsWatch = AssetWatchHandle.Invalid;
         _rawAssetsWatch = AssetWatchHandle.Invalid;
         _editorPluginsWatch = AssetWatchHandle.Invalid;
+        _pluginOutputWatches.Clear();
         _projectWatch = AssetWatchHandle.Invalid;
         _watchedProjectRoot = string.Empty;
     }
@@ -5463,7 +5550,7 @@ public sealed unsafe class EditorApp
             !relativePath.StartsWith("..\\", StringComparison.Ordinal);
     }
 
-    internal static bool IsIgnoredHotReloadPath(string fullPath, string projectRoot)
+    public static bool IsIgnoredHotReloadPath(string fullPath, string projectRoot, EditorPluginHost? pluginHost = null)
     {
         if (string.IsNullOrWhiteSpace(fullPath))
         {
@@ -5473,6 +5560,12 @@ public sealed unsafe class EditorApp
         if (fullPath.IndexOf('\0') >= 0)
         {
             return true;
+        }
+
+        // Loaded .csproj plugin output assemblies live under bin/ and must pass through hot-reload filtering.
+        if (pluginHost != null && pluginHost.IsLoadedPluginOutputAssemblyPath(fullPath))
+        {
+            return false;
         }
 
         string candidate = fullPath;
@@ -5728,7 +5821,7 @@ public sealed unsafe class EditorApp
             string rel = entries[i].Rel;
 
             if (!string.IsNullOrEmpty(full) &&
-                (IsIgnoredHotReloadPath(full, projectRoot) ||
+                (IsIgnoredHotReloadPath(full, projectRoot, _pluginHost) ||
                  IsSuppressedInternalSave(full, entries[i].FileLength, entries[i].LastWriteUtcTicks)))
             {
                 continue;
@@ -5771,13 +5864,26 @@ public sealed unsafe class EditorApp
 
                 BringProjectData effectiveProj = GetEffectiveProjectData(projectRoot);
                 bool hasEffectiveProj = _hasProjectData || effectiveProj.EditorPluginCount > 0;
-                if (_pluginHost.TryHandleWatchedFileChanged(full, projectRoot, in effectiveProj, hasEffectiveProj, _console))
+                bool willReloadPlugins = _pluginHost.WillWatchedFileTriggerPluginReload(full, projectRoot);
+                bool deferPluginReload = false;
+                if (willReloadPlugins && !string.IsNullOrEmpty(_activePluginAssetPath))
                 {
-                    if (!string.IsNullOrEmpty(_activePluginAssetPath))
+                    if (IsCustomAssetDirty())
+                    {
+                        _console.Warn(
+                            $"Deferred plugin hot-reload for '{Path.GetFileName(full)}' because plugin asset '{GetActiveCustomAssetDisplayName()}' has unsaved changes. Save or close it, then click Reload Plugins.");
+                        deferPluginReload = true;
+                    }
+                    else
                     {
                         CloseActiveCustomAsset();
                     }
+                }
 
+                if (!deferPluginReload &&
+                    _pluginHost.TryHandleWatchedFileChanged(full, projectRoot, in effectiveProj, hasEffectiveProj, _console))
+                {
+                    SyncPluginOutputWatches(_activeWatchPtr);
                     _levelWorkspace.MarkSceneDirty();
                 }
 
@@ -6509,6 +6615,17 @@ public sealed unsafe class EditorApp
         return _pluginContext;
     }
 
+    private void RequestReloadSchemasAndPlugins(ref EngineWorld world, ref EngineAllocators alloc, string projectRoot)
+    {
+        if (!string.IsNullOrEmpty(_activePluginAssetPath) && IsCustomAssetDirty())
+        {
+            RequestGuardedAction(PendingDestructiveActionKind.ReloadExtensions, ref world, ref alloc, projectRoot);
+            return;
+        }
+
+        ReloadSchemasAndPlugins(projectRoot, buildCsproj: true);
+    }
+
     private void ReloadSchemasAndPlugins(string projectRoot, bool? buildCsproj = null)
     {
         if (!string.IsNullOrEmpty(_activePluginAssetPath))
@@ -6522,6 +6639,7 @@ public sealed unsafe class EditorApp
         BringProjectData effectiveProj = GetEffectiveProjectData(projectRoot);
         bool hasEffectiveProj = _hasProjectData || effectiveProj.EditorPluginCount > 0;
         _pluginHost.LoadForProject(projectRoot, in effectiveProj, hasEffectiveProj, _console, buildCsproj: buildCsproj);
+        SyncPluginOutputWatches(_activeWatchPtr);
 
         _ = EnsurePluginContext(projectRoot);
         _assetBrowser.SetExtensionProviders(_schemaRegistry, _pluginHost, _console);
@@ -6764,6 +6882,7 @@ public sealed unsafe class EditorApp
         _activePluginAssetExtension = null;
         _activePluginAssetDisplayName = null;
         _activePluginAssetContext = null;
+        _activePluginAssetUndo.Reset(Array.Empty<byte>());
         _showingCustomAssetInInspector = false;
     }
 
@@ -6905,9 +7024,8 @@ public sealed unsafe class EditorApp
 
             if (_activeSchemaAssetDoc != null)
             {
-                bool wasDirty = _activeSchemaAssetDoc.IsDirty;
-                _schemaRegistry.DrawCustomJsonAssetInspector(_activeSchemaAssetDoc, _assetBrowser.Items, _console);
-                if (wasDirty && !_activeSchemaAssetDoc.IsDirty && !string.IsNullOrEmpty(_activeSchemaAssetDoc.FilePath))
+                _schemaRegistry.DrawCustomJsonAssetInspector(_activeSchemaAssetDoc, out bool saved, _assetBrowser.Items, _console);
+                if (saved && !string.IsNullOrEmpty(_activeSchemaAssetDoc.FilePath))
                 {
                     RecordInternalSave(_activeSchemaAssetDoc.FilePath);
                 }
@@ -20123,7 +20241,84 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException("Stage B: Dropped .png did not spawn Sprite.");
             }
 
-            Console.WriteLine("[BringEditor --headless] Stage B extensions, schema/plugin host, multi-viewport headless gate & drag-drop self-test PASSED (0 leaks).");
+            // 5. [B5] Level VFX Pause freezes ParticleSystem while Tweens/non-particle systems advance normally
+            if (!levelWs.TrySpawnDroppedAssetAtWorldPos("assets/vfx/spark.vfx.json", new Vec3(0f, 1f, 0f), ref world, assetBrowser, console))
+            {
+                throw new InvalidOperationException("Stage B (B5): Failed spawning ParticleEmitter for pause isolation check.");
+            }
+
+            levelWs.EnsureSynced(ref world, ref alloc, stageAssets, subRoot);
+            EntityId tweenEnt = EntitySystem.Spawn(ref world.Entities, levelWs.ActiveScene.RuntimeSceneId);
+            TransformSystem.Add(ref world.Transforms, tweenEnt, Vec3.Zero, Quat.Identity, Vec3.One);
+            TweenSystem.TweenTransformPos(
+                ref world.Tweens,
+                tweenEnt,
+                Vec3.Zero,
+                new Vec3(10f, 0f, 0f),
+                duration: 1.0f,
+                ease: EaseType.Linear,
+                scene: levelWs.ActiveScene.RuntimeSceneId);
+
+            int emitterObjIdx = levelWs.ActiveScene.Doc.Objects.Count - 1;
+            EntityId emitterEnt = levelWs.ActiveScene.ObjectEntities[emitterObjIdx];
+            EmitterHandle trackedEmitter = EmitterHandle.Invalid;
+            for (int e = 0; e < world.Particles.EmitterCapacity; e++)
+            {
+                if (world.Particles.EmitterAlive[e] != 0 && world.Particles.Emitters[e].FollowEntity == emitterEnt)
+                {
+                    trackedEmitter = world.Particles.Emitters[e].Handle;
+                    break;
+                }
+            }
+
+            if (!trackedEmitter.IsValid)
+            {
+                throw new InvalidOperationException("Stage B (B5): Expected active ParticleEmitter handle on spawned VFX object.");
+            }
+
+            ParticleEmitterData* emBefore = ParticleSystem.TryGetEmitter(in world.Particles, trackedEmitter);
+            float emitterElapsedBefore = emBefore != null ? emBefore->ElapsedTime : -1f;
+            int emitterParticlesBefore = emBefore != null ? emBefore->ActiveParticleCount : -1;
+
+            levelWs.IsVfxPreviewPaused = true;
+            for (int step = 0; step < 12; step++)
+            {
+                alloc.BeginFrame();
+                float pDt = levelWs.ComputeVfxPreviewStepDt(1f / 60f);
+                EngineWorldSystem.StepCoreSystems(ref world, ref alloc, 1f / 60f, pDt, 960f, 540f);
+            }
+
+            Vec3 tweenPosAfter = TransformSystem.GetWorldPosition(in world.Transforms, tweenEnt);
+            ParticleEmitterData* emAfter = ParticleSystem.TryGetEmitter(in world.Particles, trackedEmitter);
+            if (tweenPosAfter.X <= 1.0f)
+            {
+                throw new InvalidOperationException($"Stage B (B5): Tween did not advance while Level VFX was paused (pos.X={tweenPosAfter.X}).");
+            }
+
+            if (emAfter == null ||
+                MathF.Abs(emAfter->ElapsedTime - emitterElapsedBefore) > 1e-5f ||
+                emAfter->ActiveParticleCount != emitterParticlesBefore)
+            {
+                throw new InvalidOperationException("Stage B (B5): ParticleEmitter advanced despite Level VFX preview being paused.");
+            }
+
+            // 6. [I7] ComputeDropWorldPosition guards against degenerate cameras, parallel rays, negative t, and extreme 2D t
+            CameraData zeroCam = default;
+            Vec3 dropZero3D = levelWs.ComputeDropWorldPosition(in zeroCam, new Vector2(400f, 300f), Vector2.Zero, new Vector2(800f, 600f), renderedIs2D: false);
+            Vec3 dropZero2D = levelWs.ComputeDropWorldPosition(in zeroCam, new Vector2(400f, 300f), Vector2.Zero, new Vector2(800f, 600f), renderedIs2D: true);
+            Vec3 dropParallel2D = LevelWorkspace.ComputeDropWorldPositionFromRay(new Vec3(3f, 4f, 10f), new Vec3(1f, 0f, 0f), renderedIs2D: true, orbitDist: 8f, fallbackTarget: Vec3.Zero, snapEnabled: false, snapTranslate: 1f);
+            Vec3 dropExtreme2D = LevelWorkspace.ComputeDropWorldPositionFromRay(new Vec3(2f, -3f, 100f), new Vec3(0.999999f, 0f, 1e-4f), renderedIs2D: true, orbitDist: 8f, fallbackTarget: Vec3.Zero, snapEnabled: false, snapTranslate: 1f);
+            Vec3 dropNegT3D = LevelWorkspace.ComputeDropWorldPositionFromRay(new Vec3(0f, 5f, 0f), new Vec3(0f, 1f, 0f), renderedIs2D: false, orbitDist: 10f, fallbackTarget: Vec3.Zero, snapEnabled: false, snapTranslate: 1f);
+            if (!float.IsFinite(dropZero3D.X) || !float.IsFinite(dropZero3D.Y) || !float.IsFinite(dropZero3D.Z) ||
+                !float.IsFinite(dropZero2D.X) || !float.IsFinite(dropZero2D.Y) || !float.IsFinite(dropZero2D.Z) ||
+                MathF.Abs(dropParallel2D.X - 3f) > 1e-4f || MathF.Abs(dropParallel2D.Y - 4f) > 1e-4f || MathF.Abs(dropParallel2D.Z) > 1e-4f ||
+                MathF.Abs(dropExtreme2D.X - 2f) > 1e-4f || MathF.Abs(dropExtreme2D.Y + 3f) > 1e-4f || MathF.Abs(dropExtreme2D.Z) > 1e-4f ||
+                !float.IsFinite(dropNegT3D.X) || !float.IsFinite(dropNegT3D.Y) || !float.IsFinite(dropNegT3D.Z) || dropNegT3D.Y < 5f)
+            {
+                throw new InvalidOperationException("Stage B (I7): ComputeDropWorldPosition finite/parallel/negative-t/2D-extreme-t guard failed.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Stage B extensions, schema/plugin host, multi-viewport headless gate, B5 pause isolation & I7 drop guards PASSED (0 leaks).");
         }
         finally
         {
@@ -20292,7 +20487,58 @@ public sealed unsafe class EditorApp
                 throw new InvalidOperationException($"Stage C1: VFX Scene Context did not track opened level (expected='{levelPath}', actual='{app._vfxWorkspace.ActiveSceneContextLevelPath}').");
             }
 
-            Console.WriteLine("[BringEditor --headless] Stage C1 VFX Live View glue self-test PASSED (compound round-trip, PrepareSimulationStep, ScrubToTime, Scene Context tracking, 0 leaks).");
+            // 5. [B4] FlipbookPreviewTextureId must be cleared on renderer attach/detach, MarkAssetsDirty, RebuildStage, early-return resolve, and Dispose
+            var fakeImGuiRenderer = new ImGuiSdl3GpuRenderer();
+            FieldInfo? texturesField = typeof(ImGuiSdl3GpuRenderer).GetField("_textures", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (texturesField?.GetValue(fakeImGuiRenderer) is not IDictionary texDict)
+            {
+                throw new InvalidOperationException("Stage C1 (B4): Could not inspect ImGuiSdl3GpuRenderer._textures for FlipbookPreviewTextureId verification.");
+            }
+
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            app._vfxWorkspace.SetImGuiRenderer(fakeImGuiRenderer);
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): SetImGuiRenderer did not clear stale FlipbookPreviewTextureId.");
+            }
+
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            app._vfxWorkspace.MarkAssetsDirty();
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): MarkAssetsDirty did not clear FlipbookPreviewTextureId.");
+            }
+
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            app._vfxWorkspace.RebuildStage(ref world, ref alloc, app._stageAssets);
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): RebuildStage did not clear FlipbookPreviewTextureId.");
+            }
+
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            _ = app._vfxWorkspace.ResolveFlipbookPreviewTexture(in world, app._stageAssets, in app._vfxWorkspace.VfxDoc.Preset, out _, out _);
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): ResolveFlipbookPreviewTexture early return did not clear FlipbookPreviewTextureId.");
+            }
+
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            app._vfxWorkspace.SetImGuiRenderer(null);
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): SetImGuiRenderer(null) did not clear FlipbookPreviewTextureId on previous renderer.");
+            }
+
+            app._vfxWorkspace.SetImGuiRenderer(fakeImGuiRenderer);
+            fakeImGuiRenderer.SetExternalTexture(VfxLookWorkspace.FlipbookPreviewTextureId, new nint(0x1234), 64, 64);
+            app._vfxWorkspace.Dispose(ref world, ref alloc);
+            if (texDict.Contains(VfxLookWorkspace.FlipbookPreviewTextureId))
+            {
+                throw new InvalidOperationException("Stage C1 (B4): Dispose did not clear FlipbookPreviewTextureId.");
+            }
+
+            Console.WriteLine("[BringEditor --headless] Stage C1 VFX Live View glue & B4 FlipbookPreviewTextureId cleanup self-test PASSED (0 leaks).");
         }
         finally
         {
