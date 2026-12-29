@@ -202,6 +202,9 @@ public sealed unsafe class PreviewStageAssets
     private const nuint DefaultProjectArenaBytes = 8u * 1024u * 1024u;
     private const int MaxIndexScanDepth = 10;
     private const int MaxIndexedFilesPerBundle = 8192;
+    private const int ShaderLayoutCount = 4; // Mesh3D=0, InstancedQuad=1, Rig2DMesh=2, FullscreenPostFx=3
+    private const int MinReservedGpuSlotsForTier2 = 8;
+    private const int MinReservedAssetShaderSlotsForTier2 = 8;
 
     private static readonly StringComparison s_pathComparison = OperatingSystem.IsLinux()
         ? StringComparison.Ordinal
@@ -271,13 +274,118 @@ public sealed unsafe class PreviewStageAssets
         public readonly StringId KeyHash;
         public readonly ShaderHandle Handle;
         public readonly string CanonicalFile;
+        public readonly ShaderVertexLayout Layout;
+        public readonly bool IsPrimary;
 
-        public RegisteredProjectShaderRecord(StringId keyHash, ShaderHandle handle, string canonicalFile)
+        public RegisteredProjectShaderRecord(
+            StringId keyHash,
+            ShaderHandle handle,
+            string canonicalFile,
+            ShaderVertexLayout layout,
+            bool isPrimary)
         {
             KeyHash = keyHash;
             Handle = handle;
             CanonicalFile = canonicalFile;
+            Layout = layout;
+            IsPrimary = isPrimary;
         }
+    }
+
+    private readonly struct GpuShaderAliasRecord
+    {
+        public readonly int SlotIndex;
+        public readonly StringId KeyHash;
+        public readonly bool IsPrimary;
+
+        public GpuShaderAliasRecord(int slotIndex, StringId keyHash, bool isPrimary)
+        {
+            SlotIndex = slotIndex;
+            KeyHash = keyHash;
+            IsPrimary = isPrimary;
+        }
+    }
+
+    private sealed class CompiledProjectShaderEntry
+    {
+        public readonly ShaderHandle Handle;
+        public readonly string CanonicalFile;
+        public readonly ShaderVertexLayout Layout;
+        public readonly string PrimaryName;
+        public readonly StringId PrimaryKeyHash;
+        public readonly LoadedFileStamp FileStamp;
+        public readonly List<GpuShaderAliasRecord> GpuAliasSlots = new(8);
+        public readonly List<RegisteredProjectShaderRecord> AssetKeys = new(8);
+
+        public CompiledProjectShaderEntry(
+            ShaderHandle handle,
+            string canonicalFile,
+            ShaderVertexLayout layout,
+            string primaryName,
+            StringId primaryKeyHash,
+            LoadedFileStamp fileStamp)
+        {
+            Handle = handle;
+            CanonicalFile = canonicalFile;
+            Layout = layout;
+            PrimaryName = primaryName;
+            PrimaryKeyHash = primaryKeyHash;
+            FileStamp = fileStamp;
+        }
+    }
+
+    private readonly struct FailedShaderEntry
+    {
+        public readonly string CanonicalFile;
+        public readonly LoadedFileStamp FileStamp;
+        public readonly bool HasFileStamp;
+        public readonly string ErrorMessage;
+
+        public FailedShaderEntry(
+            string canonicalFile,
+            LoadedFileStamp fileStamp,
+            bool hasFileStamp,
+            string errorMessage)
+        {
+            CanonicalFile = canonicalFile;
+            FileStamp = fileStamp;
+            HasFileStamp = hasFileStamp;
+            ErrorMessage = errorMessage;
+        }
+    }
+
+    private readonly struct ShaderRegistrationCandidate
+    {
+        public readonly string Key;
+        public readonly bool IsPrimary;
+
+        public ShaderRegistrationCandidate(string key, bool isPrimary)
+        {
+            Key = key;
+            IsPrimary = isPrimary;
+        }
+    }
+
+    private static Dictionary<string, T>[] CreateShaderFileDictionaries<T>()
+    {
+        var arr = new Dictionary<string, T>[ShaderLayoutCount];
+        for (int i = 0; i < ShaderLayoutCount; i++)
+        {
+            arr[i] = new Dictionary<string, T>(s_pathComparer);
+        }
+
+        return arr;
+    }
+
+    private static Dictionary<string, T>[] CreateShaderKeyDictionaries<T>()
+    {
+        var arr = new Dictionary<string, T>[ShaderLayoutCount];
+        for (int i = 0; i < ShaderLayoutCount; i++)
+        {
+            arr[i] = new Dictionary<string, T>(StringComparer.Ordinal);
+        }
+
+        return arr;
     }
 
     public BundleId PreviewBundle;
@@ -303,10 +411,11 @@ public sealed unsafe class PreviewStageAssets
     private readonly Dictionary<string, LoadedFileStamp> _loadedFileStamps = new(s_pathComparer);
 
     private GpuContext* _gpu;
-    private readonly Dictionary<string, ShaderHandle> _compiledProjectShadersByFile = new(s_pathComparer);
-    private readonly List<RegisteredProjectShaderRecord> _registeredProjectShaders = new(16);
-    private readonly HashSet<string> _failedShaderKeys = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _failedShaderFiles = new(s_pathComparer);
+    private readonly Dictionary<string, CompiledProjectShaderEntry>[] _compiledProjectShadersByFile = CreateShaderFileDictionaries<CompiledProjectShaderEntry>();
+    private readonly List<RegisteredProjectShaderRecord> _registeredProjectShaders = new(32);
+    private readonly HashSet<ulong> _pendingUnregisterShaderKeys = new();
+    private readonly Dictionary<string, FailedShaderEntry>[] _failedShadersByKey = CreateShaderKeyDictionaries<FailedShaderEntry>();
+    private readonly Dictionary<string, FailedShaderEntry>[] _failedShadersByFile = CreateShaderFileDictionaries<FailedShaderEntry>();
 
     private LinearArena[] _projectArenas = Array.Empty<LinearArena>();
     private int _projectArenaCount;
@@ -323,9 +432,41 @@ public sealed unsafe class PreviewStageAssets
 
     public IReadOnlyList<string> LastIndexWarnings => _projectIndex.DuplicateKeyWarnings;
 
+    public bool HasAttachedGpu => _gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero;
+
+    public GpuContext* AttachedGpu => _gpu;
+
+    public int CompiledProjectShaderCount
+    {
+        get
+        {
+            int count = 0;
+            for (int i = 0; i < ShaderLayoutCount; i++)
+            {
+                count += _compiledProjectShadersByFile[i].Count;
+            }
+
+            return count;
+        }
+    }
+
     internal bool HasFailedAssets => _failedAssetKeys.Count > 0;
 
-    internal bool HasFailedShaders => _failedShaderKeys.Count > 0 || _failedShaderFiles.Count > 0;
+    internal bool HasFailedShaders
+    {
+        get
+        {
+            for (int i = 0; i < ShaderLayoutCount; i++)
+            {
+                if (_failedShadersByKey[i].Count > 0 || _failedShadersByFile[i].Count > 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
 
     internal bool ContainsLoadedFile(string fullPath)
     {
@@ -396,8 +537,16 @@ public sealed unsafe class PreviewStageAssets
     public void ClearFailedCache()
     {
         _failedAssetKeys.Clear();
-        _failedShaderKeys.Clear();
-        _failedShaderFiles.Clear();
+        ClearFailedShaders();
+    }
+
+    private void ClearFailedShaders()
+    {
+        for (int i = 0; i < ShaderLayoutCount; i++)
+        {
+            _failedShadersByKey[i].Clear();
+            _failedShadersByFile[i].Clear();
+        }
     }
 
     /// <summary>
@@ -412,7 +561,7 @@ public sealed unsafe class PreviewStageAssets
         }
 
         _gpu = gpu;
-        if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
+        if (HasAttachedGpu)
         {
             _ = ShaderSystem.RegisterBuiltInUiShaders(in *_gpu, ref world.Assets);
         }
@@ -429,85 +578,480 @@ public sealed unsafe class PreviewStageAssets
     }
 
     /// <summary>
-    /// Releases all custom compiled project UI shaders from the GPU and unregisters their keys from <paramref name="world"/>.
-    /// Built-in UI shaders remain registered.
+    /// Releases all custom compiled project shaders across all <see cref="ShaderVertexLayout"/>s from the GPU
+    /// and unregisters their keys from <paramref name="world"/>. Built-in engine shaders remain registered.
     /// </summary>
     public void ReleaseProjectShaders(ref EngineWorld world)
     {
-        if (world.Assets.ShaderByName.States != null && world.Assets.ShaderByName.Capacity > 0)
+        fixed (AssetRegistry* assetsPtr = &world.Assets)
         {
-            for (int i = 0; i < _registeredProjectShaders.Count; i++)
-            {
-                AssetSystem.UnregisterShader(ref world.Assets, _registeredProjectShaders[i].KeyHash);
-            }
+            _ = ReleaseAllProjectShadersCore(assetsPtr);
         }
-
-        if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
-        {
-            foreach (ShaderHandle handle in _compiledProjectShadersByFile.Values)
-            {
-                if (handle.IsValid)
-                {
-                    ShaderSystem.ReleaseShader(ref *_gpu, handle);
-                }
-            }
-        }
-
-        _compiledProjectShadersByFile.Clear();
-        _registeredProjectShaders.Clear();
-        _failedShaderKeys.Clear();
-        _failedShaderFiles.Clear();
     }
 
     /// <summary>
-    /// Invalidates a single edited <c>.hlsl</c> project shader (or retries previously failed shader lookups)
-    /// without disturbing unrelated project media assets.
+    /// Invalidates cached project shaders for an edited <c>.hlsl</c> file across all layouts, or invalidates
+    /// all cached project shaders when <paramref name="changedPath"/> is <see langword="null"/> or whitespace.
+    /// Releases stale GPU pipelines and alias slots cleanly via <see cref="ShaderSystem.ReleaseShader"/> and
+    /// clears compile error caches so the next frame recompiles and previews the updated shader live.
+    /// </summary>
+    public bool InvalidateProjectShaders(string? changedPath = null)
+    {
+        return InvalidateProjectShadersCore(assetsPtr: null, changedPath);
+    }
+
+    /// <summary>
+    /// Invalidates cached project shaders for an edited <c>.hlsl</c> file (or all project shaders when
+    /// <paramref name="changedPath"/> is <see langword="null"/> or whitespace) and immediately unregisters
+    /// their keys from <paramref name="world"/>'s <see cref="AssetRegistry"/>.
+    /// </summary>
+    public bool InvalidateProjectShaders(ref EngineWorld world, string? changedPath = null)
+    {
+        fixed (AssetRegistry* assetsPtr = &world.Assets)
+        {
+            return InvalidateProjectShadersCore(assetsPtr, changedPath);
+        }
+    }
+
+    /// <summary>
+    /// Invalidates a single edited <c>.hlsl</c> project shader across all layouts (or retries previously
+    /// failed shader lookups) without disturbing unrelated project media assets.
     /// </summary>
     public bool InvalidateProjectShaderIfAffected(string? fullPath, ref EngineWorld world)
     {
-        if (!TryCanonicalizePath(fullPath, out string canonical) ||
+        if (!TryCanonicalizeShaderChangedPath(fullPath, out string canonical) ||
             !canonical.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        bool affected = false;
-        if (_compiledProjectShadersByFile.TryGetValue(canonical, out ShaderHandle existingHandle))
+        fixed (AssetRegistry* assetsPtr = &world.Assets)
         {
-            for (int i = _registeredProjectShaders.Count - 1; i >= 0; i--)
+            return InvalidateSingleShaderFileCore(assetsPtr, canonical);
+        }
+    }
+
+    /// <summary>
+    /// Retrieves the cached compile/resolution error diagnostic for <paramref name="shaderKey"/> under
+    /// <paramref name="layout"/> so Workspace Inspectors can display an inline error badge while falling
+    /// back to the built-in shader cleanly.
+    /// </summary>
+    public bool TryGetShaderCompileError(string? shaderKey, ShaderVertexLayout layout, out string error)
+    {
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        int layoutIdx = (int)layout;
+        if ((uint)layoutIdx >= (uint)ShaderLayoutCount)
+        {
+            return false;
+        }
+
+        string trimmed = shaderKey.Trim();
+        if (_failedShadersByKey[layoutIdx].TryGetValue(trimmed, out FailedShaderEntry byKey) &&
+            !string.IsNullOrEmpty(byKey.ErrorMessage))
+        {
+            error = byKey.ErrorMessage;
+            return true;
+        }
+
+        string norm = NormalizeRelativeKey(trimmed);
+        if (!string.Equals(norm, trimmed, StringComparison.Ordinal) &&
+            _failedShadersByKey[layoutIdx].TryGetValue(norm, out FailedShaderEntry byNorm) &&
+            !string.IsNullOrEmpty(byNorm.ErrorMessage))
+        {
+            error = byNorm.ErrorMessage;
+            return true;
+        }
+
+        string activeRoot = !string.IsNullOrEmpty(_loadedAssetsProjectRoot) ? _loadedAssetsProjectRoot : _indexedProjectRoot;
+        if (!string.IsNullOrEmpty(activeRoot) &&
+            TryResolveProjectShaderFilePath(activeRoot, trimmed, out string fullPath) &&
+            TryCanonicalizePath(fullPath, out string canonical) &&
+            _failedShadersByFile[layoutIdx].TryGetValue(canonical, out FailedShaderEntry byFile) &&
+            !string.IsNullOrEmpty(byFile.ErrorMessage))
+        {
+            error = byFile.ErrorMessage;
+            return true;
+        }
+
+        if (TryCanonicalizePath(trimmed, out string directCanonical) &&
+            _failedShadersByFile[layoutIdx].TryGetValue(directCanonical, out FailedShaderEntry byDirectFile) &&
+            !string.IsNullOrEmpty(byDirectFile.ErrorMessage))
+        {
+            error = byDirectFile.ErrorMessage;
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool TryGetParticleShaderCompileError(string? shaderKey, out string error)
+    {
+        return TryGetShaderCompileError(shaderKey, ShaderVertexLayout.InstancedQuad, out error);
+    }
+
+    public bool TryGetPostFxShaderCompileError(string? shaderKey, out string error)
+    {
+        return TryGetShaderCompileError(shaderKey, ShaderVertexLayout.FullscreenPostFx, out error);
+    }
+
+    public bool TryGetUiShaderCompileError(string? shaderKey, out string error)
+    {
+        return TryGetShaderCompileError(shaderKey, ShaderVertexLayout.InstancedQuad, out error);
+    }
+
+    /// <summary>
+    /// Looks up an already-compiled live project shader handle for <paramref name="shaderKey"/> and
+    /// <paramref name="layout"/> (returns <see langword="false"/> if not compiled or stale).
+    /// </summary>
+    public bool TryGetCompiledProjectShader(string? shaderKey, ShaderVertexLayout layout, out ShaderHandle handle)
+    {
+        handle = ShaderHandle.Invalid;
+        if (string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        int layoutIdx = (int)layout;
+        if ((uint)layoutIdx >= (uint)ShaderLayoutCount)
+        {
+            return false;
+        }
+
+        string trimmed = shaderKey.Trim();
+        string activeRoot = !string.IsNullOrEmpty(_loadedAssetsProjectRoot) ? _loadedAssetsProjectRoot : _indexedProjectRoot;
+        if (!string.IsNullOrEmpty(activeRoot) &&
+            TryResolveProjectShaderFilePath(activeRoot, trimmed, out string fullPath) &&
+            TryCanonicalizePath(fullPath, out string canonical) &&
+            _compiledProjectShadersByFile[layoutIdx].TryGetValue(canonical, out CompiledProjectShaderEntry? entry) &&
+            IsCompiledGpuHandleAlive(entry.Handle, layout))
+        {
+            handle = entry.Handle;
+            return true;
+        }
+
+        StringId keyId = StringId.Hash(trimmed);
+        foreach (CompiledProjectShaderEntry candidate in _compiledProjectShadersByFile[layoutIdx].Values)
+        {
+            if (candidate.PrimaryKeyHash == keyId && IsCompiledGpuHandleAlive(candidate.Handle, layout))
             {
-                if (string.Equals(_registeredProjectShaders[i].CanonicalFile, canonical, s_pathComparison))
+                handle = candidate.Handle;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Generalized zero-build project HLSL shader compiler &amp; cache keyed by <c>(canonicalFilePath, layout)</c>.
+    /// Compiles via <see cref="ShaderSystem.CompileFromFile"/> with layout-appropriate pipeline settings
+    /// (<see cref="ShaderVertexLayout.InstancedQuad"/> for UI/particles, <see cref="ShaderVertexLayout.FullscreenPostFx"/>
+    /// for Post-FX, <see cref="ShaderVertexLayout.Mesh3D"/> for 3D materials, <see cref="ShaderVertexLayout.Rig2DMesh"/>
+    /// for 2D rigs), registers all alias keys expected by both <c>AuthoringJsonHelper.ResolveShaderByName</c>
+    /// (<see cref="GpuContext.Shaders"/>) and <see cref="AssetRegistry.ShaderByName"/>, detects file timestamp
+    /// changes automatically, and records compile error diagnostics without per-frame spam.
+    /// </summary>
+    public bool TryEnsureProjectShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ShaderVertexLayout layout,
+        ref EngineWorld world,
+        EditorConsoleLog? console,
+        out string? compileError)
+    {
+        compileError = null;
+        FlushPendingShaderUnregistrations(ref world.Assets);
+
+        if (string.IsNullOrWhiteSpace(shaderKey))
+        {
+            return false;
+        }
+
+        int layoutIdx = (int)layout;
+        if ((uint)layoutIdx >= (uint)ShaderLayoutCount)
+        {
+            compileError = $"Unsupported shader vertex layout '{layout}'.";
+            return false;
+        }
+
+        string trimmed = shaderKey.Trim();
+        StringId keyId = StringId.Hash(trimmed);
+
+        // 1. Built-in UI shaders (InstancedQuad only)
+        if (IsBuiltInUiShaderKey(trimmed))
+        {
+            if (layout == ShaderVertexLayout.InstancedQuad)
+            {
+                if (AssetSystem.TryFindShader(in world.Assets, keyId, out _))
                 {
-                    if (world.Assets.ShaderByName.States != null && world.Assets.ShaderByName.Capacity > 0)
+                    return true;
+                }
+
+                if (HasAttachedGpu)
+                {
+                    _ = ShaderSystem.RegisterBuiltInUiShaders(in *_gpu, ref world.Assets);
+                    return AssetSystem.TryFindShader(in world.Assets, keyId, out _);
+                }
+
+                return false;
+            }
+
+            if (HasAttachedGpu && !string.IsNullOrWhiteSpace(projectRoot))
+            {
+                if (_failedShadersByKey[layoutIdx].TryGetValue(trimmed, out FailedShaderEntry existingUiMismatch))
+                {
+                    compileError = existingUiMismatch.ErrorMessage;
+                    return false;
+                }
+
+                string mismatchMsg = $"Built-in UI shader '{trimmed}' uses InstancedQuad layout and cannot be used with {layout}.";
+                _failedShadersByKey[layoutIdx][trimmed] = new FailedShaderEntry(string.Empty, default, hasFileStamp: false, mismatchMsg);
+                console?.Warn($"[Shader] {mismatchMsg}");
+                compileError = mismatchMsg;
+            }
+
+            return false;
+        }
+
+        // 2. Externally registered shaders (built-in engine shaders or headless test mocks not owned by PreviewStageAssets)
+        if (TryMatchExternalShader(keyId, layout, in world.Assets))
+        {
+            return true;
+        }
+
+        // 3. Guard empty projectRoot and headless no-GPU mode (never poison failed cache or spam logs)
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            return false;
+        }
+
+        if (!HasAttachedGpu)
+        {
+            return false;
+        }
+
+        EnsureIndexForRoot(projectRoot, ref world);
+
+        // 4. Resolve .hlsl file path on disk (with strict projectRoot containment)
+        if (!TryResolveProjectShaderFilePath(projectRoot, trimmed, out string fullPath) ||
+            !TryCanonicalizePath(fullPath, out string canonicalFile))
+        {
+            // Evict any previously-compiled entry for this layout whose source file was deleted on disk.
+            EvictDeletedCompiledShadersForLayout(layoutIdx, ref world.Assets);
+
+            if (_failedShadersByKey[layoutIdx].TryGetValue(trimmed, out FailedShaderEntry existingMissing) &&
+                string.IsNullOrEmpty(existingMissing.CanonicalFile))
+            {
+                compileError = existingMissing.ErrorMessage;
+                return false;
+            }
+
+            string missingMsg = $"{GetLayoutDisplayLabel(layout)} shader '{trimmed}' not found under project assets/shaders/.";
+            _failedShadersByKey[layoutIdx][trimmed] = new FailedShaderEntry(string.Empty, default, hasFileStamp: false, missingMsg);
+            console?.Warn($"[Shader] {GetLayoutDisplayLabel(layout)} shader '{trimmed}' not found under project assets/shaders/; using default fallback shader.");
+            compileError = missingMsg;
+            return false;
+        }
+
+        bool hasCurrentStamp = TryReadFileStamp(canonicalFile, out LoadedFileStamp currentStamp);
+
+        // 5. Check compiled cache keyed by (canonicalFile, layout) + live timestamp check
+        if (_compiledProjectShadersByFile[layoutIdx].TryGetValue(canonicalFile, out CompiledProjectShaderEntry? existing))
+        {
+            bool gpuAlive = IsCompiledGpuHandleAlive(existing.Handle, layout);
+            bool stampChanged = !hasCurrentStamp || !FileStampsEqual(existing.FileStamp, currentStamp);
+            if (gpuAlive && !stampChanged)
+            {
+                if (!EnsureRequestedKeyRegistered(existing, trimmed, keyId, ref world.Assets, out string? aliasErr))
+                {
+                    if (!string.IsNullOrEmpty(aliasErr))
                     {
-                        AssetSystem.UnregisterShader(ref world.Assets, _registeredProjectShaders[i].KeyHash);
+                        _failedShadersByKey[layoutIdx][trimmed] = new FailedShaderEntry(canonicalFile, currentStamp, hasCurrentStamp, aliasErr);
+                        console?.Error($"[Shader] {aliasErr}");
+                        compileError = aliasErr;
                     }
 
-                    _registeredProjectShaders.RemoveAt(i);
+                    return false;
                 }
+
+                _failedShadersByKey[layoutIdx].Remove(trimmed);
+                if (string.IsNullOrEmpty(_loadedAssetsProjectRoot))
+                {
+                    _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
+                }
+
+                return true;
             }
 
-            if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero && existingHandle.IsValid)
+            // Source file changed on disk or GPU handle was invalidated: release old pipelines & recompile live.
+            fixed (AssetRegistry* assetsPtr = &world.Assets)
             {
-                ShaderSystem.ReleaseShader(ref *_gpu, existingHandle);
+                ReleaseCompiledEntryCore(existing, assetsPtr);
+            }
+        }
+
+        // 6. Check cached compile failure for (canonicalFile, layout) — re-attempt only when timestamp changes
+        if (_failedShadersByFile[layoutIdx].TryGetValue(canonicalFile, out FailedShaderEntry fileFail))
+        {
+            if (hasCurrentStamp && fileFail.HasFileStamp && FileStampsEqual(fileFail.FileStamp, currentStamp))
+            {
+                _failedShadersByKey[layoutIdx][trimmed] = fileFail;
+                compileError = fileFail.ErrorMessage;
+                return false;
             }
 
-            _compiledProjectShadersByFile.Remove(canonical);
-            affected = true;
+            ClearFailureForFile(layoutIdx, canonicalFile);
         }
 
-        if (_failedShaderFiles.Remove(canonical))
+        // 7. Compile via ShaderSystem.CompileFromFile with layout-exact cull/pipeline settings
+        try
         {
-            _failedShaderKeys.Clear();
-            affected = true;
-        }
-        else if (_failedShaderKeys.Count > 0)
-        {
-            _failedShaderKeys.Clear();
-            affected = true;
-        }
+            EnsureFreeGpuSlotsForCompile(minFreeSlots: 1);
 
-        return affected;
+            SDL.GPUCullMode cullMode = GetDefaultCullMode(layout);
+            ShaderHandle compiled = ShaderSystem.CompileFromFile(
+                ref *_gpu,
+                canonicalFile,
+                trimmed,
+                layout,
+                cullMode);
+
+            if (!compiled.IsValid)
+            {
+                string invalidMsg = $"Failed compiling {GetLayoutDisplayLabel(layout)} shader '{trimmed}' ('{canonicalFile}'): invalid shader handle.";
+                RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, invalidMsg, console);
+                compileError = invalidMsg;
+                return false;
+            }
+
+            GpuShaderSlot* compiledSlot = ShaderSystem.TryGetShader(in *_gpu, compiled);
+            if (compiledSlot == null)
+            {
+                string slotMsg = $"Failed compiling {GetLayoutDisplayLabel(layout)} shader '{trimmed}' ('{canonicalFile}'): shader slot not active.";
+                RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, slotMsg, console);
+                compileError = slotMsg;
+                return false;
+            }
+
+            if (layout == ShaderVertexLayout.FullscreenPostFx && compiledSlot->FragmentSamplerCount > 2)
+            {
+                ShaderSystem.ReleaseShader(ref *_gpu, compiled);
+                string samplerMsg = $"Post-FX shader '{trimmed}' requires {compiledSlot->FragmentSamplerCount} fragment samplers (max 2 supported: s0/t0 scene color, s1/t1 bloom).";
+                RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, samplerMsg, console);
+                compileError = samplerMsg;
+                return false;
+            }
+
+            // Reclaim any stale Tier 2 GPU alias slot that previously held the same primary key hash.
+            ReclaimConflictingTier2GpuAlias(keyId, exceptHandle: compiled);
+
+            var entry = new CompiledProjectShaderEntry(
+                compiled,
+                canonicalFile,
+                layout,
+                trimmed,
+                keyId,
+                currentStamp);
+
+            List<ShaderRegistrationCandidate> candidates = CollectShaderRegistrationKeys(projectRoot, canonicalFile, trimmed);
+            if (!RegisterCompiledShaderAliases(entry, candidates, ref world.Assets, out string? regErr))
+            {
+                fixed (AssetRegistry* assetsPtr = &world.Assets)
+                {
+                    ReleaseCompiledEntryCore(entry, assetsPtr);
+                }
+
+                string failMsg = !string.IsNullOrEmpty(regErr)
+                    ? regErr
+                    : $"Failed registering {GetLayoutDisplayLabel(layout)} shader '{trimmed}' (AssetRegistry shader table full).";
+                RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, failMsg, console);
+                compileError = failMsg;
+                return false;
+            }
+
+            _compiledProjectShadersByFile[layoutIdx][canonicalFile] = entry;
+            ClearFailureForFile(layoutIdx, canonicalFile);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                _failedShadersByKey[layoutIdx].Remove(candidates[i].Key);
+            }
+
+            if (string.IsNullOrEmpty(_loadedAssetsProjectRoot))
+            {
+                _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
+            }
+
+            console?.Info($"[Shader] Compiled {GetLayoutDisplayLabel(layout)} shader '{trimmed}' from '{canonicalFile}'.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            string errMsg = !string.IsNullOrWhiteSpace(ex.Message) ? ex.Message.Trim() : ex.GetType().Name;
+            RecordCompileFailure(layoutIdx, trimmed, canonicalFile, currentStamp, hasCurrentStamp, errMsg, console);
+            compileError = errMsg;
+            return false;
+        }
+    }
+
+    public bool TryEnsureProjectShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ShaderVertexLayout layout,
+        ref EngineWorld world,
+        EditorConsoleLog? console = null)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, layout, ref world, console, out _);
+    }
+
+    /// <summary>
+    /// Ensures a custom project particle <c>.hlsl</c> shader is compiled with
+    /// <see cref="ShaderVertexLayout.InstancedQuad"/> and registered for zero-build live preview.
+    /// </summary>
+    public bool TryEnsureProjectParticleShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console,
+        out string? compileError)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.InstancedQuad, ref world, console, out compileError);
+    }
+
+    public bool TryEnsureProjectParticleShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console = null)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.InstancedQuad, ref world, console, out _);
+    }
+
+    /// <summary>
+    /// Ensures a custom project fullscreen Post-FX <c>.hlsl</c> shader is compiled with
+    /// <see cref="ShaderVertexLayout.FullscreenPostFx"/> and registered for zero-build live preview.
+    /// </summary>
+    public bool TryEnsureProjectPostFxShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console,
+        out string? compileError)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.FullscreenPostFx, ref world, console, out compileError);
+    }
+
+    public bool TryEnsureProjectPostFxShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console = null)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.FullscreenPostFx, ref world, console, out _);
     }
 
     /// <summary>
@@ -517,124 +1061,22 @@ public sealed unsafe class PreviewStageAssets
     /// errors log once instead of spamming or crashing.
     /// </summary>
     public bool TryEnsureProjectUiShaderLoaded(
-        string projectRoot,
+        string? projectRoot,
         string shaderKey,
         ref EngineWorld world,
         EditorConsoleLog? console = null)
     {
-        if (string.IsNullOrWhiteSpace(shaderKey))
-        {
-            return false;
-        }
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.InstancedQuad, ref world, console, out _);
+    }
 
-        string trimmed = shaderKey.Trim();
-        StringId id = StringId.Hash(trimmed);
-        if (AssetSystem.TryFindShader(in world.Assets, id, out _))
-        {
-            return true;
-        }
-
-        if (IsBuiltInUiShaderKey(trimmed))
-        {
-            if (_gpu != null && _gpu->Initialized != 0 && _gpu->Device != nint.Zero)
-            {
-                _ = ShaderSystem.RegisterBuiltInUiShaders(in *_gpu, ref world.Assets);
-                return AssetSystem.TryFindShader(in world.Assets, id, out _);
-            }
-
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(projectRoot))
-        {
-            return false;
-        }
-
-        if (_failedShaderKeys.Contains(trimmed))
-        {
-            return false;
-        }
-
-        if (_gpu == null || _gpu->Initialized == 0 || _gpu->Device == nint.Zero)
-        {
-            return false;
-        }
-
-        EnsureIndexForRoot(projectRoot, ref world);
-
-        if (!TryResolveProjectShaderFilePath(projectRoot, trimmed, out string fullPath) ||
-            !TryCanonicalizePath(fullPath, out string canonicalFile))
-        {
-            _failedShaderKeys.Add(trimmed);
-            console?.Warn($"[Shader] UI shader '{trimmed}' not found under project assets/shaders/; using default UI shader.");
-            return false;
-        }
-
-        if (_failedShaderFiles.Contains(canonicalFile))
-        {
-            _failedShaderKeys.Add(trimmed);
-            return false;
-        }
-
-        if (_compiledProjectShadersByFile.TryGetValue(canonicalFile, out ShaderHandle existingHandle) && existingHandle.IsValid)
-        {
-            if (!AssetSystem.RegisterShader(ref world.Assets, id, existingHandle))
-            {
-                _failedShaderKeys.Add(trimmed);
-                console?.Error($"[Shader] Failed to register UI shader alias '{trimmed}' (AssetRegistry shader table full).");
-                return false;
-            }
-
-            _registeredProjectShaders.Add(new RegisteredProjectShaderRecord(id, existingHandle, canonicalFile));
-            if (string.IsNullOrEmpty(_loadedAssetsProjectRoot) && !string.IsNullOrWhiteSpace(projectRoot))
-            {
-                _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
-            }
-
-            return true;
-        }
-
-        try
-        {
-            ShaderHandle compiled = ShaderSystem.CompileFromFile(
-                ref *_gpu,
-                canonicalFile,
-                trimmed,
-                ShaderVertexLayout.InstancedQuad,
-                SDL.GPUCullMode.None);
-            if (!compiled.IsValid)
-            {
-                _failedShaderFiles.Add(canonicalFile);
-                _failedShaderKeys.Add(trimmed);
-                console?.Error($"[Shader] Failed compiling UI shader '{trimmed}' ('{canonicalFile}'): invalid shader handle.");
-                return false;
-            }
-
-            if (!AssetSystem.RegisterShader(ref world.Assets, id, compiled))
-            {
-                ShaderSystem.ReleaseShader(ref *_gpu, compiled);
-                _failedShaderKeys.Add(trimmed);
-                console?.Error($"[Shader] Failed registering UI shader '{trimmed}' (AssetRegistry shader table full).");
-                return false;
-            }
-
-            _compiledProjectShadersByFile[canonicalFile] = compiled;
-            _registeredProjectShaders.Add(new RegisteredProjectShaderRecord(id, compiled, canonicalFile));
-            if (string.IsNullOrEmpty(_loadedAssetsProjectRoot) && !string.IsNullOrWhiteSpace(projectRoot))
-            {
-                _loadedAssetsProjectRoot = NormalizeProjectRoot(projectRoot);
-            }
-
-            console?.Info($"[Shader] Compiled UI shader '{trimmed}' from '{canonicalFile}'.");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _failedShaderFiles.Add(canonicalFile);
-            _failedShaderKeys.Add(trimmed);
-            console?.Error($"[Shader] Failed compiling UI shader '{trimmed}' ('{canonicalFile}'): {ex.Message}");
-            return false;
-        }
+    public bool TryEnsureProjectUiShaderLoaded(
+        string? projectRoot,
+        string shaderKey,
+        ref EngineWorld world,
+        EditorConsoleLog? console,
+        out string? compileError)
+    {
+        return TryEnsureProjectShaderLoaded(projectRoot, shaderKey, ShaderVertexLayout.InstancedQuad, ref world, console, out compileError);
     }
 
     public static bool TryResolveProjectShaderFilePath(string projectRoot, string shaderKey, out string fullPath)
@@ -669,6 +1111,28 @@ public sealed unsafe class PreviewStageAssets
             }
         }
 
+        if (resolved == null && !normalized.StartsWith("raw_assets/", StringComparison.OrdinalIgnoreCase))
+        {
+            resolved = ResolveAssetFilePath(projectRoot, "raw_assets/shaders/" + withExt, allowExternalAbsolute: false);
+            if (resolved == null)
+            {
+                resolved = ResolveAssetFilePath(projectRoot, "raw_assets/" + withExt, allowExternalAbsolute: false);
+            }
+
+            if (resolved == null)
+            {
+                resolved = TryResolveShaderUnderRawAssetBundles(projectRoot, withExt);
+            }
+        }
+
+        if (resolved == null &&
+            normalized.IndexOf('/') < 0 &&
+            normalized.IndexOf(':') < 0 &&
+            !Path.IsPathRooted(normalized))
+        {
+            resolved = TryFindShaderByFileNameUnderAssetsShaders(projectRoot, withExt);
+        }
+
         if (resolved != null && resolved.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
         {
             fullPath = resolved;
@@ -676,6 +1140,1122 @@ public sealed unsafe class PreviewStageAssets
         }
 
         return false;
+    }
+
+    private static string? TryResolveShaderUnderRawAssetBundles(string projectRoot, string withExt)
+    {
+        if (!TryResolveContainedRelativePath(projectRoot, "raw_assets", out string rawDir) || !Directory.Exists(rawDir))
+        {
+            return null;
+        }
+
+        try
+        {
+            string[] bundleDirs = Directory.GetDirectories(rawDir);
+            Array.Sort(bundleDirs, static (a, b) =>
+            {
+                int cmp = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                return cmp != 0 ? cmp : s_pathComparer.Compare(a, b);
+            });
+
+            for (int i = 0; i < bundleDirs.Length; i++)
+            {
+                string bundleName = Path.GetFileName(bundleDirs[i]);
+                if (string.IsNullOrWhiteSpace(bundleName) || IsIgnoredDirectoryName(bundleName))
+                {
+                    continue;
+                }
+
+                string? inBundleShaders = ResolveAssetFilePath(projectRoot, $"raw_assets/{bundleName}/shaders/{withExt}", allowExternalAbsolute: false);
+                if (inBundleShaders != null)
+                {
+                    return inBundleShaders;
+                }
+
+                string? inBundle = ResolveAssetFilePath(projectRoot, $"raw_assets/{bundleName}/{withExt}", allowExternalAbsolute: false);
+                if (inBundle != null)
+                {
+                    return inBundle;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string? TryFindShaderByFileNameUnderAssetsShaders(string projectRoot, string fileNameWithExt)
+    {
+        if (!TryResolveContainedRelativePath(projectRoot, "assets/shaders", out string shadersDir) ||
+            !Directory.Exists(shadersDir))
+        {
+            return null;
+        }
+
+        var files = new List<string>(32);
+        CollectBundleFiles(shadersDir, depth: 0, files);
+        if (files.Count == 0)
+        {
+            return null;
+        }
+
+        files.Sort(static (a, b) =>
+        {
+            int cmp = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            return cmp != 0 ? cmp : s_pathComparer.Compare(a, b);
+        });
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            string candidate = files[i];
+            if (string.Equals(Path.GetFileName(candidate), fileNameWithExt, s_pathComparison))
+            {
+                string? verified = ResolveAssetFilePath(projectRoot, candidate, allowExternalAbsolute: false);
+                if (verified != null)
+                {
+                    return verified;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static SDL.GPUCullMode GetDefaultCullMode(ShaderVertexLayout layout) => layout switch
+    {
+        ShaderVertexLayout.Mesh3D => SDL.GPUCullMode.Back,
+        _ => SDL.GPUCullMode.None,
+    };
+
+    private static string GetLayoutDisplayLabel(ShaderVertexLayout layout) => layout switch
+    {
+        ShaderVertexLayout.Mesh3D => "Mesh3D",
+        ShaderVertexLayout.InstancedQuad => "InstancedQuad",
+        ShaderVertexLayout.Rig2DMesh => "Rig2DMesh",
+        ShaderVertexLayout.FullscreenPostFx => "Post-FX",
+        _ => layout.ToString(),
+    };
+
+    private static bool TryReadFileStamp(string fullPath, out LoadedFileStamp stamp)
+    {
+        stamp = default;
+        try
+        {
+            var fi = new FileInfo(fullPath);
+            if (!fi.Exists)
+            {
+                return false;
+            }
+
+            stamp = new LoadedFileStamp(fi.Length, fi.LastWriteTimeUtc.Ticks);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool FileStampsEqual(LoadedFileStamp a, LoadedFileStamp b)
+    {
+        return a.Length == b.Length && a.LastWriteTicksUtc == b.LastWriteTicksUtc;
+    }
+
+    private bool IsCompiledGpuHandleAlive(ShaderHandle handle, ShaderVertexLayout expectedLayout)
+    {
+        if (!handle.IsValid || !HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            return false;
+        }
+
+        GpuShaderSlot* slot = ShaderSystem.TryGetShader(in *_gpu, handle);
+        return slot != null && slot->Layout == expectedLayout;
+    }
+
+    private bool IsManagedProjectShaderHandle(ShaderHandle handle)
+    {
+        if (!handle.IsValid)
+        {
+            return false;
+        }
+
+        for (int li = 0; li < ShaderLayoutCount; li++)
+        {
+            foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[li].Values)
+            {
+                if (entry.Handle == handle)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryMatchExternalShader(StringId keyId, ShaderVertexLayout layout, in AssetRegistry assets)
+    {
+        if (!keyId.IsValid)
+        {
+            return false;
+        }
+
+        if (layout == ShaderVertexLayout.InstancedQuad &&
+            AssetSystem.TryFindShader(in assets, keyId, out ShaderHandle regHandle) &&
+            !IsManagedProjectShaderHandle(regHandle))
+        {
+            if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+            {
+                return true;
+            }
+
+            GpuShaderSlot* regSlot = ShaderSystem.TryGetShader(in *_gpu, regHandle);
+            if (regSlot != null && regSlot->Layout == layout)
+            {
+                return true;
+            }
+        }
+
+        if (HasAttachedGpu && _gpu->Shaders != null && _gpu->MaxShaders > 0)
+        {
+            for (int i = 0; i < _gpu->MaxShaders; i++)
+            {
+                ref readonly GpuShaderSlot slot = ref _gpu->Shaders[i];
+                if (slot.Alive == 0 || slot.Name != keyId)
+                {
+                    continue;
+                }
+
+                if (IsManagedProjectShaderHandle(slot.Handle))
+                {
+                    continue;
+                }
+
+                GpuShaderSlot* realSlot = ShaderSystem.TryGetShader(in *_gpu, slot.Handle);
+                if (realSlot != null && realSlot->Layout == layout)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void FlushPendingShaderUnregistrations(ref AssetRegistry assets)
+    {
+        if (_pendingUnregisterShaderKeys.Count == 0)
+        {
+            return;
+        }
+
+        if (assets.ShaderByName.States != null && assets.ShaderByName.Capacity > 0)
+        {
+            foreach (ulong rawKey in _pendingUnregisterShaderKeys)
+            {
+                var id = new StringId(rawKey);
+                if (!HasRegisteredProjectShaderRecordForKey(id))
+                {
+                    AssetSystem.UnregisterShader(ref assets, id);
+                }
+            }
+        }
+
+        _pendingUnregisterShaderKeys.Clear();
+    }
+
+    private bool HasRegisteredProjectShaderRecordForKey(StringId keyHash)
+    {
+        for (int i = 0; i < _registeredProjectShaders.Count; i++)
+        {
+            if (_registeredProjectShaders[i].KeyHash == keyHash)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryCanonicalizeShaderChangedPath(string? changedPath, out string canonical)
+    {
+        canonical = string.Empty;
+        if (string.IsNullOrWhiteSpace(changedPath) || changedPath.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        string trimmed = changedPath.Trim();
+        string osPath = !OperatingSystem.IsWindows() && trimmed.IndexOf('\\') >= 0
+            ? trimmed.Replace('\\', '/')
+            : trimmed;
+
+        if (Path.IsPathRooted(osPath))
+        {
+            return TryCanonicalizePath(osPath, out canonical);
+        }
+
+        string activeRoot = !string.IsNullOrEmpty(_loadedAssetsProjectRoot) ? _loadedAssetsProjectRoot : _indexedProjectRoot;
+        if (!string.IsNullOrEmpty(activeRoot))
+        {
+            if (TryResolveProjectShaderFilePath(activeRoot, trimmed, out string resolved) &&
+                TryCanonicalizePath(resolved, out canonical))
+            {
+                return true;
+            }
+
+            if (TryResolveContainedRelativePath(activeRoot, trimmed, out string contained) &&
+                TryCanonicalizePath(contained, out canonical))
+            {
+                return true;
+            }
+        }
+
+        return TryCanonicalizePath(osPath, out canonical);
+    }
+
+    private bool InvalidateProjectShadersCore(AssetRegistry* assetsPtr, string? changedPath)
+    {
+        if (string.IsNullOrWhiteSpace(changedPath))
+        {
+            return ReleaseAllProjectShadersCore(assetsPtr);
+        }
+
+        if (!TryCanonicalizeShaderChangedPath(changedPath, out string canonical))
+        {
+            return false;
+        }
+
+        if (!canonical.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase))
+        {
+            bool matchesCompiled = false;
+            for (int li = 0; li < ShaderLayoutCount; li++)
+            {
+                if (_compiledProjectShadersByFile[li].ContainsKey(canonical))
+                {
+                    matchesCompiled = true;
+                    break;
+                }
+            }
+
+            if (!matchesCompiled)
+            {
+                return false;
+            }
+        }
+
+        return InvalidateSingleShaderFileCore(assetsPtr, canonical);
+    }
+
+    private bool ReleaseAllProjectShadersCore(AssetRegistry* assetsPtr)
+    {
+        bool affected = CompiledProjectShaderCount > 0 ||
+                        _registeredProjectShaders.Count > 0 ||
+                        HasFailedShaders ||
+                        _pendingUnregisterShaderKeys.Count > 0;
+
+        if (assetsPtr != null && assetsPtr->ShaderByName.States != null && assetsPtr->ShaderByName.Capacity > 0)
+        {
+            for (int i = 0; i < _registeredProjectShaders.Count; i++)
+            {
+                AssetSystem.UnregisterShader(ref *assetsPtr, _registeredProjectShaders[i].KeyHash);
+            }
+
+            foreach (ulong rawKey in _pendingUnregisterShaderKeys)
+            {
+                AssetSystem.UnregisterShader(ref *assetsPtr, new StringId(rawKey));
+            }
+
+            _pendingUnregisterShaderKeys.Clear();
+        }
+        else
+        {
+            for (int i = 0; i < _registeredProjectShaders.Count; i++)
+            {
+                _pendingUnregisterShaderKeys.Add(_registeredProjectShaders[i].KeyHash.Value);
+            }
+        }
+
+        bool hasGpuShaders = HasAttachedGpu && _gpu->Shaders != null && _gpu->MaxShaders > 0;
+        for (int li = 0; li < ShaderLayoutCount; li++)
+        {
+            foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[li].Values)
+            {
+                if (hasGpuShaders)
+                {
+                    ClearEntryGpuAliasSlots(entry);
+                    if (entry.Handle.IsValid)
+                    {
+                        ShaderSystem.ReleaseShader(ref *_gpu, entry.Handle);
+                    }
+                }
+                else
+                {
+                    entry.GpuAliasSlots.Clear();
+                }
+
+                entry.AssetKeys.Clear();
+            }
+
+            _compiledProjectShadersByFile[li].Clear();
+        }
+
+        _registeredProjectShaders.Clear();
+        ClearFailedShaders();
+        return affected;
+    }
+
+    private bool InvalidateSingleShaderFileCore(AssetRegistry* assetsPtr, string canonicalFile)
+    {
+        bool affected = false;
+
+        for (int li = 0; li < ShaderLayoutCount; li++)
+        {
+            if (_compiledProjectShadersByFile[li].TryGetValue(canonicalFile, out CompiledProjectShaderEntry? entry))
+            {
+                ReleaseCompiledEntryCore(entry, assetsPtr);
+                affected = true;
+            }
+
+            if (_failedShadersByFile[li].Remove(canonicalFile))
+            {
+                affected = true;
+            }
+
+            if (_failedShadersByKey[li].Count > 0)
+            {
+                List<string>? toRemove = null;
+                foreach (KeyValuePair<string, FailedShaderEntry> kv in _failedShadersByKey[li])
+                {
+                    // Clear failures bound to this edited file AND unresolved missing-file entries (in case this file now satisfies them).
+                    if (string.IsNullOrEmpty(kv.Value.CanonicalFile) ||
+                        string.Equals(kv.Value.CanonicalFile, canonicalFile, s_pathComparison))
+                    {
+                        toRemove ??= new List<string>(4);
+                        toRemove.Add(kv.Key);
+                    }
+                }
+
+                if (toRemove != null)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        _failedShadersByKey[li].Remove(toRemove[i]);
+                    }
+
+                    affected = true;
+                }
+            }
+        }
+
+        return affected;
+    }
+
+    private void ReleaseCompiledEntryCore(CompiledProjectShaderEntry entry, AssetRegistry* assetsPtr)
+    {
+        int layoutIdx = (int)entry.Layout;
+        if ((uint)layoutIdx < (uint)ShaderLayoutCount &&
+            _compiledProjectShadersByFile[layoutIdx].TryGetValue(entry.CanonicalFile, out CompiledProjectShaderEntry? current) &&
+            ReferenceEquals(current, entry))
+        {
+            _compiledProjectShadersByFile[layoutIdx].Remove(entry.CanonicalFile);
+        }
+
+        // Remove AssetRegistry records for this entry
+        for (int i = _registeredProjectShaders.Count - 1; i >= 0; i--)
+        {
+            RegisteredProjectShaderRecord rec = _registeredProjectShaders[i];
+            if (rec.Handle == entry.Handle &&
+                rec.Layout == entry.Layout &&
+                string.Equals(rec.CanonicalFile, entry.CanonicalFile, s_pathComparison))
+            {
+                _registeredProjectShaders.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < entry.AssetKeys.Count; i++)
+        {
+            StringId keyHash = entry.AssetKeys[i].KeyHash;
+            if (HasRegisteredProjectShaderRecordForKey(keyHash))
+            {
+                continue;
+            }
+
+            if (assetsPtr != null && assetsPtr->ShaderByName.States != null && assetsPtr->ShaderByName.Capacity > 0)
+            {
+                AssetSystem.UnregisterShader(ref *assetsPtr, keyHash);
+                _pendingUnregisterShaderKeys.Remove(keyHash.Value);
+            }
+            else
+            {
+                _pendingUnregisterShaderKeys.Add(keyHash.Value);
+            }
+        }
+
+        entry.AssetKeys.Clear();
+
+        if (HasAttachedGpu && _gpu->Shaders != null && _gpu->MaxShaders > 0)
+        {
+            ClearEntryGpuAliasSlots(entry);
+            if (entry.Handle.IsValid)
+            {
+                ShaderSystem.ReleaseShader(ref *_gpu, entry.Handle);
+            }
+        }
+        else
+        {
+            entry.GpuAliasSlots.Clear();
+        }
+    }
+
+    private void ClearEntryGpuAliasSlots(CompiledProjectShaderEntry entry)
+    {
+        if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            entry.GpuAliasSlots.Clear();
+            return;
+        }
+
+        for (int i = 0; i < entry.GpuAliasSlots.Count; i++)
+        {
+            int slotIdx = entry.GpuAliasSlots[i].SlotIndex;
+            if ((uint)slotIdx >= (uint)_gpu->MaxShaders)
+            {
+                continue;
+            }
+
+            ref GpuShaderSlot slot = ref _gpu->Shaders[slotIdx];
+            if (slot.Alive != 0 &&
+                slot.Handle == entry.Handle &&
+                slot.VertexShader == nint.Zero &&
+                slot.FragmentShader == nint.Zero)
+            {
+                slot = default;
+            }
+        }
+
+        entry.GpuAliasSlots.Clear();
+    }
+
+    private void EvictDeletedCompiledShadersForLayout(int layoutIdx, ref AssetRegistry assets)
+    {
+        if (_compiledProjectShadersByFile[layoutIdx].Count == 0)
+        {
+            return;
+        }
+
+        List<CompiledProjectShaderEntry>? deleted = null;
+        foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[layoutIdx].Values)
+        {
+            if (!File.Exists(entry.CanonicalFile))
+            {
+                deleted ??= new List<CompiledProjectShaderEntry>(2);
+                deleted.Add(entry);
+            }
+        }
+
+        if (deleted != null)
+        {
+            fixed (AssetRegistry* assetsPtr = &assets)
+            {
+                for (int i = 0; i < deleted.Count; i++)
+                {
+                    ReleaseCompiledEntryCore(deleted[i], assetsPtr);
+                }
+            }
+        }
+    }
+
+    private void ClearFailureForFile(int layoutIdx, string canonicalFile)
+    {
+        _failedShadersByFile[layoutIdx].Remove(canonicalFile);
+        if (_failedShadersByKey[layoutIdx].Count == 0)
+        {
+            return;
+        }
+
+        List<string>? toRemove = null;
+        foreach (KeyValuePair<string, FailedShaderEntry> kv in _failedShadersByKey[layoutIdx])
+        {
+            if (string.Equals(kv.Value.CanonicalFile, canonicalFile, s_pathComparison))
+            {
+                toRemove ??= new List<string>(4);
+                toRemove.Add(kv.Key);
+            }
+        }
+
+        if (toRemove != null)
+        {
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                _failedShadersByKey[layoutIdx].Remove(toRemove[i]);
+            }
+        }
+    }
+
+    private void RecordCompileFailure(
+        int layoutIdx,
+        string trimmedKey,
+        string canonicalFile,
+        LoadedFileStamp stamp,
+        bool hasStamp,
+        string errorMessage,
+        EditorConsoleLog? console)
+    {
+        var fail = new FailedShaderEntry(canonicalFile, stamp, hasStamp, errorMessage);
+        _failedShadersByFile[layoutIdx][canonicalFile] = fail;
+        _failedShadersByKey[layoutIdx][trimmedKey] = fail;
+        console?.Error($"[Shader] Failed compiling {GetLayoutDisplayLabel((ShaderVertexLayout)layoutIdx)} shader '{trimmedKey}' ('{canonicalFile}'): {errorMessage}");
+    }
+
+    private List<ShaderRegistrationCandidate> CollectShaderRegistrationKeys(
+        string projectRoot,
+        string canonicalFile,
+        string trimmedRequestedKey)
+    {
+        var primary = new List<string>(4);
+        var secondary = new List<string>(10);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        static void AddUnique(List<string> list, HashSet<string> seenSet, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                string v = value.Trim();
+                if (v.Length > 0 && seenSet.Add(v))
+                {
+                    list.Add(v);
+                }
+            }
+        }
+
+        // Tier 1: exact requested key + normalized requested key
+        AddUnique(primary, seen, trimmedRequestedKey);
+        string normReq = NormalizeRelativeKey(trimmedRequestedKey);
+        AddUnique(primary, seen, normReq);
+
+        string normRoot = NormalizeProjectRoot(projectRoot);
+        if (!string.IsNullOrEmpty(normRoot))
+        {
+            try
+            {
+                string projRel = Path.GetRelativePath(normRoot, canonicalFile).Replace('\\', '/');
+                if (!string.IsNullOrWhiteSpace(projRel) &&
+                    !projRel.StartsWith("..", StringComparison.Ordinal) &&
+                    !Path.IsPathRooted(projRel))
+                {
+                    string projRelStem = StripExtension(projRel);
+                    if (projRel.StartsWith("assets/shaders/", StringComparison.OrdinalIgnoreCase) &&
+                        projRel.Length > "assets/shaders/".Length)
+                    {
+                        string underShaders = projRel.Substring("assets/shaders/".Length);
+                        string underShadersStem = StripExtension(underShaders);
+                        string underAssets = projRel.Substring("assets/".Length);
+                        string underAssetsStem = StripExtension(underAssets);
+
+                        AddUnique(primary, seen, underShadersStem);
+                        AddUnique(primary, seen, projRel);
+
+                        AddUnique(secondary, seen, underShaders);
+                        AddUnique(secondary, seen, underAssets);
+                        AddUnique(secondary, seen, underAssetsStem);
+                        AddUnique(secondary, seen, projRelStem);
+                    }
+                    else if (projRel.StartsWith("assets/", StringComparison.OrdinalIgnoreCase) &&
+                             projRel.Length > "assets/".Length)
+                    {
+                        string underAssets = projRel.Substring("assets/".Length);
+                        string underAssetsStem = StripExtension(underAssets);
+
+                        AddUnique(primary, seen, underAssetsStem);
+                        AddUnique(primary, seen, projRel);
+
+                        AddUnique(secondary, seen, underAssets);
+                        AddUnique(secondary, seen, projRelStem);
+                    }
+                    else if (projRel.StartsWith("raw_assets/", StringComparison.OrdinalIgnoreCase) &&
+                             projRel.Length > "raw_assets/".Length)
+                    {
+                        string afterRaw = projRel.Substring("raw_assets/".Length);
+                        string? bundleRel = null;
+                        for (int b = 0; b < _projectIndex.IndexedBundleRoots.Count; b++)
+                        {
+                            if (canonicalFile.StartsWith(_projectIndex.IndexedBundleRoots[b], s_pathComparison))
+                            {
+                                bundleRel = Path.GetRelativePath(_projectIndex.IndexedBundleRoots[b], canonicalFile).Replace('\\', '/');
+                                break;
+                            }
+                        }
+
+                        string derived = bundleRel != null
+                            ? (bundleRel.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) && bundleRel.Length > "shaders/".Length
+                                ? bundleRel.Substring("shaders/".Length)
+                                : bundleRel)
+                            : (afterRaw.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) && afterRaw.Length > "shaders/".Length
+                                ? afterRaw.Substring("shaders/".Length)
+                                : afterRaw);
+
+                        AddUnique(primary, seen, StripExtension(derived));
+                        AddUnique(primary, seen, projRel);
+
+                        AddUnique(secondary, seen, derived);
+                        AddUnique(secondary, seen, afterRaw);
+                        AddUnique(secondary, seen, StripExtension(afterRaw));
+                        AddUnique(secondary, seen, projRelStem);
+                    }
+                    else
+                    {
+                        AddUnique(primary, seen, projRel);
+                        AddUnique(secondary, seen, projRelStem);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Tier 2: filename, stem, and canonical full path (native & forward-slash)
+        string fileName = Path.GetFileName(canonicalFile);
+        string stem = Path.GetFileNameWithoutExtension(canonicalFile);
+        AddUnique(secondary, seen, fileName);
+        AddUnique(secondary, seen, stem);
+        AddUnique(secondary, seen, canonicalFile);
+        string canonicalForward = canonicalFile.Replace('\\', '/');
+        AddUnique(secondary, seen, canonicalForward);
+
+        var result = new List<ShaderRegistrationCandidate>(primary.Count + secondary.Count);
+        for (int i = 0; i < primary.Count; i++)
+        {
+            result.Add(new ShaderRegistrationCandidate(primary[i], isPrimary: true));
+        }
+
+        for (int i = 0; i < secondary.Count; i++)
+        {
+            result.Add(new ShaderRegistrationCandidate(secondary[i], isPrimary: false));
+        }
+
+        return result;
+    }
+
+    private bool RegisterCompiledShaderAliases(
+        CompiledProjectShaderEntry entry,
+        List<ShaderRegistrationCandidate> candidates,
+        ref AssetRegistry assets,
+        out string? error)
+    {
+        error = null;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            ShaderRegistrationCandidate cand = candidates[i];
+            if (IsBuiltInUiShaderKey(cand.Key))
+            {
+                continue;
+            }
+
+            StringId aliasId = StringId.Hash(cand.Key);
+            if (!aliasId.IsValid)
+            {
+                continue;
+            }
+
+            bool isRequestedKey = aliasId == entry.PrimaryKeyHash;
+
+            // 1. Register in AssetRegistry.ShaderByName (used by UiLayoutAsset / AssetSystem.TryFindShader)
+            bool assetOk = TryRegisterAssetShaderKey(entry, aliasId, cand.IsPrimary, ref assets);
+            if (!assetOk && isRequestedKey && entry.Layout == ShaderVertexLayout.InstancedQuad)
+            {
+                error = $"Failed registering {GetLayoutDisplayLabel(entry.Layout)} shader '{cand.Key}' (AssetRegistry shader table full).";
+                return false;
+            }
+
+            // 2. Register in GpuContext.Shaders so AuthoringJsonHelper.ResolveShaderByName immediately resolves it
+            //    (the primary requested key is already on _gpu->Shaders[entry.Handle.Index].Name via CompileFromFile).
+            if (!isRequestedKey)
+            {
+                _ = TryRegisterGpuShaderAliasSlot(entry, aliasId, cand.IsPrimary);
+            }
+        }
+
+        return true;
+    }
+
+    private bool EnsureRequestedKeyRegistered(
+        CompiledProjectShaderEntry entry,
+        string trimmedKey,
+        StringId keyId,
+        ref AssetRegistry assets,
+        out string? error)
+    {
+        error = null;
+        if (IsBuiltInUiShaderKey(trimmedKey))
+        {
+            return true;
+        }
+
+        bool assetOk = TryRegisterAssetShaderKey(entry, keyId, isPrimary: true, ref assets);
+        if (!assetOk && entry.Layout == ShaderVertexLayout.InstancedQuad)
+        {
+            error = $"Failed to register {GetLayoutDisplayLabel(entry.Layout)} shader alias '{trimmedKey}' (AssetRegistry shader table full).";
+            return false;
+        }
+
+        if (keyId != entry.PrimaryKeyHash)
+        {
+            _ = TryRegisterGpuShaderAliasSlot(entry, keyId, isPrimary: true);
+        }
+
+        return true;
+    }
+
+    private bool TryRegisterAssetShaderKey(
+        CompiledProjectShaderEntry entry,
+        StringId keyHash,
+        bool isPrimary,
+        ref AssetRegistry assets)
+    {
+        if (assets.ShaderByName.States == null || assets.ShaderByName.Capacity <= 0)
+        {
+            return false;
+        }
+
+        // Check if this entry already owns this key
+        for (int i = 0; i < entry.AssetKeys.Count; i++)
+        {
+            if (entry.AssetKeys[i].KeyHash == keyHash)
+            {
+                if (isPrimary && !entry.AssetKeys[i].IsPrimary)
+                {
+                    var promoted = new RegisteredProjectShaderRecord(keyHash, entry.Handle, entry.CanonicalFile, entry.Layout, isPrimary: true);
+                    entry.AssetKeys[i] = promoted;
+                    for (int r = 0; r < _registeredProjectShaders.Count; r++)
+                    {
+                        RegisteredProjectShaderRecord rec = _registeredProjectShaders[r];
+                        if (rec.KeyHash == keyHash && rec.Handle == entry.Handle && rec.Layout == entry.Layout)
+                        {
+                            _registeredProjectShaders[r] = promoted;
+                        }
+                    }
+                }
+
+                _pendingUnregisterShaderKeys.Remove(keyHash.Value);
+                return AssetSystem.RegisterShader(ref assets, keyHash, entry.Handle);
+            }
+        }
+
+        // Check for existing occupant in AssetRegistry.ShaderByName
+        if (AssetSystem.TryFindShader(in assets, keyHash, out ShaderHandle existingHandle))
+        {
+            if (existingHandle == entry.Handle)
+            {
+                var rec = new RegisteredProjectShaderRecord(keyHash, entry.Handle, entry.CanonicalFile, entry.Layout, isPrimary);
+                entry.AssetKeys.Add(rec);
+                _registeredProjectShaders.Add(rec);
+                _pendingUnregisterShaderKeys.Remove(keyHash.Value);
+                return true;
+            }
+
+            if (!isPrimary)
+            {
+                return false;
+            }
+
+            // Reclaim only if currently owned by a Tier 2 alias of another managed project shader
+            if (!TryReclaimTier2AssetKey(keyHash, ref assets))
+            {
+                // Preserve existing built-in or Tier 1 owner (especially InstancedQuad UI owners)
+                return entry.Layout != ShaderVertexLayout.InstancedQuad;
+            }
+        }
+
+        int freeSlots = assets.ShaderByName.Capacity - assets.ShaderByName.Count;
+        if (!isPrimary && freeSlots <= MinReservedAssetShaderSlotsForTier2)
+        {
+            return false;
+        }
+
+        if (freeSlots <= 0 && isPrimary)
+        {
+            _ = TryReclaimAnyTier2AssetKey(ref assets);
+        }
+
+        if (!AssetSystem.RegisterShader(ref assets, keyHash, entry.Handle))
+        {
+            return false;
+        }
+
+        var record = new RegisteredProjectShaderRecord(keyHash, entry.Handle, entry.CanonicalFile, entry.Layout, isPrimary);
+        entry.AssetKeys.Add(record);
+        _registeredProjectShaders.Add(record);
+        _pendingUnregisterShaderKeys.Remove(keyHash.Value);
+        return true;
+    }
+
+    private bool TryReclaimTier2AssetKey(StringId keyHash, ref AssetRegistry assets)
+    {
+        for (int i = _registeredProjectShaders.Count - 1; i >= 0; i--)
+        {
+            RegisteredProjectShaderRecord rec = _registeredProjectShaders[i];
+            if (rec.KeyHash != keyHash)
+            {
+                continue;
+            }
+
+            if (rec.IsPrimary)
+            {
+                return false;
+            }
+
+            _registeredProjectShaders.RemoveAt(i);
+            RemoveAssetKeyFromEntry(rec);
+            AssetSystem.UnregisterShader(ref assets, keyHash);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryReclaimAnyTier2AssetKey(ref AssetRegistry assets)
+    {
+        for (int i = _registeredProjectShaders.Count - 1; i >= 0; i--)
+        {
+            RegisteredProjectShaderRecord rec = _registeredProjectShaders[i];
+            if (rec.IsPrimary)
+            {
+                continue;
+            }
+
+            _registeredProjectShaders.RemoveAt(i);
+            RemoveAssetKeyFromEntry(rec);
+            if (!HasRegisteredProjectShaderRecordForKey(rec.KeyHash))
+            {
+                AssetSystem.UnregisterShader(ref assets, rec.KeyHash);
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private void RemoveAssetKeyFromEntry(RegisteredProjectShaderRecord rec)
+    {
+        int li = (int)rec.Layout;
+        if ((uint)li >= (uint)ShaderLayoutCount)
+        {
+            return;
+        }
+
+        if (_compiledProjectShadersByFile[li].TryGetValue(rec.CanonicalFile, out CompiledProjectShaderEntry? owner))
+        {
+            for (int k = owner.AssetKeys.Count - 1; k >= 0; k--)
+            {
+                if (owner.AssetKeys[k].KeyHash == rec.KeyHash)
+                {
+                    owner.AssetKeys.RemoveAt(k);
+                }
+            }
+        }
+    }
+
+    private bool TryRegisterGpuShaderAliasSlot(CompiledProjectShaderEntry entry, StringId aliasId, bool isPrimary)
+    {
+        if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            return false;
+        }
+
+        // Check if aliasId is already present in GpuContext.Shaders
+        int existingSlotIdx = -1;
+        for (int i = 0; i < _gpu->MaxShaders; i++)
+        {
+            if (_gpu->Shaders[i].Alive != 0 && _gpu->Shaders[i].Name == aliasId)
+            {
+                existingSlotIdx = i;
+                break;
+            }
+        }
+
+        if (existingSlotIdx >= 0)
+        {
+            if (_gpu->Shaders[existingSlotIdx].Handle == entry.Handle)
+            {
+                if (isPrimary)
+                {
+                    for (int i = 0; i < entry.GpuAliasSlots.Count; i++)
+                    {
+                        GpuShaderAliasRecord rec = entry.GpuAliasSlots[i];
+                        if (rec.SlotIndex == existingSlotIdx && !rec.IsPrimary)
+                        {
+                            entry.GpuAliasSlots[i] = new GpuShaderAliasRecord(rec.SlotIndex, rec.KeyHash, isPrimary: true);
+                            break;
+                        }
+                    }
+                }
+
+                return true;
+            }
+
+            if (!isPrimary)
+            {
+                return false;
+            }
+
+            if (!ReclaimConflictingTier2GpuAlias(aliasId, exceptHandle: entry.Handle))
+            {
+                return false;
+            }
+        }
+
+        int freeCount = CountFreeGpuShaderSlots();
+        if (!isPrimary && freeCount <= MinReservedGpuSlotsForTier2)
+        {
+            return false;
+        }
+
+        if (freeCount <= 0 && isPrimary)
+        {
+            EnsureFreeGpuSlotsForCompile(minFreeSlots: 1);
+        }
+
+        // Allocate lightweight alias slots from the end of GpuContext.Shaders backwards so real compiled shaders
+        // stay at low indices and primary keys always win in AuthoringJsonHelper.ResolveShaderByName.
+        int slotIdx = -1;
+        for (int i = _gpu->MaxShaders - 1; i >= 0; i--)
+        {
+            if (_gpu->Shaders[i].Alive == 0)
+            {
+                slotIdx = i;
+                break;
+            }
+        }
+
+        if (slotIdx < 0)
+        {
+            return false;
+        }
+
+        // All GPU shader/pipeline pointers stay nint.Zero so GpuSystem.Dispose never double-releases anything.
+        _gpu->Shaders[slotIdx] = new GpuShaderSlot
+        {
+            Handle = entry.Handle,
+            Name = aliasId,
+            Layout = entry.Layout,
+            Alive = 1,
+        };
+        entry.GpuAliasSlots.Add(new GpuShaderAliasRecord(slotIdx, aliasId, isPrimary));
+        return true;
+    }
+
+    private int CountFreeGpuShaderSlots()
+    {
+        if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            return 0;
+        }
+
+        int free = 0;
+        for (int i = 0; i < _gpu->MaxShaders; i++)
+        {
+            if (_gpu->Shaders[i].Alive == 0)
+            {
+                free++;
+            }
+        }
+
+        return free;
+    }
+
+    private void EnsureFreeGpuSlotsForCompile(int minFreeSlots)
+    {
+        if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            return;
+        }
+
+        int free = CountFreeGpuShaderSlots();
+        if (free >= minFreeSlots)
+        {
+            return;
+        }
+
+        for (int li = 0; li < ShaderLayoutCount && free < minFreeSlots; li++)
+        {
+            foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[li].Values)
+            {
+                for (int i = entry.GpuAliasSlots.Count - 1; i >= 0 && free < minFreeSlots; i--)
+                {
+                    GpuShaderAliasRecord rec = entry.GpuAliasSlots[i];
+                    if (rec.IsPrimary)
+                    {
+                        continue;
+                    }
+
+                    if ((uint)rec.SlotIndex < (uint)_gpu->MaxShaders)
+                    {
+                        ref GpuShaderSlot slot = ref _gpu->Shaders[rec.SlotIndex];
+                        if (slot.Alive != 0 &&
+                            slot.Handle == entry.Handle &&
+                            slot.VertexShader == nint.Zero &&
+                            slot.FragmentShader == nint.Zero)
+                        {
+                            slot = default;
+                            free++;
+                        }
+                    }
+
+                    entry.GpuAliasSlots.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private bool ReclaimConflictingTier2GpuAlias(StringId keyHash, ShaderHandle exceptHandle)
+    {
+        if (!HasAttachedGpu || _gpu->Shaders == null || _gpu->MaxShaders <= 0)
+        {
+            return false;
+        }
+
+        bool reclaimed = false;
+        for (int li = 0; li < ShaderLayoutCount; li++)
+        {
+            foreach (CompiledProjectShaderEntry entry in _compiledProjectShadersByFile[li].Values)
+            {
+                if (entry.Handle == exceptHandle)
+                {
+                    continue;
+                }
+
+                for (int i = entry.GpuAliasSlots.Count - 1; i >= 0; i--)
+                {
+                    GpuShaderAliasRecord rec = entry.GpuAliasSlots[i];
+                    if (rec.KeyHash != keyHash || rec.IsPrimary)
+                    {
+                        continue;
+                    }
+
+                    if ((uint)rec.SlotIndex < (uint)_gpu->MaxShaders)
+                    {
+                        ref GpuShaderSlot slot = ref _gpu->Shaders[rec.SlotIndex];
+                        if (slot.Alive != 0 &&
+                            slot.Handle == entry.Handle &&
+                            slot.VertexShader == nint.Zero &&
+                            slot.FragmentShader == nint.Zero)
+                        {
+                            slot = default;
+                        }
+                    }
+
+                    entry.GpuAliasSlots.RemoveAt(i);
+                    reclaimed = true;
+                }
+            }
+        }
+
+        return reclaimed;
     }
 
     public void Initialize(ref EngineWorld world, ref EngineAllocators alloc)
@@ -739,12 +2319,18 @@ public sealed unsafe class PreviewStageAssets
     public void RefreshProjectIndex(string projectRoot)
     {
         string normalizedRoot = NormalizeProjectRoot(projectRoot);
+        bool switchedProject = !string.IsNullOrEmpty(_indexedProjectRoot) &&
+            !string.Equals(_indexedProjectRoot, normalizedRoot, s_pathComparison);
+        if (switchedProject && CompiledProjectShaderCount > 0)
+        {
+            _ = InvalidateProjectShaders(changedPath: null);
+        }
+
         BuildProjectAssetIndexInto(normalizedRoot, _projectIndex);
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
-        _failedShaderKeys.Clear();
-        _failedShaderFiles.Clear();
+        ClearFailedShaders();
     }
 
     /// <summary>
@@ -782,8 +2368,7 @@ public sealed unsafe class PreviewStageAssets
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
-        _failedShaderKeys.Clear();
-        _failedShaderFiles.Clear();
+        ClearFailedShaders();
 
         if (requiresReload)
         {
@@ -853,8 +2438,7 @@ public sealed unsafe class PreviewStageAssets
             _indexedProjectRoot = normalizedRoot;
             _indexRevision++;
             _failedAssetKeys.Clear();
-            _failedShaderKeys.Clear();
-            _failedShaderFiles.Clear();
+            ClearFailedShaders();
             workspacesNeedRefresh = structuralChange || changedFailedFile;
             return;
         }
@@ -880,8 +2464,7 @@ public sealed unsafe class PreviewStageAssets
         _indexedProjectRoot = normalizedRoot;
         _indexRevision++;
         _failedAssetKeys.Clear();
-        _failedShaderKeys.Clear();
-        _failedShaderFiles.Clear();
+        ClearFailedShaders();
 
         if (requiresReload)
         {
@@ -2098,7 +3681,7 @@ public sealed unsafe class PreviewStageAssets
                _loadedRegionTexturesByFile.Count > 0 ||
                _registeredProjectRegions.Count > 0 ||
                _loadedFileStamps.Count > 0 ||
-               _compiledProjectShadersByFile.Count > 0 ||
+               CompiledProjectShaderCount > 0 ||
                _registeredProjectShaders.Count > 0;
     }
 
