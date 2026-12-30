@@ -57,8 +57,14 @@ public static unsafe class PngEncoder
         bool flipVertical = false,
         CompressionLevel compression = CompressionLevel.Fastest)
     {
-        using var ms = new MemoryStream(Math.Max(256, width > 0 && height > 0 ? Math.Min(width * height, 4 * 1024 * 1024) : 256));
-        if (!WriteRgbaToStream(rgba, width, height, ms, strideBytes, flipVertical, compression))
+        if (!ValidateDimensions(width, height, strideBytes, out int actualStride, out long minBytes) || rgba.Length < minBytes)
+        {
+            return Array.Empty<byte>();
+        }
+
+        int initialCap = (int)Math.Clamp((long)width * height, 256L, 4L * 1024 * 1024);
+        using var ms = new MemoryStream(initialCap);
+        if (!WriteRgbaToStream(rgba, width, height, ms, actualStride, flipVertical, compression))
         {
             return Array.Empty<byte>();
         }
@@ -242,12 +248,16 @@ public static unsafe class PngEncoder
         string tmpPath = $"{fullPath}.tmp.{Environment.ProcessId}.{seq}";
         try
         {
+            bool encoded;
             using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
             {
-                if (!WriteRgbaToStream(rgba, width, height, fs, actualStride, flipVertical, compression))
-                {
-                    return false;
-                }
+                encoded = WriteRgbaToStream(rgba, width, height, fs, actualStride, flipVertical, compression);
+            }
+
+            if (!encoded)
+            {
+                TryDeleteQuietly(tmpPath);
+                return false;
             }
 
             File.Move(tmpPath, fullPath, overwrite: true);
@@ -402,7 +412,7 @@ public static unsafe class RgbaImageOps
         {
             for (int i = 0; i < pixelCount; i++)
             {
-                int o = i * 4;
+                nint o = (nint)i * 4;
                 byte b = src[o + 0];
                 byte g = src[o + 1];
                 byte r = src[o + 2];
@@ -416,7 +426,7 @@ public static unsafe class RgbaImageOps
         {
             for (int i = 0; i < pixelCount; i++)
             {
-                int o = i * 4;
+                nint o = (nint)i * 4;
                 byte b = src[o + 0];
                 byte g = src[o + 1];
                 byte r = src[o + 2];
@@ -446,7 +456,7 @@ public static unsafe class RgbaImageOps
 
         for (int i = 0; i < pixelCount; i++)
         {
-            int o = i * 4;
+            nint o = (nint)i * 4;
             dst[o + 0] = src[o + 0];
             dst[o + 1] = src[o + 1];
             dst[o + 2] = src[o + 2];
@@ -502,18 +512,18 @@ public static unsafe class RgbaImageOps
                     sx1 = Math.Min(srcW, sx0 + 1);
                 }
 
-                uint sumR = 0;
-                uint sumG = 0;
-                uint sumB = 0;
-                uint sumA = 0;
-                uint count = 0;
+                ulong sumR = 0UL;
+                ulong sumG = 0UL;
+                ulong sumB = 0UL;
+                ulong sumA = 0UL;
+                ulong count = 0UL;
 
                 for (int sy = sy0; sy < sy1; sy++)
                 {
                     byte* srcRow = src + ((nint)sy * srcW * 4);
                     for (int sx = sx0; sx < sx1; sx++)
                     {
-                        int so = sx * 4;
+                        nint so = (nint)sx * 4;
                         sumR += srcRow[so + 0];
                         sumG += srcRow[so + 1];
                         sumB += srcRow[so + 2];
@@ -522,8 +532,8 @@ public static unsafe class RgbaImageOps
                     }
                 }
 
-                int doff = dx * 4;
-                uint half = count >> 1;
+                nint doff = (nint)dx * 4;
+                ulong half = count >> 1;
                 dstRow[doff + 0] = (byte)((sumR + half) / count);
                 dstRow[doff + 1] = (byte)((sumG + half) / count);
                 dstRow[doff + 2] = (byte)((sumB + half) / count);

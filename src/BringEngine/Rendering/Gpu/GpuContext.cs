@@ -158,6 +158,7 @@ public unsafe struct GpuContext
     // Reusable GPU blit target & download transfer buffer for scaled or format-converted frame readback
     public nint CaptureBlitTexture;
     public nint CaptureReadbackTransferBuffer;
+    public SDL.GPUTextureFormat CaptureBlitFormat;
     public uint CaptureBlitWidth;
     public uint CaptureBlitHeight;
     public uint CaptureReadbackTransferBytes;
@@ -1357,6 +1358,22 @@ public static unsafe class GpuSystem
         return false;
     }
 
+    private static SDL.GPUTextureFormat ResolveCaptureBlitFormat(in GpuContext ctx)
+    {
+        bool swapIsSrgb = ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8UnormSRGB ||
+                          ctx.SwapchainFormat == SDL.GPUTextureFormat.R8G8B8A8UnormSRGB;
+        if (swapIsSrgb && SDL.GPUTextureSupportsFormat(
+                ctx.Device,
+                SDL.GPUTextureFormat.R8G8B8A8UnormSRGB,
+                SDL.GPUTextureType.TextureType2D,
+                SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler))
+        {
+            return SDL.GPUTextureFormat.R8G8B8A8UnormSRGB;
+        }
+
+        return SDL.GPUTextureFormat.R8G8B8A8Unorm;
+    }
+
     private static bool EnsureCaptureBlitTarget(ref GpuContext ctx, uint width, uint height)
     {
         if (width == 0u || height == 0u || ctx.Device == nint.Zero)
@@ -1364,7 +1381,11 @@ public static unsafe class GpuSystem
             return false;
         }
 
-        if (ctx.CaptureBlitTexture != nint.Zero && ctx.CaptureBlitWidth == width && ctx.CaptureBlitHeight == height)
+        SDL.GPUTextureFormat desiredFmt = ResolveCaptureBlitFormat(in ctx);
+        if (ctx.CaptureBlitTexture != nint.Zero &&
+            ctx.CaptureBlitWidth == width &&
+            ctx.CaptureBlitHeight == height &&
+            ctx.CaptureBlitFormat == desiredFmt)
         {
             return true;
         }
@@ -1375,12 +1396,13 @@ public static unsafe class GpuSystem
             ctx.CaptureBlitTexture = nint.Zero;
             ctx.CaptureBlitWidth = 0u;
             ctx.CaptureBlitHeight = 0u;
+            ctx.CaptureBlitFormat = default;
         }
 
         var texInfo = new SDL.GPUTextureCreateInfo
         {
             Type = SDL.GPUTextureType.TextureType2D,
-            Format = SDL.GPUTextureFormat.R8G8B8A8Unorm,
+            Format = desiredFmt,
             Usage = SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler,
             Width = width,
             Height = height,
@@ -1393,13 +1415,14 @@ public static unsafe class GpuSystem
         {
             if (ctx.Log != null)
             {
-                LogSystem.Error(ctx.Log, $"EnsureCaptureBlitTarget({width}x{height}) failed: {SDL.GetError()}");
+                LogSystem.Error(ctx.Log, $"EnsureCaptureBlitTarget({width}x{height}, {desiredFmt}) failed: {SDL.GetError()}");
             }
 
             return false;
         }
 
         ctx.CaptureBlitTexture = tex;
+        ctx.CaptureBlitFormat = desiredFmt;
         ctx.CaptureBlitWidth = width;
         ctx.CaptureBlitHeight = height;
         return true;
@@ -1499,7 +1522,7 @@ public static unsafe class GpuSystem
         uint targetH = desiredHeight > 0u ? Math.Clamp(desiredHeight, 1u, MaxCaptureExtent) : srcH;
 
         ulong neededBytes64 = (ulong)targetW * (ulong)targetH * 4UL;
-        if (neededBytes64 == 0UL || neededBytes64 > uint.MaxValue || neededBytes64 > dstBytes)
+        if (neededBytes64 == 0UL || neededBytes64 > int.MaxValue || neededBytes64 > dstBytes)
         {
             return false;
         }
@@ -1592,8 +1615,17 @@ public static unsafe class GpuSystem
         }
 
         nint* fenceArr = stackalloc nint[1] { fence };
-        SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
+        bool waitOk = SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
         SDL.ReleaseGPUFence(ctx.Device, fence);
+        if (!waitOk)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"ReadRenderedFrameRgba WaitForGPUFences failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
 
         nint mapped = SDL.MapGPUTransferBuffer(ctx.Device, ctx.CaptureReadbackTransferBuffer, false);
         if (mapped == nint.Zero)
@@ -1669,7 +1701,7 @@ public static unsafe class GpuSystem
         }
 
         ulong neededBytes = (ulong)ctx.CaptureWidth * (ulong)ctx.CaptureHeight * 4UL;
-        if (neededBytes == 0UL || dstBytes < neededBytes)
+        if (neededBytes == 0UL || neededBytes > int.MaxValue || dstBytes < neededBytes)
         {
             return false;
         }
@@ -1726,8 +1758,17 @@ public static unsafe class GpuSystem
         }
 
         nint* fenceArr = stackalloc nint[1] { fence };
-        SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
+        bool waitOk = SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
         SDL.ReleaseGPUFence(ctx.Device, fence);
+        if (!waitOk)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"ReadCaptureTextureRgba WaitForGPUFences failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
 
         nint mapped = SDL.MapGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer, false);
         if (mapped == nint.Zero)
@@ -1785,10 +1826,18 @@ public static unsafe class GpuSystem
         {
             if (!ReadCaptureTextureRgba(ref ctx, rgba, byteCount, forceOpaqueAlpha: true))
             {
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SaveCaptureTextureToPng readback failed for '{outputPath}' ({w}x{h})");
+                }
+
                 return;
             }
 
-            PngEncoder.WriteRgbaToFile(rgba, w, h, outputPath);
+            if (!PngEncoder.WriteRgbaToFile(rgba, w, h, outputPath) && ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"SaveCaptureTextureToPng PNG encode/write failed for '{outputPath}' ({w}x{h})");
+            }
         }
         finally
         {
@@ -2592,6 +2641,7 @@ public static unsafe class GpuSystem
         {
             SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureBlitTexture);
             ctx.CaptureBlitTexture = nint.Zero;
+            ctx.CaptureBlitFormat = default;
             ctx.CaptureBlitWidth = 0u;
             ctx.CaptureBlitHeight = 0u;
         }

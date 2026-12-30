@@ -35,7 +35,7 @@ Any game that wires `AgentCaptureSystem` (including `ShowcaseGame`) automaticall
 | `--capture-offscreen` | `BRING_CAPTURE_OFFSCREEN` | Run hidden window + offscreen deterministic capture (no desktop focus theft) |
 | `--capture-out <dir>` | `BRING_CAPTURE_OUT_DIR` | Base directory for relative script/CLI output paths |
 | `--record-input <path.brec>` | `BRING_CAPTURE_RECORD_INPUT` | Record per-frame `InputState` to `.brec` |
-| `--replay-input <path.brec>` | `BRING_CAPTURE_REPLAY_INPUT` | deterministically replay a `.brec` recording |
+| `--replay-input <path.brec>` | `BRING_CAPTURE_REPLAY_INPUT` | Deterministically replay a `.brec` recording |
 | `--exit-after-frames <N>` | `BRING_CAPTURE_EXIT_AFTER_FRAMES` | Exit cleanly after `N` rendered frames |
 | `--deterministic-capture` | `BRING_CAPTURE_DETERMINISTIC` | Lock fixed `1/60s` stepping so slow software GPUs never corrupt pacing (auto-enabled by capture flags) |
 
@@ -199,7 +199,9 @@ CaptureSystem.ProcessScheduledScreenshots(capture, ref *gpu, currentFrame);
 // Background video recording with automatic ffmpeg + zero-dependency fallback
 VideoRecordOptions opts = VideoRecordOptions.CreateDefault("clips/boss.mp4".AsSpan(), fps: 30, maxDurationSeconds: 5f);
 VideoRecorderHandle rec = CaptureSystem.StartVideoRecording(capture, in opts);
-CaptureSystem.CaptureVideoFrame(capture, rec, ref *gpu, frameDt);
+CaptureSystem.CaptureVideoFrame(capture, rec, ref *gpu, frameDt);       // GPU live capture
+// Or headless software capture with the same FPS/duration cadence & optional resize:
+// CaptureSystem.CaptureVideoFrameRgba(capture, rec, rgbaPtr, width, height, frameDt);
 CaptureSystem.StopVideoRecording(capture, rec);
 
 // Zero-GC completion polling

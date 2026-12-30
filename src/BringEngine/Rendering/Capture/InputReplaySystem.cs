@@ -354,6 +354,7 @@ public static unsafe class InputReplaySystem
         ApplyGamepad(ref input.Gamepad3, in f.Gamepad3);
         input.ConnectedGamepadCount = (byte)(input.Gamepad0.Connected + input.Gamepad1.Connected + input.Gamepad2.Connected + input.Gamepad3.Connected);
 
+        input.ClearTextInput();
         byte textLen = f.TextLength;
         if (textLen > 0 && f.TextStartIndex >= 0 && f.TextStartIndex + textLen <= replayer.TextBytes.Count)
         {
@@ -526,8 +527,16 @@ public static unsafe class InputReplaySystem
                 return false;
             }
 
+            if ((hdr.Flags & ~InputRecordingHeader.FlagLz4Compressed) != 0u)
+            {
+                error = $"Unsupported BREC header flags 0x{hdr.Flags:X8}.";
+                return false;
+            }
+
+            const long MinBytesPerSerializedFrame = 33L;
             if (hdr.FrameCount < 0 || hdr.FrameCount > MaxRecordedFrames ||
                 hdr.UncompressedBytes < 0 || hdr.UncompressedBytes > MaxUncompressedBytes ||
+                (long)hdr.FrameCount * MinBytesPerSerializedFrame > hdr.UncompressedBytes ||
                 hdr.CompressedBytes < 0 || fs.Length - hdrSize != hdr.CompressedBytes)
             {
                 error = "BREC header frame count or payload size is invalid.";
@@ -592,27 +601,35 @@ public static unsafe class InputReplaySystem
                     return false;
                 }
 
-                var rep = new InputReplayer
+                InputReplayer rep = default;
+                try
                 {
-                    Frames = NativeList<InputRecordFrame>.CreateGrowable(Math.Max(4, hdr.FrameCount)),
-                    TextBytes = NativeList<byte>.CreateGrowable(64),
-                    Touches = NativeList<RecordedTouchPoint>.CreateGrowable(32),
-                    FixedTickHz = hdr.FixedTickHz > 0u ? hdr.FixedTickHz : 60u,
-                    Seed = hdr.Seed,
-                    Cursor = 0,
-                    Initialized = 1,
-                };
+                    rep.Frames = NativeList<InputRecordFrame>.CreateGrowable(Math.Max(4, hdr.FrameCount));
+                    rep.TextBytes = NativeList<byte>.CreateGrowable(64);
+                    rep.Touches = NativeList<RecordedTouchPoint>.CreateGrowable(32);
+                    rep.FixedTickHz = hdr.FixedTickHz > 0u ? hdr.FixedTickHz : 60u;
+                    rep.Seed = hdr.Seed;
+                    rep.Cursor = 0;
+                    rep.Initialized = 1;
 
-                NetReader reader = NetReader.Create(rawPtr, hdr.UncompressedBytes);
-                if (!DeserializePayload(ref reader, hdr.FrameCount, ref rep))
-                {
-                    rep.Dispose();
-                    error = "Malformed or truncated BREC frame payload.";
-                    return false;
+                    NetReader reader = NetReader.Create(rawPtr, hdr.UncompressedBytes);
+                    if (!DeserializePayload(ref reader, hdr.FrameCount, ref rep))
+                    {
+                        rep.Dispose();
+                        error = "Malformed or truncated BREC frame payload.";
+                        return false;
+                    }
+
+                    replayer = rep;
+                    return true;
                 }
-
-                replayer = rep;
-                return true;
+                catch
+                {
+                    rep.Frames.Dispose();
+                    rep.TextBytes.Dispose();
+                    rep.Touches.Dispose();
+                    throw;
+                }
             }
             finally
             {
@@ -690,6 +707,17 @@ public static unsafe class InputReplaySystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ApplyGamepad(ref GamepadState dst, in RecordedGamepadState src)
     {
+        if (src.Connected == 0)
+        {
+            dst.Clear();
+            return;
+        }
+
+        if (dst.Connected == 0 || dst.InstanceId != src.InstanceId)
+        {
+            dst.ButtonsPrev = 0u;
+        }
+
         dst.Connected = src.Connected;
         dst.InstanceId = src.InstanceId;
         dst.ButtonsDown = src.ButtonsDown;
@@ -718,27 +746,43 @@ public static unsafe class InputReplaySystem
             return;
         }
 
-        // Remove any previously held touch not present in this recorded frame
+        // Compact out any previously held touch that is no longer present in this recorded frame
         int curCount = Math.Clamp(input.TouchCount, 0, InputState.MaxTouchPoints);
-        for (int i = curCount - 1; i >= 0; i--)
+        int writeIdx = 0;
+        for (int i = 0; i < curCount; i++)
         {
             TouchPoint existing = input.GetTouch(i);
             bool stillPresent = false;
-            for (int j = 0; j < count; j++)
+            if (existing.Active != 0)
             {
-                ref readonly RecordedTouchPoint rt = ref rep.Touches[start + j];
-                if (rt.TouchDeviceId == existing.TouchDeviceId && rt.FingerId == existing.FingerId)
+                for (int j = 0; j < count; j++)
                 {
-                    stillPresent = true;
-                    break;
+                    ref readonly RecordedTouchPoint rt = ref rep.Touches[start + j];
+                    if (rt.TouchDeviceId == existing.TouchDeviceId && rt.FingerId == existing.FingerId)
+                    {
+                        stillPresent = true;
+                        break;
+                    }
                 }
             }
 
-            if (!stillPresent)
+            if (stillPresent)
             {
-                input.EndTouch(existing.TouchDeviceId, existing.FingerId, existing.X, existing.Y, cancelled: true);
+                if (writeIdx != i)
+                {
+                    input.Touches[writeIdx] = existing;
+                }
+
+                writeIdx++;
             }
         }
+
+        for (int i = writeIdx; i < curCount; i++)
+        {
+            input.Touches[i] = default;
+        }
+
+        input.TouchCount = writeIdx;
 
         for (int j = 0; j < count; j++)
         {
@@ -750,6 +794,35 @@ public static unsafe class InputReplaySystem
                     // Touch began and ended on the same frame or wasn't present yet
                     input.UpsertTouch(rt.TouchDeviceId, rt.FingerId, rt.X, rt.Y, rt.Pressure, rt.Source);
                     input.EndTouch(rt.TouchDeviceId, rt.FingerId, rt.X, rt.Y, cancelled: rt.Phase == TouchPhase.Cancelled);
+                }
+            }
+            else if (rt.Phase == TouchPhase.Began)
+            {
+                int countNow = Math.Clamp(input.TouchCount, 0, InputState.MaxTouchPoints);
+                bool replaced = false;
+                for (int k = 0; k < countNow; k++)
+                {
+                    ref TouchPoint slot = ref input.Touches[k];
+                    if (slot.Active != 0 && slot.TouchDeviceId == rt.TouchDeviceId && slot.FingerId == rt.FingerId)
+                    {
+                        slot.X = rt.X;
+                        slot.Y = rt.Y;
+                        slot.PrevX = rt.X;
+                        slot.PrevY = rt.Y;
+                        slot.DeltaX = 0f;
+                        slot.DeltaY = 0f;
+                        slot.Pressure = rt.Pressure;
+                        slot.Phase = TouchPhase.Began;
+                        slot.Source = rt.Source;
+                        slot.Active = 1;
+                        replaced = true;
+                        break;
+                    }
+                }
+
+                if (!replaced)
+                {
+                    input.UpsertTouch(rt.TouchDeviceId, rt.FingerId, rt.X, rt.Y, rt.Pressure, rt.Source);
                 }
             }
             else if (rt.Phase == TouchPhase.Stationary && input.TryGetTouch(rt.TouchDeviceId, rt.FingerId, out TouchPoint existing) && existing.IsDown)

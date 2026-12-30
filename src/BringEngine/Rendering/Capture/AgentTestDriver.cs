@@ -72,11 +72,13 @@ public struct AgentCaptureConfig
         ExitAfterFrames > 0;
 
     public readonly bool ShouldUseDeterministicFixedStep =>
-        DeterministicFixedStep != 0 ||
-        ScriptPath.Length > 0 ||
-        ReplayInputPath.Length > 0 ||
-        ScreenshotPath.Length > 0 ||
-        VideoPath.Length > 0;
+        HasExplicitDeterministic != 0
+            ? DeterministicFixedStep != 0
+            : (DeterministicFixedStep != 0 ||
+               ScriptPath.Length > 0 ||
+               ReplayInputPath.Length > 0 ||
+               ScreenshotPath.Length > 0 ||
+               VideoPath.Length > 0);
 
     public static AgentCaptureConfig Default => new AgentCaptureConfig
     {
@@ -387,26 +389,24 @@ public static unsafe class AgentCaptureSystem
 
                     case "--capture-width":
                         if (!TryTakeArgValue(args, ref i, inlineVal, out string wStr) ||
-                            !uint.TryParse(wStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint cw) ||
-                            cw == 0u)
+                            !uint.TryParse(wStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint cw))
                         {
-                            error = "--capture-width requires a positive integer.";
+                            error = "--capture-width requires a non-negative integer (0 = framebuffer width).";
                             return false;
                         }
 
-                        config.CaptureWidth = Math.Clamp(cw, 1u, 8192u);
+                        config.CaptureWidth = Math.Clamp(cw, 0u, 8192u);
                         break;
 
                     case "--capture-height":
                         if (!TryTakeArgValue(args, ref i, inlineVal, out string hStr) ||
-                            !uint.TryParse(hStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint ch) ||
-                            ch == 0u)
+                            !uint.TryParse(hStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint ch))
                         {
-                            error = "--capture-height requires a positive integer.";
+                            error = "--capture-height requires a non-negative integer (0 = framebuffer height).";
                             return false;
                         }
 
-                        config.CaptureHeight = Math.Clamp(ch, 1u, 8192u);
+                        config.CaptureHeight = Math.Clamp(ch, 0u, 8192u);
                         break;
 
                     case "--capture-offscreen":
@@ -544,12 +544,50 @@ public static unsafe class AgentCaptureSystem
 
         try
         {
-            var reader = new Utf8JsonReader(utf8Json, new JsonReaderOptions
+            var readerOptions = new JsonReaderOptions
             {
                 AllowTrailingCommas = true,
                 CommentHandling = JsonCommentHandling.Skip,
-            });
+            };
 
+            // Pre-scan top-level fixed_fps so "fixed_fps" works regardless of JSON property ordering relative to "actions"
+            var preScan = new Utf8JsonReader(utf8Json, readerOptions);
+            if (!preScan.Read() || preScan.TokenType != JsonTokenType.StartObject)
+            {
+                parsed.Dispose();
+                error = "Agent test script root must be a JSON object.";
+                return false;
+            }
+
+            while (preScan.Read())
+            {
+                if (preScan.TokenType == JsonTokenType.EndObject)
+                {
+                    break;
+                }
+
+                if (preScan.TokenType != JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+
+                bool isFixedFps = preScan.ValueTextEquals("fixed_fps"u8);
+                if (!preScan.Read())
+                {
+                    break;
+                }
+
+                if (isFixedFps && preScan.TokenType == JsonTokenType.Number && preScan.TryGetInt32(out int preFps) && preFps > 0)
+                {
+                    parsed.FixedFps = Math.Clamp(preFps, 1, 240);
+                }
+                else
+                {
+                    preScan.Skip();
+                }
+            }
+
+            var reader = new Utf8JsonReader(utf8Json, readerOptions);
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
                 parsed.Dispose();
@@ -781,7 +819,11 @@ public static unsafe class AgentCaptureSystem
 
             session->Script = script;
             session->HasScript = 1;
-            session->DeterministicMode = 1;
+            if (config.HasExplicitDeterministic == 0)
+            {
+                session->DeterministicMode = 1;
+            }
+
             session->FixedDeltaTime = 1f / Math.Max(1, script.FixedFps);
 
             if (session->EffectiveWidth == 0u && script.Width > 0u)
@@ -827,7 +869,11 @@ public static unsafe class AgentCaptureSystem
 
             session->Replayer = replayer;
             session->IsReplayingInput = 1;
-            session->DeterministicMode = 1;
+            if (config.HasExplicitDeterministic == 0)
+            {
+                session->DeterministicMode = 1;
+            }
+
             if (session->EffectiveSeed == 0UL && replayer.Seed != 0UL)
             {
                 session->EffectiveSeed = replayer.Seed;
@@ -894,9 +940,19 @@ public static unsafe class AgentCaptureSystem
         if (session->IsReplayingInput != 0)
         {
             bool stepped = InputReplaySystem.StepReplay(ref session->Replayer, ref input, inputAlreadyBegun);
-            if (!stepped && session->EffectiveExitAfterFrames == 0 && session->HasScript == 0 && !session->ActiveVideoHandle.IsValid)
+            if (!stepped)
             {
-                session->ShouldExit = 1;
+                // Advance frame edges & release any held inputs cleanly once replay reaches EOF so last-frame edges never repeat
+                if (!inputAlreadyBegun)
+                {
+                    input.BeginFrame();
+                }
+
+                ClearHeldInputsAfterReplayEof(ref input);
+                if (session->EffectiveExitAfterFrames == 0 && session->HasScript == 0 && !session->ActiveVideoHandle.IsValid)
+                {
+                    session->ShouldExit = 1;
+                }
             }
         }
         else if (session->HasScript != 0 && session->Script.IsValid)
@@ -959,6 +1015,11 @@ public static unsafe class AgentCaptureSystem
                 ? VideoTimingMode.DeterministicFixedStep
                 : VideoTimingMode.RealTime;
             session->ActiveVideoHandle = CaptureSystem.StartVideoRecording(session->Capture, in vopt);
+            if (!session->ActiveVideoHandle.IsValid)
+            {
+                session->VideosFailed++;
+                session->CliVideoCompleted = 1;
+            }
         }
 
         // 2. Process script capture actions aligned to this exact render frame
@@ -1009,14 +1070,23 @@ public static unsafe class AgentCaptureSystem
         {
             session->CliVideoStarted = 1;
             string resolvedVideo = ResolveSessionOutputPath(session, session->Config.VideoPath.ToString());
+            uint vidW = session->EffectiveWidth > 0u ? session->EffectiveWidth : width;
+            uint vidH = session->EffectiveHeight > 0u ? session->EffectiveHeight : height;
             VideoRecordOptions vopt = VideoRecordOptions.CreateDefault(
                 resolvedVideo.AsSpan(),
                 session->Config.RecordFps,
                 session->Config.RecordSeconds,
-                width,
-                height);
-            vopt.TimingMode = VideoTimingMode.DeterministicFixedStep;
+                vidW,
+                vidH);
+            vopt.TimingMode = session->DeterministicMode != 0
+                ? VideoTimingMode.DeterministicFixedStep
+                : VideoTimingMode.RealTime;
             session->ActiveVideoHandle = CaptureSystem.StartVideoRecording(session->Capture, in vopt);
+            if (!session->ActiveVideoHandle.IsValid)
+            {
+                session->VideosFailed++;
+                session->CliVideoCompleted = 1;
+            }
         }
 
         if (session->HasScript != 0 && session->Script.IsValid)
@@ -1031,8 +1101,8 @@ public static unsafe class AgentCaptureSystem
 
         if (session->Capture != null && session->ActiveVideoHandle.IsValid && rgbaPtr != null && width > 0u && height > 0u)
         {
-            double ts = renderFrame * (session->DeterministicMode != 0 ? session->FixedDeltaTime : Math.Max(1e-4f, deltaTime));
-            CaptureSystem.SubmitVideoFrameRgba(session->Capture, session->ActiveVideoHandle, rgbaPtr, width, height, ts);
+            float sampleDt = session->DeterministicMode != 0 ? session->FixedDeltaTime : deltaTime;
+            CaptureSystem.CaptureVideoFrameRgba(session->Capture, session->ActiveVideoHandle, rgbaPtr, width, height, sampleDt);
         }
 
         PollCaptureResults(session);
@@ -1123,12 +1193,7 @@ public static unsafe class AgentCaptureSystem
             return false;
         }
 
-        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int num) && num > 0 && num < 512)
-        {
-            key = (KeyCode)num;
-            return true;
-        }
-
+        // Handle single-character alphanumeric key names ('A'..'Z', '0'..'9') BEFORE numeric scancode parsing
         if (s.Length == 1)
         {
             char c = char.ToUpperInvariant(s[0]);
@@ -1149,6 +1214,8 @@ public static unsafe class AgentCaptureSystem
                 key = KeyCode.Num0;
                 return true;
             }
+
+            return false;
         }
 
         if (s.Equals("Enter", StringComparison.OrdinalIgnoreCase))
@@ -1181,7 +1248,23 @@ public static unsafe class AgentCaptureSystem
             return true;
         }
 
-        return Enum.TryParse(s, ignoreCase: true, out key) && key != KeyCode.Unknown;
+        if (IsAsciiDigitsOnly(s))
+        {
+            if (int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out int num) && num > 0 && num < 512)
+            {
+                key = (KeyCode)num;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (!IsAsciiLetter(s[0]))
+        {
+            return false;
+        }
+
+        return Enum.TryParse(s, ignoreCase: true, out key) && key != KeyCode.Unknown && Enum.IsDefined(key);
     }
 
     public static bool TryParseGamepadButton(ReadOnlySpan<char> name, out GamepadButton button)
@@ -1229,7 +1312,12 @@ public static unsafe class AgentCaptureSystem
             return true;
         }
 
-        return Enum.TryParse(s, ignoreCase: true, out button) && button < GamepadButton.Count;
+        if (!IsAsciiLetter(s[0]))
+        {
+            return false;
+        }
+
+        return Enum.TryParse(s, ignoreCase: true, out button) && button < GamepadButton.Count && Enum.IsDefined(button);
     }
 
     public static bool TryParseGamepadAxis(ReadOnlySpan<char> name, out GamepadAxis axis)
@@ -1253,7 +1341,62 @@ public static unsafe class AgentCaptureSystem
             return true;
         }
 
-        return Enum.TryParse(s, ignoreCase: true, out axis) && axis < GamepadAxis.Count;
+        if (!IsAsciiLetter(s[0]))
+        {
+            return false;
+        }
+
+        return Enum.TryParse(s, ignoreCase: true, out axis) && axis < GamepadAxis.Count && Enum.IsDefined(axis);
+    }
+
+    private static bool IsAsciiLetter(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+
+    private static bool IsAsciiDigitsOnly(ReadOnlySpan<char> s)
+    {
+        if (s.IsEmpty)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] < '0' || s[i] > '9')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void ClearHeldInputsAfterReplayEof(ref InputState input)
+    {
+        for (int w = 0; w < 8; w++)
+        {
+            input.KeysDown[w] = 0UL;
+        }
+
+        input.MouseButtonsDown = 0u;
+        input.ClearTextInput();
+        ClearGamepadHeld(ref input.Gamepad0);
+        ClearGamepadHeld(ref input.Gamepad1);
+        ClearGamepadHeld(ref input.Gamepad2);
+        ClearGamepadHeld(ref input.Gamepad3);
+        if (input.TouchCount > 0)
+        {
+            input.ClearTouches();
+        }
+    }
+
+    private static void ClearGamepadHeld(ref GamepadState gp)
+    {
+        gp.ButtonsDown = 0u;
+        gp.LeftX = 0f;
+        gp.LeftY = 0f;
+        gp.RightX = 0f;
+        gp.RightY = 0f;
+        gp.LeftTrigger = 0f;
+        gp.RightTrigger = 0f;
     }
 
     // =========================================================================
@@ -1263,12 +1406,91 @@ public static unsafe class AgentCaptureSystem
     private static void ApplyScriptInputsForFrame(ref AgentScript script, int frame, ref InputState input)
     {
         int count = script.Actions.Count;
+
+        // Pass 1: apply release / end transitions first so an ending hold listed later in JSON
+        // never clobbers a newly starting or overlapping hold on the exact same frame.
         for (int i = 0; i < count; i++)
         {
             ref readonly AgentScriptAction act = ref script.Actions[i];
             int start = act.StartFrame;
             int dur = Math.Max(1, act.DurationFrames);
-            int end = start + dur;
+            long end64 = (long)start + dur;
+
+            switch (act.Kind)
+            {
+                case AgentScriptActionKind.KeyUp:
+                    if (frame == start)
+                    {
+                        input.SetKey(act.KeyOrButton, false);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.KeyHold:
+                    if (frame == end64)
+                    {
+                        input.SetKey(act.KeyOrButton, false);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.MouseUp:
+                    if (frame == start && (uint)act.KeyOrButton < 32u)
+                    {
+                        input.MouseButtonsDown &= ~(1u << act.KeyOrButton);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.MouseClick:
+                    if (frame == end64 && (uint)act.KeyOrButton < 32u)
+                    {
+                        input.MouseButtonsDown &= ~(1u << act.KeyOrButton);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.GamepadUp:
+                    if (frame == start)
+                    {
+                        input.SetGamepadButton(act.Slot, (GamepadButton)act.KeyOrButton, false);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.GamepadButton:
+                    if (frame == end64)
+                    {
+                        input.SetGamepadButton(act.Slot, (GamepadButton)act.KeyOrButton, false);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.GamepadAxis:
+                    if (frame == end64 && act.DurationFrames > 0)
+                    {
+                        input.SetGamepadAxis(act.Slot, (GamepadAxis)act.AxisOrFinger, 0f);
+                    }
+
+                    break;
+
+                case AgentScriptActionKind.Touch:
+                    if (frame == end64)
+                    {
+                        input.EndTouch(act.TouchDeviceId, act.AxisOrFinger, act.ToX, act.ToY, cancelled: false);
+                    }
+
+                    break;
+            }
+        }
+
+        // Pass 2: apply press / active / continuous transitions
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly AgentScriptAction act = ref script.Actions[i];
+            int start = act.StartFrame;
+            int dur = Math.Max(1, act.DurationFrames);
+            long end64 = (long)start + dur;
 
             switch (act.Kind)
             {
@@ -1280,28 +1502,16 @@ public static unsafe class AgentCaptureSystem
 
                     break;
 
-                case AgentScriptActionKind.KeyUp:
-                    if (frame == start)
-                    {
-                        input.SetKey(act.KeyOrButton, false);
-                    }
-
-                    break;
-
                 case AgentScriptActionKind.KeyHold:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         input.SetKey(act.KeyOrButton, true);
-                    }
-                    else if (frame == end)
-                    {
-                        input.SetKey(act.KeyOrButton, false);
                     }
 
                     break;
 
                 case AgentScriptActionKind.MouseMove:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         float t = dur <= 1 ? 1f : (float)(frame - start) / (dur - 1);
                         float nx = act.X + (act.ToX - act.X) * t;
@@ -1333,16 +1543,8 @@ public static unsafe class AgentCaptureSystem
 
                     break;
 
-                case AgentScriptActionKind.MouseUp:
-                    if (frame == start && (uint)act.KeyOrButton < 32u)
-                    {
-                        input.MouseButtonsDown &= ~(1u << act.KeyOrButton);
-                    }
-
-                    break;
-
                 case AgentScriptActionKind.MouseClick:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         if (act.HasPosition != 0)
                         {
@@ -1356,10 +1558,6 @@ public static unsafe class AgentCaptureSystem
                         {
                             input.MouseButtonsDown |= 1u << act.KeyOrButton;
                         }
-                    }
-                    else if (frame == end && (uint)act.KeyOrButton < 32u)
-                    {
-                        input.MouseButtonsDown &= ~(1u << act.KeyOrButton);
                     }
 
                     break;
@@ -1380,49 +1578,29 @@ public static unsafe class AgentCaptureSystem
 
                     break;
 
-                case AgentScriptActionKind.GamepadUp:
-                    if (frame == start)
-                    {
-                        input.SetGamepadButton(act.Slot, (GamepadButton)act.KeyOrButton, false);
-                    }
-
-                    break;
-
                 case AgentScriptActionKind.GamepadButton:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         input.SetGamepadButton(act.Slot, (GamepadButton)act.KeyOrButton, true);
-                    }
-                    else if (frame == end)
-                    {
-                        input.SetGamepadButton(act.Slot, (GamepadButton)act.KeyOrButton, false);
                     }
 
                     break;
 
                 case AgentScriptActionKind.GamepadAxis:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         input.SetGamepadAxis(act.Slot, (GamepadAxis)act.AxisOrFinger, act.Value);
-                    }
-                    else if (frame == end && act.DurationFrames > 0)
-                    {
-                        input.SetGamepadAxis(act.Slot, (GamepadAxis)act.AxisOrFinger, 0f);
                     }
 
                     break;
 
                 case AgentScriptActionKind.Touch:
-                    if (frame >= start && frame < end)
+                    if (frame >= start && frame < end64)
                     {
                         float t = dur <= 1 ? 0f : (float)(frame - start) / (dur - 1);
                         float tx = act.X + (act.ToX - act.X) * t;
                         float ty = act.Y + (act.ToY - act.Y) * t;
                         input.UpsertTouch(act.TouchDeviceId, act.AxisOrFinger, tx, ty, act.Value, TouchSource.Synthetic);
-                    }
-                    else if (frame == end)
-                    {
-                        input.EndTouch(act.TouchDeviceId, act.AxisOrFinger, act.ToX, act.ToY, cancelled: false);
                     }
 
                     break;
@@ -1502,7 +1680,9 @@ public static unsafe class AgentCaptureSystem
                     if (session->Capture != null && rgbaPtr != null && width > 0u && height > 0u && act.PathOrText.Length > 0)
                     {
                         string path = ResolveSessionOutputPath(session, act.PathOrText.ToString());
-                        CaptureRequestHandle h = CaptureSystem.CaptureRgbaAsync(session->Capture, rgbaPtr, width, height, path.AsSpan());
+                        uint reqW = act.Width > 0u ? act.Width : session->EffectiveWidth;
+                        uint reqH = act.Height > 0u ? act.Height : session->EffectiveHeight;
+                        CaptureRequestHandle h = CaptureSystem.CaptureRgbaAsync(session->Capture, rgbaPtr, width, height, path.AsSpan(), reqW, reqH);
                         if (h.IsValid)
                         {
                             session->ScreenshotsRequested++;
@@ -1707,6 +1887,8 @@ public static unsafe class AgentCaptureSystem
         int atFrame = cursorFrame;
         bool hasDuration = false;
         int durationFrames = 1;
+        bool hasKeyNum = false;
+        int keyNum = 0;
         bool hasMouseBtnNum = false;
         int mouseBtnNum = 0;
         int slot = 0;
@@ -1774,7 +1956,7 @@ public static unsafe class AgentCaptureSystem
                 case "at_seconds":
                     if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double asec) && double.IsFinite(asec))
                     {
-                        atFrame = Math.Max(0, (int)Math.Round(asec * fixedFps));
+                        atFrame = SecondsToClampedFrames(asec, fixedFps);
                         hasAtFrame = true;
                     }
                     else
@@ -1801,7 +1983,7 @@ public static unsafe class AgentCaptureSystem
                 case "duration_seconds":
                     if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double dsec) && double.IsFinite(dsec))
                     {
-                        durationFrames = Math.Max(0, (int)Math.Round(dsec * fixedFps));
+                        durationFrames = SecondsToClampedFrames(dsec, fixedFps);
                         hasDuration = true;
                     }
                     else
@@ -1827,9 +2009,12 @@ public static unsafe class AgentCaptureSystem
                     if (reader.TokenType == JsonTokenType.String)
                     {
                         keyOrBtnName = reader.GetString() ?? string.Empty;
+                        hasKeyNum = false;
                     }
                     else if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int kn))
                     {
+                        keyNum = kn;
+                        hasKeyNum = true;
                         keyOrBtnName = kn.ToString(CultureInfo.InvariantCulture);
                     }
                     else
@@ -2071,12 +2256,13 @@ public static unsafe class AgentCaptureSystem
             case "wait_frames":
             case "wait_seconds":
                 action.Kind = AgentScriptActionKind.Wait;
-                int waitFrames = hasDuration ? durationFrames : (seconds > 0f ? (int)MathF.Round(seconds * fixedFps) : 1);
-                cursorFrame = atFrame + Math.Max(0, waitFrames);
+                int waitFrames = hasDuration ? durationFrames : (seconds > 0f ? SecondsToClampedFrames(seconds, fixedFps) : 1);
+                long nextCursor = (long)atFrame + Math.Max(0, waitFrames);
+                cursorFrame = (int)Math.Clamp(nextCursor, 0L, 1_000_000_000L);
                 return true;
 
             case "key_down":
-                if (!TryParseKeyCode(keyOrBtnName.AsSpan(), out KeyCode kd))
+                if (!TryResolveActionKey(keyOrBtnName, hasKeyNum, keyNum, out KeyCode kd))
                 {
                     error = $"Unknown key '{keyOrBtnName}' in key_down action.";
                     return false;
@@ -2087,7 +2273,7 @@ public static unsafe class AgentCaptureSystem
                 return true;
 
             case "key_up":
-                if (!TryParseKeyCode(keyOrBtnName.AsSpan(), out KeyCode ku))
+                if (!TryResolveActionKey(keyOrBtnName, hasKeyNum, keyNum, out KeyCode ku))
                 {
                     error = $"Unknown key '{keyOrBtnName}' in key_up action.";
                     return false;
@@ -2099,7 +2285,7 @@ public static unsafe class AgentCaptureSystem
 
             case "key_tap":
             case "key_hold":
-                if (!TryParseKeyCode(keyOrBtnName.AsSpan(), out KeyCode kh))
+                if (!TryResolveActionKey(keyOrBtnName, hasKeyNum, keyNum, out KeyCode kh))
                 {
                     error = $"Unknown key '{keyOrBtnName}' in {typeName} action.";
                     return false;
@@ -2116,18 +2302,36 @@ public static unsafe class AgentCaptureSystem
                 return true;
 
             case "mouse_down":
+                if (!TryParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum, out int mdBtn))
+                {
+                    error = $"Unknown mouse button '{keyOrBtnName}' in mouse_down action.";
+                    return false;
+                }
+
                 action.Kind = AgentScriptActionKind.MouseDown;
-                action.KeyOrButton = ParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum);
+                action.KeyOrButton = mdBtn;
                 return true;
 
             case "mouse_up":
+                if (!TryParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum, out int muBtn))
+                {
+                    error = $"Unknown mouse button '{keyOrBtnName}' in mouse_up action.";
+                    return false;
+                }
+
                 action.Kind = AgentScriptActionKind.MouseUp;
-                action.KeyOrButton = ParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum);
+                action.KeyOrButton = muBtn;
                 return true;
 
             case "mouse_click":
+                if (!TryParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum, out int mcBtn))
+                {
+                    error = $"Unknown mouse button '{keyOrBtnName}' in mouse_click action.";
+                    return false;
+                }
+
                 action.Kind = AgentScriptActionKind.MouseClick;
-                action.KeyOrButton = ParseMouseButton(keyOrBtnName, hasMouseBtnNum, mouseBtnNum);
+                action.KeyOrButton = mcBtn;
                 action.DurationFrames = Math.Max(1, durationFrames);
                 return true;
 
@@ -2231,29 +2435,75 @@ public static unsafe class AgentCaptureSystem
         }
     }
 
-    private static int ParseMouseButton(string name, bool hasNum, int num)
+    private static int SecondsToClampedFrames(double seconds, int fixedFps)
+    {
+        if (!double.IsFinite(seconds) || seconds <= 0.0 || fixedFps <= 0)
+        {
+            return 0;
+        }
+
+        double scaled = Math.Round(seconds * fixedFps);
+        return (int)Math.Clamp(scaled, 0.0, 1_000_000_000.0);
+    }
+
+    private static bool TryResolveActionKey(string name, bool hasKeyNum, int keyNum, out KeyCode key)
+    {
+        if (hasKeyNum)
+        {
+            if (keyNum > 0 && keyNum < 512)
+            {
+                key = (KeyCode)keyNum;
+                return true;
+            }
+
+            key = KeyCode.Unknown;
+            return false;
+        }
+
+        return TryParseKeyCode(name.AsSpan(), out key);
+    }
+
+    private static bool TryParseMouseButton(string name, bool hasNum, int num, out int button)
     {
         if (hasNum)
         {
-            return Math.Clamp(num, 0, 31);
+            if (num >= 0 && num < 32)
+            {
+                button = num;
+                return true;
+            }
+
+            button = 0;
+            return false;
         }
 
-        if (name.Equals("right", StringComparison.OrdinalIgnoreCase))
+        ReadOnlySpan<char> s = name.AsSpan().Trim();
+        if (s.IsEmpty || s.Equals("left", StringComparison.OrdinalIgnoreCase))
         {
-            return 2;
+            button = 0;
+            return true;
         }
 
-        if (name.Equals("middle", StringComparison.OrdinalIgnoreCase))
+        if (s.Equals("middle", StringComparison.OrdinalIgnoreCase))
         {
-            return 1;
+            button = 1;
+            return true;
         }
 
-        if (int.TryParse(name, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+        if (s.Equals("right", StringComparison.OrdinalIgnoreCase))
         {
-            return Math.Clamp(parsed, 0, 31);
+            button = 2;
+            return true;
         }
 
-        return 0;
+        if (IsAsciiDigitsOnly(s) && int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed) && parsed >= 0 && parsed < 32)
+        {
+            button = parsed;
+            return true;
+        }
+
+        button = 0;
+        return false;
     }
 
     private static VideoOutputMode ParseVideoMode(string mode)

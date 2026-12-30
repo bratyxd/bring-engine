@@ -31,10 +31,13 @@ public static unsafe class CaptureAndReplayTests
         Assert.Run("ContactSheetSystem_MultiFrameTimestampedGridPng_ZeroLeak", &TestContactSheetGeneration);
         Assert.Run("InputReplaySystem_FullInputRoundTrip_CompressedAndUncompressed_ZeroGc", &TestInputRecordAndReplayRoundTrip);
         Assert.Run("InputReplaySystem_CorruptedCrcAndMalformedFilesRejectedZeroLeak", &TestInputReplayCorruptionRejection);
+        Assert.Run("InputReplaySystem_SecurityBoundsStaleTextTouchCompactionAndGamepadEdges_ZeroLeak", &TestInputReplaySecurityAndEdgeCases);
         Assert.Run("AgentCaptureSystem_CliAndEnvVarParsing_PrecedenceAndErrors", &TestCliAndEnvParsing);
         Assert.Run("AgentCaptureSystem_JsonScriptParsing_AllActionsAndErrorHandling", &TestScriptJsonParsing);
         Assert.Run("CaptureSystem_Zone1AsyncLifecycle_ScreenshotsCancelFallbackVideoAndZeroGc", &TestCaptureSystemZone1LifecycleAndZeroGc);
+        Assert.Run("CaptureSystem_ErrorPathsSlotRecyclingAndFailingFfmpegCleanup_ZeroLeak", &TestCaptureErrorPathsAndFailingFfmpeg);
         Assert.Run("AgentTestSession_HeadlessEndToEndScriptCaptureAndReplay_ZeroLeak", &TestAgentSessionHeadlessEndToEnd);
+        Assert.Run("AgentTestSession_HeadlessVideoCadenceResizeFailedCliExitAndReplayScriptEdges_ZeroLeak", &TestAgentSessionHeadlessCadenceAndEdgeCases);
         if (!headlessOnly)
         {
             Assert.Run("GpuCapture_ReadRenderedFrameNativeAndScaled_AsyncScreenshotAndVideoFallback", &TestGpuReadbackAndCaptureEndToEnd);
@@ -152,7 +155,45 @@ public static unsafe class CaptureAndReplayTests
             Assert.Equal(0, PngEncoder.EncodeRgba(src, 0, H).Length, "Zero width rejected");
             Assert.Equal(0, PngEncoder.EncodeRgba(src, W, -1).Length, "Negative height rejected");
             Assert.Equal(0, PngEncoder.EncodeRgba(src.AsSpan(0, 10), W, H).Length, "Undersized buffer rejected");
+            Assert.Equal(0, PngEncoder.EncodeRgba(src, 70000, 70000).Length, "Overflow dimensions (70000x70000) rejected cleanly");
+            Assert.Equal(0, PngEncoder.EncodeRgba(src, 65536, 65536).Length, "Overflow dimensions (65536x65536) rejected cleanly");
             Assert.True(!PngEncoder.TryReadPngHeader(new byte[16], out _, out _, out _, out _), "Short buffer fails PNG header check");
+
+            // 4. RgbaImageOps.ResizeRgba box-filter downscale accuracy (ulong channel accumulators)
+            const int BoxSrcW = 8;
+            const int BoxSrcH = 8;
+            byte[] boxSrc = new byte[BoxSrcW * BoxSrcH * 4];
+            byte[] boxDst2x2 = new byte[2 * 2 * 4];
+            byte[] boxDst1x1 = new byte[1 * 1 * 4];
+            fixed (byte* pSrc = boxSrc)
+            fixed (byte* pDst2 = boxDst2x2)
+            fixed (byte* pDst1 = boxDst1x1)
+            {
+                RgbaImageOps.FillRect(pSrc, BoxSrcW, BoxSrcH, 0, 0, 4, 8, 200, 40, 80, 255);
+                RgbaImageOps.FillRect(pSrc, BoxSrcW, BoxSrcH, 4, 0, 4, 8, 40, 200, 160, 255);
+
+                RgbaImageOps.ResizeRgba(pSrc, BoxSrcW, BoxSrcH, pDst2, 2, 2);
+                for (int y = 0; y < 2; y++)
+                {
+                    int leftO = (y * 2 + 0) * 4;
+                    int rightO = (y * 2 + 1) * 4;
+                    Assert.Equal((byte)200, boxDst2x2[leftO + 0], $"2x2 left R row {y}");
+                    Assert.Equal((byte)40, boxDst2x2[leftO + 1], $"2x2 left G row {y}");
+                    Assert.Equal((byte)80, boxDst2x2[leftO + 2], $"2x2 left B row {y}");
+                    Assert.Equal((byte)255, boxDst2x2[leftO + 3], $"2x2 left A row {y}");
+
+                    Assert.Equal((byte)40, boxDst2x2[rightO + 0], $"2x2 right R row {y}");
+                    Assert.Equal((byte)200, boxDst2x2[rightO + 1], $"2x2 right G row {y}");
+                    Assert.Equal((byte)160, boxDst2x2[rightO + 2], $"2x2 right B row {y}");
+                    Assert.Equal((byte)255, boxDst2x2[rightO + 3], $"2x2 right A row {y}");
+                }
+
+                RgbaImageOps.ResizeRgba(pSrc, BoxSrcW, BoxSrcH, pDst1, 1, 1);
+                Assert.Equal((byte)120, boxDst1x1[0], "1x1 box-average R");
+                Assert.Equal((byte)120, boxDst1x1[1], "1x1 box-average G");
+                Assert.Equal((byte)120, boxDst1x1[2], "1x1 box-average B");
+                Assert.Equal((byte)255, boxDst1x1[3], "1x1 box-average A");
+            }
         }
         finally
         {
@@ -512,6 +553,28 @@ public static unsafe class CaptureAndReplayTests
             Assert.True(!AgentCaptureSystem.ParseArgsAndEnv(new[] { "--screenshot-frame", "-5" }, out _, out _), "Negative screenshot-frame rejected");
             Assert.True(!AgentCaptureSystem.ParseArgsAndEnv(new[] { "--record-fps", "0" }, out _, out _), "Zero record-fps rejected");
             Assert.True(!AgentCaptureSystem.ParseArgsAndEnv(new[] { "--agent-test" }, out _, out _), "Missing value rejected");
+
+            // 4. Explicit --deterministic-capture=false / BRING_CAPTURE_DETERMINISTIC=0 respected even with --record-video/--screenshot
+            Assert.True(
+                AgentCaptureSystem.ParseArgsAndEnv(new[] { "--deterministic-capture=false", "--record-video", "rt.mp4" }, out AgentCaptureConfig rtCfg, out _),
+                "Explicit --deterministic-capture=false parsed");
+            Assert.Equal((byte)1, rtCfg.HasExplicitDeterministic, "HasExplicitDeterministic == 1");
+            Assert.Equal((byte)0, rtCfg.DeterministicFixedStep, "DeterministicFixedStep == 0");
+            Assert.True(!rtCfg.ShouldUseDeterministicFixedStep, "ShouldUseDeterministicFixedStep honors explicit false even with --record-video");
+
+            Environment.SetEnvironmentVariable(AgentCaptureEnvVars.Deterministic, "0");
+            Assert.True(
+                AgentCaptureSystem.ParseArgsAndEnv(new[] { "--screenshot", "shot.png" }, out AgentCaptureConfig envDetCfg, out _),
+                "Env BRING_CAPTURE_DETERMINISTIC=0 parsed");
+            Assert.Equal((byte)1, envDetCfg.HasExplicitDeterministic, "Env sets HasExplicitDeterministic");
+            Assert.True(!envDetCfg.ShouldUseDeterministicFixedStep, "BRING_CAPTURE_DETERMINISTIC=0 disables deterministic override");
+
+            // 5. --capture-width 0 / --capture-height 0 accepted and override non-zero env vars cleanly
+            Assert.True(
+                AgentCaptureSystem.ParseArgsAndEnv(new[] { "--capture-width", "0", "--capture-height", "0" }, out AgentCaptureConfig zeroDimCfg, out string zeroDimErr),
+                $"--capture-width 0 / --capture-height 0 accepted ({zeroDimErr})");
+            Assert.Equal(0u, zeroDimCfg.CaptureWidth, "--capture-width 0 overrides env width 800");
+            Assert.Equal(0u, zeroDimCfg.CaptureHeight, "--capture-height 0 overrides env height 450");
         }
         finally
         {
@@ -585,6 +648,58 @@ public static unsafe class CaptureAndReplayTests
         bad2.Dispose();
         Assert.True(!AgentCaptureSystem.TryLoadScriptFromJson("{\"actions\":[{\"type\":\"key_tap\",\"key\":\"NoSuchKeyXYZ\"}]}"u8, out AgentScript bad3, out _), "Unknown key rejected");
         bad3.Dispose();
+        Assert.True(!AgentCaptureSystem.TryLoadScriptFromJson("{\"actions\":[{\"type\":\"mouse_click\",\"button\":\"banana\"}]}"u8, out AgentScript bad4, out _), "Invalid mouse button rejected");
+        bad4.Dispose();
+        Assert.True(!AgentCaptureSystem.TryLoadScriptFromJson("{\"actions\":[{\"type\":\"key_tap\",\"key\":-5}]}"u8, out AgentScript bad5, out _), "Negative numeric scancode rejected");
+        bad5.Dispose();
+        Assert.True(!AgentCaptureSystem.TryLoadScriptFromJson("{\"actions\":[{\"type\":\"key_tap\",\"key\":999}]}"u8, out AgentScript bad6, out _), "Out-of-range numeric scancode rejected");
+        bad6.Dispose();
+
+        // Single-digit key parsing, numeric scancode parsing, and strict negative/out-of-range enum rejection
+        Assert.True(AgentCaptureSystem.TryParseKeyCode("1".AsSpan(), out KeyCode k1) && k1 == KeyCode.Num1, "\"1\" parses to KeyCode.Num1");
+        Assert.True(AgentCaptureSystem.TryParseKeyCode("9".AsSpan(), out KeyCode k9) && k9 == KeyCode.Num9, "\"9\" parses to KeyCode.Num9");
+        Assert.True(AgentCaptureSystem.TryParseKeyCode("0".AsSpan(), out KeyCode k0) && k0 == KeyCode.Num0, "\"0\" parses to KeyCode.Num0");
+        Assert.True(AgentCaptureSystem.TryParseKeyCode("a".AsSpan(), out KeyCode ka) && ka == KeyCode.A, "\"a\" parses to KeyCode.A");
+        Assert.True(AgentCaptureSystem.TryParseKeyCode("40".AsSpan(), out KeyCode k40) && k40 == KeyCode.Return, "\"40\" parses to KeyCode.Return scancode");
+        Assert.True(!AgentCaptureSystem.TryParseKeyCode("-5".AsSpan(), out _), "TryParseKeyCode(\"-5\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseKeyCode("999999".AsSpan(), out _), "TryParseKeyCode(\"999999\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseKeyCode("512".AsSpan(), out _), "TryParseKeyCode(\"512\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseGamepadButton("-1".AsSpan(), out _), "TryParseGamepadButton(\"-1\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseGamepadButton("999".AsSpan(), out _), "TryParseGamepadButton(\"999\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseGamepadAxis("-1".AsSpan(), out _), "TryParseGamepadAxis(\"-1\") rejected");
+        Assert.True(!AgentCaptureSystem.TryParseGamepadAxis("999".AsSpan(), out _), "TryParseGamepadAxis(\"999\") rejected");
+
+        // JSON property order independence (fixed_fps AFTER actions), numeric JSON "key": 40, single-digit keys, and huge at_seconds clamping
+        const string OrderAndKeysJson = """
+            {
+              "actions": [
+                { "at_seconds": 1.0, "type": "key_tap", "key": 40 },
+                { "at_frame": 1, "type": "key_tap", "key": "1" },
+                { "at_frame": 2, "type": "key_tap", "key": "9" },
+                { "at_frame": 3, "type": "key_tap", "key": "0" },
+                { "at_seconds": 1e20, "type": "key_hold", "key": "W", "duration_seconds": 1e20 }
+              ],
+              "fixed_fps": 30
+            }
+            """;
+        Assert.True(
+            AgentCaptureSystem.TryLoadScriptFromJson(Encoding.UTF8.GetBytes(OrderAndKeysJson), out AgentScript orderScript, out string orderErr),
+            $"Parsed fixed_fps-after-actions script ({orderErr})");
+        try
+        {
+            Assert.Equal(30, orderScript.FixedFps, "fixed_fps after actions parsed");
+            Assert.Equal(30, orderScript.Actions[0].StartFrame, "at_seconds=1.0 used fixed_fps=30 even when declared after actions");
+            Assert.Equal((int)KeyCode.Return, orderScript.Actions[0].KeyOrButton, "JSON numeric \"key\": 40 -> KeyCode.Return");
+            Assert.Equal((int)KeyCode.Num1, orderScript.Actions[1].KeyOrButton, "JSON string \"key\": \"1\" -> KeyCode.Num1");
+            Assert.Equal((int)KeyCode.Num9, orderScript.Actions[2].KeyOrButton, "JSON string \"key\": \"9\" -> KeyCode.Num9");
+            Assert.Equal((int)KeyCode.Num0, orderScript.Actions[3].KeyOrButton, "JSON string \"key\": \"0\" -> KeyCode.Num0");
+            Assert.True(orderScript.Actions[4].StartFrame > 0, "Huge finite at_seconds clamped positively without int overflow");
+            Assert.True(orderScript.Actions[4].DurationFrames > 0, "Huge finite duration_seconds clamped positively without int overflow");
+        }
+        finally
+        {
+            AgentCaptureSystem.DisposeScript(ref orderScript);
+        }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after JSON script parsing tests");
     }
@@ -858,6 +973,624 @@ public static unsafe class CaptureAndReplayTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after AgentTestSession headless E2E");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after AgentTestSession headless E2E");
+    }
+
+    private static string ResolveCrossPlatformFailingExecutable(string tempDir)
+    {
+        string? dotnetHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        if (!string.IsNullOrWhiteSpace(dotnetHost) && File.Exists(dotnetHost))
+        {
+            return dotnetHost;
+        }
+
+        string dotnetExe = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrEmpty(pathEnv))
+        {
+            string[] dirs = pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string dir = dirs[i].Trim().Trim('"');
+                if (string.IsNullOrEmpty(dir))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    string candidate = Path.Combine(dir, dotnetExe);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                catch
+                {
+                    // Skip malformed PATH entries
+                }
+            }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string whereExe = Path.Combine(Environment.SystemDirectory, "where.exe");
+            if (File.Exists(whereExe))
+            {
+                return whereExe;
+            }
+        }
+        else
+        {
+            if (File.Exists("/bin/false"))
+            {
+                return "/bin/false";
+            }
+
+            if (File.Exists("/usr/bin/false"))
+            {
+                return "/usr/bin/false";
+            }
+        }
+
+        string dummyPath = Path.Combine(tempDir, "not_an_executable.bin");
+        File.WriteAllBytes(dummyPath, new byte[] { 0x00, 0x01, 0x02, 0x03 });
+        return dummyPath;
+    }
+
+    private static void TestInputReplaySecurityAndEdgeCases()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string dir = CreateTempTestDir("replay_sec");
+
+        try
+        {
+            // 1. Crafted DoS/OOM .brec (FrameCount = 5_000_000, UncompressedBytes = 0, PayloadCrc32 = 0) rejected before allocation
+            var dosHeader = new InputRecordingHeader
+            {
+                Magic = InputRecordingHeader.MagicValue,
+                FormatVersion = InputRecordingHeader.CurrentFormatVersion,
+                Reserved = 0,
+                FixedTickHz = 60u,
+                Flags = 0u,
+                Seed = 1UL,
+                FrameCount = 5_000_000,
+                UncompressedBytes = 0,
+                CompressedBytes = 0,
+                PayloadCrc32 = 0u,
+            };
+            byte[] dosBytes = new byte[sizeof(InputRecordingHeader)];
+            fixed (byte* pDos = dosBytes)
+            {
+                *(InputRecordingHeader*)pDos = dosHeader;
+            }
+
+            string dosPath = Path.Combine(dir, "dos_oom.brec");
+            File.WriteAllBytes(dosPath, dosBytes);
+            Assert.True(!InputReplaySystem.LoadFromFile(dosPath, out InputReplayer dosRep, out _), "DoS .brec header rejected before large NativeList allocation");
+            dosRep.Dispose();
+            Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native allocations leaked on DoS .brec rejection");
+
+            // 2. Unknown flag bits rejected cleanly
+            var recFlag = InputRecorder.Create(8);
+            try
+            {
+                InputState s0 = default;
+                s0.SetKey(KeyCode.Space, true);
+                InputReplaySystem.RecordFrame(ref recFlag, in s0);
+                string flagPath = Path.Combine(dir, "bad_flags.brec");
+                Assert.True(InputReplaySystem.SaveToFile(in recFlag, flagPath, compress: false), "Saved base .brec for flag test");
+                byte[] flagBytes = File.ReadAllBytes(flagPath);
+                fixed (byte* pFlag = flagBytes)
+                {
+                    InputRecordingHeader* hdr = (InputRecordingHeader*)pFlag;
+                    hdr->Flags |= 0x80000000u;
+                }
+
+                File.WriteAllBytes(flagPath, flagBytes);
+                Assert.True(!InputReplaySystem.LoadFromFile(flagPath, out InputReplayer flagRep, out _), "Unknown .brec flag bits rejected");
+                flagRep.Dispose();
+            }
+            finally
+            {
+                recFlag.Dispose();
+            }
+
+            // 3. StepReplay(..., inputAlreadyBegun: true) clears stale pre-existing OS TextInputUtf8
+            var recText = InputRecorder.Create(8);
+            InputReplayer repText = default;
+            try
+            {
+                InputState tLive = default;
+                tLive.BeginFrame();
+                InputReplaySystem.RecordFrame(ref recText, in tLive); // frame 0: no text
+                tLive.BeginFrame();
+                tLive.AppendTextInput("OK");
+                InputReplaySystem.RecordFrame(ref recText, in tLive); // frame 1: "OK"
+
+                string textPath = Path.Combine(dir, "text_clear.brec");
+                Assert.True(InputReplaySystem.SaveToFile(in recText, textPath), "Saved text replay");
+                Assert.True(InputReplaySystem.LoadFromFile(textPath, out repText, out string tErr), $"Loaded text replay ({tErr})");
+
+                InputState tRep = default;
+                Span<char> outChars = stackalloc char[32];
+
+                tRep.BeginFrame();
+                tRep.AppendTextInput("STALE_OS_TEXT");
+                Assert.True(InputReplaySystem.StepReplay(ref repText, ref tRep, inputAlreadyBegun: true), "Replayed frame 0 with inputAlreadyBegun");
+                Assert.Equal((byte)0, tRep.TextInputLength, "Pre-existing OS text cleared on empty recorded frame");
+
+                tRep.BeginFrame();
+                tRep.AppendTextInput("STALE_OS_TEXT");
+                Assert.True(InputReplaySystem.StepReplay(ref repText, ref tRep, inputAlreadyBegun: true), "Replayed frame 1 with inputAlreadyBegun");
+                int len = tRep.CopyTextInputChars(outChars);
+                Assert.True(outChars.Slice(0, len).SequenceEqual("OK"), "Pre-existing OS text replaced with exact recorded \"OK\"");
+            }
+            finally
+            {
+                repText.Dispose();
+                recText.Dispose();
+            }
+
+            // 4. 2-finger touch where 1 finger disappears via ClearTouchesBySource + explicit TouchPhase.Began on active finger
+            var recTouch = InputRecorder.Create(8);
+            InputReplayer repTouch = default;
+            try
+            {
+                ulong[] expectedTouchHashes = new ulong[3];
+                InputState live = default;
+
+                // Frame 0: 2 fingers (SdlTouch + Tuio)
+                live.BeginFrame();
+                live.UpsertTouch(1, 10, 100f, 100f, 1f, TouchSource.SdlTouch);
+                live.UpsertTouch(2, 20, 200f, 200f, 1f, TouchSource.Tuio);
+                InputReplaySystem.RecordFrame(ref recTouch, in live);
+                expectedTouchHashes[0] = InputReplaySystem.ComputeInputHash(in live);
+
+                // Frame 1: TUIO finger disappears via ClearTouchesBySource -> exactly 1 remaining finger (TouchCount == 1)
+                live.BeginFrame();
+                live.ClearTouchesBySource(TouchSource.Tuio);
+                Assert.Equal(1, live.TouchCount, "Live touch count compacted to 1 after ClearTouchesBySource");
+                InputReplaySystem.RecordFrame(ref recTouch, in live);
+                expectedTouchHashes[1] = InputReplaySystem.ComputeInputHash(in live);
+
+                // Frame 2: Explicit TouchPhase.Began re-triggered on active finger 10
+                live.BeginFrame();
+                live.Touches[0].Phase = TouchPhase.Began;
+                InputReplaySystem.RecordFrame(ref recTouch, in live);
+                expectedTouchHashes[2] = InputReplaySystem.ComputeInputHash(in live);
+
+                string touchPath = Path.Combine(dir, "touch_edges.brec");
+                Assert.True(InputReplaySystem.SaveToFile(in recTouch, touchPath), "Saved touch edge replay");
+                Assert.True(InputReplaySystem.LoadFromFile(touchPath, out repTouch, out string touchErr), $"Loaded touch edge replay ({touchErr})");
+
+                InputState rep = default;
+                for (int f = 0; f < 3; f++)
+                {
+                    Assert.True(InputReplaySystem.StepReplay(ref repTouch, ref rep), $"Touch replay frame {f}");
+                    Assert.Equal(expectedTouchHashes[f], InputReplaySystem.ComputeInputHash(in rep), $"Touch hash exact match at frame {f}");
+                    if (f == 1)
+                    {
+                        Assert.Equal(1, rep.TouchCount, "Frame 1: disappeared finger compacted out (no phantom Cancelled touch)");
+                        Assert.True(!rep.TryGetTouch(2, 20, out _), "Frame 1: TUIO finger 20 absent");
+                    }
+                    else if (f == 2)
+                    {
+                        Assert.True(rep.TryGetTouch(1, 10, out TouchPoint tp) && tp.Phase == TouchPhase.Began, "Frame 2: TouchPhase.Began preserved on active finger");
+                    }
+                }
+            }
+            finally
+            {
+                repTouch.Dispose();
+                recTouch.Dispose();
+            }
+
+            // 5. Gamepad disconnect/reconnect & InstanceId change reset ButtonsPrev cleanly
+            var recPad = InputRecorder.Create(8);
+            InputReplayer repPad = default;
+            try
+            {
+                ulong[] expectedPadHashes = new ulong[4];
+                InputState live = default;
+
+                // Frame 0: connect id=10, South down (pressed)
+                live.BeginFrame();
+                live.SetGamepadConnected(0, true, 10u);
+                live.SetGamepadButton(0, GamepadButton.South, true);
+                Assert.True(live.IsGamepadButtonPressed(GamepadButton.South, 0), "Live frame 0 South pressed");
+                InputReplaySystem.RecordFrame(ref recPad, in live);
+                expectedPadHashes[0] = InputReplaySystem.ComputeInputHash(in live);
+
+                // Frame 1: disconnect
+                live.BeginFrame();
+                live.SetGamepadConnected(0, false, 0u);
+                InputReplaySystem.RecordFrame(ref recPad, in live);
+                expectedPadHashes[1] = InputReplaySystem.ComputeInputHash(in live);
+
+                // Frame 2: reconnect id=10, South down (must be pressed edge again!)
+                live.BeginFrame();
+                live.SetGamepadConnected(0, true, 10u);
+                live.SetGamepadButton(0, GamepadButton.South, true);
+                Assert.True(live.IsGamepadButtonPressed(GamepadButton.South, 0), "Live frame 2 South pressed on reconnect");
+                InputReplaySystem.RecordFrame(ref recPad, in live);
+                expectedPadHashes[2] = InputReplaySystem.ComputeInputHash(in live);
+
+                // Frame 3: swap directly to new InstanceId=20 with South down (must reset ButtonsPrev -> pressed edge!)
+                live.BeginFrame();
+                live.SetGamepadConnected(0, true, 20u);
+                live.SetGamepadButton(0, GamepadButton.South, true);
+                Assert.True(live.IsGamepadButtonPressed(GamepadButton.South, 0), "Live frame 3 South pressed on InstanceId change");
+                InputReplaySystem.RecordFrame(ref recPad, in live);
+                expectedPadHashes[3] = InputReplaySystem.ComputeInputHash(in live);
+
+                string padPath = Path.Combine(dir, "pad_edges.brec");
+                Assert.True(InputReplaySystem.SaveToFile(in recPad, padPath), "Saved gamepad edge replay");
+                Assert.True(InputReplaySystem.LoadFromFile(padPath, out repPad, out string padErr), $"Loaded gamepad edge replay ({padErr})");
+
+                InputState rep = default;
+                for (int f = 0; f < 4; f++)
+                {
+                    Assert.True(InputReplaySystem.StepReplay(ref repPad, ref rep), $"Pad replay frame {f}");
+                    Assert.Equal(expectedPadHashes[f], InputReplaySystem.ComputeInputHash(in rep), $"Pad hash exact match at frame {f}");
+                    if (f == 0 || f == 2 || f == 3)
+                    {
+                        Assert.True(rep.IsGamepadButtonPressed(GamepadButton.South, 0), $"Replay frame {f}: South pressed edge fires cleanly");
+                    }
+                    else if (f == 1)
+                    {
+                        Assert.Equal((byte)0, rep.GetGamepad(0).Connected, "Replay frame 1: gamepad disconnected");
+                    }
+                }
+            }
+            finally
+            {
+                repPad.Dispose();
+                recPad.Dispose();
+            }
+        }
+        finally
+        {
+            DeleteDirSafe(dir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after InputReplay security & edge-case tests");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after InputReplay security & edge-case tests");
+    }
+
+    private static void TestCaptureErrorPathsAndFailingFfmpeg()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string dir = CreateTempTestDir("cap_errors");
+        var arena = LinearArena.Create(2 * 1024 * 1024);
+        CaptureSystemState* cap = arena.Alloc<CaptureSystemState>(1, 64);
+
+        const int W = 64;
+        const int H = 36;
+        nuint imgBytes = (nuint)(W * H * 4);
+        byte* img = (byte*)NativeMemoryTracker.AlignedAlloc(imgBytes, 64);
+        FillTestPatternRgba(img, W, H, 33);
+
+        try
+        {
+            // Small slot counts (maxPendingScreenshots=4, maxRecorders=1) to verify slot recycling on error paths!
+            CaptureSystem.Start(cap, ref arena, maxPendingScreenshots: 4, maxRecorders: 1);
+
+            // 1. Unwritable screenshot path (target path is an existing directory) across 6 requests (> maxPendingScreenshots=4)
+            string existingDirAsFile = Path.Combine(dir, "existing_dir_target");
+            Directory.CreateDirectory(existingDirAsFile);
+
+            for (int i = 0; i < 6; i++)
+            {
+                CaptureRequestHandle badH = CaptureSystem.CaptureRgbaAsync(cap, img, W, H, existingDirAsFile.AsSpan(), userTag: (ulong)(500 + i));
+                Assert.True(badH.IsValid, $"Failed screenshot request {i} allocated recycled slot");
+                Assert.True(CaptureSystem.WaitForIdle(cap, 10000), $"Worker finished failed screenshot {i}");
+
+                bool sawErr = false;
+                while (CaptureSystem.PollCompleted(cap, out CaptureResult res))
+                {
+                    if (res.RequestHandle == badH)
+                    {
+                        Assert.True(!res.IsSuccess, $"Unwritable screenshot {i} returned failure status");
+                        Assert.Equal((byte)CaptureStatus.IoError, (byte)res.Status, $"Unwritable screenshot {i} status is IoError");
+                        Assert.Equal((ulong)(500 + i), res.UserTag, $"Failed screenshot {i} preserved UserTag");
+                        sawErr = true;
+                    }
+                }
+
+                Assert.True(sawErr, $"Failed screenshot {i} delivered CaptureResult");
+            }
+
+            // Confirm recycled screenshot slot still produces a valid PNG
+            string goodShot = Path.Combine(dir, "after_errors.png");
+            CaptureRequestHandle goodH = CaptureSystem.CaptureRgbaAsync(cap, img, W, H, goodShot.AsSpan());
+            Assert.True(goodH.IsValid, "Valid screenshot after error loop allocated slot");
+            Assert.True(CaptureSystem.WaitForIdle(cap, 10000), "Valid screenshot finished");
+            bool sawGood = false;
+            while (CaptureSystem.PollCompleted(cap, out CaptureResult res))
+            {
+                if (res.RequestHandle == goodH && res.IsSuccess)
+                {
+                    sawGood = true;
+                }
+            }
+
+            Assert.True(sawGood && File.Exists(goodShot), "Valid screenshot succeeded after error path slot recycling");
+
+            // 2. Video error path with AllowFallback == 0 and absent ffmpeg recycles the sole recorder slot (maxRecorders=1)
+            CaptureSystem.SetFfmpegOverrideForTest(forceAbsent: true);
+            string noFbClip = Path.Combine(dir, "no_fallback.mp4");
+            VideoRecordOptions noFbOpt = VideoRecordOptions.CreateDefault(noFbClip.AsSpan(), fps: 10);
+            noFbOpt.AllowFallback = 0;
+            VideoRecorderHandle vh1 = CaptureSystem.StartVideoRecording(cap, in noFbOpt);
+            Assert.True(vh1.IsValid, "Video recorder slot allocated");
+            CaptureSystem.SubmitVideoFrameRgba(cap, vh1, img, W, H, 0.0);
+            Assert.True(CaptureSystem.StopVideoRecording(cap, vh1), "StopVideoRecording accepted");
+            Assert.True(CaptureSystem.WaitForIdle(cap, 10000), "Video error stop completed");
+
+            bool sawVidErr = false;
+            while (CaptureSystem.PollCompleted(cap, out CaptureResult res))
+            {
+                if (res.OpKind == CaptureOpKind.VideoFinalized && res.RecorderHandle == vh1)
+                {
+                    Assert.True(!res.IsSuccess, "AllowFallback=0 with absent ffmpeg returns failed CaptureResult");
+                    Assert.Equal((byte)CaptureStatus.EncodeError, (byte)res.Status, "AllowFallback=0 failure status is EncodeError");
+                    sawVidErr = true;
+                }
+            }
+
+            Assert.True(sawVidErr, "Video error CaptureResult delivered");
+
+            // 3. Failing ffmpeg executable cleans up partial .mp4 and seamlessly falls back to contact sheet + manifest
+            string failingExe = ResolveCrossPlatformFailingExecutable(dir);
+            CaptureSystem.SetFfmpegOverrideForTest(forceAbsent: false, customPath: failingExe);
+
+            string failClip = Path.Combine(dir, "fail_ffmpeg_fallback.mp4");
+            File.WriteAllBytes(failClip, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }); // simulate partial corrupt output
+
+            VideoRecordOptions fbOpt = VideoRecordOptions.CreateDefault(failClip.AsSpan(), fps: 10);
+            fbOpt.AllowFallback = 1;
+            fbOpt.ContactSheetColumns = 2;
+            fbOpt.ContactSheetTileWidth = 64;
+            fbOpt.ContactSheetTileHeight = 36;
+            VideoRecorderHandle vh2 = CaptureSystem.StartVideoRecording(cap, in fbOpt);
+            Assert.True(vh2.IsValid, "Recycled sole recorder slot allocated for failing-ffmpeg fallback test");
+
+            for (int f = 0; f < 4; f++)
+            {
+                FillTestPatternRgba(img, W, H, (byte)(f * 25));
+                CaptureSystem.SubmitVideoFrameRgba(cap, vh2, img, W, H, f * 0.1);
+            }
+
+            Assert.True(CaptureSystem.StopVideoRecording(cap, vh2), "StopVideoRecording accepted for failing ffmpeg");
+            Assert.True(CaptureSystem.WaitForIdle(cap, 20000), "Failing ffmpeg finalize completed");
+
+            bool sawFallback = false;
+            while (CaptureSystem.PollCompleted(cap, out CaptureResult res))
+            {
+                if (res.OpKind == CaptureOpKind.VideoFinalized && res.RecorderHandle == vh2)
+                {
+                    Assert.True(res.IsSuccess, $"Failing ffmpeg fell back cleanly ({res.Error})");
+                    Assert.Equal((byte)0, res.UsedFfmpeg, "UsedFfmpeg == 0 after failing ffmpeg");
+                    Assert.Equal((byte)1, res.UsedFallback, "UsedFallback == 1 after failing ffmpeg");
+                    Assert.Equal(4, res.FramesCaptured, "All 4 frames preserved in fallback");
+                    Assert.True(File.Exists(res.ContactSheetPath.ToString()), "Fallback contact sheet written");
+                    Assert.True(File.Exists(res.ManifestPath.ToString()), "Fallback manifest written");
+                    sawFallback = true;
+                }
+            }
+
+            Assert.True(sawFallback, "Failing ffmpeg fallback completion polled");
+            Assert.True(!File.Exists(failClip), "NO partial/corrupt .mp4 left on disk after ffmpeg failure");
+
+            // 4. Failing ffmpeg with AllowFallback == 0 also deletes partial .mp4 and recycles slot
+            string failNoFbClip = Path.Combine(dir, "fail_ffmpeg_nofb.mp4");
+            File.WriteAllBytes(failNoFbClip, new byte[] { 0xBA, 0xAD, 0xF0, 0x0D });
+            VideoRecordOptions failNoFbOpt = VideoRecordOptions.CreateDefault(failNoFbClip.AsSpan(), fps: 10);
+            failNoFbOpt.AllowFallback = 0;
+            VideoRecorderHandle vh3 = CaptureSystem.StartVideoRecording(cap, in failNoFbOpt);
+            Assert.True(vh3.IsValid, "Recorder slot recycled again for AllowFallback=0 failing-ffmpeg test");
+            CaptureSystem.SubmitVideoFrameRgba(cap, vh3, img, W, H, 0.0);
+            CaptureSystem.SubmitVideoFrameRgba(cap, vh3, img, W, H, 0.1);
+            CaptureSystem.StopVideoRecording(cap, vh3);
+            Assert.True(CaptureSystem.WaitForIdle(cap, 20000), "AllowFallback=0 failing ffmpeg completed");
+
+            bool sawFailNoFb = false;
+            while (CaptureSystem.PollCompleted(cap, out CaptureResult res))
+            {
+                if (res.OpKind == CaptureOpKind.VideoFinalized && res.RecorderHandle == vh3)
+                {
+                    Assert.Equal((byte)CaptureStatus.EncodeError, (byte)res.Status, "AllowFallback=0 failing ffmpeg returns EncodeError");
+                    sawFailNoFb = true;
+                }
+            }
+
+            Assert.True(sawFailNoFb, "AllowFallback=0 failing ffmpeg result polled");
+            Assert.True(!File.Exists(failNoFbClip), "NO partial/corrupt .mp4 left on disk when AllowFallback=0 ffmpeg fails");
+        }
+        finally
+        {
+            CaptureSystem.ClearFfmpegOverrideForTest();
+            CaptureSystem.Stop(cap);
+            NativeMemoryTracker.AlignedFree(img, imgBytes);
+            arena.Dispose();
+            DeleteDirSafe(dir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after capture error-path & failing-ffmpeg tests");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after capture error-path & failing-ffmpeg tests");
+    }
+
+    private static void TestAgentSessionHeadlessCadenceAndEdgeCases()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        string dir = CreateTempTestDir("agent_edges");
+        var arena = LinearArena.Create(4 * 1024 * 1024);
+        CaptureSystemState* cap = arena.Alloc<CaptureSystemState>(1, 64);
+        AgentTestSession* session = arena.Alloc<AgentTestSession>(1, 64);
+
+        const int W = 96;
+        const int H = 54;
+        nuint imgBytes = (nuint)(W * H * 4);
+        byte* img = (byte*)NativeMemoryTracker.AlignedAlloc(imgBytes, 64);
+
+        CaptureSystem.SetFfmpegOverrideForTest(forceAbsent: true);
+
+        try
+        {
+            CaptureSystem.Start(cap, ref arena, maxRecorders: 1);
+
+            // 1. Headless video FPS cadence (fps=30, seconds=0.5 in fixed_fps=60 starting at_frame=10 -> 15 frames, t0=0.0s)
+            //    + headless screenshot resize (32x18) + out-of-order consecutive key_hold on same key
+            string cadenceScriptPath = Path.Combine(dir, "cadence_and_holds.json");
+            File.WriteAllText(cadenceScriptPath, """
+                {
+                  "name": "cadence_and_holds",
+                  "fixed_fps": 60,
+                  "actions": [
+                    { "at_frame": 10, "type": "key_hold", "key": "W", "duration_frames": 5 },
+                    { "at_frame": 5, "type": "key_hold", "key": "W", "duration_frames": 5 },
+                    { "at_frame": 5, "type": "screenshot", "path": "resized_shot.png", "width": 32, "height": 18 },
+                    { "at_frame": 10, "type": "start_video", "path": "paced.mp4", "fps": 30, "seconds": 0.5, "width": 48, "height": 28 },
+                    { "at_frame": 60, "type": "exit" }
+                  ]
+                }
+                """);
+
+            string[] args1 = { "--agent-test", cadenceScriptPath, "--capture-out", dir };
+            Assert.True(AgentCaptureSystem.ParseArgsAndEnv(args1, out AgentCaptureConfig cfg1, out string err1), $"Parsed cadence args ({err1})");
+            Assert.True(AgentCaptureSystem.StartSession(session, cap, in cfg1, log: null, out string sErr1), $"Started cadence session ({sErr1})");
+
+            InputState inp = default;
+            for (int f = 0; f < 65 && session->ShouldExit == 0; f++)
+            {
+                AgentCaptureSystem.ApplyInputForFrame(session, ref inp);
+                if (f >= 5 && f < 15)
+                {
+                    Assert.True(inp.IsKeyDown(KeyCode.W), $"Out-of-order consecutive key_hold keeps W held continuously at frame {f}");
+                }
+                else if (f == 15)
+                {
+                    Assert.True(!inp.IsKeyDown(KeyCode.W) && inp.IsKeyReleased(KeyCode.W), "W released cleanly at frame 15 after consecutive holds");
+                }
+
+                FillTestPatternRgba(img, W, H, (byte)(f * 9));
+                AgentCaptureSystem.PostRenderFrameHeadlessRgba(session, img, W, H, session->FixedDeltaTime);
+            }
+
+            Assert.Equal((byte)1, session->ShouldExit, "Cadence script exited cleanly");
+            AgentCaptureSystem.StopSession(session);
+
+            // Verify resized headless screenshot dimensions
+            string resizedPath = Path.Combine(dir, "resized_shot.png");
+            Assert.True(File.Exists(resizedPath), "Headless resized screenshot exists");
+            ImageResult decShot = ImageResult.FromMemory(File.ReadAllBytes(resizedPath), ColorComponents.RedGreenBlueAlpha);
+            Assert.Equal(32, decShot.Width, "Headless screenshot resized to requested width 32");
+            Assert.Equal(18, decShot.Height, "Headless screenshot resized to requested height 18");
+
+            // Verify paced video manifest: ~15 frames (exact 15 at 30fps for 0.5s), resized 48x28, 0.0s relative timestamp
+            Assert.True(session->LastManifestPath.Length > 0 && File.Exists(session->LastManifestPath.ToString()), "Paced clip manifest exists");
+            using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(session->LastManifestPath.ToString())))
+            {
+                int captured = doc.RootElement.GetProperty("frames_captured").GetInt32();
+                Assert.Equal(15, captured, $"Expected 15 frames for 30fps x 0.5s at 60Hz (not 30 or 50), got {captured}");
+                Assert.Equal(48, doc.RootElement.GetProperty("width").GetInt32(), "Headless video resized width 48");
+                Assert.Equal(28, doc.RootElement.GetProperty("height").GetInt32(), "Headless video resized height 28");
+
+                JsonElement framesArr = doc.RootElement.GetProperty("frames");
+                Assert.True(framesArr.GetArrayLength() == 15, "Manifest lists all 15 frames");
+                double t0 = framesArr[0].GetProperty("timestamp_seconds").GetDouble();
+                double t1 = framesArr[1].GetProperty("timestamp_seconds").GetDouble();
+                Assert.True(Math.Abs(t0) < 1e-4, $"First video frame timestamp must start at 0.0s (not session time 0.1667s), got {t0}");
+                Assert.True(t1 > 0.025 && t1 < 0.045, $"Second video frame timestamp at ~1/30s (~0.0333s), got {t1}");
+            }
+
+            // 2. Failed CLI --record-video start (all recorder slots busy) increments VideosFailed and auto-exits without hanging
+            string hogClip = Path.Combine(dir, "hog.mp4");
+            VideoRecordOptions hogOpt = VideoRecordOptions.CreateDefault(hogClip.AsSpan(), fps: 10);
+            VideoRecorderHandle hogHandle = CaptureSystem.StartVideoRecording(cap, in hogOpt);
+            Assert.True(hogHandle.IsValid, "External recorder occupied the sole recorder slot");
+            try
+            {
+                string[] failCliArgs = { "--record-video", "cli_blocked.mp4", "--capture-out", dir, "--deterministic-capture=false" };
+                Assert.True(AgentCaptureSystem.ParseArgsAndEnv(failCliArgs, out AgentCaptureConfig failCliCfg, out _), "Parsed blocked CLI video args");
+                Assert.True(AgentCaptureSystem.StartSession(session, cap, in failCliCfg, log: null, out _), "Started blocked CLI video session");
+                Assert.Equal((byte)0, session->DeterministicMode, "StartSession honors explicit --deterministic-capture=false even with --record-video");
+
+                for (int f = 0; f < 5 && session->ShouldExit == 0; f++)
+                {
+                    AgentCaptureSystem.PostRenderFrameHeadlessRgba(session, img, W, H, 1f / 60f);
+                }
+
+                Assert.Equal(1, session->VideosFailed, "Failed CLI video start incremented VideosFailed");
+                Assert.Equal((byte)1, session->CliVideoCompleted, "Failed CLI video start set CliVideoCompleted");
+                Assert.Equal((byte)1, session->ShouldExit, "Failed CLI video start auto-exited cleanly instead of hanging");
+                AgentCaptureSystem.StopSession(session);
+            }
+            finally
+            {
+                CaptureSystem.CancelVideoRecording(cap, hogHandle);
+                CaptureSystem.WaitForIdle(cap, 10000);
+                while (CaptureSystem.PollCompleted(cap, out _))
+                {
+                }
+            }
+
+            // 3. Replay EOF advances InputState edges & releases held inputs cleanly (never repeats pressed edge forever)
+            string eofRecPath = Path.Combine(dir, "eof_replay.brec");
+            var eofRec = InputRecorder.Create(8, fixedTickHz: 60u);
+            try
+            {
+                InputState recIn = default;
+                recIn.BeginFrame();
+                recIn.SetKey(KeyCode.W, true); // frame 0: W pressed
+                InputReplaySystem.RecordFrame(ref eofRec, in recIn);
+
+                recIn.BeginFrame();
+                recIn.SetKey(KeyCode.W, true); // frame 1: W held
+                InputReplaySystem.RecordFrame(ref eofRec, in recIn);
+
+                Assert.True(InputReplaySystem.SaveToFile(in eofRec, eofRecPath), "Saved 2-frame replay for EOF test");
+            }
+            finally
+            {
+                eofRec.Dispose();
+            }
+
+            string[] eofArgs = { "--replay-input", eofRecPath, "--exit-after-frames", "5" };
+            Assert.True(AgentCaptureSystem.ParseArgsAndEnv(eofArgs, out AgentCaptureConfig eofCfg, out _), "Parsed replay EOF args");
+            Assert.True(AgentCaptureSystem.StartSession(session, cap, in eofCfg, log: null, out _), "Started replay EOF session");
+
+            InputState eofIn = default;
+            // Frame 0: pressed
+            AgentCaptureSystem.ApplyInputForFrame(session, ref eofIn);
+            Assert.True(eofIn.IsKeyPressed(KeyCode.W) && eofIn.IsKeyDown(KeyCode.W), "Replay frame 0: W pressed");
+
+            // Frame 1: held
+            AgentCaptureSystem.ApplyInputForFrame(session, ref eofIn);
+            Assert.True(!eofIn.IsKeyPressed(KeyCode.W) && eofIn.IsKeyDown(KeyCode.W), "Replay frame 1: W held");
+
+            // Frame 2 (EOF): edges advanced & held key released cleanly
+            AgentCaptureSystem.ApplyInputForFrame(session, ref eofIn);
+            Assert.True(!eofIn.IsKeyDown(KeyCode.W) && eofIn.IsKeyReleased(KeyCode.W) && !eofIn.IsKeyPressed(KeyCode.W), "Replay EOF frame 2: W released cleanly");
+
+            // Frame 3 (EOF + 1): release edge cleared, no stuck state
+            AgentCaptureSystem.ApplyInputForFrame(session, ref eofIn);
+            Assert.True(!eofIn.IsKeyDown(KeyCode.W) && !eofIn.IsKeyReleased(KeyCode.W) && !eofIn.IsKeyPressed(KeyCode.W), "Replay EOF+1 frame 3: edges cleared");
+
+            AgentCaptureSystem.StopSession(session);
+        }
+        finally
+        {
+            AgentCaptureSystem.StopSession(session);
+            CaptureSystem.Stop(cap);
+            CaptureSystem.ClearFfmpegOverrideForTest();
+            NativeMemoryTracker.AlignedFree(img, imgBytes);
+            arena.Dispose();
+            DeleteDirSafe(dir);
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after AgentTestSession cadence & edge-case tests");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after AgentTestSession cadence & edge-case tests");
     }
 
     private static void TestGpuReadbackAndCaptureEndToEnd()

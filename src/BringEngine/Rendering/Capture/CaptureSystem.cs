@@ -765,6 +765,21 @@ public static unsafe class CaptureSystem
         uint height,
         ReadOnlySpan<char> outputPath,
         ulong userTag = 0UL)
+        => CaptureRgbaAsync(state, rgbaPtr, width, height, outputPath, desiredWidth: 0u, desiredHeight: 0u, userTag: userTag);
+
+    /// <summary>
+    /// Copies (and optionally resizes) an RGBA8 pixel buffer into native capture memory and encodes it to PNG
+    /// asynchronously on <c>BringEngine.CaptureWorker</c> (headless-safe, 0 GC allocations on the calling thread).
+    /// </summary>
+    public static CaptureRequestHandle CaptureRgbaAsync(
+        CaptureSystemState* state,
+        byte* rgbaPtr,
+        uint width,
+        uint height,
+        ReadOnlySpan<char> outputPath,
+        uint desiredWidth,
+        uint desiredHeight,
+        ulong userTag = 0UL)
     {
         if (state == null || Volatile.Read(ref state->Active) == 0 || rgbaPtr == null || width == 0u || height == 0u || outputPath.IsEmpty)
         {
@@ -776,7 +791,9 @@ public static unsafe class CaptureSystem
             return CaptureRequestHandle.Invalid;
         }
 
-        ulong byteCount64 = (ulong)width * (ulong)height * 4UL;
+        uint outW = desiredWidth > 0u ? Math.Clamp(desiredWidth, 1u, (uint)PngEncoder.MaxImageExtent) : width;
+        uint outH = desiredHeight > 0u ? Math.Clamp(desiredHeight, 1u, (uint)PngEncoder.MaxImageExtent) : height;
+        ulong byteCount64 = (ulong)outW * (ulong)outH * 4UL;
         if (byteCount64 == 0UL || byteCount64 > int.MaxValue)
         {
             return CaptureRequestHandle.Invalid;
@@ -788,8 +805,16 @@ public static unsafe class CaptureSystem
             return CaptureRequestHandle.Invalid;
         }
 
-        Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, byteCount64);
-        return EnqueueScreenshotWithOwnedBuffer(state, copyPtr, allocSize, width, height, outputPath, userTag, existingSlotIdx: -1, existingHandle: CaptureRequestHandle.Invalid);
+        if (outW == width && outH == height)
+        {
+            Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, byteCount64);
+        }
+        else
+        {
+            RgbaImageOps.ResizeRgba(rgbaPtr, (int)width, (int)height, copyPtr, (int)outW, (int)outH);
+        }
+
+        return EnqueueScreenshotWithOwnedBuffer(state, copyPtr, allocSize, outW, outH, outputPath, userTag, existingSlotIdx: -1, existingHandle: CaptureRequestHandle.Invalid);
     }
 
     /// <summary>
@@ -1033,7 +1058,13 @@ public static unsafe class CaptureSystem
                 continue;
             }
 
-            byte* copyPtr = RentPixelBuffer(state, (nuint)byteCount64, out nuint allocSize);
+            uint outW = due.Width > 0u ? Math.Clamp(due.Width, 1u, (uint)PngEncoder.MaxImageExtent) : width;
+            uint outH = due.Height > 0u ? Math.Clamp(due.Height, 1u, (uint)PngEncoder.MaxImageExtent) : height;
+            ulong outBytes64 = (ulong)outW * (ulong)outH * 4UL;
+            nuint allocSize = 0;
+            byte* copyPtr = outBytes64 > 0UL && outBytes64 <= int.MaxValue
+                ? RentPixelBuffer(state, (nuint)outBytes64, out allocSize)
+                : null;
             if (copyPtr == null)
             {
                 EnqueueDoneRequest(state, (int)slotIdx, new CaptureResult
@@ -1048,14 +1079,22 @@ public static unsafe class CaptureSystem
                 continue;
             }
 
-            Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, byteCount64);
+            if (outW == width && outH == height)
+            {
+                Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, outBytes64);
+            }
+            else
+            {
+                RgbaImageOps.ResizeRgba(rgbaPtr, (int)width, (int)height, copyPtr, (int)outW, (int)outH);
+            }
+
             int pathLen = DecodeUtf8ToChars(in due.OutputPath, pathChars);
             CaptureRequestHandle queued = EnqueueScreenshotWithOwnedBuffer(
                 state,
                 copyPtr,
                 allocSize,
-                width,
-                height,
+                outW,
+                outH,
                 pathChars.Slice(0, pathLen),
                 due.UserTag,
                 existingSlotIdx: (int)slotIdx,
@@ -1161,7 +1200,8 @@ public static unsafe class CaptureSystem
 
         if (sanitized.MaxFrames == 0 && sanitized.MaxDurationSeconds > 0f)
         {
-            sanitized.MaxFrames = Math.Max(1, (int)MathF.Ceiling(sanitized.MaxDurationSeconds * sanitized.Fps));
+            double framesD = Math.Ceiling((double)sanitized.MaxDurationSeconds * sanitized.Fps);
+            sanitized.MaxFrames = (int)Math.Clamp(framesD, 1.0, 1_000_000_000.0);
         }
 
         int slotIdx = -1;
@@ -1247,7 +1287,7 @@ public static unsafe class CaptureSystem
             return false;
         }
 
-        if (!ShouldCaptureTimedFrame(state, idx, handle.Generation, deltaTime, out uint targetW, out uint targetH, out double timestamp, out bool hitAutoStop))
+        if (!TryPrepareTimedVideoFrame(state, idx, handle.Generation, deltaTime, out uint targetW, out uint targetH, out double timestamp, out double nextElapsed, out double nextAccum, out bool hitAutoStop))
         {
             if (hitAutoStop)
             {
@@ -1287,7 +1327,107 @@ public static unsafe class CaptureSystem
             return false;
         }
 
-        bool queued = EnqueueVideoFrameWithOwnedBuffer(state, idx, handle, pixelPtr, allocSize, outW, outH, timestamp, out bool reachedLimit);
+        bool queued = EnqueueVideoFrameWithOwnedBuffer(
+            state,
+            idx,
+            handle,
+            pixelPtr,
+            allocSize,
+            outW,
+            outH,
+            timestamp,
+            commitTimedState: true,
+            nextElapsed,
+            nextAccum,
+            out bool reachedLimit);
+        if (reachedLimit || hitAutoStop)
+        {
+            StopVideoRecording(state, handle);
+        }
+
+        return queued;
+    }
+
+    /// <summary>
+    /// Headless RGBA8 equivalent of <see cref="CaptureVideoFrame"/> sharing identical FPS cadence,
+    /// <see cref="VideoRecordOptions.MaxDurationSeconds"/>/<see cref="VideoRecordOptions.MaxFrames"/> auto-stop,
+    /// 0.0-relative video timestamps, backpressure policy, and optional software resizing (0 GC allocations).
+    /// </summary>
+    public static bool CaptureVideoFrameRgba(
+        CaptureSystemState* state,
+        VideoRecorderHandle handle,
+        byte* rgbaPtr,
+        uint width,
+        uint height,
+        float deltaTime)
+    {
+        if (state == null || Volatile.Read(ref state->Active) == 0 || !handle.IsValid || rgbaPtr == null || width == 0u || height == 0u)
+        {
+            return false;
+        }
+
+        if (width > PngEncoder.MaxImageExtent || height > PngEncoder.MaxImageExtent)
+        {
+            return false;
+        }
+
+        uint idx = handle.Index;
+        if (idx >= (uint)state->MaxRecorders)
+        {
+            return false;
+        }
+
+        if (!TryPrepareTimedVideoFrame(state, idx, handle.Generation, deltaTime, out uint targetW, out uint targetH, out double timestamp, out double nextElapsed, out double nextAccum, out bool hitAutoStop))
+        {
+            if (hitAutoStop)
+            {
+                StopVideoRecording(state, handle);
+            }
+
+            return false;
+        }
+
+        uint outW = targetW > 0u ? Math.Clamp(targetW, 1u, (uint)PngEncoder.MaxImageExtent) : width;
+        uint outH = targetH > 0u ? Math.Clamp(targetH, 1u, (uint)PngEncoder.MaxImageExtent) : height;
+        ulong neededBytes64 = (ulong)outW * (ulong)outH * 4UL;
+        if (neededBytes64 == 0UL || neededBytes64 > int.MaxValue)
+        {
+            return false;
+        }
+
+        if (!WaitOrDropForVideoBackpressure(state, idx, handle.Generation))
+        {
+            return false;
+        }
+
+        byte* copyPtr = RentPixelBuffer(state, (nuint)neededBytes64, out nuint allocSize);
+        if (copyPtr == null)
+        {
+            return false;
+        }
+
+        if (outW == width && outH == height)
+        {
+            Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, neededBytes64);
+        }
+        else
+        {
+            RgbaImageOps.ResizeRgba(rgbaPtr, (int)width, (int)height, copyPtr, (int)outW, (int)outH);
+        }
+
+        bool queued = EnqueueVideoFrameWithOwnedBuffer(
+            state,
+            idx,
+            handle,
+            copyPtr,
+            allocSize,
+            outW,
+            outH,
+            timestamp,
+            commitTimedState: true,
+            nextElapsed,
+            nextAccum,
+            out bool reachedLimit);
         if (reachedLimit || hitAutoStop)
         {
             StopVideoRecording(state, handle);
@@ -1350,7 +1490,19 @@ public static unsafe class CaptureSystem
         }
 
         Buffer.MemoryCopy(rgbaPtr, copyPtr, allocSize, byteCount64);
-        bool queued = EnqueueVideoFrameWithOwnedBuffer(state, idx, handle, copyPtr, allocSize, width, height, timestampSeconds, out bool reachedLimit);
+        bool queued = EnqueueVideoFrameWithOwnedBuffer(
+            state,
+            idx,
+            handle,
+            copyPtr,
+            allocSize,
+            width,
+            height,
+            timestampSeconds,
+            commitTimedState: false,
+            nextElapsed: 0.0,
+            nextAccum: 0.0,
+            out bool reachedLimit);
         if (reachedLimit)
         {
             StopVideoRecording(state, handle);
@@ -1592,7 +1744,7 @@ public static unsafe class CaptureSystem
         return handle;
     }
 
-    private static bool ShouldCaptureTimedFrame(
+    private static bool TryPrepareTimedVideoFrame(
         CaptureSystemState* state,
         uint idx,
         uint expectedGen,
@@ -1600,11 +1752,15 @@ public static unsafe class CaptureSystem
         out uint targetW,
         out uint targetH,
         out double timestamp,
+        out double nextElapsed,
+        out double nextAccum,
         out bool hitAutoStop)
     {
         targetW = 0u;
         targetH = 0u;
         timestamp = 0.0;
+        nextElapsed = 0.0;
+        nextAccum = 0.0;
         hitAutoStop = false;
 
         double dt = float.IsFinite(deltaTime) && deltaTime > 0f ? deltaTime : 0.0;
@@ -1627,52 +1783,58 @@ public static unsafe class CaptureSystem
 
             double frameInterval = 1.0 / Math.Max(1, meta.TargetFps);
 
+            // Do NOT mutate HasCapturedFirstFrame / ElapsedSeconds / AccumulatorSeconds when a frame is due
+            // until the GPU/RGBA readback actually succeeds and is committed in EnqueueVideoFrameWithOwnedBuffer.
             if (meta.HasCapturedFirstFrame == 0)
             {
-                meta.HasCapturedFirstFrame = 1;
-                meta.ElapsedSeconds = 0.0;
-                meta.AccumulatorSeconds = 0.0;
                 targetW = meta.TargetWidth;
                 targetH = meta.TargetHeight;
                 timestamp = 0.0;
+                nextElapsed = 0.0;
+                nextAccum = 0.0;
                 return true;
             }
 
-            meta.ElapsedSeconds += dt;
-            meta.AccumulatorSeconds += dt;
+            double candidateElapsed = meta.ElapsedSeconds + dt;
+            double candidateAccum = meta.AccumulatorSeconds + dt;
 
-            if (meta.MaxDurationSeconds > 0f && meta.ElapsedSeconds >= meta.MaxDurationSeconds + 1e-6)
+            if (meta.MaxDurationSeconds > 0f && candidateElapsed >= meta.MaxDurationSeconds + 1e-6)
             {
+                meta.ElapsedSeconds = candidateElapsed;
                 meta.AutoStopTriggered = 1;
                 hitAutoStop = true;
                 return false;
             }
 
-            if (meta.AccumulatorSeconds + 1e-6 < frameInterval)
+            if (candidateAccum + 1e-6 < frameInterval)
             {
+                meta.ElapsedSeconds = candidateElapsed;
+                meta.AccumulatorSeconds = candidateAccum;
                 return false;
             }
 
             if (meta.TimingMode == VideoTimingMode.DeterministicFixedStep)
             {
-                meta.AccumulatorSeconds -= frameInterval;
-                if (meta.AccumulatorSeconds < 0.0)
+                candidateAccum -= frameInterval;
+                if (candidateAccum < 0.0)
                 {
-                    meta.AccumulatorSeconds = 0.0;
+                    candidateAccum = 0.0;
                 }
-                else if (meta.AccumulatorSeconds > frameInterval)
+                else if (candidateAccum > frameInterval)
                 {
-                    meta.AccumulatorSeconds %= frameInterval;
+                    candidateAccum %= frameInterval;
                 }
             }
             else
             {
-                meta.AccumulatorSeconds %= frameInterval;
+                candidateAccum %= frameInterval;
             }
 
             targetW = meta.TargetWidth;
             targetH = meta.TargetHeight;
             timestamp = meta.FramesSubmitted * frameInterval;
+            nextElapsed = candidateElapsed;
+            nextAccum = candidateAccum;
             return true;
         }
         finally
@@ -1753,6 +1915,9 @@ public static unsafe class CaptureSystem
         uint width,
         uint height,
         double timestampSeconds,
+        bool commitTimedState,
+        double nextElapsed,
+        double nextAccum,
         out bool reachedLimit)
     {
         reachedLimit = false;
@@ -1766,6 +1931,13 @@ public static unsafe class CaptureSystem
             ReleaseSpinLock(ref state->SlotLock.Value);
             ReturnPixelBuffer(state, pixelPtr, pixelAllocSize);
             return false;
+        }
+
+        if (commitTimedState)
+        {
+            meta.HasCapturedFirstFrame = 1;
+            meta.ElapsedSeconds = nextElapsed;
+            meta.AccumulatorSeconds = nextAccum;
         }
 
         frameIndex = meta.FramesSubmitted++;
@@ -1872,6 +2044,13 @@ public static unsafe class CaptureSystem
                 }
             }
 
+            // Revert State == 2 back to 1 if stop could not be enqueued so slot is never permanently stuck
+            AcquireSpinLock(ref state->SlotLock.Value);
+            if (state->RecorderSlots[idx].Generation == handle.Generation && state->RecorderSlots[idx].State == 2)
+            {
+                state->RecorderSlots[idx].State = 1;
+            }
+            ReleaseSpinLock(ref state->SlotLock.Value);
             return false;
         }
 
@@ -1951,6 +2130,19 @@ public static unsafe class CaptureSystem
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ReleaseWorkItemPixelBuffer(CaptureSystemState* state, ref CaptureWorkItem item)
+    {
+        if (item.PixelPtr != null && item.PixelAllocSize > 0)
+        {
+            byte* ptr = item.PixelPtr;
+            nuint allocSize = item.PixelAllocSize;
+            item.PixelPtr = null;
+            item.PixelAllocSize = 0;
+            ReturnPixelBuffer(state, ptr, allocSize);
+        }
+    }
+
     private static void WorkerEntry(object? arg)
     {
         CaptureSystemState* state = (CaptureSystemState*)(nint)arg!;
@@ -1969,14 +2161,11 @@ public static unsafe class CaptureSystem
                 didWork = true;
                 try
                 {
-                    ProcessWorkItem(state, recorders, in item);
+                    ProcessWorkItem(state, recorders, ref item);
                 }
                 catch (Exception ex)
                 {
-                    if (item.PixelPtr != null && item.PixelAllocSize > 0)
-                    {
-                        ReturnPixelBuffer(state, item.PixelPtr, item.PixelAllocSize);
-                    }
+                    ReleaseWorkItemPixelBuffer(state, ref item);
 
                     if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
                     {
@@ -2016,18 +2205,18 @@ public static unsafe class CaptureSystem
         }
     }
 
-    private static void ProcessWorkItem(CaptureSystemState* state, ManagedVideoSession[] recorders, in CaptureWorkItem item)
+    private static void ProcessWorkItem(CaptureSystemState* state, ManagedVideoSession[] recorders, ref CaptureWorkItem item)
     {
         switch (item.Kind)
         {
             case CaptureWorkKind.Screenshot:
-                ExecuteScreenshotWork(state, in item);
+                ExecuteScreenshotWork(state, ref item);
                 break;
             case CaptureWorkKind.VideoStart:
                 ExecuteVideoStartWork(state, ref recorders[item.SlotIndex], in item);
                 break;
             case CaptureWorkKind.VideoFrame:
-                ExecuteVideoFrameWork(state, ref recorders[item.SlotIndex], in item);
+                ExecuteVideoFrameWork(state, ref recorders[item.SlotIndex], ref item);
                 break;
             case CaptureWorkKind.VideoStop:
                 ExecuteVideoStopWork(state, ref recorders[item.SlotIndex], in item);
@@ -2035,9 +2224,10 @@ public static unsafe class CaptureSystem
         }
     }
 
-    private static void ExecuteScreenshotWork(CaptureSystemState* state, in CaptureWorkItem item)
+    private static void ExecuteScreenshotWork(CaptureSystemState* state, ref CaptureWorkItem item)
     {
         int slotIdx = item.SlotIndex;
+        bool enqueued = false;
         try
         {
             bool cancelled = Volatile.Read(ref state->ShutdownFlag) != 0 ||
@@ -2054,6 +2244,7 @@ public static unsafe class CaptureSystem
                     Height = item.Height,
                     OutputPath = item.OutputPath,
                 });
+                enqueued = true;
                 return;
             }
 
@@ -2084,13 +2275,33 @@ public static unsafe class CaptureSystem
                 OutputPath = item.OutputPath,
                 Error = ok ? default : FixedString256.From("Failed to encode or write PNG screenshot."),
             });
+            enqueued = true;
+        }
+        catch (Exception ex)
+        {
+            if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
+                LogSystem.Error(state->Log, $"Screenshot worker exception: {ex.Message}");
+            }
+
+            if (!enqueued)
+            {
+                EnqueueDoneRequest(state, slotIdx, new CaptureResult
+                {
+                    RequestHandle = item.RequestHandle,
+                    OpKind = CaptureOpKind.Screenshot,
+                    Status = CaptureStatus.EncodeError,
+                    UserTag = item.UserTag,
+                    Width = item.Width,
+                    Height = item.Height,
+                    OutputPath = item.OutputPath,
+                    Error = FixedString256.From(ex.Message),
+                });
+            }
         }
         finally
         {
-            if (item.PixelPtr != null && item.PixelAllocSize > 0)
-            {
-                ReturnPixelBuffer(state, item.PixelPtr, item.PixelAllocSize);
-            }
+            ReleaseWorkItemPixelBuffer(state, ref item);
         }
     }
 
@@ -2099,63 +2310,79 @@ public static unsafe class CaptureSystem
         CleanupManagedRecorderNativeAndProcess(ref rec);
 
         VideoRecordOptions opt = item.VideoOptions;
-        string rawOut = opt.OutputPath.ToString().Trim();
-        ResolveVideoOutputPaths(rawOut, opt.Mode, out string videoPath, out string contactPath, out string manifestPath, out string framesDir, out string framesRelPrefix, out bool wantWebm);
-
-        rec.Active = true;
-        rec.Handle = item.RecorderHandle;
-        rec.Options = opt;
-        rec.ResolvedVideoPath = videoPath;
-        rec.ResolvedContactSheetPath = contactPath;
-        rec.ResolvedManifestPath = manifestPath;
-        rec.FramesDirectory = framesDir;
-        rec.FramesRelPrefix = framesRelPrefix;
-        rec.TileStride = 1;
-        rec.Tiles = new List<ManagedTileBuffer>(opt.ContactSheetMaxTiles);
-        rec.WrittenFrameRelPaths = new List<string>(32);
-        rec.WrittenFrameTimestamps = new List<double>(32);
-        rec.WrittenFrameIndices = new List<int>(32);
-
-        bool forceFallback = opt.Mode == VideoOutputMode.ContactSheetAndFrames || opt.Mode == VideoOutputMode.ContactSheetOnly;
-        string ffmpegPath = string.Empty;
-        bool hasFfmpeg = !forceFallback && TryFindFfmpeg(out ffmpegPath);
-
-        if (forceFallback || !hasFfmpeg)
+        try
         {
-            if (!forceFallback && opt.AllowFallback == 0)
+            string rawOut = opt.OutputPath.ToString().Trim();
+            ResolveVideoOutputPaths(rawOut, opt.Mode, out string videoPath, out string contactPath, out string manifestPath, out string framesDir, out string framesRelPrefix, out bool wantWebm);
+
+            rec.Active = true;
+            rec.Handle = item.RecorderHandle;
+            rec.Options = opt;
+            rec.ResolvedVideoPath = videoPath;
+            rec.ResolvedContactSheetPath = contactPath;
+            rec.ResolvedManifestPath = manifestPath;
+            rec.FramesDirectory = framesDir;
+            rec.FramesRelPrefix = framesRelPrefix;
+            rec.TileStride = 1;
+            rec.Tiles = new List<ManagedTileBuffer>(opt.ContactSheetMaxTiles);
+            rec.WrittenFrameRelPaths = new List<string>(32);
+            rec.WrittenFrameTimestamps = new List<double>(32);
+            rec.WrittenFrameIndices = new List<int>(32);
+
+            bool forceFallback = opt.Mode == VideoOutputMode.ContactSheetAndFrames || opt.Mode == VideoOutputMode.ContactSheetOnly;
+            string ffmpegPath = string.Empty;
+            bool hasFfmpeg = !forceFallback && TryFindFfmpeg(out ffmpegPath);
+
+            if (forceFallback || !hasFfmpeg)
             {
-                rec.Failed = true;
-                rec.ErrorMessage = "ffmpeg was not found in PATH or BRING_FFMPEG_PATH and AllowFallback is disabled.";
+                if (!forceFallback && opt.AllowFallback == 0)
+                {
+                    rec.Failed = true;
+                    rec.ErrorMessage = "ffmpeg was not found in PATH or BRING_FFMPEG_PATH and AllowFallback is disabled.";
+                    if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+                    {
+                        LogSystem.Error(state->Log, $"Video recording failed to start ({videoPath}): ffmpeg unavailable and fallback disabled");
+                    }
+
+                    return;
+                }
+
+                rec.UsingFfmpeg = false;
+                rec.FallbackActive = true;
                 if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
                 {
-                    LogSystem.Error(state->Log, $"Video recording failed to start ({videoPath}): ffmpeg unavailable and fallback disabled");
+                    string reason = forceFallback ? "configured mode" : "ffmpeg not found";
+                    LogSystem.Info(state->Log, $"Video recording started in zero-dependency fallback mode ({reason}): contactSheet={contactPath}, manifest={manifestPath}");
                 }
 
                 return;
             }
 
-            rec.UsingFfmpeg = false;
-            rec.FallbackActive = true;
+            // ffmpeg detected: defer actual process spawn until first frame arrives (when exact source dimensions are known)
+            rec.UsingFfmpeg = true;
+            rec.FallbackActive = false;
+            rec.ErrorMessage = null;
             if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
             {
-                string reason = forceFallback ? "configured mode" : "ffmpeg not found";
-                LogSystem.Info(state->Log, $"Video recording started in zero-dependency fallback mode ({reason}): contactSheet={contactPath}, manifest={manifestPath}");
+                LogSystem.Info(state->Log, $"Video recording started via ffmpeg ({(wantWebm ? "webm" : "mp4")}): output={videoPath}, fps={opt.Fps}, bin={ffmpegPath}");
             }
-
-            return;
         }
-
-        // ffmpeg detected: defer actual process spawn until first frame arrives (when exact source dimensions are known)
-        rec.UsingFfmpeg = true;
-        rec.FallbackActive = false;
-        rec.ErrorMessage = null;
-        if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+        catch (Exception ex)
         {
-            LogSystem.Info(state->Log, $"Video recording started via ffmpeg ({(wantWebm ? "webm" : "mp4")}): output={videoPath}, fps={opt.Fps}, bin={ffmpegPath}");
+            CleanupManagedRecorderNativeAndProcess(ref rec);
+            rec.Active = true;
+            rec.Handle = item.RecorderHandle;
+            rec.Options = opt;
+            rec.Failed = true;
+            rec.ErrorMessage = ex.Message;
+            if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
+                LogSystem.Error(state->Log, $"Video start failed with exception: {ex.Message}");
+            }
         }
     }
 
-    private static void ExecuteVideoFrameWork(CaptureSystemState* state, ref ManagedVideoSession rec, in CaptureWorkItem item)
+    private static void ExecuteVideoFrameWork(CaptureSystemState* state, ref ManagedVideoSession rec, ref CaptureWorkItem item)
     {
         int slotIdx = item.SlotIndex;
         try
@@ -2216,9 +2443,10 @@ public static unsafe class CaptureSystem
             {
                 if (!WriteFrameToFfmpeg(ref rec, item.PixelPtr, (int)item.Width, (int)item.Height))
                 {
+                    CloseFfmpegProcess(ref rec, killImmediate: true);
+                    TryDeleteFileQuietly(rec.ResolvedVideoPath);
                     if (rec.Options.AllowFallback != 0)
                     {
-                        CloseFfmpegProcess(ref rec, killImmediate: true);
                         rec.UsingFfmpeg = false;
                         rec.FallbackActive = true;
                         if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
@@ -2257,10 +2485,7 @@ public static unsafe class CaptureSystem
         }
         finally
         {
-            if (item.PixelPtr != null && item.PixelAllocSize > 0)
-            {
-                ReturnPixelBuffer(state, item.PixelPtr, item.PixelAllocSize);
-            }
+            ReleaseWorkItemPixelBuffer(state, ref item);
 
             if (slotIdx >= 0 && slotIdx < state->MaxRecorders &&
                 state->RecorderSlots[slotIdx].Generation == item.RecorderHandle.Generation)
@@ -2273,138 +2498,179 @@ public static unsafe class CaptureSystem
     private static void ExecuteVideoStopWork(CaptureSystemState* state, ref ManagedVideoSession rec, in CaptureWorkItem item)
     {
         int slotIdx = item.SlotIndex;
+        bool enqueued = false;
         int dropped = 0;
-        AcquireSpinLock(ref state->SlotLock.Value);
-        if (state->RecorderSlots[slotIdx].Generation == item.RecorderHandle.Generation)
-        {
-            dropped = state->RecorderSlots[slotIdx].FramesDropped;
-        }
-        ReleaseSpinLock(ref state->SlotLock.Value);
 
-        bool cancelled = item.CancelOnStop != 0 ||
-                         Volatile.Read(ref state->ShutdownFlag) != 0 ||
-                         Volatile.Read(ref state->RecorderSlots[slotIdx].CancelRequested) != 0;
-
-        if (!rec.Active || rec.Handle != item.RecorderHandle)
+        try
         {
-            EnqueueDoneRecorder(state, slotIdx, new CaptureResult
+            AcquireSpinLock(ref state->SlotLock.Value);
+            if (state->RecorderSlots[slotIdx].Generation == item.RecorderHandle.Generation)
             {
-                RecorderHandle = item.RecorderHandle,
-                OpKind = CaptureOpKind.VideoFinalized,
-                Status = cancelled ? CaptureStatus.Cancelled : CaptureStatus.InvalidArgument,
-                UserTag = item.UserTag,
-            });
-            return;
-        }
-
-        if (cancelled)
-        {
-            string outPath = rec.ResolvedVideoPath ?? string.Empty;
-            CleanupManagedRecorderNativeAndProcess(ref rec);
-            EnqueueDoneRecorder(state, slotIdx, new CaptureResult
-            {
-                RecorderHandle = item.RecorderHandle,
-                OpKind = CaptureOpKind.VideoFinalized,
-                Status = CaptureStatus.Cancelled,
-                UserTag = item.UserTag,
-                FramesDropped = dropped,
-                OutputPath = FixedString256.From(outPath),
-            });
-            return;
-        }
-
-        bool ffmpegOk = false;
-        if (rec.UsingFfmpeg)
-        {
-            ffmpegOk = FinalizeFfmpegProcess(state, ref rec);
-            if (!ffmpegOk && rec.Options.AllowFallback != 0)
-            {
-                rec.FallbackActive = true;
-                rec.UsingFfmpeg = false;
+                dropped = state->RecorderSlots[slotIdx].FramesDropped;
             }
-        }
+            ReleaseSpinLock(ref state->SlotLock.Value);
 
-        bool wroteContactSheet = false;
-        bool wantContactSheet = rec.FallbackActive || rec.Options.WriteContactSheetEvenWithFfmpeg != 0;
-        if (wantContactSheet && !string.IsNullOrEmpty(rec.ResolvedContactSheetPath))
-        {
-            wroteContactSheet = EmitContactSheetForSession(ref rec);
-        }
+            bool cancelled = item.CancelOnStop != 0 ||
+                             Volatile.Read(ref state->ShutdownFlag) != 0 ||
+                             Volatile.Read(ref state->RecorderSlots[slotIdx].CancelRequested) != 0;
 
-        double duration = rec.FramesEncoded > 0
-            ? Math.Max(rec.LastTimestamp - rec.FirstTimestamp, rec.FramesEncoded / (double)Math.Max(1, rec.Options.Fps))
-            : 0.0;
-
-        bool wroteManifest = false;
-        if (!string.IsNullOrEmpty(rec.ResolvedManifestPath) && (rec.FallbackActive || ffmpegOk || wroteContactSheet))
-        {
-            wroteManifest = WriteCaptureManifestJson(ref rec, ffmpegOk, wroteContactSheet, dropped, duration);
-        }
-
-        CaptureStatus status;
-        string primaryOutput;
-        string errorMsg = rec.ErrorMessage ?? string.Empty;
-
-        if (rec.Failed)
-        {
-            status = CaptureStatus.EncodeError;
-            primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
-        }
-        else if (ffmpegOk)
-        {
-            status = CaptureStatus.Ok;
-            primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
-        }
-        else if (rec.FallbackActive && (wroteContactSheet || rec.FramesEncoded == 0))
-        {
-            status = CaptureStatus.Ok;
-            primaryOutput = wroteContactSheet ? (rec.ResolvedContactSheetPath ?? string.Empty) : (rec.ResolvedManifestPath ?? string.Empty);
-        }
-        else
-        {
-            status = CaptureStatus.EncodeError;
-            primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
-            if (string.IsNullOrEmpty(errorMsg))
+            if (!rec.Active || rec.Handle != item.RecorderHandle)
             {
-                errorMsg = "Video recording finalized with no output generated.";
+                EnqueueDoneRecorder(state, slotIdx, new CaptureResult
+                {
+                    RecorderHandle = item.RecorderHandle,
+                    OpKind = CaptureOpKind.VideoFinalized,
+                    Status = cancelled ? CaptureStatus.Cancelled : CaptureStatus.InvalidArgument,
+                    UserTag = item.UserTag,
+                });
+                enqueued = true;
+                return;
             }
-        }
 
-        var result = new CaptureResult
-        {
-            RecorderHandle = item.RecorderHandle,
-            OpKind = CaptureOpKind.VideoFinalized,
-            Status = status,
-            UsedFfmpeg = (byte)(ffmpegOk ? 1 : 0),
-            UsedFallback = (byte)(rec.FallbackActive ? 1 : 0),
-            UserTag = item.UserTag,
-            Width = (uint)(ffmpegOk ? rec.EncodedWidth : rec.SourceWidth),
-            Height = (uint)(ffmpegOk ? rec.EncodedHeight : rec.SourceHeight),
-            FramesCaptured = rec.FramesEncoded,
-            FramesDropped = dropped,
-            DurationSeconds = duration,
-            OutputPath = FixedString256.From(primaryOutput),
-            ContactSheetPath = wroteContactSheet ? FixedString256.From(rec.ResolvedContactSheetPath ?? string.Empty) : default,
-            ManifestPath = wroteManifest ? FixedString256.From(rec.ResolvedManifestPath ?? string.Empty) : default,
-            Error = FixedString256.From(errorMsg),
-        };
-
-        if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
-        {
-            if (status == CaptureStatus.Ok)
+            if (cancelled)
             {
-                LogSystem.Info(
-                    state->Log,
-                    $"Video finalized: out={primaryOutput}, mode={(ffmpegOk ? "ffmpeg" : "fallback")}, frames={rec.FramesEncoded}, dropped={dropped}, duration={duration:F2}s");
+                string outPath = rec.ResolvedVideoPath ?? string.Empty;
+                bool hadFfmpeg = rec.UsingFfmpeg;
+                CleanupManagedRecorderNativeAndProcess(ref rec);
+                if (hadFfmpeg)
+                {
+                    TryDeleteFileQuietly(outPath);
+                }
+
+                EnqueueDoneRecorder(state, slotIdx, new CaptureResult
+                {
+                    RecorderHandle = item.RecorderHandle,
+                    OpKind = CaptureOpKind.VideoFinalized,
+                    Status = CaptureStatus.Cancelled,
+                    UserTag = item.UserTag,
+                    FramesDropped = dropped,
+                    OutputPath = FixedString256.From(outPath),
+                });
+                enqueued = true;
+                return;
+            }
+
+            bool ffmpegOk = false;
+            if (rec.UsingFfmpeg)
+            {
+                ffmpegOk = FinalizeFfmpegProcess(state, ref rec);
+                if (!ffmpegOk)
+                {
+                    TryDeleteFileQuietly(rec.ResolvedVideoPath);
+                    if (rec.Options.AllowFallback != 0)
+                    {
+                        rec.FallbackActive = true;
+                        rec.UsingFfmpeg = false;
+                    }
+                }
+            }
+
+            bool wroteContactSheet = false;
+            bool wantContactSheet = rec.FallbackActive || rec.Options.WriteContactSheetEvenWithFfmpeg != 0;
+            if (wantContactSheet && !string.IsNullOrEmpty(rec.ResolvedContactSheetPath))
+            {
+                wroteContactSheet = EmitContactSheetForSession(ref rec);
+            }
+
+            double duration = rec.FramesEncoded > 0
+                ? Math.Max(rec.LastTimestamp - rec.FirstTimestamp, rec.FramesEncoded / (double)Math.Max(1, rec.Options.Fps))
+                : 0.0;
+
+            bool wroteManifest = false;
+            if (!string.IsNullOrEmpty(rec.ResolvedManifestPath) && (rec.FallbackActive || ffmpegOk || wroteContactSheet))
+            {
+                wroteManifest = WriteCaptureManifestJson(ref rec, ffmpegOk, wroteContactSheet, dropped, duration);
+            }
+
+            CaptureStatus status;
+            string primaryOutput;
+            string errorMsg = rec.ErrorMessage ?? string.Empty;
+
+            if (rec.Failed)
+            {
+                status = CaptureStatus.EncodeError;
+                primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
+            }
+            else if (ffmpegOk)
+            {
+                status = CaptureStatus.Ok;
+                primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
+            }
+            else if (rec.FallbackActive && (wroteContactSheet || rec.FramesEncoded == 0))
+            {
+                status = CaptureStatus.Ok;
+                primaryOutput = wroteContactSheet ? (rec.ResolvedContactSheetPath ?? string.Empty) : (rec.ResolvedManifestPath ?? string.Empty);
             }
             else
             {
-                LogSystem.Error(state->Log, $"Video finalize failed: out={primaryOutput}, err={errorMsg}");
+                status = CaptureStatus.EncodeError;
+                primaryOutput = rec.ResolvedVideoPath ?? string.Empty;
+                if (string.IsNullOrEmpty(errorMsg))
+                {
+                    errorMsg = "Video recording finalized with no output generated.";
+                }
+            }
+
+            var result = new CaptureResult
+            {
+                RecorderHandle = item.RecorderHandle,
+                OpKind = CaptureOpKind.VideoFinalized,
+                Status = status,
+                UsedFfmpeg = (byte)(ffmpegOk ? 1 : 0),
+                UsedFallback = (byte)(rec.FallbackActive ? 1 : 0),
+                UserTag = item.UserTag,
+                Width = (uint)(ffmpegOk ? rec.EncodedWidth : rec.SourceWidth),
+                Height = (uint)(ffmpegOk ? rec.EncodedHeight : rec.SourceHeight),
+                FramesCaptured = rec.FramesEncoded,
+                FramesDropped = dropped,
+                DurationSeconds = duration,
+                OutputPath = FixedString256.From(primaryOutput),
+                ContactSheetPath = wroteContactSheet ? FixedString256.From(rec.ResolvedContactSheetPath ?? string.Empty) : default,
+                ManifestPath = wroteManifest ? FixedString256.From(rec.ResolvedManifestPath ?? string.Empty) : default,
+                Error = FixedString256.From(errorMsg),
+            };
+
+            if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
+                if (status == CaptureStatus.Ok)
+                {
+                    LogSystem.Info(
+                        state->Log,
+                        $"Video finalized: out={primaryOutput}, mode={(ffmpegOk ? "ffmpeg" : "fallback")}, frames={rec.FramesEncoded}, dropped={dropped}, duration={duration:F2}s");
+                }
+                else
+                {
+                    LogSystem.Error(state->Log, $"Video finalize failed: out={primaryOutput}, err={errorMsg}");
+                }
+            }
+
+            CleanupManagedRecorderNativeAndProcess(ref rec);
+            EnqueueDoneRecorder(state, slotIdx, in result);
+            enqueued = true;
+        }
+        catch (Exception ex)
+        {
+            string outPath = rec.ResolvedVideoPath ?? string.Empty;
+            CleanupManagedRecorderNativeAndProcess(ref rec);
+            if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
+                LogSystem.Error(state->Log, $"Video stop worker exception: {ex.Message}");
+            }
+
+            if (!enqueued)
+            {
+                EnqueueDoneRecorder(state, slotIdx, new CaptureResult
+                {
+                    RecorderHandle = item.RecorderHandle,
+                    OpKind = CaptureOpKind.VideoFinalized,
+                    Status = CaptureStatus.EncodeError,
+                    UserTag = item.UserTag,
+                    FramesDropped = dropped,
+                    OutputPath = FixedString256.From(outPath),
+                    Error = FixedString256.From(ex.Message),
+                });
             }
         }
-
-        CleanupManagedRecorderNativeAndProcess(ref rec);
-        EnqueueDoneRecorder(state, slotIdx, in result);
     }
 
     private static bool TryLaunchFfmpegForSession(CaptureSystemState* state, ref ManagedVideoSession rec, int srcW, int srcH)
@@ -2623,6 +2889,9 @@ public static unsafe class CaptureSystem
                 return false;
             }
 
+            // Parameterless WaitForExit() ensures async BeginErrorReadLine() callbacks have flushed completely
+            rec.FfmpegProcess.WaitForExit();
+
             int exitCode = rec.FfmpegProcess.ExitCode;
             bool fileOk = !string.IsNullOrEmpty(rec.ResolvedVideoPath) &&
                           File.Exists(rec.ResolvedVideoPath) &&
@@ -2653,9 +2922,39 @@ public static unsafe class CaptureSystem
 
             return false;
         }
+        catch (Exception ex)
+        {
+            rec.ErrorMessage = $"ffmpeg finalize error: {ex.Message}";
+            if (state->Log != null && Volatile.Read(ref state->Log->Active) != 0)
+            {
+                LogSystem.Warn(state->Log, rec.ErrorMessage);
+            }
+
+            return false;
+        }
         finally
         {
             CloseFfmpegProcess(ref rec, killImmediate: false);
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup errors on partial output or temp files
         }
     }
 
@@ -2877,6 +3176,7 @@ public static unsafe class CaptureSystem
             return false;
         }
 
+        string? tmpPath = null;
         try
         {
             string fullManifest = Path.GetFullPath(rec.ResolvedManifestPath);
@@ -2928,13 +3228,14 @@ public static unsafe class CaptureSystem
             }
 
             long seq = Interlocked.Increment(ref s_tempWriteSeq);
-            string tmpPath = $"{fullManifest}.tmp.{Environment.ProcessId}.{seq}";
+            tmpPath = $"{fullManifest}.tmp.{Environment.ProcessId}.{seq}";
             File.WriteAllBytes(tmpPath, ms.ToArray());
             File.Move(tmpPath, fullManifest, overwrite: true);
             return true;
         }
         catch
         {
+            TryDeleteFileQuietly(tmpPath);
             return false;
         }
     }
