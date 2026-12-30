@@ -43,16 +43,33 @@ public struct TextMeasureResult
 }
 
 /// <summary>
+/// Result of zero-GC caret / IME underline layout measurement relative to a text anchor origin.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct TextCaretLayoutResult
+{
+    public float CaretX;
+    public float CaretY;
+    public float LineTopY;
+    public float LineBottomY;
+    public float LineHeight;
+    public int LineIndex;
+    public int LineCount;
+}
+
+/// <summary>
 /// Pure CPU, zero-GC Unicode/UTF-8 SDF text layout, rich-text markup parser, and per-character animation engine.
 /// Works headlessly (for tests and UI measurement) and writes directly into a FrameArena NativeList&lt;GlyphGpuInstance&gt;.
 /// </summary>
 public static unsafe class TextLayoutSystem
 {
     private const int RichStackCap = 16;
+    private const float WrapEpsilon = 1e-3f;
 
     private struct LaidChar
     {
         public GlyphMetrics Glyph;
+        public int Codepoint;
         public float X;
         public float Y;
         public int CharIndex;
@@ -140,8 +157,423 @@ public static unsafe class TextLayoutSystem
     }
 
     /// <summary>
+    /// Returns true if <paramref name="codepoint"/> belongs to a CJK / Kana / Hangul / Bopomofo / Fullwidth script
+    /// range where line wrapping may break between characters without ASCII spaces.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsCjkBreakable(int codepoint)
+    {
+        if (codepoint < 0x1100)
+        {
+            return false;
+        }
+
+        // Fast-path covers CJK Symbols (3000..303F), Hiragana (3040..309F), Katakana (30A0..30FF),
+        // Bopomofo (3100..312F), Hangul Compat Jamo (3130..318F), Bopomofo Ext (31A0..31BF),
+        // Katakana Phonetic Ext (31F0..31FF), CJK Ext A (3400..4DBF), CJK Unified Ideographs (4E00..9FFF)
+        if ((codepoint >= 0x3000 && codepoint <= 0x31FF) ||
+            (codepoint >= 0x3400 && codepoint <= 0x4DBF) ||
+            (codepoint >= 0x4E00 && codepoint <= 0x9FFF))
+        {
+            return true;
+        }
+
+        if ((codepoint >= 0xF900 && codepoint <= 0xFAFF) ||
+            (codepoint >= 0xFF00 && codepoint <= 0xFFEF) ||
+            (codepoint >= 0xAC00 && codepoint <= 0xD7AF) ||
+            (codepoint >= 0x1100 && codepoint <= 0x11FF) ||
+            (codepoint >= 0x20000 && codepoint <= 0x2A6DF))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Kinsoku Shori (行頭禁則文字): returns true if <paramref name="codepoint"/> MUST NOT start a wrapped line
+    /// (closing CJK/fullwidth brackets, periods, commas, exclamation/question marks, prolonged marks, small kana).
+    /// </summary>
+    public static bool IsKinsokuLineStartProhibited(int codepoint)
+    {
+        if (codepoint < 0x0080)
+        {
+            return codepoint switch
+            {
+                '!' or '?' or '.' or ',' or ')' or ']' or '}' or ':' or ';' => true,
+                _ => false,
+            };
+        }
+
+        if (codepoint >= 0x31F0 && codepoint <= 0x31FF)
+        {
+            return true; // Katakana Phonetic Extensions (small katakana)
+        }
+
+        if (codepoint >= 0xFF67 && codepoint <= 0xFF70)
+        {
+            return true; // Halfwidth small katakana & prolonged sound mark
+        }
+
+        return codepoint switch
+        {
+            // CJK punctuation, closing brackets, iteration marks, wave dash
+            0x3001 or 0x3002 or 0x3003 or 0x3005 or
+            0x3009 or 0x300B or 0x300D or 0x300F or
+            0x3011 or 0x3015 or 0x3017 or 0x3019 or
+            0x301B or 0x301C or 0x301F or
+            // Small Hiragana & Hiragana iteration marks
+            0x3041 or 0x3043 or 0x3045 or 0x3047 or 0x3049 or
+            0x3063 or 0x3083 or 0x3085 or 0x3087 or 0x308E or
+            0x3095 or 0x3096 or 0x309D or 0x309E or
+            // Small Katakana, middle dot, prolonged sound mark, Katakana iteration marks
+            0x30A1 or 0x30A3 or 0x30A5 or 0x30A7 or 0x30A9 or
+            0x30C3 or 0x30E3 or 0x30E5 or 0x30E7 or 0x30EE or
+            0x30F5 or 0x30F6 or 0x30FB or 0x30FC or 0x30FD or 0x30FE or
+            // Fullwidth & halfwidth closing punctuation
+            0xFF01 or 0xFF05 or 0xFF09 or 0xFF0C or 0xFF0E or
+            0xFF1A or 0xFF1B or 0xFF1F or 0xFF3D or 0xFF5D or
+            0xFF5E or 0xFF60 or 0xFF61 or 0xFF63 or 0xFF64 or 0xFF65 or
+            // General Unicode closing quotes, ellipsis, degree/Celsius
+            0x2019 or 0x201D or 0x2025 or 0x2026 or 0x00B0 or 0x2103 => true,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Kinsoku Shori (行末禁則文字): returns true if <paramref name="codepoint"/> MUST NOT sit alone at the end
+    /// of a wrapped line (opening brackets, quotes, and currency prefixes).
+    /// </summary>
+    public static bool IsKinsokuLineEndProhibited(int codepoint)
+    {
+        if (codepoint < 0x0080)
+        {
+            return codepoint switch
+            {
+                '(' or '[' or '{' => true,
+                _ => false,
+            };
+        }
+
+        return codepoint switch
+        {
+            // CJK opening brackets & quotation marks
+            0x3008 or 0x300A or 0x300C or 0x300E or
+            0x3010 or 0x3014 or 0x3016 or 0x3018 or
+            0x301A or 0x301D or
+            // Fullwidth & halfwidth opening brackets & currency symbols
+            0xFF04 or 0xFF08 or 0xFF3B or 0xFF5B or
+            0xFF5F or 0xFF62 or 0xFFE5 or
+            // Unicode opening curly quotes & yen
+            0x2018 or 0x201C or 0x00A5 => true,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Returns true if a non-space line break is allowed between <paramref name="prevCodepoint"/> and
+    /// <paramref name="nextCodepoint"/> according to CJK line-breaking &amp; Kinsoku Shori rules.
+    /// Keeps Latin/numeric words intact while allowing clean CJK/mixed-script wrapping.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool CanBreakBetween(int prevCodepoint, int nextCodepoint)
+    {
+        if (prevCodepoint < 0 || nextCodepoint < 0)
+        {
+            return false;
+        }
+
+        if (prevCodepoint == ' ' || nextCodepoint == ' ' || prevCodepoint == '\t' || nextCodepoint == '\t')
+        {
+            return false;
+        }
+
+        if (IsKinsokuLineStartProhibited(nextCodepoint) || IsKinsokuLineEndProhibited(prevCodepoint))
+        {
+            return false;
+        }
+
+        return IsCjkBreakable(prevCodepoint) || IsCjkBreakable(nextCodepoint);
+    }
+
+    /// <summary>
+    /// Computes the optimal auto-fit font scale for localized text using a fast bounded binary search over
+    /// <see cref="MeasureTextUtf8"/> (exact convergence within &lt;0.5%, 0 GC allocations).
+    /// </summary>
+    public static float ComputeAutoFitScale(
+        ReadOnlySpan<byte> utf8,
+        in FontAssetData font,
+        float baseFontScale,
+        TextAutoSizeMode mode,
+        float maxWidth,
+        float maxHeight = 0f,
+        float minFontScale = 0f,
+        float maxFontScale = 0f,
+        int maxLines = 0,
+        float letterSpacing = 0f,
+        float lineSpacing = 1.15f,
+        bool richTextEnabled = false,
+        bool allowWrap = true,
+        FontAssetData* mutableFont = null,
+        AssetRegistry* assets = null,
+        LogState* log = null)
+    {
+        if ((mode != TextAutoSizeMode.ShrinkToFit && mode != TextAutoSizeMode.BestFit) ||
+            utf8.IsEmpty ||
+            !float.IsFinite(baseFontScale) ||
+            baseFontScale <= 1e-6f ||
+            !float.IsFinite(font.LineHeight) ||
+            font.LineHeight <= 0f)
+        {
+            return baseFontScale;
+        }
+
+        float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
+        bool hasMaxW = float.IsFinite(maxWidth) && maxWidth > 0f;
+        bool hasMaxH = float.IsFinite(maxHeight) && maxHeight > 0f;
+        bool hasMaxL = maxLines > 0;
+        if (!hasMaxW && !hasMaxH)
+        {
+            return baseFontScale;
+        }
+
+        bool wrapInMeasure = allowWrap && hasMaxW && (hasMaxH || maxLines > 1);
+        float measureMaxW = wrapInMeasure ? maxWidth : 0f;
+
+        float safeMin = (float.IsFinite(minFontScale) && minFontScale > 1e-6f)
+            ? minFontScale
+            : DetMath.Max(baseFontScale * 0.1f, 1e-5f);
+
+        float hi;
+        if (mode == TextAutoSizeMode.ShrinkToFit)
+        {
+            hi = baseFontScale;
+        }
+        else
+        {
+            TextMeasureResult refM = MeasureTextUtf8(
+                utf8,
+                in font,
+                baseFontScale,
+                maxWidth: 0f,
+                letterSpacing: safeLetterSpacing,
+                lineSpacing: safeLineSpacing,
+                richTextEnabled: richTextEnabled,
+                mutableFont: mutableFont,
+                assets: assets,
+                log: log);
+            if (refM.CharCount <= 0)
+            {
+                return baseFontScale;
+            }
+
+            if (float.IsFinite(maxFontScale) && maxFontScale > 1e-6f)
+            {
+                hi = maxFontScale;
+            }
+            else
+            {
+                float maxByH = hasMaxH ? (maxHeight / (font.LineHeight * safeLineSpacing)) : float.MaxValue;
+                float maxByW = float.MaxValue;
+                if (hasMaxW && !wrapInMeasure)
+                {
+                    if (refM.Size.X > 1e-5f)
+                    {
+                        maxByW = baseFontScale * (maxWidth / refM.Size.X);
+                    }
+                }
+                else if (hasMaxW && !hasMaxH && hasMaxL)
+                {
+                    maxByW = baseFontScale * 8f;
+                }
+
+                float autoHi = DetMath.Min(maxByH, maxByW);
+                float hardCap = baseFontScale * 16f;
+                if (!float.IsFinite(autoHi) || autoHi > hardCap)
+                {
+                    autoHi = hardCap;
+                }
+
+                hi = DetMath.Max(baseFontScale, autoHi);
+            }
+        }
+
+        float lo = safeMin <= hi ? safeMin : hi;
+
+        if (AutoFitScaleFits(
+            utf8,
+            in font,
+            hi,
+            measureMaxW,
+            hasMaxW,
+            maxWidth,
+            hasMaxH,
+            maxHeight,
+            hasMaxL,
+            maxLines,
+            safeLetterSpacing,
+            safeLineSpacing,
+            richTextEnabled,
+            mutableFont,
+            assets,
+            log))
+        {
+            return hi;
+        }
+
+        if (hi <= lo * 1.0005f)
+        {
+            return lo;
+        }
+
+        if (!AutoFitScaleFits(
+            utf8,
+            in font,
+            lo,
+            measureMaxW,
+            hasMaxW,
+            maxWidth,
+            hasMaxH,
+            maxHeight,
+            hasMaxL,
+            maxLines,
+            safeLetterSpacing,
+            safeLineSpacing,
+            richTextEnabled,
+            mutableFont,
+            assets,
+            log))
+        {
+            return lo;
+        }
+
+        const int MaxBinarySearchIterations = 16;
+        for (int iter = 0; iter < MaxBinarySearchIterations; iter++)
+        {
+            if ((hi - lo) <= hi * 0.002f)
+            {
+                break;
+            }
+
+            float mid = lo + (hi - lo) * 0.5f;
+            if (AutoFitScaleFits(
+                utf8,
+                in font,
+                mid,
+                measureMaxW,
+                hasMaxW,
+                maxWidth,
+                hasMaxH,
+                maxHeight,
+                hasMaxL,
+                maxLines,
+                safeLetterSpacing,
+                safeLineSpacing,
+                richTextEnabled,
+                mutableFont,
+                assets,
+                log))
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
+
+    /// <summary>
+    /// Computes the optimal auto-fit font scale directly from a <see cref="TextData"/> descriptor (0 GC).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ComputeAutoFitScale(
+        in TextData td,
+        ReadOnlySpan<byte> utf8,
+        in FontAssetData font,
+        FontAssetData* mutableFont = null,
+        AssetRegistry* assets = null,
+        LogState* log = null)
+    {
+        return ComputeAutoFitScale(
+            utf8,
+            in font,
+            td.FontScale,
+            td.AutoSizeMode,
+            td.MaxWidth,
+            td.MaxHeight,
+            td.MinFontScale,
+            td.MaxFontScale,
+            td.MaxLines,
+            td.LetterSpacing,
+            td.LineSpacing,
+            td.RichTextEnabled != 0,
+            allowWrap: td.MaxLines != 1,
+            mutableFont: mutableFont,
+            assets: assets,
+            log: log);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AutoFitScaleFits(
+        ReadOnlySpan<byte> utf8,
+        in FontAssetData font,
+        float scale,
+        float measureMaxW,
+        bool hasMaxW,
+        float maxWidth,
+        bool hasMaxH,
+        float maxHeight,
+        bool hasMaxL,
+        int maxLines,
+        float letterSpacing,
+        float lineSpacing,
+        bool richTextEnabled,
+        FontAssetData* mutableFont,
+        AssetRegistry* assets,
+        LogState* log)
+    {
+        TextMeasureResult m = MeasureTextUtf8(
+            utf8,
+            in font,
+            scale,
+            maxWidth: measureMaxW,
+            letterSpacing: letterSpacing,
+            lineSpacing: lineSpacing,
+            richTextEnabled: richTextEnabled,
+            mutableFont: mutableFont,
+            assets: assets,
+            log: log);
+        if (m.CharCount <= 0)
+        {
+            return true;
+        }
+
+        if (hasMaxW && m.Size.X > maxWidth + WrapEpsilon)
+        {
+            return false;
+        }
+
+        if (hasMaxH && m.Size.Y > maxHeight + WrapEpsilon)
+        {
+            return false;
+        }
+
+        if (hasMaxL && m.LineCount > maxLines)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Measures UTF-8 text bounding size, line count, and logical character count with 0 GC allocations.
-    /// Supports word wrapping, kerning, rich-text tag stripping, inline &lt;scale=...&gt;, and Unicode glyphs.
+    /// Supports Latin word wrapping, CJK + Kinsoku Shori line breaking, kerning, rich-text tag stripping,
+    /// inline &lt;scale=...&gt;, and Unicode glyphs.
     /// </summary>
     public static TextMeasureResult MeasureTextUtf8(
         ReadOnlySpan<byte> utf8,
@@ -155,7 +587,11 @@ public static unsafe class TextLayoutSystem
         AssetRegistry* assets = null,
         LogState* log = null)
     {
-        if (utf8.IsEmpty || fontScale <= 1e-6f || font.LineHeight <= 0f)
+        if (utf8.IsEmpty ||
+            !float.IsFinite(fontScale) ||
+            fontScale <= 1e-6f ||
+            !float.IsFinite(font.LineHeight) ||
+            font.LineHeight <= 0f)
         {
             return default;
         }
@@ -166,15 +602,17 @@ public static unsafe class TextLayoutSystem
         float* glowStack = stackalloc float[RichStackCap];
         RichParseState rich = default;
 
-        float lineHeight = font.LineHeight * lineSpacing;
-        float maxLocalWidth = maxWidth > 0f ? (maxWidth / fontScale) : float.MaxValue;
+        float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
+        float lineHeight = font.LineHeight * safeLineSpacing;
+        float maxLocalWidth = float.IsFinite(maxWidth) && maxWidth > 0f ? (maxWidth / fontScale) : float.MaxValue;
 
         float penX = 0f;
         float maxLineW = 0f;
-        float lastSpacePenX = 0f;
-        float wordWidthAfterSpace = 0f;
-        bool hasSpaceOnLine = false;
-        bool hasWordAfterSpace = false;
+        float breakLineWidth = 0f;
+        float widthAfterBreak = 0f;
+        bool hasBreakOnLine = false;
+        bool hasCharsAfterBreak = false;
         bool pendingSoftWrap = false;
 
         int lineCount = 0;
@@ -214,9 +652,9 @@ public static unsafe class TextLayoutSystem
                 lineCount++;
                 penX = 0f;
                 prevCodepoint = -1;
-                hasSpaceOnLine = false;
-                hasWordAfterSpace = false;
-                wordWidthAfterSpace = 0f;
+                hasBreakOnLine = false;
+                hasCharsAfterBreak = false;
+                widthAfterBreak = 0f;
                 continue;
             }
 
@@ -236,39 +674,58 @@ public static unsafe class TextLayoutSystem
                 lineCount++;
                 penX = 0f;
                 prevCodepoint = -1;
-                hasSpaceOnLine = false;
-                hasWordAfterSpace = false;
-                wordWidthAfterSpace = 0f;
+                hasBreakOnLine = false;
+                hasCharsAfterBreak = false;
+                widthAfterBreak = 0f;
             }
 
             float curScale = rich.ScaleTop > 0 ? scaleStack[rich.ScaleTop - 1] : 1f;
             GlyphMetrics gm = ResolveGlyph(in font, mutableFont, assets, cp, log);
             float kern = prevCodepoint >= 0 ? SdfFontLoader.GetKerning(in font, prevCodepoint, cp) * curScale : 0f;
             float adv = gm.Advance * curScale;
+            bool canBreakHere = prevCodepoint >= 0 &&
+                cp != ' ' &&
+                prevCodepoint != ' ' &&
+                CanBreakBetween(prevCodepoint, cp);
 
-            if (penX + kern + adv > maxLocalWidth && penX > 0f)
+            if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f)
             {
                 if (cp == ' ')
                 {
                     pendingSoftWrap = true;
                     prevCodepoint = -1;
-                    hasSpaceOnLine = false;
-                    hasWordAfterSpace = false;
-                    wordWidthAfterSpace = 0f;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
                     continue;
                 }
 
-                if (hasSpaceOnLine)
+                if (canBreakHere)
                 {
-                    if (lastSpacePenX > maxLineW)
+                    if (penX > maxLineW)
                     {
-                        maxLineW = lastSpacePenX;
+                        maxLineW = penX;
                     }
 
                     lineCount++;
-                    if (hasWordAfterSpace)
+                    penX = 0f;
+                    prevCodepoint = -1;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
+                    kern = 0f;
+                }
+                else if (hasBreakOnLine)
+                {
+                    if (breakLineWidth > maxLineW)
                     {
-                        penX = wordWidthAfterSpace;
+                        maxLineW = breakLineWidth;
+                    }
+
+                    lineCount++;
+                    if (hasCharsAfterBreak)
+                    {
+                        penX = widthAfterBreak;
                     }
                     else
                     {
@@ -277,9 +734,9 @@ public static unsafe class TextLayoutSystem
                         kern = 0f;
                     }
 
-                    hasSpaceOnLine = false;
-                    hasWordAfterSpace = false;
-                    wordWidthAfterSpace = 0f;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
                 }
                 else
                 {
@@ -291,38 +748,48 @@ public static unsafe class TextLayoutSystem
                     lineCount++;
                     penX = 0f;
                     prevCodepoint = -1;
-                    hasSpaceOnLine = false;
-                    hasWordAfterSpace = false;
-                    wordWidthAfterSpace = 0f;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
                     kern = 0f;
                 }
+
+                canBreakHere = false;
             }
 
-            penX += kern;
+            float step = adv + safeLetterSpacing * curScale;
             if (cp == ' ')
             {
-                hasSpaceOnLine = true;
-                hasWordAfterSpace = false;
-                lastSpacePenX = penX;
-                wordWidthAfterSpace = 0f;
-                penX += adv + letterSpacing * curScale;
+                penX += kern;
+                hasBreakOnLine = true;
+                hasCharsAfterBreak = false;
+                breakLineWidth = penX;
+                widthAfterBreak = 0f;
+                penX += step;
             }
             else
             {
-                float step = adv + letterSpacing * curScale;
-                penX += step;
-                if (hasSpaceOnLine)
+                if (canBreakHere)
                 {
-                    if (hasWordAfterSpace)
+                    hasBreakOnLine = true;
+                    hasCharsAfterBreak = true;
+                    breakLineWidth = penX;
+                    widthAfterBreak = step;
+                }
+                else if (hasBreakOnLine)
+                {
+                    if (hasCharsAfterBreak)
                     {
-                        wordWidthAfterSpace += kern + step;
+                        widthAfterBreak += kern + step;
                     }
                     else
                     {
-                        wordWidthAfterSpace = step;
-                        hasWordAfterSpace = true;
+                        widthAfterBreak = step;
+                        hasCharsAfterBreak = true;
                     }
                 }
+
+                penX += kern + step;
             }
 
             prevCodepoint = cp;
@@ -345,6 +812,326 @@ public static unsafe class TextLayoutSystem
             Size = new Vec2(maxLineW * fontScale, lineCount * lineHeight * fontScale),
             LineCount = lineCount,
             CharCount = logicalChars,
+        };
+    }
+
+    /// <summary>
+    /// Computes the exact visual caret / IME underline anchor position for <paramref name="caretByteOffset"/>
+    /// inside a single-line or CJK-wrapped multiline UTF-8 string (0 GC, zero scratch allocations).
+    /// </summary>
+    public static TextCaretLayoutResult MeasureCaretPositionUtf8(
+        ReadOnlySpan<byte> utf8,
+        int caretByteOffset,
+        in FontAssetData font,
+        float fontScale,
+        float maxWidth = 0f,
+        TextAlignmentH alignH = TextAlignmentH.Left,
+        TextAlignmentV alignV = TextAlignmentV.Middle,
+        float letterSpacing = 0f,
+        float lineSpacing = 1.15f,
+        FontAssetData* mutableFont = null,
+        AssetRegistry* assets = null,
+        LogState* log = null)
+    {
+        float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
+        float safeScale = float.IsFinite(fontScale) && fontScale > 1e-6f ? fontScale : 0.45f;
+        float lineHeight = float.IsFinite(font.LineHeight) && font.LineHeight > 0f ? (font.LineHeight * safeLineSpacing) : 32f;
+        float ascent = float.IsFinite(font.Ascent) && font.Ascent > 0f ? font.Ascent : (lineHeight * 0.8f);
+        float descent = float.IsFinite(font.Descent) ? font.Descent : (-lineHeight * 0.2f);
+
+        int targetByte = Math.Clamp(caretByteOffset, 0, utf8.Length);
+        float maxLocalWidth = float.IsFinite(maxWidth) && maxWidth > 0f ? (maxWidth / safeScale) : float.MaxValue;
+
+        float penX = 0f;
+        float breakLineWidth = 0f;
+        float widthAfterBreak = 0f;
+        float breakShiftX = 0f;
+        int breakStartByte = -1;
+        bool hasBreakOnLine = false;
+        bool hasCharsAfterBreak = false;
+        bool pendingSoftWrap = false;
+
+        int lineCount = 0;
+        int prevCodepoint = -1;
+        int pos = 0;
+
+        bool caretRecorded = false;
+        int caretLine = 0;
+        float caretLocalX = 0f;
+        bool caretLineWidthRecorded = false;
+        float caretLineWidth = 0f;
+
+        while (pos < utf8.Length)
+        {
+            int cpStartPos = pos;
+            int cp = DecodeNextCodepoint(utf8, ref pos);
+            if (cp == '\r')
+            {
+                if (!caretRecorded && targetByte <= cpStartPos)
+                {
+                    caretRecorded = true;
+                    caretLine = lineCount;
+                    caretLocalX = penX;
+                }
+
+                continue;
+            }
+
+            if (cp == '\n')
+            {
+                if (!caretRecorded && targetByte <= cpStartPos)
+                {
+                    caretRecorded = true;
+                    caretLine = lineCount;
+                    caretLocalX = penX;
+                }
+
+                if (caretRecorded && !caretLineWidthRecorded && caretLine == lineCount)
+                {
+                    caretLineWidth = penX;
+                    caretLineWidthRecorded = true;
+                }
+
+                pendingSoftWrap = false;
+                lineCount++;
+                penX = 0f;
+                prevCodepoint = -1;
+                hasBreakOnLine = false;
+                hasCharsAfterBreak = false;
+                widthAfterBreak = 0f;
+                breakStartByte = -1;
+                breakShiftX = 0f;
+                continue;
+            }
+
+            if (pendingSoftWrap)
+            {
+                if (cp == ' ')
+                {
+                    if (!caretRecorded && targetByte <= cpStartPos)
+                    {
+                        caretRecorded = true;
+                        caretLine = lineCount;
+                        caretLocalX = penX;
+                    }
+
+                    continue;
+                }
+
+                if (caretRecorded && !caretLineWidthRecorded && caretLine == lineCount)
+                {
+                    caretLineWidth = penX;
+                    caretLineWidthRecorded = true;
+                }
+
+                pendingSoftWrap = false;
+                lineCount++;
+                penX = 0f;
+                prevCodepoint = -1;
+                hasBreakOnLine = false;
+                hasCharsAfterBreak = false;
+                widthAfterBreak = 0f;
+                breakStartByte = -1;
+                breakShiftX = 0f;
+            }
+
+            GlyphMetrics gm = ResolveGlyph(in font, mutableFont, assets, cp, log);
+            float kern = prevCodepoint >= 0 ? SdfFontLoader.GetKerning(in font, prevCodepoint, cp) : 0f;
+            float adv = gm.Advance;
+            bool canBreakHere = prevCodepoint >= 0 &&
+                cp != ' ' &&
+                prevCodepoint != ' ' &&
+                CanBreakBetween(prevCodepoint, cp);
+
+            if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f)
+            {
+                if (cp == ' ')
+                {
+                    if (!caretRecorded && targetByte <= cpStartPos)
+                    {
+                        caretRecorded = true;
+                        caretLine = lineCount;
+                        caretLocalX = penX;
+                    }
+
+                    pendingSoftWrap = true;
+                    prevCodepoint = -1;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
+                    breakStartByte = -1;
+                    breakShiftX = 0f;
+                    continue;
+                }
+
+                if (canBreakHere)
+                {
+                    if (caretRecorded && !caretLineWidthRecorded && caretLine == lineCount)
+                    {
+                        caretLineWidth = penX;
+                        caretLineWidthRecorded = true;
+                    }
+
+                    lineCount++;
+                    penX = 0f;
+                    prevCodepoint = -1;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
+                    breakStartByte = -1;
+                    breakShiftX = 0f;
+                    kern = 0f;
+                }
+                else if (hasBreakOnLine)
+                {
+                    if (caretRecorded && caretLine == lineCount)
+                    {
+                        if (hasCharsAfterBreak && breakStartByte >= 0 && targetByte >= breakStartByte)
+                        {
+                            caretLine = lineCount + 1;
+                            caretLocalX = DetMath.Max(0f, caretLocalX - breakShiftX);
+                        }
+                        else if (!caretLineWidthRecorded)
+                        {
+                            caretLineWidth = breakLineWidth;
+                            caretLineWidthRecorded = true;
+                        }
+                    }
+
+                    lineCount++;
+                    if (hasCharsAfterBreak)
+                    {
+                        penX = widthAfterBreak;
+                    }
+                    else
+                    {
+                        penX = 0f;
+                        prevCodepoint = -1;
+                        kern = 0f;
+                    }
+
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
+                    breakStartByte = -1;
+                    breakShiftX = 0f;
+                }
+                else
+                {
+                    if (caretRecorded && !caretLineWidthRecorded && caretLine == lineCount)
+                    {
+                        caretLineWidth = penX;
+                        caretLineWidthRecorded = true;
+                    }
+
+                    lineCount++;
+                    penX = 0f;
+                    prevCodepoint = -1;
+                    hasBreakOnLine = false;
+                    hasCharsAfterBreak = false;
+                    widthAfterBreak = 0f;
+                    breakStartByte = -1;
+                    breakShiftX = 0f;
+                    kern = 0f;
+                }
+
+                canBreakHere = false;
+            }
+
+            if (!caretRecorded && targetByte <= cpStartPos)
+            {
+                caretRecorded = true;
+                caretLine = lineCount;
+                caretLocalX = penX;
+            }
+
+            float step = adv + safeLetterSpacing;
+            if (cp == ' ')
+            {
+                penX += kern;
+                hasBreakOnLine = true;
+                hasCharsAfterBreak = false;
+                breakLineWidth = penX;
+                widthAfterBreak = 0f;
+                breakStartByte = pos;
+                breakShiftX = 0f;
+                penX += step;
+            }
+            else
+            {
+                if (canBreakHere)
+                {
+                    hasBreakOnLine = true;
+                    hasCharsAfterBreak = true;
+                    breakLineWidth = penX;
+                    widthAfterBreak = step;
+                    breakStartByte = cpStartPos;
+                    breakShiftX = penX + kern;
+                }
+                else if (hasBreakOnLine)
+                {
+                    if (hasCharsAfterBreak)
+                    {
+                        widthAfterBreak += kern + step;
+                    }
+                    else
+                    {
+                        widthAfterBreak = step;
+                        hasCharsAfterBreak = true;
+                        breakStartByte = cpStartPos;
+                        breakShiftX = penX + kern;
+                    }
+                }
+
+                penX += kern + step;
+            }
+
+            prevCodepoint = cp;
+        }
+
+        if (!caretRecorded)
+        {
+            caretRecorded = true;
+            caretLine = lineCount;
+            caretLocalX = penX;
+        }
+
+        if (!caretLineWidthRecorded && caretLine == lineCount)
+        {
+            caretLineWidth = penX;
+            caretLineWidthRecorded = true;
+        }
+
+        int totalLines = lineCount + 1;
+        float totalHeight = totalLines * lineHeight;
+        float offsetY = alignV switch
+        {
+            TextAlignmentV.Top => -ascent,
+            TextAlignmentV.Middle => totalHeight * 0.5f - ascent,
+            TextAlignmentV.Bottom => totalHeight - ascent,
+            _ => 0f,
+        };
+        float offsetX = alignH switch
+        {
+            TextAlignmentH.Center => -caretLineWidth * 0.5f,
+            TextAlignmentH.Right => -caretLineWidth,
+            _ => 0f,
+        };
+
+        float baselineY = -caretLine * lineHeight + offsetY;
+        float topY = baselineY + ascent;
+        float bottomY = baselineY + descent;
+
+        return new TextCaretLayoutResult
+        {
+            CaretX = (caretLocalX + offsetX) * safeScale,
+            CaretY = baselineY * safeScale,
+            LineTopY = topY * safeScale,
+            LineBottomY = bottomY * safeScale,
+            LineHeight = lineHeight * safeScale,
+            LineIndex = caretLine,
+            LineCount = totalLines,
         };
     }
 
@@ -404,12 +1191,26 @@ public static unsafe class TextLayoutSystem
         ref LinearArena scratchArena,
         ref NativeList<GlyphGpuInstance> outGlyphs)
     {
-        if (td.Visible == 0 || utf8.IsEmpty || td.TypewriterProgress <= 0f)
+        if (td.Visible == 0 ||
+            utf8.IsEmpty ||
+            !float.IsFinite(td.TypewriterProgress) ||
+            td.TypewriterProgress <= 0f ||
+            !float.IsFinite(font.LineHeight) ||
+            font.LineHeight <= 0f)
+        {
+            return 0;
+        }
+
+        float effectiveFontScale = (td.AutoSizeMode == TextAutoSizeMode.ShrinkToFit || td.AutoSizeMode == TextAutoSizeMode.BestFit)
+            ? ComputeAutoFitScale(in td, utf8, in font, mutableFont, assets, log)
+            : td.FontScale;
+        if (!float.IsFinite(effectiveFontScale) || effectiveFontScale <= 1e-6f)
         {
             return 0;
         }
 
         int totalBytes = utf8.Length;
+        bool ellipsisEnabled = td.OverflowMode == TextOverflowMode.Ellipsis;
         ArenaMarker mark = scratchArena.SaveMarker();
         try
         {
@@ -423,6 +1224,7 @@ public static unsafe class TextLayoutSystem
             ulong usable = avail - AlignOverhead;
             ulong perCharBytes = (ulong)sizeof(LaidChar);
             ulong perLineBytes = (ulong)(sizeof(int) + sizeof(int) + sizeof(float));
+            int extraEllipsisChars = ellipsisEnabled ? 3 : 0;
 
             int maxChars = totalBytes;
             int maxLines;
@@ -430,12 +1232,13 @@ public static unsafe class TextLayoutSystem
             {
                 int newlineLines = utf8.Count((byte)'\n') + 1;
                 maxLines = newlineLines;
-                if ((ulong)maxChars * perCharBytes + (ulong)maxLines * perLineBytes > usable)
+                if ((ulong)(maxChars + extraEllipsisChars) * perCharBytes + (ulong)maxLines * perLineBytes > usable)
                 {
                     if ((ulong)maxLines * perLineBytes >= usable)
                     {
                         ulong worstPerChar = perCharBytes + perLineBytes;
-                        ulong fitChars = usable > perLineBytes ? (usable - perLineBytes) / worstPerChar : 0UL;
+                        ulong reserve = perLineBytes + (ulong)extraEllipsisChars * perCharBytes;
+                        ulong fitChars = usable > reserve ? (usable - reserve) / worstPerChar : 0UL;
                         if (fitChars < (ulong)maxChars)
                         {
                             maxChars = (int)fitChars;
@@ -446,7 +1249,8 @@ public static unsafe class TextLayoutSystem
                     else
                     {
                         ulong remForChars = usable - (ulong)maxLines * perLineBytes;
-                        ulong fitChars = remForChars / perCharBytes;
+                        ulong ellipsisBytes = (ulong)extraEllipsisChars * perCharBytes;
+                        ulong fitChars = remForChars > ellipsisBytes ? (remForChars - ellipsisBytes) / perCharBytes : 0UL;
                         if (fitChars < (ulong)maxChars)
                         {
                             maxChars = (int)fitChars;
@@ -464,9 +1268,10 @@ public static unsafe class TextLayoutSystem
             {
                 maxLines = maxChars + 1;
                 ulong worstPerChar = perCharBytes + perLineBytes;
-                if ((ulong)maxChars * worstPerChar + perLineBytes > usable)
+                ulong reserve = perLineBytes + (ulong)extraEllipsisChars * perCharBytes;
+                if ((ulong)maxChars * worstPerChar + reserve > usable)
                 {
-                    ulong fitChars = usable > perLineBytes ? (usable - perLineBytes) / worstPerChar : 0UL;
+                    ulong fitChars = usable > reserve ? (usable - reserve) / worstPerChar : 0UL;
                     if (fitChars < (ulong)maxChars)
                     {
                         maxChars = (int)fitChars;
@@ -481,7 +1286,8 @@ public static unsafe class TextLayoutSystem
                 return 0;
             }
 
-            LaidChar* laid = scratchArena.AllocUninitialized<LaidChar>(maxChars, 16);
+            int laidCapacity = maxChars + extraEllipsisChars;
+            LaidChar* laid = scratchArena.AllocUninitialized<LaidChar>(laidCapacity, 16);
             int* lineStarts = scratchArena.AllocUninitialized<int>(maxLines, 16);
             int* lineEnds = scratchArena.AllocUninitialized<int>(maxLines, 16);
             float* lineWidths = scratchArena.AllocUninitialized<float>(maxLines, 16);
@@ -498,14 +1304,41 @@ public static unsafe class TextLayoutSystem
             int logicalCharCount = 0;
             float penX = 0f;
             float penY = 0f;
-            float lineHeight = font.LineHeight * td.LineSpacing;
-            float maxLocalWidth = td.MaxWidth > 0f && td.FontScale > 1e-5f ? (td.MaxWidth / td.FontScale) : float.MaxValue;
+            float safeLineSpacing = float.IsFinite(td.LineSpacing) && td.LineSpacing > 0f ? td.LineSpacing : 1.15f;
+            float safeLetterSpacing = float.IsFinite(td.LetterSpacing) ? td.LetterSpacing : 0f;
+            float lineHeight = font.LineHeight * safeLineSpacing;
+            float maxLocalWidth = float.IsFinite(td.MaxWidth) && td.MaxWidth > 0f ? (td.MaxWidth / effectiveFontScale) : float.MaxValue;
+
+            int lineCap = td.MaxLines > 0 ? td.MaxLines : int.MaxValue;
+            if (ellipsisEnabled && float.IsFinite(td.MaxHeight) && td.MaxHeight > 0f)
+            {
+                float scaledLineH = lineHeight * effectiveFontScale;
+                if (scaledLineH > 1e-5f)
+                {
+                    int hLines = (int)MathF.Floor((td.MaxHeight + 1e-3f) / scaledLineH);
+                    if (hLines < 1)
+                    {
+                        hLines = 1;
+                    }
+
+                    if (hLines < lineCap)
+                    {
+                        lineCap = hLines;
+                    }
+                }
+            }
+            else if (ellipsisEnabled && td.MaxWidth > 0f && td.MaxHeight <= 0f && td.MaxLines <= 0)
+            {
+                lineCap = 1;
+            }
 
             lineStarts[0] = 0;
             int prevCodepoint = -1;
-            int lastSpaceLaidIdx = -1;
-            float lastSpacePenX = 0f;
+            int lastBreakLaidIdx = -1;
+            float lastBreakLineWidth = 0f;
+            bool lastBreakIsSpace = false;
             bool pendingSoftWrap = false;
+            bool truncated = false;
 
             int pos = 0;
             while (pos < totalBytes && laidCount < maxChars)
@@ -533,6 +1366,16 @@ public static unsafe class TextLayoutSystem
                 if (cp == '\n')
                 {
                     pendingSoftWrap = false;
+                    if (lineCount + 1 >= lineCap)
+                    {
+                        if (HasRemainingVisibleChars(utf8, pos, richEnabled))
+                        {
+                            truncated = true;
+                        }
+
+                        break;
+                    }
+
                     if (lineCount + 1 < maxLines)
                     {
                         lineEnds[lineCount] = laidCount;
@@ -544,7 +1387,8 @@ public static unsafe class TextLayoutSystem
                     penX = 0f;
                     penY -= lineHeight;
                     prevCodepoint = -1;
-                    lastSpaceLaidIdx = -1;
+                    lastBreakLaidIdx = -1;
+                    lastBreakIsSpace = false;
                     continue;
                 }
 
@@ -553,6 +1397,12 @@ public static unsafe class TextLayoutSystem
                     if (cp == ' ')
                     {
                         continue;
+                    }
+
+                    if (lineCount + 1 >= lineCap)
+                    {
+                        truncated = true;
+                        break;
                     }
 
                     pendingSoftWrap = false;
@@ -567,31 +1417,56 @@ public static unsafe class TextLayoutSystem
                     penX = 0f;
                     penY -= lineHeight;
                     prevCodepoint = -1;
-                    lastSpaceLaidIdx = -1;
+                    lastBreakLaidIdx = -1;
+                    lastBreakIsSpace = false;
                 }
 
                 float curScale = rich.ScaleTop > 0 ? scaleStack[rich.ScaleTop - 1] : 1f;
                 GlyphMetrics gm = ResolveGlyph(in font, mutableFont, assets, cp, log);
                 float kern = prevCodepoint >= 0 ? SdfFontLoader.GetKerning(in font, prevCodepoint, cp) * curScale : 0f;
                 float adv = gm.Advance * curScale;
+                bool canBreakHere = prevCodepoint >= 0 &&
+                    cp != ' ' &&
+                    prevCodepoint != ' ' &&
+                    CanBreakBetween(prevCodepoint, cp);
 
-                if (penX + kern + adv > maxLocalWidth && penX > 0f && lineCount + 1 < maxLines)
+                if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f && lineCount + 1 < maxLines)
                 {
                     if (cp == ' ')
                     {
                         pendingSoftWrap = true;
                         prevCodepoint = -1;
-                        lastSpaceLaidIdx = -1;
+                        lastBreakLaidIdx = -1;
+                        lastBreakIsSpace = false;
                         continue;
                     }
 
-                    if (lastSpaceLaidIdx >= lineStarts[lineCount] && lastSpaceLaidIdx < laidCount)
+                    if (lineCount + 1 >= lineCap)
                     {
-                        lineEnds[lineCount] = lastSpaceLaidIdx;
-                        lineWidths[lineCount] = lastSpacePenX;
+                        truncated = true;
+                        break;
+                    }
+
+                    if (canBreakHere)
+                    {
+                        lineEnds[lineCount] = laidCount;
+                        lineWidths[lineCount] = penX;
+                        lineCount++;
+                        lineStarts[lineCount] = laidCount;
+                        penX = 0f;
+                        penY -= lineHeight;
+                        prevCodepoint = -1;
+                        lastBreakLaidIdx = -1;
+                        lastBreakIsSpace = false;
+                        kern = 0f;
+                    }
+                    else if (lastBreakLaidIdx >= lineStarts[lineCount] && lastBreakLaidIdx < laidCount)
+                    {
+                        lineEnds[lineCount] = lastBreakLaidIdx;
+                        lineWidths[lineCount] = lastBreakLineWidth;
                         lineCount++;
 
-                        int nextStart = lastSpaceLaidIdx + 1;
+                        int nextStart = lastBreakIsSpace ? (lastBreakLaidIdx + 1) : lastBreakLaidIdx;
                         lineStarts[lineCount] = nextStart;
                         penY -= lineHeight;
                         if (nextStart < laidCount)
@@ -612,7 +1487,8 @@ public static unsafe class TextLayoutSystem
                             kern = 0f;
                         }
 
-                        lastSpaceLaidIdx = -1;
+                        lastBreakLaidIdx = -1;
+                        lastBreakIsSpace = false;
                     }
                     else
                     {
@@ -623,16 +1499,31 @@ public static unsafe class TextLayoutSystem
                         penX = 0f;
                         penY -= lineHeight;
                         prevCodepoint = -1;
-                        lastSpaceLaidIdx = -1;
+                        lastBreakLaidIdx = -1;
+                        lastBreakIsSpace = false;
                         kern = 0f;
                     }
+
+                    canBreakHere = false;
                 }
 
-                penX += kern;
                 if (cp == ' ')
                 {
-                    lastSpaceLaidIdx = laidCount;
-                    lastSpacePenX = penX;
+                    penX += kern;
+                    lastBreakLaidIdx = laidCount;
+                    lastBreakLineWidth = penX;
+                    lastBreakIsSpace = true;
+                }
+                else
+                {
+                    if (canBreakHere)
+                    {
+                        lastBreakLaidIdx = laidCount;
+                        lastBreakLineWidth = penX;
+                        lastBreakIsSpace = false;
+                    }
+
+                    penX += kern;
                 }
 
                 TextAnimFlags richAnim = TextAnimFlags.None;
@@ -659,6 +1550,7 @@ public static unsafe class TextLayoutSystem
                 laid[laidCount++] = new LaidChar
                 {
                     Glyph = gm,
+                    Codepoint = cp,
                     X = penX,
                     Y = penY,
                     CharIndex = thisCharIdx,
@@ -672,8 +1564,48 @@ public static unsafe class TextLayoutSystem
                     HasRichGlow = (byte)(rich.GlowTop > 0 ? 1 : 0),
                 };
 
-                penX += adv + td.LetterSpacing * curScale;
+                penX += adv + safeLetterSpacing * curScale;
                 prevCodepoint = cp;
+            }
+
+            if (logicalCharCount <= 0)
+            {
+                return 0;
+            }
+
+            if (lineCount < maxLines)
+            {
+                lineEnds[lineCount] = laidCount;
+                lineWidths[lineCount] = penX;
+                lineCount++;
+            }
+
+            bool needsEllipsis = ellipsisEnabled &&
+                lineCount > 0 &&
+                (truncated || (maxLocalWidth < float.MaxValue && lineWidths[lineCount - 1] > maxLocalWidth + WrapEpsilon));
+
+            if (needsEllipsis)
+            {
+                int lastLine = lineCount - 1;
+                ApplyEllipsisToLine(
+                    laid,
+                    laidCapacity,
+                    lineStarts[lastLine],
+                    ref lineEnds[lastLine],
+                    ref lineWidths[lastLine],
+                    -lastLine * lineHeight,
+                    maxLocalWidth,
+                    safeLetterSpacing,
+                    in font,
+                    mutableFont,
+                    assets,
+                    log);
+                laidCount = lineEnds[lastLine];
+                logicalCharCount = laidCount > 0 ? (laid[laidCount - 1].CharIndex + 1) : 0;
+            }
+            else if (truncated)
+            {
+                logicalCharCount = laidCount > 0 ? (laid[laidCount - 1].CharIndex + 1) : 0;
             }
 
             if (logicalCharCount <= 0)
@@ -691,13 +1623,6 @@ public static unsafe class TextLayoutSystem
             if (visibleCount > logicalCharCount)
             {
                 visibleCount = logicalCharCount;
-            }
-
-            if (lineCount < maxLines)
-            {
-                lineEnds[lineCount] = laidCount;
-                lineWidths[lineCount] = penX;
-                lineCount++;
             }
 
             float totalHeight = lineCount * lineHeight;
@@ -835,11 +1760,11 @@ public static unsafe class TextLayoutSystem
                     shinePhase = ((td.AnimTime * 0.7f - charNorm * 0.6f) % 1.4f + 1.4f) % 1.4f;
                 }
 
-                float baseScale = td.FontScale * lc.RichScale;
-                float gx = (lc.X + gm.BearingX * lc.RichScale) * td.FontScale + dx;
-                float gy = (lc.Y + (gm.BearingY - gm.Height) * lc.RichScale) * td.FontScale + dy;
-                float gw = gm.Width * td.FontScale * scaleMul;
-                float gh = gm.Height * td.FontScale * scaleMul;
+                float baseScale = effectiveFontScale * lc.RichScale;
+                float gx = (lc.X + gm.BearingX * lc.RichScale) * effectiveFontScale + dx;
+                float gy = (lc.Y + (gm.BearingY - gm.Height) * lc.RichScale) * effectiveFontScale + dy;
+                float gw = gm.Width * effectiveFontScale * scaleMul;
+                float gh = gm.Height * effectiveFontScale * scaleMul;
 
                 // Center animation scale delta around glyph center
                 gx -= (gw - gm.Width * baseScale) * 0.5f;
@@ -921,6 +1846,154 @@ public static unsafe class TextLayoutSystem
 
         pos += consumed;
         return status == OperationStatus.Done ? rune.Value : '?';
+    }
+
+    private static bool HasRemainingVisibleChars(ReadOnlySpan<byte> utf8, int startPos, bool richTextEnabled)
+    {
+        int pos = startPos;
+        ColorF* dummyColor = stackalloc ColorF[RichStackCap];
+        ColorF* dummyOutline = stackalloc ColorF[RichStackCap];
+        float* dummyScale = stackalloc float[RichStackCap];
+        float* dummyGlow = stackalloc float[RichStackCap];
+        RichParseState dummyRich = default;
+
+        while (pos < utf8.Length)
+        {
+            if (richTextEnabled && utf8[pos] == (byte)'<')
+            {
+                if (pos + 1 < utf8.Length && utf8[pos + 1] == (byte)'<')
+                {
+                    return true;
+                }
+
+                if (TryConsumeRichTag(utf8, ref pos, ref dummyRich, dummyColor, dummyOutline, dummyScale, dummyGlow))
+                {
+                    continue;
+                }
+            }
+
+            int cp = DecodeNextCodepoint(utf8, ref pos);
+            if (cp == '\r')
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ApplyEllipsisToLine(
+        LaidChar* laid,
+        int laidCapacity,
+        int lineStart,
+        ref int lineEnd,
+        ref float lineWidth,
+        float lineY,
+        float maxLocalWidth,
+        float letterSpacing,
+        in FontAssetData font,
+        FontAssetData* mutableFont,
+        AssetRegistry* assets,
+        LogState* log)
+    {
+        int end = lineEnd;
+        GlyphMetrics dotGm = ResolveGlyph(in font, mutableFont, assets, '.', log);
+        float dotKern = SdfFontLoader.GetKerning(in font, '.', '.');
+        float dotStep = dotGm.Advance + letterSpacing;
+        float threeDotWidth = dotStep * 3f + dotKern * 2f;
+
+        // Trim trailing whitespace cleanly on codepoint (LaidChar) boundaries
+        while (end > lineStart && (laid[end - 1].Codepoint == ' ' || laid[end - 1].Codepoint == 0x3000))
+        {
+            end--;
+        }
+
+        float keptW = ComputeLaidLineWidth(laid, lineStart, end, letterSpacing);
+        if (maxLocalWidth < float.MaxValue)
+        {
+            while (end > lineStart)
+            {
+                float kernToDot = SdfFontLoader.GetKerning(in font, laid[end - 1].Codepoint, '.');
+                if (keptW + kernToDot + threeDotWidth <= maxLocalWidth + 1e-3f)
+                {
+                    break;
+                }
+
+                end--;
+                while (end > lineStart && (laid[end - 1].Codepoint == ' ' || laid[end - 1].Codepoint == 0x3000))
+                {
+                    end--;
+                }
+
+                keptW = ComputeLaidLineWidth(laid, lineStart, end, letterSpacing);
+            }
+        }
+
+        int dotsToEmit = 3;
+        if (maxLocalWidth < float.MaxValue && end == lineStart && threeDotWidth > maxLocalWidth + 1e-3f)
+        {
+            dotsToEmit = 0;
+            float w = 0f;
+            for (int d = 0; d < 3; d++)
+            {
+                float nextW = d == 0 ? dotStep : (w + dotKern + dotStep);
+                if (nextW <= maxLocalWidth + 1e-3f)
+                {
+                    w = nextW;
+                    dotsToEmit = d + 1;
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+
+        LaidChar styleTemplate = end > lineStart ? laid[end - 1] : default;
+        int nextCharIdx = end > 0 ? (laid[end - 1].CharIndex + 1) : 0;
+        float penX = keptW;
+        int prevCp = end > lineStart ? laid[end - 1].Codepoint : -1;
+
+        for (int d = 0; d < dotsToEmit && end < laidCapacity; d++)
+        {
+            float kern = prevCp >= 0 ? SdfFontLoader.GetKerning(in font, prevCp, '.') : 0f;
+            penX += kern;
+            laid[end++] = new LaidChar
+            {
+                Glyph = dotGm,
+                Codepoint = '.',
+                X = penX,
+                Y = lineY,
+                CharIndex = nextCharIdx++,
+                RichScale = 1f,
+                RichGlow = styleTemplate.RichGlow,
+                RichColor = styleTemplate.RichColor,
+                RichOutline = styleTemplate.RichOutline,
+                RichAnimFlags = styleTemplate.RichAnimFlags,
+                HasRichColor = styleTemplate.HasRichColor,
+                HasRichOutline = styleTemplate.HasRichOutline,
+                HasRichGlow = styleTemplate.HasRichGlow,
+            };
+            penX += dotStep;
+            prevCp = '.';
+        }
+
+        lineEnd = end;
+        lineWidth = penX;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ComputeLaidLineWidth(LaidChar* laid, int start, int end, float letterSpacing)
+    {
+        if (end <= start)
+        {
+            return 0f;
+        }
+
+        ref readonly LaidChar last = ref laid[end - 1];
+        return last.X + (last.Glyph.Advance + letterSpacing) * last.RichScale;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

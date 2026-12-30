@@ -460,17 +460,19 @@ public static unsafe class DeterministicNetTests
         Assert.Equal((byte)0, t2.TextInputLength, "Tick 2 does not double-count TextInput");
         Assert.True(t2.WasWindowFocusGained, "Tick 2 emits deferred FocusGained");
 
-        // UTF-8 rune-boundary truncation check (64-byte buffer filled with 3-byte '世' characters -> 63 bytes)
+        // UTF-8 rune-boundary truncation check (MaxTextInputBytes buffer filled with 3-byte '世' characters)
         TickInputLatchSystem.Reset(ref latch);
         raw = default;
-        for (int i = 0; i < 4; i++)
+        int utfChunks = (InputState.MaxTextInputBytes / 24) + 2;
+        for (int i = 0; i < utfChunks; i++)
         {
             raw.BeginFrame();
-            raw.AppendTextInput("世世世世世世世世"); // 24 bytes each -> 4*24 = 96 > 64
+            raw.AppendTextInput("世世世世世世世世"); // 24 bytes each -> exceeds InputState.MaxTextInputBytes
             TickInputLatchSystem.LatchFrame(ref latch, in raw);
         }
         InputState tUtf = TickInputLatchSystem.ConsumeTick(ref latch, in raw);
-        Assert.Equal((byte)63, tUtf.TextInputLength, "UTF-8 truncation stops cleanly at 63-byte rune boundary");
+        byte expectedUtfLen = (byte)((InputState.MaxTextInputBytes / 3) * 3);
+        Assert.Equal(expectedUtfLen, tUtf.TextInputLength, $"UTF-8 truncation stops cleanly at {expectedUtfLen}-byte rune boundary");
 
         // Zero-GC hot loop check
         long gcBefore = GC.GetAllocatedBytesForCurrentThread();

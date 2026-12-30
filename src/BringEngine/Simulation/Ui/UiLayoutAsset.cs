@@ -1764,6 +1764,60 @@ public static unsafe class UiLayoutSystem
                     return false;
                 }
             }
+            else if (NameEqualsIgnoreCase(prop, "autoSize"u8) || NameEqualsIgnoreCase(prop, "textAutoSize"u8))
+            {
+                if (!TryParseTextAutoSizeMode(ref reader, out style.TextAutoSize))
+                {
+                    error = "Invalid 'style.autoSize' value (expected None, ShrinkToFit, BestFit, or 0..2).";
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "overflow"u8) || NameEqualsIgnoreCase(prop, "textOverflow"u8))
+            {
+                if (!TryParseTextOverflowMode(ref reader, out style.TextOverflow))
+                {
+                    error = "Invalid 'style.overflow' value (expected Overflow, Ellipsis, or 0..1).";
+                    return false;
+                }
+            }
+            else if (NameEqualsIgnoreCase(prop, "minFontScale"u8))
+            {
+                if (!TryReadFiniteFloat(ref reader, out float minSc) || minSc < 0f)
+                {
+                    error = "'style.minFontScale' must be a finite number >= 0.";
+                    return false;
+                }
+
+                style.MinFontScale = minSc;
+            }
+            else if (NameEqualsIgnoreCase(prop, "maxFontScale"u8))
+            {
+                if (!TryReadFiniteFloat(ref reader, out float maxSc) || maxSc < 0f)
+                {
+                    error = "'style.maxFontScale' must be a finite number >= 0.";
+                    return false;
+                }
+
+                style.MaxFontScale = maxSc;
+            }
+            else if (NameEqualsIgnoreCase(prop, "maxLines"u8))
+            {
+                if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int maxL) || maxL < 0)
+                {
+                    error = "'style.maxLines' must be an integer >= 0.";
+                    return false;
+                }
+
+                style.MaxLines = maxL;
+            }
+            else if (NameEqualsIgnoreCase(prop, "multiline"u8))
+            {
+                if (!TryReadByteBool(ref reader, out style.Multiline))
+                {
+                    error = "'style.multiline' must be a boolean or 0/1.";
+                    return false;
+                }
+            }
             else
             {
                 reader.Skip();
@@ -2181,6 +2235,74 @@ public static unsafe class UiLayoutSystem
         }
 
         mode = SpriteBlendMode.AlphaBlend;
+        return false;
+    }
+
+    private static bool TryParseTextAutoSizeMode(ref Utf8JsonReader reader, out TextAutoSizeMode mode)
+    {
+        if (reader.TokenType == JsonTokenType.Number &&
+            reader.TryGetInt32(out int raw) &&
+            raw >= 0 &&
+            raw <= (int)TextAutoSizeMode.BestFit)
+        {
+            mode = (TextAutoSizeMode)raw;
+            return true;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            ReadOnlySpan<byte> v = reader.ValueSpan;
+            if (NameEqualsIgnoreCase(v, "none"u8))
+            {
+                mode = TextAutoSizeMode.None;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "shrinktofit"u8) || NameEqualsIgnoreCase(v, "shrink_to_fit"u8) || NameEqualsIgnoreCase(v, "shrink"u8))
+            {
+                mode = TextAutoSizeMode.ShrinkToFit;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "bestfit"u8) || NameEqualsIgnoreCase(v, "best_fit"u8))
+            {
+                mode = TextAutoSizeMode.BestFit;
+                return true;
+            }
+        }
+
+        mode = TextAutoSizeMode.None;
+        return false;
+    }
+
+    private static bool TryParseTextOverflowMode(ref Utf8JsonReader reader, out TextOverflowMode mode)
+    {
+        if (reader.TokenType == JsonTokenType.Number &&
+            reader.TryGetInt32(out int raw) &&
+            raw >= 0 &&
+            raw <= (int)TextOverflowMode.Ellipsis)
+        {
+            mode = (TextOverflowMode)raw;
+            return true;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            ReadOnlySpan<byte> v = reader.ValueSpan;
+            if (NameEqualsIgnoreCase(v, "overflow"u8))
+            {
+                mode = TextOverflowMode.Overflow;
+                return true;
+            }
+
+            if (NameEqualsIgnoreCase(v, "ellipsis"u8))
+            {
+                mode = TextOverflowMode.Ellipsis;
+                return true;
+            }
+        }
+
+        mode = TextOverflowMode.Overflow;
         return false;
     }
 
@@ -2893,6 +3015,20 @@ public static unsafe class UiLayoutSystem
             ? style.BlendMode
             : SpriteBlendMode.AlphaBlend;
         writer.WriteString("blendMode"u8, FormatBlendMode(safeBlend));
+        TextAutoSizeMode safeAutoSize = (byte)style.TextAutoSize <= (byte)TextAutoSizeMode.BestFit
+            ? style.TextAutoSize
+            : TextAutoSizeMode.None;
+        TextOverflowMode safeOverflow = (byte)style.TextOverflow <= (byte)TextOverflowMode.Ellipsis
+            ? style.TextOverflow
+            : TextOverflowMode.Overflow;
+        writer.WriteString("autoSize"u8, FormatTextAutoSizeMode(safeAutoSize));
+        writer.WriteString("overflow"u8, FormatTextOverflowMode(safeOverflow));
+        float safeMinScale = float.IsFinite(style.MinFontScale) && style.MinFontScale > 0f ? style.MinFontScale : 0f;
+        float safeMaxScale = float.IsFinite(style.MaxFontScale) && style.MaxFontScale > 0f ? style.MaxFontScale : 0f;
+        writer.WriteNumber("minFontScale"u8, safeMinScale);
+        writer.WriteNumber("maxFontScale"u8, safeMaxScale);
+        writer.WriteNumber("maxLines"u8, style.MaxLines > 0 ? style.MaxLines : 0);
+        writer.WriteBoolean("multiline"u8, style.Multiline != 0);
         writer.WriteEndObject();
     }
 
@@ -3038,6 +3174,21 @@ public static unsafe class UiLayoutSystem
         SpriteBlendMode.AlphaCutout => "AlphaCutout"u8,
         SpriteBlendMode.Additive => "Additive"u8,
         _ => "AlphaBlend"u8,
+    };
+
+    private static ReadOnlySpan<byte> FormatTextAutoSizeMode(TextAutoSizeMode mode) => mode switch
+    {
+        TextAutoSizeMode.None => "None"u8,
+        TextAutoSizeMode.ShrinkToFit => "ShrinkToFit"u8,
+        TextAutoSizeMode.BestFit => "BestFit"u8,
+        _ => "None"u8,
+    };
+
+    private static ReadOnlySpan<byte> FormatTextOverflowMode(TextOverflowMode mode) => mode switch
+    {
+        TextOverflowMode.Overflow => "Overflow"u8,
+        TextOverflowMode.Ellipsis => "Ellipsis"u8,
+        _ => "Overflow"u8,
     };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

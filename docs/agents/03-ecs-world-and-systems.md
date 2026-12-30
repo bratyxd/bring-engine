@@ -90,21 +90,42 @@ PlatformSystem.SetMouseLock(ref window, locked: true);
 // Or show/hide OS cursor without locking (custom software cursor)
 PlatformSystem.SetCursorVisible(ref window, visible: false);
 ```
-- **Zero-GC Unicode Text Input** (for player names, chat, lobby codes, IP addresses):
+- **Zero-GC Unicode & CJK IME Text Input** (for player names, chat, Japanese/Chinese IME composition, lobby codes, IP addresses):
 ```csharp
-// Main Thread: turn on OS/IME text input when a text field gains focus
-PlatformSystem.StartTextInput(ref window);
-// ... later when leaving the text field:
+// Main Thread: turn on OS/IME text input when a text field gains focus (optional multiline flag)
+PlatformSystem.StartTextInput(ref window, multiline: ui->WantsMultilineTextInput != 0);
+// Anchor OS IME candidate window (kanji/hanzi picker) to the active text box & caret:
+PlatformSystem.SetTextInputAreaFromUiRect(
+    ref window,
+    in ui->FocusedTextInputRect,
+    ui->FocusedTextInputCaretPos.X,
+    virtualW,
+    virtualH);
+// ... when switching directly between two text inputs, dismiss any active IME composition:
+PlatformSystem.ClearComposition(ref window);
+// ... later when leaving text input altogether:
+PlatformSystem.ClearTextInputArea(ref window);
 PlatformSystem.StopTextInput(ref window);
 
-// Logic / View Thread (0 GC): read this frame's UTF-8/UTF-16 typed characters
+// Logic / View Thread (0 GC): read committed UTF-8/UTF-16 text (up to 128 UTF-8 bytes/frame)
 if (input.HasTextInput)
 {
     Span<char> chars = stackalloc char[InputState.MaxTextInputBytes];
     int count = input.CopyTextInputChars(chars); // or input.CopyTextInputUtf8(byteSpan)
     // Append chars[..count] to your FixedString / text input buffer
 }
+
+// Live IME pre-edit composition (SDL_EVENT_TEXT_EDITING — persists across frames until committed/cancelled):
+if (input.IsImeComposing)
+{
+    Span<byte> comp = stackalloc byte[InputState.MaxImeCompositionBytes];
+    int compBytes = input.CopyImeCompositionUtf8(comp); // cursor in codepoints: input.ImeCursorChars, selection: input.ImeSelectionLengthChars
+}
+
+// Guard raw editing keys (Backspace/Delete/Enter/Escape/Arrows) while IME is composing OR ending on this frame:
+bool suppressRawEditingKeys = input.SuppressEditingKeysForIme;
 ```
+  - For headless IME tests, drive composition synthetically via `input.SetImeComposition("にほん", cursorChars: 3, selectionLengthChars: 0)`, `input.SetImeCompositionUtf8(...)`, and `input.ClearImeComposition()`. `ApplyFocusLost()` automatically clears live IME composition.
 
 ### Controller Haptics / Rumble (Main Thread / View Only)
 Trigger rumble on the Main Thread (never in `Simulation/` or the Logic Thread) when draining `SimEvent` feedback:

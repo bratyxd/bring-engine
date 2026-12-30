@@ -35,6 +35,7 @@ public unsafe struct TickInputLatch
     public byte FocusLost;
     public byte FocusGained;
     public byte PrevTickWindowUnfocused;
+    public byte ImeSuppressEditingKeys;
 }
 
 /// <summary>
@@ -154,6 +155,11 @@ public static unsafe class TickInputLatchSystem
         {
             latch.FocusGained = 1;
         }
+
+        if (src.SuppressEditingKeysForIme)
+        {
+            latch.ImeSuppressEditingKeys = 1;
+        }
     }
 
     /// <summary>
@@ -244,6 +250,12 @@ public static unsafe class TickInputLatchSystem
             tick.WindowUnfocusedPrev = latch.PrevTickWindowUnfocused;
         }
         latch.PrevTickWindowUnfocused = tick.WindowUnfocused;
+
+        if (latch.ImeSuppressEditingKeys != 0)
+        {
+            tick.ImeComposingPrev = 1;
+            latch.ImeSuppressEditingKeys = 0;
+        }
 
         return tick;
     }

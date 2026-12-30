@@ -36,6 +36,7 @@ public static class Program
         Rig2DTests.RunAll(headlessOnly);
         BringRig2DTests.RunAll();
         UnicodeRichTextTests.RunAll(headlessOnly);
+        TextAutoResizeAndCjkTests.RunAll();
         UiSystemTests.RunAll(headlessOnly);
         UiCanvasScalerTests.RunAll();
         UiShaderPipelineTests.RunAll(headlessOnly);
