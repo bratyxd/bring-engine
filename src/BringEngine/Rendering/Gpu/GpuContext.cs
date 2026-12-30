@@ -10,8 +10,8 @@ using BringEngine.Core.Logging;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Core.Threading;
+using BringEngine.Rendering.Capture;
 using SDL3;
-using StbImageWriteSharp;
 
 namespace BringEngine.Rendering.Gpu;
 
@@ -149,6 +149,19 @@ public unsafe struct GpuContext
     public nint CaptureTransferBuffer;
     public uint CaptureWidth;
     public uint CaptureHeight;
+
+    // Last rendered color target (SceneColorTexture or CaptureColorTexture) for live frame readback
+    public nint LastRenderedColorTexture;
+    public uint LastRenderedWidth;
+    public uint LastRenderedHeight;
+
+    // Reusable GPU blit target & download transfer buffer for scaled or format-converted frame readback
+    public nint CaptureBlitTexture;
+    public nint CaptureReadbackTransferBuffer;
+    public SDL.GPUTextureFormat CaptureBlitFormat;
+    public uint CaptureBlitWidth;
+    public uint CaptureBlitHeight;
+    public uint CaptureReadbackTransferBytes;
 
     // Samplers & fallback textures
     public nint SamplerLinearWrap;
@@ -1085,6 +1098,13 @@ public static unsafe class GpuSystem
 
         if (ctx.SceneColorTexture != nint.Zero)
         {
+            if (ctx.LastRenderedColorTexture == ctx.SceneColorTexture)
+            {
+                ctx.LastRenderedColorTexture = nint.Zero;
+                ctx.LastRenderedWidth = 0;
+                ctx.LastRenderedHeight = 0;
+            }
+
             SDL.ReleaseGPUTexture(ctx.Device, ctx.SceneColorTexture);
             ctx.SceneColorTexture = nint.Zero;
             ctx.SceneColorWidth = 0;
@@ -1243,6 +1263,13 @@ public static unsafe class GpuSystem
 
         if (ctx.CaptureColorTexture != nint.Zero)
         {
+            if (ctx.LastRenderedColorTexture == ctx.CaptureColorTexture)
+            {
+                ctx.LastRenderedColorTexture = nint.Zero;
+                ctx.LastRenderedWidth = 0;
+                ctx.LastRenderedHeight = 0;
+            }
+
             SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureColorTexture);
             ctx.CaptureColorTexture = nint.Zero;
         }
@@ -1313,25 +1340,385 @@ public static unsafe class GpuSystem
         ctx.CaptureHeight = height;
     }
 
-    /// <summary>
-    /// Downloads CaptureColorTexture from the GPU into a caller-provided RGBA8 byte buffer (length >= CaptureWidth * CaptureHeight * 4).
-    /// Useful for deterministic visual verification & screenshot export.
-    /// </summary>
-    public static bool ReadCaptureTextureRgba(ref GpuContext ctx, byte[] dstRgba)
+    private static bool IsDirectEightBitColorFormat(SDL.GPUTextureFormat fmt, out bool isBgra)
     {
-        if (ctx.Initialized == 0 || ctx.Device == nint.Zero ||
-            ctx.CaptureColorTexture == nint.Zero || ctx.CaptureTransferBuffer == nint.Zero ||
-            ctx.CaptureWidth == 0 || ctx.CaptureHeight == 0)
+        if (fmt == SDL.GPUTextureFormat.B8G8R8A8Unorm || fmt == SDL.GPUTextureFormat.B8G8R8A8UnormSRGB)
+        {
+            isBgra = true;
+            return true;
+        }
+
+        if (fmt == SDL.GPUTextureFormat.R8G8B8A8Unorm || fmt == SDL.GPUTextureFormat.R8G8B8A8UnormSRGB)
+        {
+            isBgra = false;
+            return true;
+        }
+
+        isBgra = false;
+        return false;
+    }
+
+    private static SDL.GPUTextureFormat ResolveCaptureBlitFormat(in GpuContext ctx)
+    {
+        bool swapIsSrgb = ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8UnormSRGB ||
+                          ctx.SwapchainFormat == SDL.GPUTextureFormat.R8G8B8A8UnormSRGB;
+        if (swapIsSrgb && SDL.GPUTextureSupportsFormat(
+                ctx.Device,
+                SDL.GPUTextureFormat.R8G8B8A8UnormSRGB,
+                SDL.GPUTextureType.TextureType2D,
+                SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler))
+        {
+            return SDL.GPUTextureFormat.R8G8B8A8UnormSRGB;
+        }
+
+        return SDL.GPUTextureFormat.R8G8B8A8Unorm;
+    }
+
+    private static bool EnsureCaptureBlitTarget(ref GpuContext ctx, uint width, uint height)
+    {
+        if (width == 0u || height == 0u || ctx.Device == nint.Zero)
         {
             return false;
         }
 
-        int w = (int)ctx.CaptureWidth;
-        int h = (int)ctx.CaptureHeight;
-        long neededBytes = (long)w * h * 4L;
-        if (dstRgba == null || dstRgba.LongLength < neededBytes)
+        SDL.GPUTextureFormat desiredFmt = ResolveCaptureBlitFormat(in ctx);
+        if (ctx.CaptureBlitTexture != nint.Zero &&
+            ctx.CaptureBlitWidth == width &&
+            ctx.CaptureBlitHeight == height &&
+            ctx.CaptureBlitFormat == desiredFmt)
+        {
+            return true;
+        }
+
+        if (ctx.CaptureBlitTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureBlitTexture);
+            ctx.CaptureBlitTexture = nint.Zero;
+            ctx.CaptureBlitWidth = 0u;
+            ctx.CaptureBlitHeight = 0u;
+            ctx.CaptureBlitFormat = default;
+        }
+
+        var texInfo = new SDL.GPUTextureCreateInfo
+        {
+            Type = SDL.GPUTextureType.TextureType2D,
+            Format = desiredFmt,
+            Usage = SDL.GPUTextureUsageFlags.ColorTarget | SDL.GPUTextureUsageFlags.Sampler,
+            Width = width,
+            Height = height,
+            LayerCountOrDepth = 1,
+            NumLevels = 1,
+            SampleCount = SDL.GPUSampleCount.SampleCount1,
+        };
+        nint tex = SDL.CreateGPUTexture(ctx.Device, in texInfo);
+        if (tex == nint.Zero)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureCaptureBlitTarget({width}x{height}, {desiredFmt}) failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
+
+        ctx.CaptureBlitTexture = tex;
+        ctx.CaptureBlitFormat = desiredFmt;
+        ctx.CaptureBlitWidth = width;
+        ctx.CaptureBlitHeight = height;
+        return true;
+    }
+
+    private static bool EnsureReadbackTransferBuffer(ref GpuContext ctx, uint neededBytes)
+    {
+        if (neededBytes == 0u || ctx.Device == nint.Zero)
         {
             return false;
+        }
+
+        if (ctx.CaptureReadbackTransferBuffer != nint.Zero && ctx.CaptureReadbackTransferBytes >= neededBytes)
+        {
+            return true;
+        }
+
+        if (ctx.CaptureReadbackTransferBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.CaptureReadbackTransferBuffer);
+            ctx.CaptureReadbackTransferBuffer = nint.Zero;
+            ctx.CaptureReadbackTransferBytes = 0u;
+        }
+
+        var tbInfo = new SDL.GPUTransferBufferCreateInfo
+        {
+            Usage = SDL.GPUTransferBufferUsage.Download,
+            Size = neededBytes,
+        };
+        nint tb = SDL.CreateGPUTransferBuffer(ctx.Device, in tbInfo);
+        if (tb == nint.Zero)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"EnsureReadbackTransferBuffer({neededBytes} bytes) failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
+
+        ctx.CaptureReadbackTransferBuffer = tb;
+        ctx.CaptureReadbackTransferBytes = neededBytes;
+        return true;
+    }
+
+    /// <summary>
+    /// Zero-GC native GPU frame readback from the most recently rendered color target
+    /// (<see cref="GpuContext.LastRenderedColorTexture"/>, falling back to <see cref="GpuContext.CaptureColorTexture"/>
+    /// or <see cref="GpuContext.SceneColorTexture"/>).
+    /// Supports optional GPU hardware linear resize via <see cref="SDL.BlitGPUTexture"/> and automatic
+    /// RGBA8 conversion across D3D12, Vulkan, Metal, WARP, and lavapipe. Main / Render Thread ONLY.
+    /// </summary>
+    public static bool ReadRenderedFrameRgba(
+        ref GpuContext ctx,
+        byte* dstRgba,
+        nuint dstBytes,
+        uint desiredWidth,
+        uint desiredHeight,
+        out uint outWidth,
+        out uint outHeight,
+        bool forceOpaqueAlpha = true)
+    {
+        const uint MaxCaptureExtent = 8192u;
+        outWidth = 0u;
+        outHeight = 0u;
+
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero || dstRgba == null)
+        {
+            return false;
+        }
+
+        nint srcTex = ctx.LastRenderedColorTexture;
+        uint srcW = ctx.LastRenderedWidth;
+        uint srcH = ctx.LastRenderedHeight;
+
+        if (srcTex == nint.Zero || srcW == 0u || srcH == 0u)
+        {
+            if (ctx.CaptureColorTexture != nint.Zero && ctx.CaptureWidth > 0u && ctx.CaptureHeight > 0u)
+            {
+                srcTex = ctx.CaptureColorTexture;
+                srcW = ctx.CaptureWidth;
+                srcH = ctx.CaptureHeight;
+            }
+            else if (ctx.SceneColorTexture != nint.Zero && ctx.SceneColorWidth > 0u && ctx.SceneColorHeight > 0u)
+            {
+                srcTex = ctx.SceneColorTexture;
+                srcW = ctx.SceneColorWidth;
+                srcH = ctx.SceneColorHeight;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        uint targetW = desiredWidth > 0u ? Math.Clamp(desiredWidth, 1u, MaxCaptureExtent) : srcW;
+        uint targetH = desiredHeight > 0u ? Math.Clamp(desiredHeight, 1u, MaxCaptureExtent) : srcH;
+
+        ulong neededBytes64 = (ulong)targetW * (ulong)targetH * 4UL;
+        if (neededBytes64 == 0UL || neededBytes64 > int.MaxValue || neededBytes64 > dstBytes)
+        {
+            return false;
+        }
+
+        bool directFormat = IsDirectEightBitColorFormat(ctx.SwapchainFormat, out bool isBgra);
+        bool needsBlit = !directFormat || targetW != srcW || targetH != srcH;
+
+        nint downloadTex = srcTex;
+        bool downloadIsBgra = isBgra;
+
+        if (needsBlit)
+        {
+            if (!EnsureCaptureBlitTarget(ref ctx, targetW, targetH))
+            {
+                return false;
+            }
+
+            downloadTex = ctx.CaptureBlitTexture;
+            downloadIsBgra = false;
+        }
+
+        uint neededBytes = (uint)neededBytes64;
+        if (!EnsureReadbackTransferBuffer(ref ctx, neededBytes))
+        {
+            return false;
+        }
+
+        nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
+        if (cmd == nint.Zero)
+        {
+            return false;
+        }
+
+        if (needsBlit)
+        {
+            var blit = new SDL.GPUBlitInfo
+            {
+                Source = new SDL.GPUBlitRegion
+                {
+                    Texture = srcTex,
+                    X = 0,
+                    Y = 0,
+                    W = srcW,
+                    H = srcH,
+                },
+                Destination = new SDL.GPUBlitRegion
+                {
+                    Texture = downloadTex,
+                    X = 0,
+                    Y = 0,
+                    W = targetW,
+                    H = targetH,
+                },
+                LoadOp = SDL.GPULoadOp.DontCare,
+                FlipMode = SDL.FlipMode.None,
+                Filter = (srcW == targetW && srcH == targetH) ? SDL.GPUFilter.Nearest : SDL.GPUFilter.Linear,
+                Cycle = true,
+            };
+            SDL.BlitGPUTexture(cmd, in blit);
+        }
+
+        nint copy = SDL.BeginGPUCopyPass(cmd);
+        if (copy == nint.Zero)
+        {
+            SDL.SubmitGPUCommandBuffer(cmd);
+            return false;
+        }
+
+        var src = new SDL.GPUTextureRegion
+        {
+            Texture = downloadTex,
+            W = targetW,
+            H = targetH,
+            D = 1,
+        };
+        var dst = new SDL.GPUTextureTransferInfo
+        {
+            TransferBuffer = ctx.CaptureReadbackTransferBuffer,
+            Offset = 0,
+            PixelsPerRow = targetW,
+            RowsPerLayer = targetH,
+        };
+        SDL.DownloadFromGPUTexture(copy, in src, in dst);
+        SDL.EndGPUCopyPass(copy);
+
+        nint fence = SDL.SubmitGPUCommandBufferAndAcquireFence(cmd);
+        if (fence == nint.Zero)
+        {
+            return false;
+        }
+
+        nint* fenceArr = stackalloc nint[1] { fence };
+        bool waitOk = SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
+        SDL.ReleaseGPUFence(ctx.Device, fence);
+        if (!waitOk)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"ReadRenderedFrameRgba WaitForGPUFences failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
+
+        nint mapped = SDL.MapGPUTransferBuffer(ctx.Device, ctx.CaptureReadbackTransferBuffer, false);
+        if (mapped == nint.Zero)
+        {
+            return false;
+        }
+
+        int pixelCount = (int)(targetW * targetH);
+        if (downloadIsBgra)
+        {
+            RgbaImageOps.SwizzleBgraToRgba((byte*)mapped, dstRgba, pixelCount, forceOpaqueAlpha);
+        }
+        else
+        {
+            RgbaImageOps.CopyRgba((byte*)mapped, dstRgba, pixelCount, forceOpaqueAlpha);
+        }
+
+        SDL.UnmapGPUTransferBuffer(ctx.Device, ctx.CaptureReadbackTransferBuffer);
+        outWidth = targetW;
+        outHeight = targetH;
+        return true;
+    }
+
+    /// <summary>
+    /// Queries the dimensions of the most recently rendered color target (or fallback Capture/SceneColor texture).
+    /// Returns false if no rendered target is currently available.
+    /// </summary>
+    public static bool TryGetRenderedFrameDimensions(in GpuContext ctx, out uint width, out uint height)
+    {
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero)
+        {
+            width = 0u;
+            height = 0u;
+            return false;
+        }
+
+        if (ctx.LastRenderedColorTexture != nint.Zero && ctx.LastRenderedWidth > 0u && ctx.LastRenderedHeight > 0u)
+        {
+            width = ctx.LastRenderedWidth;
+            height = ctx.LastRenderedHeight;
+            return true;
+        }
+
+        if (ctx.CaptureColorTexture != nint.Zero && ctx.CaptureWidth > 0u && ctx.CaptureHeight > 0u)
+        {
+            width = ctx.CaptureWidth;
+            height = ctx.CaptureHeight;
+            return true;
+        }
+
+        if (ctx.SceneColorTexture != nint.Zero && ctx.SceneColorWidth > 0u && ctx.SceneColorHeight > 0u)
+        {
+            width = ctx.SceneColorWidth;
+            height = ctx.SceneColorHeight;
+            return true;
+        }
+
+        width = 0u;
+        height = 0u;
+        return false;
+    }
+
+    /// <summary>
+    /// Zero-GC native overload downloading CaptureColorTexture directly into a caller-provided native RGBA8 buffer.
+    /// </summary>
+    public static bool ReadCaptureTextureRgba(ref GpuContext ctx, byte* dstRgba, nuint dstBytes, bool forceOpaqueAlpha = true)
+    {
+        if (ctx.Initialized == 0 || ctx.Device == nint.Zero ||
+            ctx.CaptureColorTexture == nint.Zero || ctx.CaptureTransferBuffer == nint.Zero ||
+            ctx.CaptureWidth == 0 || ctx.CaptureHeight == 0 || dstRgba == null)
+        {
+            return false;
+        }
+
+        ulong neededBytes = (ulong)ctx.CaptureWidth * (ulong)ctx.CaptureHeight * 4UL;
+        if (neededBytes == 0UL || neededBytes > int.MaxValue || dstBytes < neededBytes)
+        {
+            return false;
+        }
+
+        if (!IsDirectEightBitColorFormat(ctx.SwapchainFormat, out bool isBgra))
+        {
+            nint savedTex = ctx.LastRenderedColorTexture;
+            uint savedW = ctx.LastRenderedWidth;
+            uint savedH = ctx.LastRenderedHeight;
+            ctx.LastRenderedColorTexture = ctx.CaptureColorTexture;
+            ctx.LastRenderedWidth = ctx.CaptureWidth;
+            ctx.LastRenderedHeight = ctx.CaptureHeight;
+            bool ok = ReadRenderedFrameRgba(ref ctx, dstRgba, dstBytes, ctx.CaptureWidth, ctx.CaptureHeight, out _, out _, forceOpaqueAlpha);
+            ctx.LastRenderedColorTexture = savedTex;
+            ctx.LastRenderedWidth = savedW;
+            ctx.LastRenderedHeight = savedH;
+            return ok;
         }
 
         nint cmd = SDL.AcquireGPUCommandBuffer(ctx.Device);
@@ -1346,6 +1733,7 @@ public static unsafe class GpuSystem
             SDL.SubmitGPUCommandBuffer(cmd);
             return false;
         }
+
         var src = new SDL.GPUTextureRegion
         {
             Texture = ctx.CaptureColorTexture,
@@ -1370,8 +1758,17 @@ public static unsafe class GpuSystem
         }
 
         nint* fenceArr = stackalloc nint[1] { fence };
-        SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
+        bool waitOk = SDL.WaitForGPUFences(ctx.Device, true, (nint)fenceArr, 1);
         SDL.ReleaseGPUFence(ctx.Device, fence);
+        if (!waitOk)
+        {
+            if (ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"ReadCaptureTextureRgba WaitForGPUFences failed: {SDL.GetError()}");
+            }
+
+            return false;
+        }
 
         nint mapped = SDL.MapGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer, false);
         if (mapped == nint.Zero)
@@ -1379,53 +1776,73 @@ public static unsafe class GpuSystem
             return false;
         }
 
-        bool isBgra = ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8Unorm ||
-                      ctx.SwapchainFormat == SDL.GPUTextureFormat.B8G8R8A8UnormSRGB;
-
-        byte* srcPtr = (byte*)mapped;
-        for (int i = 0; i < w * h; i++)
+        int pixelCount = (int)(ctx.CaptureWidth * ctx.CaptureHeight);
+        if (isBgra)
         {
-            int o = i * 4;
-            if (isBgra)
-            {
-                dstRgba[o + 0] = srcPtr[o + 2];
-                dstRgba[o + 1] = srcPtr[o + 1];
-                dstRgba[o + 2] = srcPtr[o + 0];
-                dstRgba[o + 3] = 255;
-            }
-            else
-            {
-                dstRgba[o + 0] = srcPtr[o + 0];
-                dstRgba[o + 1] = srcPtr[o + 1];
-                dstRgba[o + 2] = srcPtr[o + 2];
-                dstRgba[o + 3] = 255;
-            }
+            RgbaImageOps.SwizzleBgraToRgba((byte*)mapped, dstRgba, pixelCount, forceOpaqueAlpha);
         }
+        else
+        {
+            RgbaImageOps.CopyRgba((byte*)mapped, dstRgba, pixelCount, forceOpaqueAlpha);
+        }
+
         SDL.UnmapGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer);
         return true;
     }
 
     /// <summary>
-    /// Downloads CaptureColorTexture from the GPU and writes a PNG file to disk (for visual verification!).
+    /// Downloads CaptureColorTexture from the GPU into a caller-provided RGBA8 byte buffer (length >= CaptureWidth * CaptureHeight * 4).
+    /// Useful for deterministic visual verification &amp; screenshot export.
+    /// </summary>
+    public static bool ReadCaptureTextureRgba(ref GpuContext ctx, byte[] dstRgba)
+    {
+        if (dstRgba == null || dstRgba.Length == 0)
+        {
+            return false;
+        }
+
+        fixed (byte* dstPtr = dstRgba)
+        {
+            return ReadCaptureTextureRgba(ref ctx, dstPtr, (nuint)dstRgba.LongLength, forceOpaqueAlpha: true);
+        }
+    }
+
+    /// <summary>
+    /// Downloads CaptureColorTexture from the GPU and writes a PNG file to disk using Bring Engine's
+    /// zero-dependency pure-C# PNG encoder.
     /// </summary>
     public static void SaveCaptureTextureToPng(ref GpuContext ctx, string outputPath)
     {
-        if (ctx.CaptureColorTexture == nint.Zero)
+        if (ctx.CaptureColorTexture == nint.Zero || ctx.CaptureWidth == 0u || ctx.CaptureHeight == 0u || string.IsNullOrWhiteSpace(outputPath))
         {
             return;
         }
 
         int w = (int)ctx.CaptureWidth;
         int h = (int)ctx.CaptureHeight;
-        byte[] rgba = new byte[w * h * 4];
-        if (!ReadCaptureTextureRgba(ref ctx, rgba))
+        nuint byteCount = (nuint)((ulong)w * (ulong)h * 4UL);
+        byte* rgba = (byte*)NativeMemoryTracker.AlignedAlloc(byteCount, 64);
+        try
         {
-            return;
-        }
+            if (!ReadCaptureTextureRgba(ref ctx, rgba, byteCount, forceOpaqueAlpha: true))
+            {
+                if (ctx.Log != null)
+                {
+                    LogSystem.Error(ctx.Log, $"SaveCaptureTextureToPng readback failed for '{outputPath}' ({w}x{h})");
+                }
 
-        using var fs = File.Create(outputPath);
-        var writer = new ImageWriter();
-        writer.WritePng(rgba, w, h, ColorComponents.RedGreenBlueAlpha, fs);
+                return;
+            }
+
+            if (!PngEncoder.WriteRgbaToFile(rgba, w, h, outputPath) && ctx.Log != null)
+            {
+                LogSystem.Error(ctx.Log, $"SaveCaptureTextureToPng PNG encode/write failed for '{outputPath}' ({w}x{h})");
+            }
+        }
+        finally
+        {
+            NativeMemoryTracker.AlignedFree(rgba, byteCount);
+        }
     }
 
     public static int EnsureMeshUploaded(ref GpuContext ctx, ref MeshAssetData mesh)
@@ -2219,6 +2636,26 @@ public static unsafe class GpuSystem
         {
             SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.CaptureTransferBuffer);
         }
+
+        if (ctx.CaptureBlitTexture != nint.Zero)
+        {
+            SDL.ReleaseGPUTexture(ctx.Device, ctx.CaptureBlitTexture);
+            ctx.CaptureBlitTexture = nint.Zero;
+            ctx.CaptureBlitFormat = default;
+            ctx.CaptureBlitWidth = 0u;
+            ctx.CaptureBlitHeight = 0u;
+        }
+
+        if (ctx.CaptureReadbackTransferBuffer != nint.Zero)
+        {
+            SDL.ReleaseGPUTransferBuffer(ctx.Device, ctx.CaptureReadbackTransferBuffer);
+            ctx.CaptureReadbackTransferBuffer = nint.Zero;
+            ctx.CaptureReadbackTransferBytes = 0u;
+        }
+
+        ctx.LastRenderedColorTexture = nint.Zero;
+        ctx.LastRenderedWidth = 0u;
+        ctx.LastRenderedHeight = 0u;
 
         if (ctx.DefaultWhiteTexture != nint.Zero)
         {

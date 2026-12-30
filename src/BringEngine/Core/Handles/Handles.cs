@@ -653,3 +653,45 @@ public readonly struct TuioReceiverHandle : IEquatable<TuioReceiverHandle>
     public static bool operator !=(TuioReceiverHandle a, TuioReceiverHandle b) => a.Raw != b.Raw;
     public override string ToString() => IsValid ? $"TuioReceiver({Index}:g{Generation})" : "TuioReceiver(Invalid)";
 }
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct CaptureRequestHandle : IEquatable<CaptureRequestHandle>
+{
+    public readonly uint Raw;
+    public static readonly CaptureRequestHandle Invalid = default;
+    public bool IsValid => (Raw >> HandlePacking.GenerationShift) != 0;
+    public uint Index => HandlePacking.UnpackIndex(Raw);
+    public uint Generation => HandlePacking.UnpackGeneration(Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public CaptureRequestHandle(uint raw) => Raw = raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static CaptureRequestHandle Create(uint index, uint generation) => new CaptureRequestHandle(HandlePacking.Pack(index, generation));
+    public bool Equals(CaptureRequestHandle other) => Raw == other.Raw;
+    public override bool Equals(object? obj) => obj is CaptureRequestHandle other && Raw == other.Raw;
+    public override int GetHashCode() => (int)Raw;
+    public static bool operator ==(CaptureRequestHandle a, CaptureRequestHandle b) => a.Raw == b.Raw;
+    public static bool operator !=(CaptureRequestHandle a, CaptureRequestHandle b) => a.Raw != b.Raw;
+    public override string ToString() => IsValid ? $"CaptureReq({Index}:g{Generation})" : "CaptureReq(Invalid)";
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly struct VideoRecorderHandle : IEquatable<VideoRecorderHandle>
+{
+    public readonly uint Raw;
+    public static readonly VideoRecorderHandle Invalid = default;
+    public bool IsValid => (Raw >> HandlePacking.GenerationShift) != 0;
+    public uint Index => HandlePacking.UnpackIndex(Raw);
+    public uint Generation => HandlePacking.UnpackGeneration(Raw);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public VideoRecorderHandle(uint raw) => Raw = raw;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static VideoRecorderHandle Create(uint index, uint generation) => new VideoRecorderHandle(HandlePacking.Pack(index, generation));
+    public bool Equals(VideoRecorderHandle other) => Raw == other.Raw;
+    public override bool Equals(object? obj) => obj is VideoRecorderHandle other && Raw == other.Raw;
+    public override int GetHashCode() => (int)Raw;
+    public static bool operator ==(VideoRecorderHandle a, VideoRecorderHandle b) => a.Raw == b.Raw;
+    public static bool operator !=(VideoRecorderHandle a, VideoRecorderHandle b) => a.Raw != b.Raw;
+    public override string ToString() => IsValid ? $"VideoRec({Index}:g{Generation})" : "VideoRec(Invalid)";
+}

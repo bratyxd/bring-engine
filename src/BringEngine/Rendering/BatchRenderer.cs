@@ -794,6 +794,9 @@ public static unsafe class BatchRenderer
             stats.RenderPasses = 1;
             timings.TotalRenderCpuMs = (Stopwatch.GetTimestamp() - renderCpuStart) * s_ticksToMs;
             SDL.SubmitGPUCommandBuffer(cmd);
+            gpu.LastRenderedColorTexture = colorTarget;
+            gpu.LastRenderedWidth = targetW;
+            gpu.LastRenderedHeight = targetH;
             if (shouldPresent)
             {
                 long presentStart = Stopwatch.GetTimestamp();
@@ -1082,6 +1085,10 @@ public static unsafe class BatchRenderer
         {
             SDL.SubmitGPUCommandBuffer(cmd);
         }
+
+        gpu.LastRenderedColorTexture = colorTarget;
+        gpu.LastRenderedWidth = targetW;
+        gpu.LastRenderedHeight = targetH;
 
         // 5. Blit offscreen SceneColorTexture -> swapchain & Present on a separate command buffer
         //    so VSync / monitor refresh wait NEVER pollutes GPU or Render Thread work measurements!
