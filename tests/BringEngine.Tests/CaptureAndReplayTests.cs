@@ -299,9 +299,13 @@ public static unsafe class CaptureAndReplayTests
                     live.AppendTextInput("Hi!你好");
                 }
 
-                if (f >= 15 && f < 40)
+                if (f == 15)
                 {
                     live.SetGamepadConnected(0, true, 77u);
+                }
+
+                if (f >= 15 && f < 40)
+                {
                     live.SetGamepadButton(0, GamepadButton.South, f >= 18 && f < 24);
                     live.SetGamepadAxis(0, GamepadAxis.LeftX, (f - 25) * 0.04f);
                     live.SetGamepadAxis(0, GamepadAxis.RightTrigger, 0.75f);
@@ -309,6 +313,19 @@ public static unsafe class CaptureAndReplayTests
                 else if (f == 40)
                 {
                     live.SetGamepadConnected(0, false, 0u);
+                }
+
+                if (f == 18)
+                {
+                    Assert.True(live.IsGamepadButtonPressed(GamepadButton.South, 0), "Live frame 18: Gamepad South pressed edge");
+                }
+                else if (f == 19)
+                {
+                    Assert.True(!live.IsGamepadButtonPressed(GamepadButton.South, 0) && live.IsGamepadButtonDown(GamepadButton.South, 0), "Live frame 19: Gamepad South held without re-triggering pressed edge");
+                }
+                else if (f == 24)
+                {
+                    Assert.True(live.IsGamepadButtonReleased(GamepadButton.South, 0), "Live frame 24: Gamepad South released edge");
                 }
 
                 if (f == 20)
@@ -359,6 +376,16 @@ public static unsafe class CaptureAndReplayTests
                     Assert.True(repState.IsKeyPressed(KeyCode.W), "Frame 2: W pressed edge");
                 }
 
+                if (f == 18)
+                {
+                    Assert.True(repState.IsGamepadButtonPressed(GamepadButton.South, 0), "Frame 18: Gamepad South pressed edge");
+                }
+
+                if (f == 19)
+                {
+                    Assert.True(!repState.IsGamepadButtonPressed(GamepadButton.South, 0) && repState.IsGamepadButtonDown(GamepadButton.South, 0), "Frame 19: Gamepad South held without re-triggering pressed edge");
+                }
+
                 if (f == 20)
                 {
                     Assert.True(repState.IsKeyReleased(KeyCode.W), "Frame 20: W released edge");
@@ -378,6 +405,11 @@ public static unsafe class CaptureAndReplayTests
                 if (f == 23)
                 {
                     Assert.True(repState.TryGetTouch(1, 42, out TouchPoint tp) && tp.Phase == TouchPhase.Ended, "Frame 23: touch ended");
+                }
+
+                if (f == 24)
+                {
+                    Assert.True(repState.IsGamepadButtonReleased(GamepadButton.South, 0), "Frame 24: Gamepad South released edge");
                 }
 
                 if (f == 10)

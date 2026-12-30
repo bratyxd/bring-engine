@@ -1097,7 +1097,7 @@ public static unsafe class LocalizationTests
                   "font": "loc_ui_font",
                   "style": {
                     "width": { "mode": "Fixed", "value": 184 },
-                    "height": { "mode": "Fixed", "value": 60 },
+                    "height": { "mode": "Fixed", "value": 72 },
                     "padding": [12, 6],
                     "fontScale": 1.0,
                     "autoSize": "shrink",
