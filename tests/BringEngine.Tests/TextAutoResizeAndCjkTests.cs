@@ -11,6 +11,7 @@ using BringEngine.Core.Memory;
 using BringEngine.Rendering;
 using BringEngine.Rendering.Platform;
 using BringEngine.Simulation.Camera;
+using BringEngine.Simulation.Deterministic;
 using BringEngine.Simulation.Input;
 using BringEngine.Simulation.RenderData;
 using BringEngine.Simulation.Ui;
@@ -35,6 +36,13 @@ public static unsafe class TextAutoResizeAndCjkTests
         Assert.Run("Ime_MultilineTextInputAndCaretMeasurement", &TestMultilineTextInputAndCaretMeasurement);
         Assert.Run("Ime_LogicalAreaCoordinateConversion", &TestLogicalImeAreaCoordinateConversion);
         Assert.Run("TextAutoFitCjkAndIme_ZeroGcHotPathsAndZeroLeaks", &TestZeroGcHotPathsAndZeroLeaks);
+        Assert.Run("Regression_ExactFitFloatRoundTripParity", &TestExactFitFloatRoundTripParity);
+        Assert.Run("Regression_FinitenessInvalidEnumAndTagOnlyGuards", &TestFinitenessInvalidEnumAndTagOnlyGuards);
+        Assert.Run("Regression_EmptyTextEditingTickInputLatchAndClearComposition", &TestEmptyTextEditingTickInputLatchAndClearComposition);
+        Assert.Run("Regression_TextInputClippingAndSameFrameFocusSwitch", &TestTextInputClippingAndSameFrameFocusSwitch);
+        Assert.Run("Regression_CjkFontValidationAndErrorRollback", &TestCjkFontValidationAndErrorRollback);
+        Assert.Run("Regression_UiSystemImeMultilineEdges", &TestUiSystemImeMultilineEdges);
+        Assert.Run("Regression_PathologicalKinsokuRichEllipsisAndHugeWord", &TestPathologicalKinsokuRichEllipsisAndHugeWord);
     }
 
     /// <summary>
@@ -1210,5 +1218,700 @@ public static unsafe class TextAutoResizeAndCjkTests
         bundleArena.Dispose();
         alloc.Dispose();
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero-GC AutoFit/CJK/IME test has zero native leaks");
+    }
+
+    private static void TestExactFitFloatRoundTripParity()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
+
+        BundleId bundle = BundleId.Create(1, 1);
+        FontHandle fh = CreateDeterministicCjkMockFont(ref bundleArena, ref world.Assets, bundle, StringId.Hash("roundtrip_f"), ReadOnlySpan<char>.Empty);
+        FontAssetData* font = AssetSystem.TryGetFont(in world.Assets, fh);
+
+        EntityId e = EntitySystem.Spawn(ref world.Entities);
+        TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
+        TransformSystem.PropagateHierarchy(ref world.Transforms);
+        CameraHandle camH = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f);
+        CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+        CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, camH);
+        var glyphs = NativeList<GlyphGpuInstance>.CreateInArena(ref alloc.Frame, 256, 16);
+
+        // Case 1: 6 ASCII chars (pen = 96f) at FontScale = 0.45f -> mw = 96f * 0.45f = 43.2f (43.2f / 0.45f loses 1 ULP)
+        string s6 = "ABCDEF";
+        byte[] u6 = Encoding.UTF8.GetBytes(s6);
+        TextMeasureResult m6Unwrapped = TextLayoutSystem.MeasureTextUtf8(u6, in *font, 0.45f);
+        TextMeasureResult m6Exact = TextLayoutSystem.MeasureTextUtf8(u6, in *font, 0.45f, maxWidth: m6Unwrapped.Size.X);
+        Assert.Equal(1, m6Exact.LineCount, "Exact-fit 6-char text at 0.45f stays on 1 line in MeasureTextUtf8");
+
+        float shrink6 = TextLayoutSystem.ComputeAutoFitScale(
+            u6,
+            in *font,
+            baseFontScale: 0.45f,
+            TextAutoSizeMode.ShrinkToFit,
+            maxWidth: m6Unwrapped.Size.X,
+            maxHeight: 0f,
+            minFontScale: 0.1f,
+            maxLines: 1,
+            allowWrap: false);
+        Assert.Near(0.45f, shrink6, 1e-5f, "ShrinkToFit preserves exact baseFontScale 0.45f on exact-fit text");
+
+        TextCaretLayoutResult caret6 = TextLayoutSystem.MeasureCaretPositionUtf8(u6, u6.Length, in *font, 0.45f, maxWidth: m6Unwrapped.Size.X);
+        Assert.Equal(1, caret6.LineCount, "MeasureCaretPositionUtf8 keeps exact-fit 6-char text at 0.45f on 1 line");
+
+        TextData td6 = RenderComponentSystem.DefaultHudText(e, fh, s6);
+        td6.FontScale = 0.45f;
+        td6.MaxWidth = m6Unwrapped.Size.X;
+        td6.MaxLines = 1;
+        td6.OverflowMode = TextOverflowMode.Ellipsis;
+        td6.ShadowColor = ColorF.Transparent;
+        TextLayoutSystem.LayoutTextIntoGlyphs(in td6, in *font, in world.Transforms, in *cam, ref alloc.Scratch, ref glyphs);
+        List<string> lines6 = ExtractVisualLinesFromGlyphs(in glyphs);
+        Assert.Equal(1, lines6.Count, "LayoutTextIntoGlyphs keeps exact-fit 6-char text on 1 line");
+        Assert.Equal(s6, lines6[0], "Exact-fit 6-char text at 0.45f does NOT spuriously ellipsize");
+
+        // Case 2: 27 ASCII chars at FontScale = 0.42f
+        string s27 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0";
+        byte[] u27 = Encoding.UTF8.GetBytes(s27);
+        TextMeasureResult m27Unwrapped = TextLayoutSystem.MeasureTextUtf8(u27, in *font, 0.42f);
+        TextMeasureResult m27Exact = TextLayoutSystem.MeasureTextUtf8(u27, in *font, 0.42f, maxWidth: m27Unwrapped.Size.X);
+        Assert.Equal(1, m27Exact.LineCount, "Exact-fit 27-char text at 0.42f stays on 1 line");
+
+        float shrink27 = TextLayoutSystem.ComputeAutoFitScale(
+            u27,
+            in *font,
+            baseFontScale: 0.42f,
+            TextAutoSizeMode.ShrinkToFit,
+            maxWidth: m27Unwrapped.Size.X,
+            maxHeight: 0f,
+            minFontScale: 0.1f,
+            maxLines: 1,
+            allowWrap: false);
+        Assert.Near(0.42f, shrink27, 1e-5f, "ShrinkToFit preserves exact baseFontScale 0.42f on 27-char exact-fit text");
+
+        td6.Content = FixedString256.From(s27);
+        td6.FontScale = 0.42f;
+        td6.MaxWidth = m27Unwrapped.Size.X;
+        glyphs.Clear();
+        TextLayoutSystem.LayoutTextIntoGlyphs(in td6, in *font, in world.Transforms, in *cam, ref alloc.Scratch, ref glyphs);
+        List<string> lines27 = ExtractVisualLinesFromGlyphs(in glyphs);
+        Assert.Equal(1, lines27.Count, "27-char text at 0.42f stays on 1 line");
+        Assert.Equal(s27, lines27[0], "27-char exact-fit text at 0.42f has no spurious ellipsis");
+
+        AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        bundleArena.Dispose();
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Exact-fit float round-trip test has zero native leaks");
+    }
+
+    private static void TestFinitenessInvalidEnumAndTagOnlyGuards()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
+
+        BundleId bundle = BundleId.Create(1, 1);
+        TextureHandle white = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundle, StringId.Hash("guard_w"));
+        FontHandle fh = CreateDeterministicCjkMockFont(ref bundleArena, ref world.Assets, bundle, StringId.Hash("guard_f"), ReadOnlySpan<char>.Empty);
+        FontAssetData* font = AssetSystem.TryGetFont(in world.Assets, fh);
+
+        byte[] hello = Encoding.UTF8.GetBytes("Hello World");
+        byte[] tagOnly = Encoding.UTF8.GetBytes("<color=#FF0000></color>");
+
+        // MeasureTextUtf8 rejects NaN/Inf fontScale and sanitizes NaN/Inf/<=0 lineSpacing, letterSpacing, maxWidth
+        TextMeasureResult mNaN = TextLayoutSystem.MeasureTextUtf8(hello, in *font, float.NaN);
+        TextMeasureResult mInf = TextLayoutSystem.MeasureTextUtf8(hello, in *font, float.PositiveInfinity);
+        TextMeasureResult mNeg = TextLayoutSystem.MeasureTextUtf8(hello, in *font, -1f);
+        Assert.Equal(0, mNaN.CharCount, "NaN fontScale returns default");
+        Assert.Equal(0, mInf.CharCount, "+Inf fontScale returns default");
+        Assert.Equal(0, mNeg.CharCount, "Negative fontScale returns default");
+
+        TextMeasureResult mSan = TextLayoutSystem.MeasureTextUtf8(hello, in *font, 0.5f, maxWidth: float.NaN, letterSpacing: float.NaN, lineSpacing: float.NaN);
+        Assert.True(float.IsFinite(mSan.Size.X) && float.IsFinite(mSan.Size.Y) && mSan.Size.X > 0f && mSan.Size.Y > 0f, "NaN spacing/maxWidth sanitized cleanly");
+
+        // ComputeAutoFitScale guards: invalid enum, empty string, tag-only rich text, NaN/Inf, Min > Max
+        float sBadEnum = TextLayoutSystem.ComputeAutoFitScale(hello, in *font, 0.5f, (TextAutoSizeMode)99, maxWidth: 100f, maxHeight: 40f);
+        Assert.Near(0.5f, sBadEnum, 1e-6f, "Invalid TextAutoSizeMode enum returns baseFontScale");
+
+        float sEmpty = TextLayoutSystem.ComputeAutoFitScale(ReadOnlySpan<byte>.Empty, in *font, 0.5f, TextAutoSizeMode.BestFit, maxWidth: 100f, maxHeight: 40f);
+        Assert.Near(0.5f, sEmpty, 1e-6f, "Empty text returns baseFontScale");
+
+        float sTagOnlyBest = TextLayoutSystem.ComputeAutoFitScale(tagOnly, in *font, 0.5f, TextAutoSizeMode.BestFit, maxWidth: 300f, maxHeight: 100f, richTextEnabled: true);
+        Assert.Near(0.5f, sTagOnlyBest, 1e-6f, "Tag-only rich text under BestFit returns baseFontScale (never inflates to 16x)");
+
+        float sTagOnlyShrink = TextLayoutSystem.ComputeAutoFitScale(tagOnly, in *font, 0.5f, TextAutoSizeMode.ShrinkToFit, maxWidth: 50f, maxHeight: 20f, richTextEnabled: true);
+        Assert.Near(0.5f, sTagOnlyShrink, 1e-6f, "Tag-only rich text under ShrinkToFit returns baseFontScale");
+
+        float sNanLetter = TextLayoutSystem.ComputeAutoFitScale(hello, in *font, 1.0f, TextAutoSizeMode.ShrinkToFit, maxWidth: 80f, maxHeight: 40f, letterSpacing: float.NaN, lineSpacing: float.PositiveInfinity);
+        Assert.True(float.IsFinite(sNanLetter) && sNanLetter < 1.0f, "NaN letterSpacing/Inf lineSpacing still shrinks cleanly instead of poisoning penX");
+
+        float sMinGtMax = TextLayoutSystem.ComputeAutoFitScale(hello, in *font, 0.5f, TextAutoSizeMode.BestFit, maxWidth: 200f, maxHeight: 60f, minFontScale: 1.5f, maxFontScale: 0.8f);
+        Assert.True(float.IsFinite(sMinGtMax) && sMinGtMax <= 0.801f, "MinFontScale > MaxFontScale clamps safely without crashing");
+
+        // UiSystem.SyncToWorld sanitizes non-finite FontScale/LineSpacing/MinFontScale/MaxFontScale on emitted TextData
+        UiContext ui = UiContext.Create(ref alloc.Persistent, white, fh);
+        InputState input = default;
+        UiStyle badStyle = UiStyle.DefaultLabel(fh);
+        badStyle.FontScale = float.PositiveInfinity;
+        badStyle.LineSpacing = float.PositiveInfinity;
+        badStyle.MinFontScale = float.PositiveInfinity;
+        badStyle.MaxFontScale = float.NaN;
+        badStyle.TextAutoSize = TextAutoSizeMode.ShrinkToFit;
+        badStyle.Width = UiSize.Fixed(120f);
+        badStyle.Height = UiSize.Fixed(40f);
+
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.Label(ref ui, StringId.Hash("inf_lbl"), "Sanitized", in badStyle, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        UiSystem.SyncToWorld(ref ui, ref world, SceneId.Create(1, 1));
+
+        Assert.True(world.RenderComponents.TextCount > 0, "Sanitized label emitted TextData");
+        ref readonly TextData emittedTd = ref world.RenderComponents.Texts[0];
+        Assert.True(float.IsFinite(emittedTd.FontScale) && emittedTd.FontScale > 0f, "Inf FontScale sanitized");
+        Assert.True(float.IsFinite(emittedTd.LineSpacing) && emittedTd.LineSpacing > 0f, "Inf LineSpacing sanitized");
+        Assert.Near(0f, emittedTd.MinFontScale, 1e-6f, "Inf MinFontScale sanitized to 0");
+        Assert.Near(0f, emittedTd.MaxFontScale, 1e-6f, "NaN MaxFontScale sanitized to 0");
+
+        UiSystem.ClearWorldPool(ref ui, ref world);
+        AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        bundleArena.Dispose();
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Finiteness/enum/tag-only guard test has zero native leaks");
+    }
+
+    private static void TestEmptyTextEditingTickInputLatchAndClearComposition()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        UiContext ui = UiContext.Create(ref alloc.Persistent, TextureHandle.Invalid);
+
+        // 1. Empty TextEditing("") when NO prior composition was active must NOT set SuppressEditingKeysForIme
+        InputState input = default;
+        PlatformWindow win = default;
+        byte[] emptyZ = { 0 };
+        fixed (byte* emptyPtr = emptyZ)
+        {
+            SDL.Event emptyEv = default;
+            emptyEv.Type = (uint)SDL.EventType.TextEditing;
+            emptyEv.Edit.Text = (nint)emptyPtr;
+
+            input.BeginFrame();
+            PlatformSystem.ProcessPolledEvent(ref win, ref input, in emptyEv, 0u, null);
+        }
+
+        Assert.True(!input.IsImeComposing, "Empty TextEditing when idle leaves IsImeComposing false");
+        Assert.True(!input.SuppressEditingKeysForIme, "Empty TextEditing when idle does NOT spuriously suppress editing keys");
+
+        // Verify empty SetImeComposition("") & SetImeCompositionUtf8(empty) also keep SuppressEditingKeysForIme false
+        input.SetImeComposition(ReadOnlySpan<char>.Empty);
+        input.SetImeCompositionUtf8(ReadOnlySpan<byte>.Empty);
+        Assert.True(!input.SuppressEditingKeysForIme, "Empty SetImeComposition overloads do not spuriously latch when idle");
+
+        // Backspace & Escape work normally on UiSystem.TextInput when idle empty TextEditing arrived
+        UiStyle boxStyle = UiStyle.DefaultButton(FontHandle.Invalid);
+        StringId boxId = StringId.Hash("idle_te_box");
+        FixedString256 buf = FixedString256.From("AB");
+        ui.FocusedId = boxId;
+        input.SetKey(KeyCode.Backspace, true);
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        bool bsOk = UiSystem.TextInput(ref ui, boxId, ref buf, in boxStyle, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.True(bsOk && buf.ToString() == "A", "Backspace works normally after idle empty TextEditing");
+
+        input.BeginFrame();
+        input.SetKey(KeyCode.Backspace, false);
+        input.SetKey(KeyCode.Escape, true);
+        input.SetImeComposition(ReadOnlySpan<char>.Empty);
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.TextInput(ref ui, boxId, ref buf, in boxStyle, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.Equal(StringId.Empty, ui.FocusedId, "Escape blurs normally after idle empty TextEditing");
+
+        // 2. Empty TextEditing("") ending an ACTIVE composition STILL suppresses editing keys for that frame
+        input.BeginFrame();
+        input.SetKey(KeyCode.Escape, false);
+        input.SetImeComposition("にほん");
+        Assert.True(input.IsImeComposing && input.SuppressEditingKeysForIme, "Active composition latches");
+
+        input.BeginFrame();
+        fixed (byte* emptyPtr = emptyZ)
+        {
+            SDL.Event endEv = default;
+            endEv.Type = (uint)SDL.EventType.TextEditing;
+            endEv.Edit.Text = (nint)emptyPtr;
+            PlatformSystem.ProcessPolledEvent(ref win, ref input, in endEv, 0u, null);
+        }
+
+        Assert.True(!input.IsImeComposing, "Active composition cleared by empty TextEditing");
+        Assert.True(input.SuppressEditingKeysForIme, "Same-frame empty TextEditing ending active composition retains SuppressEditingKeysForIme");
+
+        // 3. TickInputLatch preserves SuppressEditingKeysForIme across a 0-tick render frame and clears on next tick
+        TickInputLatch latch = default;
+        InputState raw = default;
+        raw.BeginFrame();
+        raw.SetImeComposition("にほん");
+        TickInputLatchSystem.ResetFrom(ref latch, in raw);
+
+        // Render frame 1 (0 sim ticks): composition ends on Backspace
+        raw.BeginFrame();
+        raw.SetKey(KeyCode.Backspace, true);
+        raw.ClearImeComposition();
+        Assert.True(!raw.IsImeComposing && raw.SuppressEditingKeysForIme, "Raw frame 1 has SuppressEditingKeysForIme == true");
+        TickInputLatchSystem.LatchFrame(ref latch, in raw);
+
+        // Render frame 2 (1 sim tick): raw no longer has SuppressEditingKeysForIme, but latched tick MUST preserve it!
+        raw.BeginFrame();
+        raw.SetKey(KeyCode.Backspace, false);
+        Assert.True(!raw.SuppressEditingKeysForIme, "Raw frame 2 cleared SuppressEditingKeysForIme");
+        TickInputLatchSystem.LatchFrame(ref latch, in raw);
+
+        InputState tick1 = TickInputLatchSystem.ConsumeTick(ref latch, in raw);
+        Assert.True(tick1.IsKeyPressed(KeyCode.Backspace), "Tick 1 receives latched Backspace");
+        Assert.True(tick1.SuppressEditingKeysForIme, "Tick 1 preserves SuppressEditingKeysForIme across 0-tick frame");
+
+        InputState tick2 = TickInputLatchSystem.ConsumeTick(ref latch, in raw);
+        Assert.True(!tick2.SuppressEditingKeysForIme, "Tick 2 clears SuppressEditingKeysForIme after latch drain");
+
+        // 4. PlatformSystem.ClearComposition null-window safety
+        PlatformWindow nullWin = default;
+        Assert.True(!PlatformSystem.ClearComposition(ref nullWin), "ClearComposition returns false safely on null window");
+
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Empty TextEditing / TickInputLatch / ClearComposition test has zero native leaks");
+    }
+
+    private static void TestTextInputClippingAndSameFrameFocusSwitch()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
+
+        BundleId bundle = BundleId.Create(1, 1);
+        TextureHandle white = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundle, StringId.Hash("sw_w"));
+        FontHandle font = CreateDeterministicCjkMockFont(ref bundleArena, ref world.Assets, bundle, StringId.Hash("sw_f"), "日本語");
+        UiContext ui = UiContext.Create(ref alloc.Persistent, white, font);
+        SceneId scene = SceneId.Create(1, 1);
+
+        UiStyle mlStyle = UiStyle.DefaultButton(font);
+        mlStyle.Width = UiSize.Fixed(200f);
+        mlStyle.Height = UiSize.Fixed(80f);
+        mlStyle.Anchor = UiAnchor.BottomLeft;
+        mlStyle.AnchorOffset = new Vec2(20f, 120f);
+        mlStyle.Multiline = 1;
+        mlStyle.ClipChildren = 0;
+
+        UiStyle singleStyle = UiStyle.DefaultButton(font);
+        singleStyle.Width = UiSize.Fixed(200f);
+        singleStyle.Height = UiSize.Fixed(40f);
+        singleStyle.Anchor = UiAnchor.BottomLeft;
+        singleStyle.AnchorOffset = new Vec2(20f, 20f);
+        singleStyle.Multiline = 0;
+        singleStyle.ClipChildren = 0;
+
+        StringId idA = StringId.Hash("ti_multiline_a");
+        StringId idB = StringId.Hash("ti_single_b");
+        FixedString256 bufA = FixedString256.From("MultilineA");
+        FixedString256 bufB = FixedString256.From("SingleB");
+        InputState input = default;
+        ui.FocusedId = idA;
+
+        // Frame 1: lay out A (focused multiline) and B (single-line) and verify TextInput text HasClipRect == 1
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.TextInput(ref ui, idA, ref bufA, in mlStyle, in input, in world.Assets);
+        UiSystem.TextInput(ref ui, idB, ref bufB, in singleStyle, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        UiSystem.SyncToWorld(ref ui, ref world, scene);
+
+        Assert.Equal((byte)1, ui.WantsMultilineTextInput, "Multiline A sets WantsMultilineTextInput == 1");
+        Assert.True(world.RenderComponents.TextCount >= 2, "Both TextInputs emitted TextData");
+        for (int i = 0; i < world.RenderComponents.TextCount; i++)
+        {
+            ref readonly TextData td = ref world.RenderComponents.Texts[i];
+            if (td.Visible != 0)
+            {
+                Assert.Equal((byte)1, td.HasClipRect, $"TextInput[{i}] clips text to widget box even when ClipChildren == 0");
+                Assert.Near(200f, td.ClipRect.Z, 0.1f, $"TextInput[{i}] ClipRect width matches widget box");
+            }
+        }
+
+        // Frame 2: click directly on B (center x=120, y=40 -> mouseY = 720 - 40 = 680) while A executes BEFORE B, with typed 'X'
+        input.BeginFrame();
+        input.MouseX = 120f;
+        input.MouseY = 720f - 40f;
+        input.MouseButtonsDown = 1u;
+        input.AppendTextInput("X");
+
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        bool chA = UiSystem.TextInput(ref ui, idA, ref bufA, in mlStyle, in input, in world.Assets);
+        bool chB = UiSystem.TextInput(ref ui, idB, ref bufB, in singleStyle, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+
+        Assert.True(!chA && bufA.ToString() == "MultilineA", "A does NOT consume typed text when clicking directly onto B");
+        Assert.True(chB && bufB.ToString() == "SingleBX", "B receives typed text on same-frame focus switch");
+        Assert.Equal(idB, ui.FocusedId, "FocusedId switches cleanly to B");
+        Assert.Equal((byte)0, ui.WantsMultilineTextInput, "WantsMultilineTextInput resets to 0 for single-line B");
+        Assert.Equal((byte)0, ui.Nodes[1].IsFocused, "Node A is no longer marked focused");
+        Assert.Equal((byte)1, ui.Nodes[2].IsFocused, "Node B is marked focused");
+
+        UiSystem.ClearWorldPool(ref ui, ref world);
+        AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        bundleArena.Dispose();
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "TextInput clipping & focus-switch test has zero native leaks");
+    }
+
+    private static void TestCjkFontValidationAndErrorRollback()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(4 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 128, 32);
+        BundleId bundle = BundleId.Create(1, 1);
+
+        string tempCorrupt = Path.Combine(Path.GetTempPath(), $"bring_corrupt_cjk_{Guid.NewGuid():N}.ttf");
+        try
+        {
+            // 1. Negative maxUnicodeGlyphs throws ArgumentOutOfRangeException upfront
+            bool threwArg = false;
+            try
+            {
+                SdfFontLoader.BakeCjkSdfFromSystemOrFile(
+                    null,
+                    ref bundleArena,
+                    ref world.Assets,
+                    bundle,
+                    StringId.Hash("neg_cap"),
+                    pixelSize: 28f,
+                    atlasSize: 512,
+                    sdfPadding: 4,
+                    maxUnicodeGlyphs: -1);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                threwArg = true;
+            }
+
+            Assert.True(threwArg, "Negative maxUnicodeGlyphs throws ArgumentOutOfRangeException");
+            Assert.Equal((nuint)0u, bundleArena.Offset, "Failed validation leaves bundleArena untouched");
+
+            // 2. Corrupt preferredTtfPath throws InvalidOperationException with bundleArena rolled back
+            File.WriteAllBytes(tempCorrupt, new byte[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xFE });
+            nuint offsetBefore = bundleArena.Offset;
+            bool threwCorrupt = false;
+            try
+            {
+                SdfFontLoader.BakeCjkSdfFromSystemOrFile(
+                    tempCorrupt,
+                    ref bundleArena,
+                    ref world.Assets,
+                    bundle,
+                    StringId.Hash("corrupt_cjk"),
+                    pixelSize: 28f,
+                    atlasSize: 512,
+                    sdfPadding: 4,
+                    maxUnicodeGlyphs: 64);
+            }
+            catch (InvalidOperationException)
+            {
+                threwCorrupt = true;
+            }
+
+            Assert.True(threwCorrupt, "Corrupt preferred CJK font throws InvalidOperationException");
+            Assert.Equal(offsetBefore, bundleArena.Offset, "Corrupt preferred CJK font rolls back bundleArena");
+
+            // 3. Missing preferredTtfPath falls back cleanly with valid font & 0 leaks
+            FontHandle fbFont = SdfFontLoader.BakeCjkSdfFromSystemOrFile(
+                Path.Combine(Path.GetTempPath(), $"definitely_missing_{Guid.NewGuid():N}.ttf"),
+                ref bundleArena,
+                ref world.Assets,
+                bundle,
+                StringId.Hash("missing_cjk_fb"),
+                pixelSize: 28f,
+                atlasSize: 512,
+                sdfPadding: 4,
+                maxUnicodeGlyphs: 256,
+                prebakeKanaAndPunctuation: false);
+            Assert.True(AssetSystem.TryGetFont(in world.Assets, fbFont) != null, "Missing preferredTtfPath falls back cleanly");
+            AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        }
+        finally
+        {
+            if (File.Exists(tempCorrupt))
+            {
+                File.Delete(tempCorrupt);
+            }
+
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "CJK font validation & rollback test has zero native leaks");
+    }
+
+    private static void TestUiSystemImeMultilineEdges()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
+
+        BundleId bundle = BundleId.Create(1, 1);
+        TextureHandle white = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundle, StringId.Hash("edg_w"));
+        string cjkPool = "あいうえおかきくけこさしすせそ日本語";
+        FontHandle font = CreateDeterministicCjkMockFont(ref bundleArena, ref world.Assets, bundle, StringId.Hash("edg_f"), cjkPool);
+        UiContext ui = UiContext.Create(ref alloc.Persistent, white, font);
+        SceneId scene = SceneId.Create(1, 1);
+
+        // 1. 3-line wrapped IME composition + 2-line wrapped conversion clause selection emits middle-line & multi-line underlines
+        UiStyle mlBox = UiStyle.DefaultButton(font);
+        mlBox.Width = UiSize.Fixed(120f); // innerW = 120 - 28 = 92 (fits 2 CJK chars at 32*1.0 -> 3+ lines for 7 chars!)
+        mlBox.Height = UiSize.Fixed(180f);
+        mlBox.FontScale = 1.0f;
+        mlBox.TextAlignH = TextAlignmentH.Left;
+        mlBox.TextAlignV = TextAlignmentV.Top;
+        mlBox.Multiline = 1;
+        mlBox.WrapText = 1;
+
+        StringId imeWrapId = StringId.Hash("ime_3line");
+        FixedString256 bufWrap = default;
+        InputState input = default;
+        ui.FocusedId = imeWrapId;
+        input.BeginFrame();
+        // 7 CJK chars at 2 chars/line => 4 visual lines (lines 0, 1, 2, 3); selection spans 4 chars across lines 0..2!
+        input.SetImeComposition("あいうえおかき", cursorChars: 1, selectionLengthChars: 4);
+
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.TextInput(ref ui, imeWrapId, ref bufWrap, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        UiSystem.SyncToWorld(ref ui, ref world, scene);
+
+        // Expected sprites: bg (1) + focus bar (1) + 4 IME underline segments (lines 0,1,2,3) + 3 selection highlight segments (lines 0,1,2) + caret (1) = 10
+        int visibleSprites = 0;
+        int underlineSprites = 0;
+        int selectionSprites = 0;
+        for (int i = 0; i < world.RenderComponents.SpriteCount; i++)
+        {
+            ref readonly SpriteData sp = ref world.RenderComponents.Sprites[i];
+            if (sp.Visible != 0)
+            {
+                visibleSprites++;
+                if (DetMath.Abs(sp.Size.Y - 2f) < 0.05f)
+                {
+                    underlineSprites++;
+                }
+                else if (DetMath.Abs(sp.Size.Y - 3.5f) < 0.05f)
+                {
+                    selectionSprites++;
+                }
+            }
+        }
+
+        Assert.True(underlineSprites >= 3, $"3+-line wrapped IME composition emits middle-line underlines (got {underlineSprites})");
+        Assert.True(selectionSprites >= 2, $"Multi-line IME clause selection emits multi-line highlight spans (got {selectionSprites})");
+        Assert.True(visibleSprites >= 7, $"Total sprites emitted for 3+-line IME box (got {visibleSprites})");
+
+        // 2. WrapText == 0 && MaxLines == 2 aligns allowWrap cleanly between MeasureNodeTextIntrinsic and SyncToWorld
+        UiStyle max2Style = UiStyle.DefaultLabel(font, fontScale: 1.0f);
+        max2Style.Width = UiSize.Fixed(128f);
+        max2Style.Height = UiSize.Fit();
+        max2Style.WrapText = 0;
+        max2Style.MaxLines = 2;
+        max2Style.TextAutoSize = TextAutoSizeMode.ShrinkToFit;
+
+        input = default;
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.Label(ref ui, StringId.Hash("lbl_max2"), "あいうえおかきく", in max2Style, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        UiSystem.SyncToWorld(ref ui, ref world, scene);
+
+        Assert.True(UiSystem.TryGetNodeRect(in ui, StringId.Hash("lbl_max2"), out Vec4 rMax2), "lbl_max2 resolved");
+        Assert.True(rMax2.W > 44f * 1.5f, $"WrapText=0 + MaxLines=2 measures as 2 wrapped lines (height={rMax2.W:F1})");
+
+        // 3. Multiline Return + same-frame TextInput("\n") deduplicates to ONE newline; Return + "\nA" produces "\nA"
+        StringId dedupId = StringId.Hash("ml_dedup");
+        FixedString256 dedupBuf = FixedString256.From("Line1");
+        ui.FocusedId = dedupId;
+        input.BeginFrame();
+        input.SetKey(KeyCode.Return, true);
+        input.AppendTextInput("\n");
+
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, dedupId, ref dedupBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.Equal("Line1\n", dedupBuf.ToString(), "Return + same-frame TextInput('\\n') inserts only one newline");
+
+        input.BeginFrame();
+        input.SetKey(KeyCode.Return, false);
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, dedupId, ref dedupBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+
+        input.BeginFrame();
+        input.SetKey(KeyCode.Return, true);
+        input.AppendTextInput("\nA");
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, dedupId, ref dedupBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.Equal("Line1\n\nA", dedupBuf.ToString(), "Return + same-frame TextInput('\\nA') deduplicates leading newline and keeps 'A'");
+
+        // 4. CRLF ("\r\n") End / Up / Down navigation never lands between '\r' and '\n'
+        StringId crlfId = StringId.Hash("ml_crlf");
+        FixedString256 crlfBuf = FixedString256.From("AB\r\nCD\r\nEF");
+        ui.FocusedId = crlfId;
+
+        // First frame places caret at end (10, after "EF"); press Up twice -> should land right after "AB" (index 2, BEFORE '\r')!
+        input = default;
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+
+        for (int step = 0; step < 2; step++)
+        {
+            input.BeginFrame();
+            input.SetKey(KeyCode.Up, true);
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+
+            input.BeginFrame();
+            input.SetKey(KeyCode.Up, false);
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+        }
+
+        // Insert '!' at line 0 end -> must land BEFORE "\r\n", yielding "AB!\r\nCD\r\nEF"
+        input.BeginFrame();
+        input.AppendTextInput("!");
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.Equal("AB!\r\nCD\r\nEF", crlfBuf.ToString(), "Up navigation over \\r\\n lands cleanly before \\r");
+
+        // Press Down -> moves to line 1 end (before "\r\n"), then insert '?' -> "AB!\r\nCD?\r\nEF"
+        input.BeginFrame();
+        input.SetKey(KeyCode.Down, true);
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+
+        input.BeginFrame();
+        input.SetKey(KeyCode.Down, false);
+        input.AppendTextInput("?");
+        UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+        UiSystem.MultilineTextInput(ref ui, crlfId, ref crlfBuf, in mlBox, in input, in world.Assets);
+        UiSystem.EndFrameAndLayout(ref ui, in input);
+        Assert.Equal("AB!\r\nCD?\r\nEF", crlfBuf.ToString(), "Down navigation over \\r\\n lands cleanly before \\r");
+
+        UiSystem.ClearWorldPool(ref ui, ref world);
+        AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        bundleArena.Dispose();
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "UiSystem IME multiline edge test has zero native leaks");
+    }
+
+    private static void TestPathologicalKinsokuRichEllipsisAndHugeWord()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(4 * 1024 * 1024, 512 * 1024, 512 * 1024, 128 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 256, 64);
+
+        string kinsokuRuns = "。。。。。。「「「「「「（（（（勇者は伝説の剣を手に入れた";
+        BundleId bundle = BundleId.Create(1, 1);
+        FontHandle fh = CreateDeterministicCjkMockFont(ref bundleArena, ref world.Assets, bundle, StringId.Hash("patho_f"), kinsokuRuns);
+        FontAssetData* font = AssetSystem.TryGetFont(in world.Assets, fh);
+
+        EntityId e = EntitySystem.Spawn(ref world.Entities);
+        TransformSystem.Add(ref world.Transforms, e, Vec3.Zero);
+        TransformSystem.PropagateHierarchy(ref world.Transforms);
+        CameraHandle camH = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f);
+        CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+        CameraData* cam = CameraSystem.TryGetPtr(in world.Cameras, camH);
+        var glyphs = NativeList<GlyphGpuInstance>.CreateInArena(ref alloc.Frame, 256, 16);
+
+        // 1. Consecutive Kinsoku runs at narrow widths (10f < 1 glyph, and 32f = 1 glyph) terminate cleanly with exact parity
+        string[] runs = { "。。。。。。", "「「「「「「", "（（（（" };
+        float[] narrowWidths = { 10f, 32f };
+        for (int r = 0; r < runs.Length; r++)
+        {
+            byte[] runUtf8 = Encoding.UTF8.GetBytes(runs[r]);
+            for (int w = 0; w < narrowWidths.Length; w++)
+            {
+                float mw = narrowWidths[w];
+                TextMeasureResult m = TextLayoutSystem.MeasureTextUtf8(runUtf8, in *font, 1.0f, maxWidth: mw);
+                TextData td = RenderComponentSystem.DefaultHudText(e, fh, runs[r]);
+                td.FontScale = 1.0f;
+                td.MaxWidth = mw;
+                td.ShadowColor = ColorF.Transparent;
+
+                glyphs.Clear();
+                int emitted = TextLayoutSystem.LayoutTextIntoGlyphs(in td, in *font, in world.Transforms, in *cam, ref alloc.Scratch, ref glyphs);
+                List<string> visual = ExtractVisualLinesFromGlyphs(in glyphs);
+                Assert.Equal(runs[r].Length, emitted, $"Kinsoku run '{runs[r]}' at mw={mw} emits all chars without hang/drop");
+                Assert.Equal(visual.Count, m.LineCount, $"Kinsoku run '{runs[r]}' at mw={mw} MeasureTextUtf8 LineCount matches layout");
+            }
+        }
+
+        // 2. Rich-text <color=...> CJK truncation with MaxLines=1 + Ellipsis keeps rich color on "..."
+        string richCjk = "<color=#FF0000>勇者は伝説の剣を手に入れた</color>";
+        TextData tdRichEllip = RenderComponentSystem.DefaultHudText(e, fh, richCjk);
+        tdRichEllip.FontScale = 1.0f;
+        tdRichEllip.MaxWidth = 160f;
+        tdRichEllip.MaxLines = 1;
+        tdRichEllip.RichTextEnabled = 1;
+        tdRichEllip.OverflowMode = TextOverflowMode.Ellipsis;
+        tdRichEllip.ShadowColor = ColorF.Transparent;
+
+        glyphs.Clear();
+        int richEmitted = TextLayoutSystem.LayoutTextIntoGlyphs(in tdRichEllip, in *font, in world.Transforms, in *cam, ref alloc.Scratch, ref glyphs);
+        List<string> richLines = ExtractVisualLinesFromGlyphs(in glyphs);
+        Assert.Equal(1, richLines.Count, "Rich CJK ellipsis stays on 1 line");
+        Assert.True(richLines[0].EndsWith("...", StringComparison.Ordinal), $"Rich CJK truncated line ends with '...' (got '{richLines[0]}')");
+        Assert.True(richEmitted >= 4, "Rich CJK ellipsis emits prefix + 3 dots");
+        for (int i = 0; i < richEmitted; i++)
+        {
+            Assert.Near(1f, glyphs[i].FillColor.R, 0.02f, $"Rich CJK ellipsis glyph[{i}] inherits red fill color");
+            Assert.Near(0f, glyphs[i].FillColor.B, 0.02f, $"Rich CJK ellipsis glyph[{i}] has B=0");
+        }
+
+        // 3. Single huge unbreakable ASCII word under ShrinkToFit and BestFit fits cleanly inside box
+        byte[] hugeWord = Encoding.UTF8.GetBytes("SUPERCALIFRAGILISTICEXPIALIDOCIOUS");
+        float hugeShrink = TextLayoutSystem.ComputeAutoFitScale(
+            hugeWord,
+            in *font,
+            baseFontScale: 1.0f,
+            TextAutoSizeMode.ShrinkToFit,
+            maxWidth: 160f,
+            maxHeight: 48f,
+            minFontScale: 0.05f,
+            maxLines: 1,
+            allowWrap: false);
+        TextMeasureResult hugeShrinkM = TextLayoutSystem.MeasureTextUtf8(hugeWord, in *font, hugeShrink);
+        Assert.True(hugeShrink < 1.0f && hugeShrinkM.Size.X <= 160.05f && hugeShrinkM.Size.Y <= 48.05f, $"Huge word ShrinkToFit fits 160x48 (scale={hugeShrink:F4}, w={hugeShrinkM.Size.X:F2})");
+
+        float hugeBest = TextLayoutSystem.ComputeAutoFitScale(
+            hugeWord,
+            in *font,
+            baseFontScale: 0.1f,
+            TextAutoSizeMode.BestFit,
+            maxWidth: 160f,
+            maxHeight: 48f,
+            minFontScale: 0.05f,
+            maxFontScale: 2.0f,
+            maxLines: 1,
+            allowWrap: false);
+        TextMeasureResult hugeBestM = TextLayoutSystem.MeasureTextUtf8(hugeWord, in *font, hugeBest);
+        Assert.True(hugeBest > 0.1f && hugeBestM.Size.X <= 160.05f && hugeBestM.Size.Y <= 48.05f, $"Huge word BestFit grows from 0.1f to fit 160x48 (scale={hugeBest:F4}, w={hugeBestM.Size.X:F2})");
+
+        AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        bundleArena.Dispose();
+        alloc.Dispose();
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Pathological Kinsoku, rich ellipsis & huge word test has zero native leaks");
     }
 }

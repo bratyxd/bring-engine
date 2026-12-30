@@ -880,6 +880,20 @@ public static unsafe partial class PlatformSystem
     }
 
     /// <summary>
+    /// Dismisses any active OS IME composition window without disabling text input (useful when switching
+    /// focus directly between two text input boxes). Main Thread ONLY.
+    /// </summary>
+    public static bool ClearComposition(ref PlatformWindow win)
+    {
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
+        return SDL.ClearComposition(win.Window);
+    }
+
+    /// <summary>
     /// Converts a virtual UI Y-up rectangle (<c>x, y, width, height</c>) and caret X coordinate into
     /// SDL3 logical top-left window coordinates suitable for <see cref="SetTextInputArea"/> (0 GC, headless-safe).
     /// Matches <c>UiSystem.BeginFrame</c>'s orthographic aspect projection inversely.
@@ -1106,6 +1120,10 @@ public static unsafe partial class PlatformSystem
         input.SetWindowFocused(win.Focused != 0);
         input.SetWindowMinimized(win.Minimized != 0);
         input.SetMouseLocked(win.MouseLocked != 0);
+        if (win.Window != nint.Zero && win.TextInputActive == 0 && input.IsImeComposing)
+        {
+            input.ClearImeComposition(clearPrevLatch: true);
+        }
 
         uint mainWinId = win.Window != nint.Zero ? SDL.GetWindowID(win.Window) : 0u;
 

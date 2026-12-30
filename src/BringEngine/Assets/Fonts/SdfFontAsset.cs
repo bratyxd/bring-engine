@@ -286,6 +286,32 @@ public static unsafe class SdfFontLoader
         return null;
     }
 
+    private static readonly string[] s_cjkSystemFontCandidates =
+    {
+        // Windows (Japanese & Simplified Chinese system fonts)
+        @"C:\Windows\Fonts\YuGothM.ttc",
+        @"C:\Windows\Fonts\YuGothR.ttc",
+        @"C:\Windows\Fonts\meiryo.ttc",
+        @"C:\Windows\Fonts\msgothic.ttc",
+        @"C:\Windows\Fonts\msyh.ttc",
+        @"C:\Windows\Fonts\simhei.ttf",
+        @"C:\Windows\Fonts\simsun.ttc",
+        @"C:\Windows\Fonts\malgun.ttf",
+        // Linux / SteamOS (Noto CJK, IPA Gothic, WenQuanYi, Droid fallback)
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        // macOS (Hiragino / PingFang / STHeiti)
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    };
+
     /// <summary>
     /// Resolves a cross-platform CJK-capable TrueType/OpenType (.ttf/.ttc) system font when
     /// <paramref name="preferredPath"/> is null or not found (Japanese &amp; Simplified Chinese coverage).
@@ -298,36 +324,11 @@ public static unsafe class SdfFontLoader
             return preferredPath;
         }
 
-        ReadOnlySpan<string> candidates = new[]
+        for (int i = 0; i < s_cjkSystemFontCandidates.Length; i++)
         {
-            // Windows (Japanese & Simplified Chinese system fonts)
-            @"C:\Windows\Fonts\YuGothM.ttc",
-            @"C:\Windows\Fonts\YuGothR.ttc",
-            @"C:\Windows\Fonts\meiryo.ttc",
-            @"C:\Windows\Fonts\msgothic.ttc",
-            @"C:\Windows\Fonts\msyh.ttc",
-            @"C:\Windows\Fonts\simhei.ttf",
-            @"C:\Windows\Fonts\simsun.ttc",
-            @"C:\Windows\Fonts\malgun.ttf",
-            // Linux / SteamOS (Noto CJK, IPA Gothic, WenQuanYi, Droid fallback)
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            // macOS (Hiragino / PingFang / STHeiti)
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-        };
-        for (int i = 0; i < candidates.Length; i++)
-        {
-            if (File.Exists(candidates[i]))
+            if (File.Exists(s_cjkSystemFontCandidates[i]))
             {
-                return candidates[i];
+                return s_cjkSystemFontCandidates[i];
             }
         }
 
@@ -338,8 +339,8 @@ public static unsafe class SdfFontLoader
     /// Ergonomic CJK SDF font baker targeting Japanese &amp; Simplified Chinese games.
     /// Defaults to a 2048x2048 dynamic SDF atlas (recommended for CJK), pre-bakes compact CJK punctuation +
     /// Hiragana + Katakana ranges (~256 glyphs), and bakes Kanji / Hanzi dynamically on demand (or via
-    /// <see cref="EnsureUtf8Glyphs"/> / <see cref="EnsureTextGlyphs"/>). Falls back gracefully to standard
-    /// system/procedural fonts when no CJK system font is installed.
+    /// <see cref="EnsureUtf8Glyphs"/> / <see cref="EnsureTextGlyphs"/>). Iterates all cross-platform system CJK
+    /// candidates before falling back gracefully to standard system/procedural fonts.
     /// </summary>
     public static FontHandle BakeCjkSdfFromSystemOrFile(
         string? preferredTtfPath,
@@ -355,6 +356,10 @@ public static unsafe class SdfFontLoader
         LogState* log = null)
     {
         ValidateBakeArgs(pixelSize, atlasSize, sdfPadding);
+        if (maxUnicodeGlyphs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxUnicodeGlyphs), maxUnicodeGlyphs, "maxUnicodeGlyphs must be >= 0.");
+        }
 
         Span<UnicodeRange> cjkCompact = stackalloc UnicodeRange[]
         {
@@ -367,32 +372,54 @@ public static unsafe class SdfFontLoader
             : ReadOnlySpan<UnicodeRange>.Empty;
 
         bool usedPreferred = !string.IsNullOrEmpty(preferredTtfPath) && File.Exists(preferredTtfPath);
-        if (!string.IsNullOrEmpty(preferredTtfPath) && !usedPreferred && log != null)
+        if (usedPreferred)
         {
-            LogSystem.Warn(log, $"Preferred CJK TTF font '{preferredTtfPath}' not found; falling back to system CJK/default font.");
+            byte[] ttfBytes = File.ReadAllBytes(preferredTtfPath!);
+            FontHandle fh = BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, ranges, log);
+            if (log != null)
+            {
+                LogSystem.Info(log, $"Baked CJK SDF font from preferred file '{preferredTtfPath}' ({atlasSize}x{atlasSize}, pixelSize={pixelSize:F1}, prebakeKana={prebakeKanaAndPunctuation}).");
+            }
+
+            return fh;
         }
 
-        string? resolvedCjk = usedPreferred ? preferredTtfPath : ResolveCjkTtfPath(null);
-        if (resolvedCjk != null && File.Exists(resolvedCjk))
+        if (!string.IsNullOrEmpty(preferredTtfPath) && log != null)
         {
-            if (usedPreferred)
+            LogSystem.Warn(log, $"Preferred CJK TTF font '{preferredTtfPath}' not found; searching cross-platform system CJK fonts.");
+        }
+
+        for (int i = 0; i < s_cjkSystemFontCandidates.Length; i++)
+        {
+            string candidate = s_cjkSystemFontCandidates[i];
+            if (!File.Exists(candidate))
             {
-                byte[] ttfBytes = File.ReadAllBytes(resolvedCjk);
-                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, ranges, log);
+                continue;
             }
 
             try
             {
-                byte[] ttfBytes = File.ReadAllBytes(resolvedCjk);
-                return BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, ranges, log);
+                byte[] ttfBytes = File.ReadAllBytes(candidate);
+                FontHandle fh = BakeSdfFromMemory(ttfBytes, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, ranges, log);
+                if (log != null)
+                {
+                    LogSystem.Info(log, $"Baked CJK SDF font from system font '{candidate}' ({atlasSize}x{atlasSize}, pixelSize={pixelSize:F1}, prebakeKana={prebakeKanaAndPunctuation}).");
+                }
+
+                return fh;
             }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException)
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
                 if (log != null)
                 {
-                    LogSystem.Warn(log, $"System CJK font '{resolvedCjk}' failed to load ({ex.Message}); falling back to standard system/procedural SDF font.");
+                    LogSystem.Warn(log, $"System CJK font '{candidate}' failed to load ({ex.Message}); trying next CJK candidate.");
                 }
             }
+        }
+
+        if (log != null)
+        {
+            LogSystem.Warn(log, "No usable system CJK TrueType font found; falling back to standard system/procedural SDF font (CJK glyphs may render as fallback '?').");
         }
 
         return BakeSdfFromSystemOrFile(null, ref bundleArena, ref assets, bundle, name, pixelSize, atlasSize, sdfPadding, maxUnicodeGlyphs, ranges, log);

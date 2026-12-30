@@ -195,6 +195,16 @@ When a `TextInput` or `MultilineTextInput` widget is focused, `ui->WantsOsTextIn
 if (ui->WantsOsTextInput != 0)
 {
     bool multiline = ui->WantsMultilineTextInput != 0;
+    if (ui->FocusedId != lastFocusedTextInputId)
+    {
+        if (osTextInputActive)
+        {
+            PlatformSystem.ClearComposition(ref window);
+        }
+
+        lastFocusedTextInputId = ui->FocusedId;
+    }
+
     if (!osTextInputActive || osTextInputMultiline != multiline)
     {
         PlatformSystem.StartTextInput(ref window, multiline);
@@ -211,10 +221,12 @@ if (ui->WantsOsTextInput != 0)
 }
 else if (osTextInputActive)
 {
+    PlatformSystem.ClearComposition(ref window);
     PlatformSystem.ClearTextInputArea(ref window);
     PlatformSystem.StopTextInput(ref window);
     osTextInputActive = false;
     osTextInputMultiline = false;
+    lastFocusedTextInputId = StringId.Empty;
 }
 ```
 

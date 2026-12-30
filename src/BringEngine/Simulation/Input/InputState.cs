@@ -1038,15 +1038,14 @@ public unsafe struct InputState
     /// <summary>
     /// Updates live IME composition state from a null-terminated UTF-8 string (SDL_EVENT_TEXT_EDITING, 0 GC).
     /// Truncates safely at UTF-8 rune boundaries if the composition exceeds <see cref="MaxImeCompositionBytes"/>.
+    /// An empty or null string clears composition without spuriously latching <see cref="ImeComposingPrev"/>
+    /// when no composition was previously active.
     /// </summary>
     public void SetImeCompositionUtf8(byte* utf8NullTerminated, int cursorChars = -1, int selectionLengthChars = -1)
     {
-        ImeComposingPrev = 1;
         if (utf8NullTerminated == null || utf8NullTerminated[0] == 0)
         {
-            ImeCompositionLength = 0;
-            ImeCursorChars = -1;
-            ImeSelectionLengthChars = -1;
+            ClearImeComposition();
             return;
         }
 
@@ -1065,6 +1064,13 @@ public unsafe struct InputState
             }
         }
 
+        if (len <= 0)
+        {
+            ClearImeComposition();
+            return;
+        }
+
+        ImeComposingPrev = 1;
         ImeCompositionLength = (byte)len;
         ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
         ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
@@ -1076,12 +1082,9 @@ public unsafe struct InputState
     /// </summary>
     public void SetImeCompositionUtf8(ReadOnlySpan<byte> utf8Bytes, int cursorChars = -1, int selectionLengthChars = -1)
     {
-        ImeComposingPrev = 1;
         if (utf8Bytes.IsEmpty)
         {
-            ImeCompositionLength = 0;
-            ImeCursorChars = -1;
-            ImeSelectionLengthChars = -1;
+            ClearImeComposition();
             return;
         }
 
@@ -1097,6 +1100,13 @@ public unsafe struct InputState
             len = TrimToUtf8RuneBoundary(ptr, 0, len);
         }
 
+        if (len <= 0)
+        {
+            ClearImeComposition();
+            return;
+        }
+
+        ImeComposingPrev = 1;
         ImeCompositionLength = (byte)len;
         ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
         ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
@@ -1107,22 +1117,27 @@ public unsafe struct InputState
     /// </summary>
     public void SetImeComposition(ReadOnlySpan<char> text, int cursorChars = -1, int selectionLengthChars = -1)
     {
-        ImeComposingPrev = 1;
         if (text.IsEmpty)
         {
-            ImeCompositionLength = 0;
-            ImeCursorChars = -1;
-            ImeSelectionLengthChars = -1;
+            ClearImeComposition();
             return;
         }
 
+        int written;
         fixed (byte* dstBase = ImeCompositionUtf8)
         {
             Span<byte> dst = new Span<byte>(dstBase, MaxImeCompositionBytes);
-            Utf8.FromUtf16(text, dst, out _, out int written, replaceInvalidSequences: true, isFinalBlock: true);
-            ImeCompositionLength = (byte)written;
+            Utf8.FromUtf16(text, dst, out _, out written, replaceInvalidSequences: true, isFinalBlock: true);
         }
 
+        if (written <= 0)
+        {
+            ClearImeComposition();
+            return;
+        }
+
+        ImeComposingPrev = 1;
+        ImeCompositionLength = (byte)written;
         ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
         ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
     }

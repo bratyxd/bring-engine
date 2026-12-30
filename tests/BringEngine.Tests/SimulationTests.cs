@@ -398,20 +398,23 @@ public static unsafe class SimulationTests
         Assert.Equal(4, written, "CopyTextInputChars truncated to 4 without throwing");
         Assert.True(small.SequenceEqual("Hell"), "Truncated chars match prefix");
 
-        // 2. AppendTextInputUtf8 trims at UTF-8 rune boundaries (22 x 3-byte '€' = 66 bytes -> 63 bytes = 21 runes)
+        // 2. AppendTextInputUtf8 trims at UTF-8 rune boundaries (overflowing MaxTextInputBytes with 3-byte '€')
         input.BeginFrame();
-        Span<byte> euros66 = stackalloc byte[66];
-        for (int i = 0; i < 22; i++)
+        int euroInputRunes = (InputState.MaxTextInputBytes / 3) + 1;
+        int expectedEuroRunes = InputState.MaxTextInputBytes / 3;
+        byte expectedEuroBytes = (byte)(expectedEuroRunes * 3);
+        Span<byte> eurosOverflow = stackalloc byte[euroInputRunes * 3];
+        for (int i = 0; i < euroInputRunes; i++)
         {
-            euros66[i * 3 + 0] = 0xE2;
-            euros66[i * 3 + 1] = 0x82;
-            euros66[i * 3 + 2] = 0xAC;
+            eurosOverflow[i * 3 + 0] = 0xE2;
+            eurosOverflow[i * 3 + 1] = 0x82;
+            eurosOverflow[i * 3 + 2] = 0xAC;
         }
-        input.AppendTextInputUtf8(euros66);
-        Assert.Equal((byte)63, input.TextInputLength, "UTF-8 buffer trimmed to complete 3-byte rune boundary (63)");
-        Span<char> decoded = stackalloc char[32];
+        input.AppendTextInputUtf8(eurosOverflow);
+        Assert.Equal(expectedEuroBytes, input.TextInputLength, $"UTF-8 buffer trimmed to complete 3-byte rune boundary ({expectedEuroBytes})");
+        Span<char> decoded = stackalloc char[InputState.MaxTextInputBytes];
         int euroChars = input.CopyTextInputChars(decoded);
-        Assert.Equal(21, euroChars, "Decoded 21 complete Euro runes");
+        Assert.Equal(expectedEuroRunes, euroChars, $"Decoded {expectedEuroRunes} complete Euro runes");
         for (int i = 0; i < euroChars; i++)
         {
             Assert.Equal('\u20AC', decoded[i], "No replacement corruption in UTF-8 rune");
@@ -1034,32 +1037,36 @@ public static unsafe class SimulationTests
         InputState input = default;
         input.BeginFrame();
 
-        // 66 orphan continuation bytes (0x80) crossing MaxTextInputBytes (64)
-        Span<byte> orphans = stackalloc byte[66];
+        // (MaxTextInputBytes + 2) orphan continuation bytes (0x80) crossing MaxTextInputBytes
+        int overflowLen = InputState.MaxTextInputBytes + 2;
+        Span<byte> orphans = stackalloc byte[overflowLen];
         orphans.Fill(0x80);
         input.AppendTextInputUtf8(orphans);
         Assert.True(input.TextInputLength <= InputState.MaxTextInputBytes - 4, "SIM-19: 4+ trailing orphan continuation bytes trimmed cleanly");
 
-        // 60 ASCII 'A' + valid 2-byte 'é' (0xC3 0xA9) + 4 orphan continuation bytes (0x80) = 66 bytes -> truncated at 64 -> trims to 62 bytes!
+        // (MaxTextInputBytes - 4) ASCII 'A' + valid 2-byte 'é' (0xC3 0xA9) + 4 orphan continuation bytes (0x80)
+        // = MaxTextInputBytes + 2 bytes -> truncated at MaxTextInputBytes -> trims to MaxTextInputBytes - 2 bytes!
         input.BeginFrame();
-        Span<byte> mixed = stackalloc byte[66];
-        for (int i = 0; i < 60; i++)
+        int asciiPrefix = InputState.MaxTextInputBytes - 4;
+        Span<byte> mixed = stackalloc byte[overflowLen];
+        for (int i = 0; i < asciiPrefix; i++)
         {
             mixed[i] = (byte)'A';
         }
 
-        mixed[60] = 0xC3;
-        mixed[61] = 0xA9;
-        mixed[62] = 0x80;
-        mixed[63] = 0x80;
-        mixed[64] = 0x80;
-        mixed[65] = 0x80;
+        mixed[asciiPrefix + 0] = 0xC3;
+        mixed[asciiPrefix + 1] = 0xA9;
+        mixed[asciiPrefix + 2] = 0x80;
+        mixed[asciiPrefix + 3] = 0x80;
+        mixed[asciiPrefix + 4] = 0x80;
+        mixed[asciiPrefix + 5] = 0x80;
         input.AppendTextInputUtf8(mixed);
-        Assert.Equal((byte)62, input.TextInputLength, "SIM-19: Excess trailing continuation bytes after 2-byte rune trimmed to idx + expected (62)");
-        Span<char> decoded = stackalloc char[64];
+        byte expectedTrimLen = (byte)(InputState.MaxTextInputBytes - 2);
+        Assert.Equal(expectedTrimLen, input.TextInputLength, $"SIM-19: Excess trailing continuation bytes after 2-byte rune trimmed to idx + expected ({expectedTrimLen})");
+        Span<char> decoded = stackalloc char[InputState.MaxTextInputBytes];
         int chars = input.CopyTextInputChars(decoded);
-        Assert.Equal(61, chars, "SIM-19: Decoded 60 'A' + 1 'é' without replacement corruption");
-        Assert.Equal('\u00E9', decoded[60], "SIM-19: Final rune is intact 'é'");
+        Assert.Equal(asciiPrefix + 1, chars, $"SIM-19: Decoded {asciiPrefix} 'A' + 1 'é' without replacement corruption");
+        Assert.Equal('\u00E9', decoded[asciiPrefix], "SIM-19: Final rune is intact 'é'");
 
         // Wave-A InputSystem.ApplyFocusLost clears keys, mouse, and gamepads while preserving release edges
         input.BeginFrame();

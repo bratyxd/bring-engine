@@ -64,6 +64,7 @@ public struct TextCaretLayoutResult
 public static unsafe class TextLayoutSystem
 {
     private const int RichStackCap = 16;
+    private const float WrapEpsilon = 1e-3f;
 
     private struct LaidChar
     {
@@ -317,16 +318,18 @@ public static unsafe class TextLayoutSystem
         AssetRegistry* assets = null,
         LogState* log = null)
     {
-        if (mode == TextAutoSizeMode.None ||
+        if ((mode != TextAutoSizeMode.ShrinkToFit && mode != TextAutoSizeMode.BestFit) ||
             utf8.IsEmpty ||
             !float.IsFinite(baseFontScale) ||
             baseFontScale <= 1e-6f ||
+            !float.IsFinite(font.LineHeight) ||
             font.LineHeight <= 0f)
         {
             return baseFontScale;
         }
 
         float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
         bool hasMaxW = float.IsFinite(maxWidth) && maxWidth > 0f;
         bool hasMaxH = float.IsFinite(maxHeight) && maxHeight > 0f;
         bool hasMaxL = maxLines > 0;
@@ -347,45 +350,53 @@ public static unsafe class TextLayoutSystem
         {
             hi = baseFontScale;
         }
-        else if (float.IsFinite(maxFontScale) && maxFontScale > 1e-6f)
-        {
-            hi = maxFontScale;
-        }
         else
         {
-            float maxByH = hasMaxH ? (maxHeight / (font.LineHeight * safeLineSpacing)) : float.MaxValue;
-            float maxByW = float.MaxValue;
-            if (hasMaxW && !wrapInMeasure)
+            TextMeasureResult refM = MeasureTextUtf8(
+                utf8,
+                in font,
+                baseFontScale,
+                maxWidth: 0f,
+                letterSpacing: safeLetterSpacing,
+                lineSpacing: safeLineSpacing,
+                richTextEnabled: richTextEnabled,
+                mutableFont: mutableFont,
+                assets: assets,
+                log: log);
+            if (refM.CharCount <= 0)
             {
-                TextMeasureResult refM = MeasureTextUtf8(
-                    utf8,
-                    in font,
-                    baseFontScale,
-                    maxWidth: 0f,
-                    letterSpacing: letterSpacing,
-                    lineSpacing: safeLineSpacing,
-                    richTextEnabled: richTextEnabled,
-                    mutableFont: mutableFont,
-                    assets: assets,
-                    log: log);
-                if (refM.Size.X > 1e-5f)
+                return baseFontScale;
+            }
+
+            if (float.IsFinite(maxFontScale) && maxFontScale > 1e-6f)
+            {
+                hi = maxFontScale;
+            }
+            else
+            {
+                float maxByH = hasMaxH ? (maxHeight / (font.LineHeight * safeLineSpacing)) : float.MaxValue;
+                float maxByW = float.MaxValue;
+                if (hasMaxW && !wrapInMeasure)
                 {
-                    maxByW = baseFontScale * (maxWidth / refM.Size.X);
+                    if (refM.Size.X > 1e-5f)
+                    {
+                        maxByW = baseFontScale * (maxWidth / refM.Size.X);
+                    }
                 }
-            }
-            else if (hasMaxW && !hasMaxH && hasMaxL)
-            {
-                maxByW = baseFontScale * 8f;
-            }
+                else if (hasMaxW && !hasMaxH && hasMaxL)
+                {
+                    maxByW = baseFontScale * 8f;
+                }
 
-            float autoHi = DetMath.Min(maxByH, maxByW);
-            float hardCap = baseFontScale * 16f;
-            if (!float.IsFinite(autoHi) || autoHi > hardCap)
-            {
-                autoHi = hardCap;
-            }
+                float autoHi = DetMath.Min(maxByH, maxByW);
+                float hardCap = baseFontScale * 16f;
+                if (!float.IsFinite(autoHi) || autoHi > hardCap)
+                {
+                    autoHi = hardCap;
+                }
 
-            hi = DetMath.Max(baseFontScale, autoHi);
+                hi = DetMath.Max(baseFontScale, autoHi);
+            }
         }
 
         float lo = safeMin <= hi ? safeMin : hi;
@@ -395,14 +406,13 @@ public static unsafe class TextLayoutSystem
             in font,
             hi,
             measureMaxW,
-            wrapInMeasure,
             hasMaxW,
             maxWidth,
             hasMaxH,
             maxHeight,
             hasMaxL,
             maxLines,
-            letterSpacing,
+            safeLetterSpacing,
             safeLineSpacing,
             richTextEnabled,
             mutableFont,
@@ -422,14 +432,13 @@ public static unsafe class TextLayoutSystem
             in font,
             lo,
             measureMaxW,
-            wrapInMeasure,
             hasMaxW,
             maxWidth,
             hasMaxH,
             maxHeight,
             hasMaxL,
             maxLines,
-            letterSpacing,
+            safeLetterSpacing,
             safeLineSpacing,
             richTextEnabled,
             mutableFont,
@@ -453,14 +462,13 @@ public static unsafe class TextLayoutSystem
                 in font,
                 mid,
                 measureMaxW,
-                wrapInMeasure,
                 hasMaxW,
                 maxWidth,
                 hasMaxH,
                 maxHeight,
                 hasMaxL,
                 maxLines,
-                letterSpacing,
+                safeLetterSpacing,
                 safeLineSpacing,
                 richTextEnabled,
                 mutableFont,
@@ -515,7 +523,6 @@ public static unsafe class TextLayoutSystem
         in FontAssetData font,
         float scale,
         float measureMaxW,
-        bool wrapInMeasure,
         bool hasMaxW,
         float maxWidth,
         bool hasMaxH,
@@ -545,13 +552,12 @@ public static unsafe class TextLayoutSystem
             return true;
         }
 
-        float wLimit = wrapInMeasure ? (maxWidth + 1e-3f) : (maxWidth * 0.9995f);
-        if (hasMaxW && m.Size.X > wLimit)
+        if (hasMaxW && m.Size.X > maxWidth + WrapEpsilon)
         {
             return false;
         }
 
-        if (hasMaxH && m.Size.Y > maxHeight + 1e-3f)
+        if (hasMaxH && m.Size.Y > maxHeight + WrapEpsilon)
         {
             return false;
         }
@@ -581,7 +587,11 @@ public static unsafe class TextLayoutSystem
         AssetRegistry* assets = null,
         LogState* log = null)
     {
-        if (utf8.IsEmpty || fontScale <= 1e-6f || font.LineHeight <= 0f)
+        if (utf8.IsEmpty ||
+            !float.IsFinite(fontScale) ||
+            fontScale <= 1e-6f ||
+            !float.IsFinite(font.LineHeight) ||
+            font.LineHeight <= 0f)
         {
             return default;
         }
@@ -592,8 +602,10 @@ public static unsafe class TextLayoutSystem
         float* glowStack = stackalloc float[RichStackCap];
         RichParseState rich = default;
 
-        float lineHeight = font.LineHeight * lineSpacing;
-        float maxLocalWidth = maxWidth > 0f ? (maxWidth / fontScale) : float.MaxValue;
+        float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
+        float lineHeight = font.LineHeight * safeLineSpacing;
+        float maxLocalWidth = float.IsFinite(maxWidth) && maxWidth > 0f ? (maxWidth / fontScale) : float.MaxValue;
 
         float penX = 0f;
         float maxLineW = 0f;
@@ -676,7 +688,7 @@ public static unsafe class TextLayoutSystem
                 prevCodepoint != ' ' &&
                 CanBreakBetween(prevCodepoint, cp);
 
-            if (penX + kern + adv > maxLocalWidth && penX > 0f)
+            if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f)
             {
                 if (cp == ' ')
                 {
@@ -745,7 +757,7 @@ public static unsafe class TextLayoutSystem
                 canBreakHere = false;
             }
 
-            float step = adv + letterSpacing * curScale;
+            float step = adv + safeLetterSpacing * curScale;
             if (cp == ' ')
             {
                 penX += kern;
@@ -822,13 +834,14 @@ public static unsafe class TextLayoutSystem
         LogState* log = null)
     {
         float safeLineSpacing = float.IsFinite(lineSpacing) && lineSpacing > 0f ? lineSpacing : 1.15f;
+        float safeLetterSpacing = float.IsFinite(letterSpacing) ? letterSpacing : 0f;
         float safeScale = float.IsFinite(fontScale) && fontScale > 1e-6f ? fontScale : 0.45f;
-        float lineHeight = font.LineHeight > 0f ? (font.LineHeight * safeLineSpacing) : 32f;
-        float ascent = font.Ascent > 0f ? font.Ascent : (lineHeight * 0.8f);
-        float descent = font.Descent;
+        float lineHeight = float.IsFinite(font.LineHeight) && font.LineHeight > 0f ? (font.LineHeight * safeLineSpacing) : 32f;
+        float ascent = float.IsFinite(font.Ascent) && font.Ascent > 0f ? font.Ascent : (lineHeight * 0.8f);
+        float descent = float.IsFinite(font.Descent) ? font.Descent : (-lineHeight * 0.2f);
 
         int targetByte = Math.Clamp(caretByteOffset, 0, utf8.Length);
-        float maxLocalWidth = maxWidth > 0f ? (maxWidth / safeScale) : float.MaxValue;
+        float maxLocalWidth = float.IsFinite(maxWidth) && maxWidth > 0f ? (maxWidth / safeScale) : float.MaxValue;
 
         float penX = 0f;
         float breakLineWidth = 0f;
@@ -931,7 +944,7 @@ public static unsafe class TextLayoutSystem
                 prevCodepoint != ' ' &&
                 CanBreakBetween(prevCodepoint, cp);
 
-            if (penX + kern + adv > maxLocalWidth && penX > 0f)
+            if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f)
             {
                 if (cp == ' ')
                 {
@@ -1033,7 +1046,7 @@ public static unsafe class TextLayoutSystem
                 caretLocalX = penX;
             }
 
-            float step = adv + letterSpacing;
+            float step = adv + safeLetterSpacing;
             if (cp == ' ')
             {
                 penX += kern;
@@ -1178,12 +1191,17 @@ public static unsafe class TextLayoutSystem
         ref LinearArena scratchArena,
         ref NativeList<GlyphGpuInstance> outGlyphs)
     {
-        if (td.Visible == 0 || utf8.IsEmpty || td.TypewriterProgress <= 0f)
+        if (td.Visible == 0 ||
+            utf8.IsEmpty ||
+            !float.IsFinite(td.TypewriterProgress) ||
+            td.TypewriterProgress <= 0f ||
+            !float.IsFinite(font.LineHeight) ||
+            font.LineHeight <= 0f)
         {
             return 0;
         }
 
-        float effectiveFontScale = td.AutoSizeMode != TextAutoSizeMode.None
+        float effectiveFontScale = (td.AutoSizeMode == TextAutoSizeMode.ShrinkToFit || td.AutoSizeMode == TextAutoSizeMode.BestFit)
             ? ComputeAutoFitScale(in td, utf8, in font, mutableFont, assets, log)
             : td.FontScale;
         if (!float.IsFinite(effectiveFontScale) || effectiveFontScale <= 1e-6f)
@@ -1287,8 +1305,9 @@ public static unsafe class TextLayoutSystem
             float penX = 0f;
             float penY = 0f;
             float safeLineSpacing = float.IsFinite(td.LineSpacing) && td.LineSpacing > 0f ? td.LineSpacing : 1.15f;
+            float safeLetterSpacing = float.IsFinite(td.LetterSpacing) ? td.LetterSpacing : 0f;
             float lineHeight = font.LineHeight * safeLineSpacing;
-            float maxLocalWidth = td.MaxWidth > 0f ? (td.MaxWidth / effectiveFontScale) : float.MaxValue;
+            float maxLocalWidth = float.IsFinite(td.MaxWidth) && td.MaxWidth > 0f ? (td.MaxWidth / effectiveFontScale) : float.MaxValue;
 
             int lineCap = td.MaxLines > 0 ? td.MaxLines : int.MaxValue;
             if (ellipsisEnabled && float.IsFinite(td.MaxHeight) && td.MaxHeight > 0f)
@@ -1411,7 +1430,7 @@ public static unsafe class TextLayoutSystem
                     prevCodepoint != ' ' &&
                     CanBreakBetween(prevCodepoint, cp);
 
-                if (penX + kern + adv > maxLocalWidth && penX > 0f && lineCount + 1 < maxLines)
+                if (penX + kern + adv > maxLocalWidth + WrapEpsilon && penX > 0f && lineCount + 1 < maxLines)
                 {
                     if (cp == ' ')
                     {
@@ -1545,7 +1564,7 @@ public static unsafe class TextLayoutSystem
                     HasRichGlow = (byte)(rich.GlowTop > 0 ? 1 : 0),
                 };
 
-                penX += adv + td.LetterSpacing * curScale;
+                penX += adv + safeLetterSpacing * curScale;
                 prevCodepoint = cp;
             }
 
@@ -1563,7 +1582,7 @@ public static unsafe class TextLayoutSystem
 
             bool needsEllipsis = ellipsisEnabled &&
                 lineCount > 0 &&
-                (truncated || (maxLocalWidth < float.MaxValue && lineWidths[lineCount - 1] > maxLocalWidth + 1e-3f));
+                (truncated || (maxLocalWidth < float.MaxValue && lineWidths[lineCount - 1] > maxLocalWidth + WrapEpsilon));
 
             if (needsEllipsis)
             {
@@ -1576,7 +1595,7 @@ public static unsafe class TextLayoutSystem
                     ref lineWidths[lastLine],
                     -lastLine * lineHeight,
                     maxLocalWidth,
-                    td.LetterSpacing,
+                    safeLetterSpacing,
                     in font,
                     mutableFont,
                     assets,

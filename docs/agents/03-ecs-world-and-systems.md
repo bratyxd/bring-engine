@@ -101,7 +101,9 @@ PlatformSystem.SetTextInputAreaFromUiRect(
     ui->FocusedTextInputCaretPos.X,
     virtualW,
     virtualH);
-// ... later when leaving the text field:
+// ... when switching directly between two text inputs, dismiss any active IME composition:
+PlatformSystem.ClearComposition(ref window);
+// ... later when leaving text input altogether:
 PlatformSystem.ClearTextInputArea(ref window);
 PlatformSystem.StopTextInput(ref window);
 
