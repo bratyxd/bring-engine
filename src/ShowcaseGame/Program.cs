@@ -12,6 +12,7 @@ using BringEngine.Core.Profiling;
 using BringEngine.Core.Storage;
 using BringEngine.Core.Threading;
 using BringEngine.Rendering;
+using BringEngine.Rendering.Capture;
 using BringEngine.Rendering.Gpu;
 using BringEngine.Rendering.Platform;
 using BringEngine.Rendering.Profiling;
@@ -126,12 +127,18 @@ public static unsafe class Program
             }
         }
 
+        if (!AgentCaptureSystem.ParseArgsAndEnv(args, out AgentCaptureConfig captureConfig, out string captureErr))
+        {
+            Console.Error.WriteLine($"[ERROR] Invalid capture arguments: {captureErr}");
+            return 1;
+        }
+
         if (headless)
         {
             return RunHeadlessVerification(ticks);
         }
 
-        return RunPipelinedGame(verifyRender, outDir, targetFps, vsync, windowMode);
+        return RunPipelinedGame(verifyRender, outDir, targetFps, vsync, windowMode, in captureConfig);
     }
 
     private static int RunHeadlessVerification(int ticks)
@@ -504,7 +511,13 @@ public static unsafe class Program
         releasedLatch = (releasedLatch & pressed) & ~srcDown;
     }
 
-    private static int RunPipelinedGame(bool verifyRender, string outDir, int targetFps, bool vsync, WindowMode windowMode)
+    private static int RunPipelinedGame(
+        bool verifyRender,
+        string outDir,
+        int targetFps,
+        bool vsync,
+        WindowMode windowMode,
+        in AgentCaptureConfig captureConfig)
     {
         Console.WriteLine($"{EngineInfo.Name} v{EngineInfo.Version} - Bring Arena ({(verifyRender ? "Verify Render Mode" : windowMode.ToString())}, 2-Thread Pipelined, VSync={(vsync ? "ON" : "OFF")}, FPS Cap={(targetFps > 0 ? targetFps.ToString() : "Uncapped")})");
         NativeMemoryTracker.ResetStatsForTest();
@@ -521,6 +534,10 @@ public static unsafe class Program
         bool logStarted = false;
         SaveSystemState* save = null;
         bool saveStarted = false;
+        CaptureSystemState* capture = null;
+        bool captureStarted = false;
+        AgentTestSession* agentSession = null;
+        bool agentSessionStarted = false;
         EngineWorld* world = null;
         bool worldInitialized = false;
         BundleManager* bundles = null;
@@ -548,6 +565,22 @@ public static unsafe class Program
             SaveSystem.Start(save, ref engAlloc.Persistent, appName: "BringArena", log: log);
             saveStarted = true;
 
+            capture = engAlloc.Persistent.Alloc<CaptureSystemState>(1, 64);
+            CaptureSystem.Start(capture, ref engAlloc.Persistent, log: log);
+            captureStarted = true;
+
+            agentSession = engAlloc.Persistent.Alloc<AgentTestSession>(1, 64);
+            if (!verifyRender && captureConfig.IsAnyCaptureFeatureActive)
+            {
+                if (!AgentCaptureSystem.StartSession(agentSession, capture, in captureConfig, log, out string sessionErr))
+                {
+                    Console.Error.WriteLine($"[ERROR] Failed starting agent capture session: {sessionErr}");
+                    return 1;
+                }
+
+                agentSessionStarted = true;
+            }
+
             world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
             *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
             worldInitialized = true;
@@ -569,8 +602,9 @@ public static unsafe class Program
             profOverlay = engAlloc.Persistent.Alloc<ProfilerOverlay>(1, 64);
             *profOverlay = default;
 
+            ulong initialSeed = (agentSessionStarted && agentSession->EffectiveSeed != 0UL) ? agentSession->EffectiveSeed : 20260417UL;
             GameSimState* sim = gameAlloc.Persistent.Alloc<GameSimState>(1, 64);
-            *sim = GameSimState.Create(ref gameAlloc.Persistent, seed: 20260417UL);
+            *sim = GameSimState.Create(ref gameAlloc.Persistent, seed: initialSeed);
 
             GameViewState* view = gameAlloc.Persistent.Alloc<GameViewState>(1, 64);
             *view = GameViewState.Create(ref gameAlloc.Persistent, sim);
@@ -580,11 +614,17 @@ public static unsafe class Program
 
             GameLogicContext* logicCtx = engAlloc.Persistent.Alloc<GameLogicContext>(1, 64);
 
-            window = PlatformSystem.InitWindow("Bring Engine — Bring Arena", 1280, 720, hidden: verifyRender, mode: windowMode, log: log);
+            bool agentOffscreen = agentSessionStarted && agentSession->OffscreenMode != 0;
+            bool hiddenWindow = verifyRender || agentOffscreen;
+            int winWidth = (agentSessionStarted && agentSession->EffectiveWidth > 0u) ? (int)agentSession->EffectiveWidth : 1280;
+            int winHeight = (agentSessionStarted && agentSession->EffectiveHeight > 0u) ? (int)agentSession->EffectiveHeight : 720;
+            WindowMode effectiveWindowMode = hiddenWindow ? WindowMode.Windowed : windowMode;
+
+            window = PlatformSystem.InitWindow("Bring Engine — Bring Arena", winWidth, winHeight, hidden: hiddenWindow, mode: effectiveWindowMode, log: log);
             gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
             GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
             gpuInitialized = true;
-            FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, vsync);
+            FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, agentOffscreen ? false : vsync);
 
             ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
             string holoPath = Path.Combine(GameAssets.ShadersDir, "hologram_energy.hlsl");
@@ -626,7 +666,7 @@ public static unsafe class Program
                 ProfOverlay = profOverlay,
                 Sim = sim,
                 View = view,
-                FixedSingleStepMode = (byte)(verifyRender ? 1 : 0),
+                FixedSingleStepMode = (byte)(verifyRender || (agentSessionStarted && agentSession->DeterministicMode != 0) ? 1 : 0),
                 ProfileScopesActive = 1,
             };
 
@@ -791,16 +831,43 @@ public static unsafe class Program
             }
             else
             {
-                // Interactive 2-Thread Pipelined Loop (Main/Render Thread + Dedicated Logic Thread)
-                InputState mainInput = default;
-                while (window.Closed == 0 && mainInput.QuitRequested == 0)
+                // Interactive or Scripted Agent 2-Thread Pipelined Loop (Main/Render Thread + Dedicated Logic Thread)
+                if (agentOffscreen)
                 {
+                    GpuSystem.EnsureCaptureTarget(ref *gpu, (uint)winWidth, (uint)winHeight);
+                }
+
+                InputState mainInput = default;
+                InputState osInput = default;
+                bool deterministicInputDriven = agentSessionStarted && (agentSession->HasScript != 0 || agentSession->IsReplayingInput != 0);
+                while (window.Closed == 0 && mainInput.QuitRequested == 0 && osInput.QuitRequested == 0)
+                {
+                    if (agentSessionStarted && agentSession->ShouldExit != 0)
+                    {
+                        break;
+                    }
+
                     FramePacerSystem.BeginFrame(ref *pacer);
                     ProfilerSystem.BeginFrame(ref *profiler);
 
-                    float frameDt = PlatformSystem.PollDeltaSeconds(ref window);
-                    PlatformSystem.PollEvents(ref window, ref mainInput);
-                    if (mainInput.IsKeyPressed(KeyCode.Escape))
+                    float polledDt = PlatformSystem.PollDeltaSeconds(ref window);
+                    if (deterministicInputDriven)
+                    {
+                        // Pump OS quit/resize events separately so stray desktop input never pollutes script/replay runs
+                        PlatformSystem.PollEvents(ref window, ref osInput);
+                        AgentCaptureSystem.ApplyInputForFrame(agentSession, ref mainInput, inputAlreadyBegun: false);
+                    }
+                    else
+                    {
+                        PlatformSystem.PollEvents(ref window, ref mainInput);
+                        if (agentSessionStarted)
+                        {
+                            AgentCaptureSystem.ApplyInputForFrame(agentSession, ref mainInput, inputAlreadyBegun: true);
+                        }
+                    }
+
+                    bool allowEscapeExit = !deterministicInputDriven;
+                    if (allowEscapeExit && mainInput.IsKeyPressed(KeyCode.Escape))
                     {
                         break;
                     }
@@ -832,7 +899,10 @@ public static unsafe class Program
                         view->RequestStartArena = 0;
                         EnginePipelineSystem.FlushBeforeSceneTransition(pipeline, ref *gpu);
                         GpuSystem.FlushDeferredReleases(ref *gpu);
-                        GameSimSystems.ResetMatch(ref *sim, (ulong)(world->TickCount + 20260417UL));
+                        ulong matchSeed = (agentSessionStarted && agentSession->EffectiveSeed != 0UL)
+                            ? agentSession->EffectiveSeed
+                            : (ulong)(world->TickCount + 20260417UL);
+                        GameSimSystems.ResetMatch(ref *sim, matchSeed);
                         SceneSystem.LoadScene(ref *scenes, ref *world, ref engAlloc, ref *bundles, StringId.Hash("Arena"), SceneLoadMode.Single);
                         SceneSystem.LoadScene(ref *scenes, ref *world, ref engAlloc, ref *bundles, StringId.Hash("HUD"), SceneLoadMode.Additive);
                         GpuSystem.FlushDeferredReleases(ref *gpu);
@@ -848,23 +918,61 @@ public static unsafe class Program
                         BatchRenderer.UploadPendingAssets(ref *gpu, ref *world);
                     }
 
+                    float frameDt = (agentSessionStarted && agentSession->DeterministicMode != 0)
+                        ? agentSession->FixedDeltaTime
+                        : polledDt;
+                    float vpW = agentOffscreen ? winWidth : window.PixelWidth;
+                    float vpH = agentOffscreen ? winHeight : window.PixelHeight;
+
                     var fin = new PipelineFrameInput
                     {
                         Input = mainInput,
                         DeltaTime = frameDt,
-                        ViewportWidth = window.PixelWidth,
-                        ViewportHeight = window.PixelHeight,
+                        ViewportWidth = vpW,
+                        ViewportHeight = vpH,
                         PrevRenderStats = gpu->LastFrameStats,
                         PrevRenderCpuMs = pipeline->LastRenderCpuMs,
                         PrevGpuMs = pipeline->LastGpuMs,
                         BuiltinShaders = builtinShaders,
                     };
 
+                    ulong prevSubmitted = pipeline->RenderFramesSubmitted;
                     // Runs Logic Thread (Frame N) concurrently with Main/Render Thread (Frame N-1) and swaps double-buffered arenas!
-                    EnginePipelineSystem.StepPipelinedFrame(pipeline, ref *gpu, ref engAlloc, in fin, captureToOffscreen: false, profiler: profiler);
+                    EnginePipelineSystem.StepPipelinedFrame(pipeline, ref *gpu, ref engAlloc, in fin, captureToOffscreen: agentOffscreen, profiler: profiler);
 
-                    FramePacerSystem.EndFrameAndPace(ref *pacer, useSdlPreciseDelay: true);
+                    if (agentSessionStarted)
+                    {
+                        bool frameRendered = pipeline->RenderFramesSubmitted > prevSubmitted;
+                        AgentCaptureSystem.PostRenderFrame(agentSession, ref *gpu, frameDt, frameWasRendered: frameRendered);
+                    }
+
+                    if (!agentOffscreen)
+                    {
+                        FramePacerSystem.EndFrameAndPace(ref *pacer, useSdlPreciseDelay: true);
+                    }
+
                     ProfilerSystem.EndFrame(ref *profiler);
+                }
+
+                if (agentSessionStarted)
+                {
+                    AgentCaptureSystem.StopSession(agentSession);
+                    agentSessionStarted = false;
+                    Console.WriteLine($"  [AgentCapture] Frames={agentSession->RenderFrameIndex}, Screenshots={agentSession->ScreenshotsCompleted}/{agentSession->ScreenshotsRequested}, Videos={agentSession->VideosCompleted}");
+                    if (agentSession->LastVideoOutputPath.Length > 0)
+                    {
+                        Console.WriteLine($"  [AgentCapture] Video/Clip: {agentSession->LastVideoOutputPath}");
+                    }
+
+                    if (agentSession->LastContactSheetPath.Length > 0)
+                    {
+                        Console.WriteLine($"  [AgentCapture] ContactSheet: {agentSession->LastContactSheetPath}");
+                    }
+
+                    if (agentSession->LastManifestPath.Length > 0)
+                    {
+                        Console.WriteLine($"  [AgentCapture] Manifest: {agentSession->LastManifestPath}");
+                    }
                 }
             }
         }
@@ -873,6 +981,16 @@ public static unsafe class Program
             if (pipeline != null)
             {
                 EnginePipelineSystem.Stop(pipeline);
+            }
+
+            if (agentSessionStarted && agentSession != null)
+            {
+                AgentCaptureSystem.StopSession(agentSession);
+            }
+
+            if (captureStarted && capture != null)
+            {
+                CaptureSystem.Stop(capture);
             }
 
             if (overlayCreated && profOverlay != null && worldInitialized && world != null)

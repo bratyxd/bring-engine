@@ -47,6 +47,7 @@ public static class Program
         EditorNumericInputTests.RunAll();
         EditorSchemaAndPluginTests.RunAll();
         RenderTests.RunAll(headlessOnly);
+        CaptureAndReplayTests.RunAll(headlessOnly);
         ProfilingAndPacingTests.RunAll(headlessOnly);
 
         Console.WriteLine($"\nSummary: {Assert.Passed} passed, {Assert.Failed} failed.");
