@@ -1,8 +1,9 @@
 using System;
 using System.Buffers;
-using System.Buffers.Text;
+using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Text.Unicode;
 using BringEngine.Assets;
 using BringEngine.Assets.Bundles;
 using BringEngine.Assets.Fonts;
@@ -44,8 +45,17 @@ public static unsafe class LocalizationSystem
         ReadOnlySpan<char> fallbackLocale = default,
         LocMissingKeyPolicy missingKeyPolicy = LocMissingKeyPolicy.Empty)
     {
-        LocaleCode active = activeLocale.IsEmpty ? LocaleCode.From("en") : LocaleCode.From(activeLocale);
-        LocaleCode fallback = fallbackLocale.IsEmpty ? LocaleCode.From("en") : LocaleCode.From(fallbackLocale);
+        LocaleCode active = LocaleCode.From(activeLocale);
+        if (active.IsEmpty)
+        {
+            active = LocaleCode.From("en");
+        }
+
+        LocaleCode fallback = LocaleCode.From(fallbackLocale);
+        if (fallback.IsEmpty)
+        {
+            fallback = LocaleCode.From("en");
+        }
 
         LocalizationTable table = default;
         try
@@ -241,6 +251,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             LocLoadResult missing = new LocLoadResult
@@ -284,6 +302,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             LocLoadResult missing = new LocLoadResult
@@ -353,9 +379,9 @@ public static unsafe class LocalizationSystem
             byte[] bytes = File.ReadAllBytes(file);
             LocLoadResult fileRes;
 
-            if (LocalizationCsvParser.DetectPerLocaleCsv(bytes, in options))
+            LocaleCode inferred = InferLocaleFromFileName(file);
+            if (LocalizationCsvParser.DetectPerLocaleCsv(bytes, in options, hasFilenameLocale: !inferred.IsEmpty))
             {
-                LocaleCode inferred = InferLocaleFromFileName(file);
                 if (inferred.IsEmpty)
                 {
                     total.ErrorMessage = FixedString256.From($"Could not infer locale from per-locale CSV filename '{Path.GetFileName(file)}'.");
@@ -409,6 +435,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         ArenaMarker mark = scratchArena.SaveMarker();
         try
         {
@@ -445,6 +479,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         ArenaMarker mark = scratchArena.SaveMarker();
         try
         {
@@ -482,6 +524,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         if (!TryGetBundlePackPath(in bundles, bundleId, out string packPath))
         {
             LocLoadResult failed = new LocLoadResult
@@ -511,6 +561,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         ArenaMarker mark = scratchArena.SaveMarker();
         try
         {
@@ -549,6 +607,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         ArenaMarker mark = scratchArena.SaveMarker();
         try
         {
@@ -588,6 +654,14 @@ public static unsafe class LocalizationSystem
         in LocCsvOptions options = default,
         LogState* log = null)
     {
+        if (table.Initialized == 0)
+        {
+            return new LocLoadResult
+            {
+                ErrorMessage = FixedString256.From("LocalizationTable is not initialized."),
+            };
+        }
+
         if (!TryGetBundlePackPath(in bundles, bundleId, out string packPath))
         {
             LocLoadResult failed = new LocLoadResult
@@ -993,6 +1067,7 @@ public static unsafe class LocalizationSystem
 
     /// <summary>
     /// UTF-16 key overload of <see cref="FormatUtf8(in LocalizationTable, StringId, Span{byte}, ReadOnlySpan{LocArg}, out int)"/> (0 GC).
+    /// When the key is missing under <see cref="LocMissingKeyPolicy.KeyName"/>, encodes <paramref name="key"/> directly into <paramref name="dst"/>.
     /// </summary>
     public static bool FormatUtf8(
         in LocalizationTable table,
@@ -1001,7 +1076,46 @@ public static unsafe class LocalizationSystem
         ReadOnlySpan<LocArg> args,
         out int bytesWritten)
     {
-        return FormatUtf8(in table, StringId.Hash(key), dst, args, out bytesWritten);
+        StringId keyId = StringId.Hash(key);
+        if (TryGetUtf8(in table, keyId, out ReadOnlySpan<byte> template))
+        {
+            return FormatTemplateUtf8(in table, template, dst, args, out bytesWritten);
+        }
+
+        bytesWritten = 0;
+        if (table.MissingKeyPolicy == LocMissingKeyPolicy.KeyName && !key.IsEmpty && !dst.IsEmpty)
+        {
+            OperationStatus status = Utf8.FromUtf16(
+                key,
+                dst,
+                out int charsRead,
+                out int written,
+                replaceInvalidSequences: true,
+                isFinalBlock: false);
+            bytesWritten = written;
+            if (status == OperationStatus.NeedMoreData && bytesWritten < dst.Length)
+            {
+                Utf8.FromUtf16(
+                    key.Slice(charsRead),
+                    dst.Slice(bytesWritten),
+                    out _,
+                    out int extra,
+                    replaceInvalidSequences: true,
+                    isFinalBlock: true);
+                bytesWritten += extra;
+            }
+
+            return false;
+        }
+
+        ReadOnlySpan<byte> missingText = ApplyMissingPolicy(in table, keyId, ReadOnlySpan<byte>.Empty);
+        if (!missingText.IsEmpty)
+        {
+            bool truncated = false;
+            AppendUtf8Safe(dst, ref bytesWritten, missingText, ref truncated);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1438,16 +1552,27 @@ public static unsafe class LocalizationSystem
             return existingIdx;
         }
 
-        int byteOff = AppendToStringPool(ref table.StringPool, keyUtf8);
-        int newIdx = table.Keys.Count;
-        table.Keys.Add(new LocKeyRecord
+        int prevPoolCount = table.StringPool.Count;
+        int prevKeysCount = table.Keys.Count;
+        try
         {
-            KeyId = keyId,
-            KeyByteOffset = byteOff,
-            KeyByteLength = keyUtf8.Length,
-        });
-        table.KeyIdToMasterIndex.Set(keyId.Value, newIdx);
-        return newIdx;
+            int byteOff = AppendToStringPool(ref table.StringPool, keyUtf8);
+            int newIdx = table.Keys.Count;
+            table.Keys.Add(new LocKeyRecord
+            {
+                KeyId = keyId,
+                KeyByteOffset = byteOff,
+                KeyByteLength = keyUtf8.Length,
+            });
+            table.KeyIdToMasterIndex.Set(keyId.Value, newIdx);
+            return newIdx;
+        }
+        catch
+        {
+            table.StringPool.Count = prevPoolCount;
+            table.Keys.Count = prevKeysCount;
+            throw;
+        }
     }
 
     internal static bool SetEntryInternal(
@@ -1457,27 +1582,39 @@ public static unsafe class LocalizationSystem
         int masterKeyIdx,
         ReadOnlySpan<byte> valueUtf8)
     {
-        int byteOff = AppendToStringPool(ref table.StringPool, valueUtf8);
+        int prevPoolCount = table.StringPool.Count;
         ref LocaleBucket bucket = ref table.Locales[bucketIdx];
+        int prevEntriesCount = bucket.Entries.Count;
 
-        if (bucket.KeyToEntryIndex.TryGet(keyId.Value, out int existingEntryIdx))
+        try
         {
-            ref LocEntryRecord existing = ref bucket.Entries[existingEntryIdx];
-            existing.ByteOffset = byteOff;
-            existing.ByteLength = valueUtf8.Length;
-            return true;
+            int byteOff = AppendToStringPool(ref table.StringPool, valueUtf8);
+
+            if (bucket.KeyToEntryIndex.TryGet(keyId.Value, out int existingEntryIdx))
+            {
+                ref LocEntryRecord existing = ref bucket.Entries[existingEntryIdx];
+                existing.ByteOffset = byteOff;
+                existing.ByteLength = valueUtf8.Length;
+                return true;
+            }
+
+            int newEntryIdx = bucket.Entries.Count;
+            bucket.Entries.Add(new LocEntryRecord
+            {
+                KeyId = keyId,
+                MasterKeyIndex = masterKeyIdx,
+                ByteOffset = byteOff,
+                ByteLength = valueUtf8.Length,
+            });
+            bucket.KeyToEntryIndex.Set(keyId.Value, newEntryIdx);
+            return false;
         }
-
-        int newEntryIdx = bucket.Entries.Count;
-        bucket.Entries.Add(new LocEntryRecord
+        catch
         {
-            KeyId = keyId,
-            MasterKeyIndex = masterKeyIdx,
-            ByteOffset = byteOff,
-            ByteLength = valueUtf8.Length,
-        });
-        bucket.KeyToEntryIndex.Set(keyId.Value, newEntryIdx);
-        return false;
+            table.StringPool.Count = prevPoolCount;
+            bucket.Entries.Count = prevEntriesCount;
+            throw;
+        }
     }
 
     internal static void RebuildFallbackChain(ref LocalizationTable table)
@@ -1638,7 +1775,7 @@ public static unsafe class LocalizationSystem
             return default;
         }
 
-        // Pattern 1: "ui.zh-CN.csv" or "dialogue.ja.csv" -> segment after last '.'
+        // Pattern 1: "ui.zh-CN.csv", "dialogue.ja.csv", "ui.zh_CN.csv" -> segment after last '.'
         int lastDot = stem.LastIndexOf('.');
         if (lastDot >= 0 && lastDot + 1 < stem.Length)
         {
@@ -1649,13 +1786,14 @@ public static unsafe class LocalizationSystem
             }
         }
 
-        // Pattern 2: whole stem is a locale tag ("en.csv", "ja.csv", "zh-CN.csv", "zh_CN.csv", "zh-Hans-CN.csv")
+        // Pattern 2: whole stem is a clean BCP-47 hyphen tag ("en", "ja", "zh-CN", "zh-Hans-CN")
+        // or a strict POSIX underscore tag ("zh_CN", "pt_BR", "zh_Hans_CN" — NOT lowercase prefix_lang like "dlc_ja" or "ui_ja")
         if (IsPlausibleLocaleTag(stem))
         {
             return LocaleCode.From(stem);
         }
 
-        // Pattern 3: prefix + underscore + locale tag ("strings_ja.csv", "ui_zh-CN.csv", "dialogue_zh_CN.csv")
+        // Pattern 3: prefix + underscore + locale tag ("dlc_ja.csv", "ui_ja.csv", "ui_zh-CN.csv", "dialogue_zh_CN.csv", "02_zh-CN.csv")
         int idx = stem.IndexOf('_');
         while (idx >= 0 && idx + 1 < stem.Length)
         {
@@ -1672,6 +1810,11 @@ public static unsafe class LocalizationSystem
     }
 
     private static bool IsPlausibleLocaleTag(ReadOnlySpan<char> tag)
+    {
+        return IsBcp47HyphenLocaleTag(tag) || IsStrictPosixLocaleTag(tag);
+    }
+
+    private static bool IsBcp47HyphenLocaleTag(ReadOnlySpan<char> tag)
     {
         if (tag.Length < 2 || tag.Length > LocaleCode.MaxBytes)
         {
@@ -1696,14 +1839,14 @@ public static unsafe class LocalizationSystem
 
         while (i < tag.Length)
         {
-            if (tag[i] != '-' && tag[i] != '_')
+            if (tag[i] != '-')
             {
                 return false;
             }
 
             i++;
             int segStart = i;
-            while (i < tag.Length && (IsAsciiLetterChar(tag[i]) || (tag[i] >= '0' && tag[i] <= '9')))
+            while (i < tag.Length && (IsAsciiLetterChar(tag[i]) || IsAsciiDigitChar(tag[i])))
             {
                 i++;
             }
@@ -1718,8 +1861,104 @@ public static unsafe class LocalizationSystem
         return true;
     }
 
+    private static bool IsStrictPosixLocaleTag(ReadOnlySpan<char> tag)
+    {
+        if (tag.Length < 5 || tag.Length > LocaleCode.MaxBytes)
+        {
+            return false;
+        }
+
+        // First subtag: 2-3 lowercase ISO-639 letters (e.g. "zh", "pt", "en")
+        int i = 0;
+        while (i < tag.Length && IsAsciiLowerChar(tag[i]))
+        {
+            i++;
+        }
+
+        if (i < 2 || i > 3 || i >= tag.Length || tag[i] != '_')
+        {
+            return false;
+        }
+
+        // Remaining underscore-separated subtags must be strict script (TitleCase 4-letter),
+        // region (UPPERCASE 2-letter), or numeric UN M.49 (3 digits) — never lowercase 2-letter words like "ui_ja" or "dlc_ja"
+        bool sawRegion = false;
+        int subtagCount = 0;
+        while (i < tag.Length)
+        {
+            if (tag[i] != '_')
+            {
+                return false;
+            }
+
+            i++;
+            int segStart = i;
+            while (i < tag.Length && tag[i] != '_')
+            {
+                if (!IsAsciiLetterChar(tag[i]) && !IsAsciiDigitChar(tag[i]))
+                {
+                    return false;
+                }
+
+                i++;
+            }
+
+            int segLen = i - segStart;
+            subtagCount++;
+            if (subtagCount > 2)
+            {
+                return false;
+            }
+
+            if (segLen == 2)
+            {
+                // Strict UPPERCASE 2-letter region (CN, US, BR, JP, TW)
+                if (sawRegion || !IsAsciiUpperChar(tag[segStart]) || !IsAsciiUpperChar(tag[segStart + 1]))
+                {
+                    return false;
+                }
+
+                sawRegion = true;
+            }
+            else if (segLen == 4)
+            {
+                // Strict TitleCase 4-letter script (Hans, Hant, Latn, Cyrl), only before region
+                if (sawRegion || subtagCount != 1 || !IsAsciiUpperChar(tag[segStart]) ||
+                    !IsAsciiLowerChar(tag[segStart + 1]) || !IsAsciiLowerChar(tag[segStart + 2]) || !IsAsciiLowerChar(tag[segStart + 3]))
+                {
+                    return false;
+                }
+            }
+            else if (segLen == 3)
+            {
+                // Strict 3-digit UN M.49 region (419)
+                if (sawRegion || !IsAsciiDigitChar(tag[segStart]) || !IsAsciiDigitChar(tag[segStart + 1]) || !IsAsciiDigitChar(tag[segStart + 2]))
+                {
+                    return false;
+                }
+
+                sawRegion = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return subtagCount > 0;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsAsciiLetterChar(char c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAsciiLowerChar(char c) => c >= 'a' && c <= 'z';
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAsciiUpperChar(char c) => c >= 'A' && c <= 'Z';
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAsciiDigitChar(char c) => c >= '0' && c <= '9';
 
     private static int FindArgIndex(ReadOnlySpan<byte> token, ReadOnlySpan<LocArg> args)
     {
@@ -1776,55 +2015,63 @@ public static unsafe class LocalizationSystem
         ref int bytesWritten,
         ref bool truncated)
     {
-        StandardFormat format = ParseStandardFormat(spec);
+        char* fmtChars = stackalloc char[4];
 
         switch (arg.Kind)
         {
             case LocArgKind.Int64:
-                if (Utf8Formatter.TryFormat(arg.IntValue, tempBuf, out int intLen, format) ||
-                    (!format.IsDefault && Utf8Formatter.TryFormat(arg.IntValue, tempBuf, out intLen)))
+            {
+                int fmtLen = BuildValidatedIntegerFormatSpec(spec, fmtChars);
+                ReadOnlySpan<char> fmt = fmtLen > 0 ? new ReadOnlySpan<char>(fmtChars, fmtLen) : ReadOnlySpan<char>.Empty;
+                if (arg.IntValue.TryFormat(tempBuf, out int intLen, fmt, CultureInfo.InvariantCulture) ||
+                    (fmtLen > 0 && arg.IntValue.TryFormat(tempBuf, out intLen, ReadOnlySpan<char>.Empty, CultureInfo.InvariantCulture)))
                 {
                     AppendUtf8Safe(dst, ref bytesWritten, tempBuf.Slice(0, intLen), ref truncated);
                 }
 
                 break;
+            }
 
             case LocArgKind.UInt64:
-                if (Utf8Formatter.TryFormat(unchecked((ulong)arg.IntValue), tempBuf, out int uintLen, format) ||
-                    (!format.IsDefault && Utf8Formatter.TryFormat(unchecked((ulong)arg.IntValue), tempBuf, out uintLen)))
+            {
+                ulong uVal = unchecked((ulong)arg.IntValue);
+                int fmtLen = BuildValidatedIntegerFormatSpec(spec, fmtChars);
+                ReadOnlySpan<char> fmt = fmtLen > 0 ? new ReadOnlySpan<char>(fmtChars, fmtLen) : ReadOnlySpan<char>.Empty;
+                if (uVal.TryFormat(tempBuf, out int uintLen, fmt, CultureInfo.InvariantCulture) ||
+                    (fmtLen > 0 && uVal.TryFormat(tempBuf, out uintLen, ReadOnlySpan<char>.Empty, CultureInfo.InvariantCulture)))
                 {
                     AppendUtf8Safe(dst, ref bytesWritten, tempBuf.Slice(0, uintLen), ref truncated);
                 }
 
                 break;
+            }
 
             case LocArgKind.Float:
-                if (format.IsDefault && arg.Precision != LocArg.DefaultPrecision)
-                {
-                    format = new StandardFormat('F', arg.Precision);
-                }
-
-                if (Utf8Formatter.TryFormat((float)arg.FloatValue, tempBuf, out int floatLen, format) ||
-                    (!format.IsDefault && Utf8Formatter.TryFormat((float)arg.FloatValue, tempBuf, out floatLen)))
+            {
+                float fVal = (float)arg.FloatValue;
+                int fmtLen = BuildValidatedFloatFormatSpec(spec, arg.Precision, fmtChars);
+                ReadOnlySpan<char> fmt = fmtLen > 0 ? new ReadOnlySpan<char>(fmtChars, fmtLen) : ReadOnlySpan<char>.Empty;
+                if (fVal.TryFormat(tempBuf, out int floatLen, fmt, CultureInfo.InvariantCulture) ||
+                    (fmtLen > 0 && fVal.TryFormat(tempBuf, out floatLen, ReadOnlySpan<char>.Empty, CultureInfo.InvariantCulture)))
                 {
                     AppendUtf8Safe(dst, ref bytesWritten, tempBuf.Slice(0, floatLen), ref truncated);
                 }
 
                 break;
+            }
 
             case LocArgKind.Double:
-                if (format.IsDefault && arg.Precision != LocArg.DefaultPrecision)
-                {
-                    format = new StandardFormat('F', arg.Precision);
-                }
-
-                if (Utf8Formatter.TryFormat(arg.FloatValue, tempBuf, out int dblLen, format) ||
-                    (!format.IsDefault && Utf8Formatter.TryFormat(arg.FloatValue, tempBuf, out dblLen)))
+            {
+                int fmtLen = BuildValidatedFloatFormatSpec(spec, arg.Precision, fmtChars);
+                ReadOnlySpan<char> fmt = fmtLen > 0 ? new ReadOnlySpan<char>(fmtChars, fmtLen) : ReadOnlySpan<char>.Empty;
+                if (arg.FloatValue.TryFormat(tempBuf, out int dblLen, fmt, CultureInfo.InvariantCulture) ||
+                    (fmtLen > 0 && arg.FloatValue.TryFormat(tempBuf, out dblLen, ReadOnlySpan<char>.Empty, CultureInfo.InvariantCulture)))
                 {
                     AppendUtf8Safe(dst, ref bytesWritten, tempBuf.Slice(0, dblLen), ref truncated);
                 }
 
                 break;
+            }
 
             case LocArgKind.Bool:
                 AppendUtf8Safe(dst, ref bytesWritten, arg.IntValue != 0 ? TrueUtf8 : FalseUtf8, ref truncated);
@@ -1864,48 +2111,123 @@ public static unsafe class LocalizationSystem
         }
     }
 
-    private static StandardFormat ParseStandardFormat(ReadOnlySpan<byte> spec)
+    private static int BuildValidatedIntegerFormatSpec(ReadOnlySpan<byte> spec, char* outChars)
     {
         if (spec.IsEmpty)
         {
-            return default;
+            return 0;
         }
 
         byte sym = spec[0];
-        bool validSym = sym == (byte)'G' || sym == (byte)'g'
-            || sym == (byte)'F' || sym == (byte)'f'
-            || sym == (byte)'D' || sym == (byte)'d'
-            || sym == (byte)'N' || sym == (byte)'n'
-            || sym == (byte)'X' || sym == (byte)'x'
-            || sym == (byte)'E' || sym == (byte)'e';
-
-        if (!validSym)
+        bool allowPrecision;
+        if (sym == (byte)'D' || sym == (byte)'d' || sym == (byte)'N' || sym == (byte)'n' || sym == (byte)'X' || sym == (byte)'x')
         {
-            return default;
+            allowPrecision = true;
+        }
+        else if (sym == (byte)'G' || sym == (byte)'g')
+        {
+            allowPrecision = false;
+        }
+        else
+        {
+            return 0;
         }
 
         if (spec.Length == 1)
         {
-            return new StandardFormat((char)sym);
+            outChars[0] = (char)sym;
+            return 1;
         }
 
-        int precision = 0;
-        for (int i = 1; i < spec.Length; i++)
+        if (!allowPrecision)
         {
-            byte b = spec[i];
+            return 0;
+        }
+
+        if (!TryParseSpecPrecision(spec.Slice(1), maxPrecision: 20, out int precision))
+        {
+            return 0;
+        }
+
+        return WriteStandardFormatChars((char)sym, precision, outChars);
+    }
+
+    private static int BuildValidatedFloatFormatSpec(ReadOnlySpan<byte> spec, byte defaultPrecision, char* outChars)
+    {
+        if (!spec.IsEmpty)
+        {
+            byte sym = spec[0];
+            bool validFloatSym = sym == (byte)'G' || sym == (byte)'g'
+                || sym == (byte)'F' || sym == (byte)'f'
+                || sym == (byte)'E' || sym == (byte)'e'
+                || sym == (byte)'N' || sym == (byte)'n';
+
+            if (validFloatSym)
+            {
+                if (spec.Length == 1)
+                {
+                    outChars[0] = (char)sym;
+                    return 1;
+                }
+
+                if (TryParseSpecPrecision(spec.Slice(1), maxPrecision: 15, out int precision))
+                {
+                    return WriteStandardFormatChars((char)sym, precision, outChars);
+                }
+            }
+        }
+
+        if (defaultPrecision != LocArg.DefaultPrecision)
+        {
+            int clamped = defaultPrecision > 9 ? 9 : defaultPrecision;
+            return WriteStandardFormatChars('F', clamped, outChars);
+        }
+
+        return 0;
+    }
+
+    private static bool TryParseSpecPrecision(ReadOnlySpan<byte> digits, int maxPrecision, out int precision)
+    {
+        precision = 0;
+        if (digits.IsEmpty)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < digits.Length; i++)
+        {
+            byte b = digits[i];
             if (b < (byte)'0' || b > (byte)'9')
             {
-                return default;
+                return false;
             }
 
-            precision = precision * 10 + (b - (byte)'0');
-            if (precision > StandardFormat.MaxPrecision)
+            if (precision <= maxPrecision)
             {
-                precision = StandardFormat.MaxPrecision;
+                precision = precision * 10 + (b - (byte)'0');
             }
         }
 
-        return new StandardFormat((char)sym, (byte)precision);
+        if (precision > maxPrecision)
+        {
+            precision = maxPrecision;
+        }
+
+        return true;
+    }
+
+    private static int WriteStandardFormatChars(char sym, int precision, char* outChars)
+    {
+        outChars[0] = sym;
+        if (precision < 10)
+        {
+            outChars[1] = (char)('0' + precision);
+            return 2;
+        }
+
+        outChars[1] = (char)('0' + (precision / 10));
+        outChars[2] = (char)('0' + (precision % 10));
+        return 3;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

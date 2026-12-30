@@ -1,9 +1,7 @@
 using System;
-using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Unicode;
 using BringEngine.Core.Memory;
 
 namespace BringEngine.Core.Localization;
@@ -71,7 +69,9 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
 
     /// <summary>
     /// Creates a canonical BCP-47 <see cref="LocaleCode"/> from UTF-16 text (0 GC).
-    /// Replaces <c>'_'</c> with <c>'-'</c>, trims surrounding ASCII whitespace, and normalizes subtag casing.
+    /// Replaces <c>'_'</c> with <c>'-'</c>, trims surrounding ASCII whitespace and edge separators,
+    /// rejects any character outside <c>[A-Za-z0-9_-]</c> or tags exceeding <see cref="MaxBytes"/>,
+    /// and normalizes subtag casing.
     /// </summary>
     public static LocaleCode From(ReadOnlySpan<char> text)
     {
@@ -80,8 +80,6 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
             return default;
         }
 
-        byte* buf = stackalloc byte[MaxBytes];
-        int len = 0;
         int start = 0;
         int end = text.Length;
 
@@ -95,24 +93,74 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
             end--;
         }
 
-        for (int i = start; i < end && len < MaxBytes; i++)
+        if (start >= end)
+        {
+            return default;
+        }
+
+        // Validate every remaining character strictly so malformed tags / prose headers are rejected
+        for (int i = start; i < end; i++)
         {
             char c = text[i];
             if (c > 0x7F)
             {
-                continue;
+                return default;
             }
 
             byte b = (byte)c;
+            if (!IsLocaleChar(b) && b != (byte)'_')
+            {
+                return default;
+            }
+        }
+
+        // Trim leading and trailing '-' / '_' before copying into bounded canonical buffer
+        while (start < end && (text[start] == '-' || text[start] == '_'))
+        {
+            start++;
+        }
+
+        while (end > start && (text[end - 1] == '-' || text[end - 1] == '_'))
+        {
+            end--;
+        }
+
+        if (start >= end)
+        {
+            return default;
+        }
+
+        byte* buf = stackalloc byte[MaxBytes];
+        int len = 0;
+        bool prevDash = false;
+        for (int i = start; i < end; i++)
+        {
+            byte b = (byte)text[i];
             if (b == (byte)'_')
             {
                 b = (byte)'-';
             }
 
-            if (IsLocaleChar(b))
+            if (b == (byte)'-')
             {
-                buf[len++] = b;
+                if (prevDash)
+                {
+                    continue;
+                }
+
+                prevDash = true;
             }
+            else
+            {
+                prevDash = false;
+            }
+
+            if (len >= MaxBytes)
+            {
+                return default;
+            }
+
+            buf[len++] = b;
         }
 
         return BuildCanonical(new ReadOnlySpan<byte>(buf, len));
@@ -120,7 +168,9 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
 
     /// <summary>
     /// Creates a canonical BCP-47 <see cref="LocaleCode"/> from UTF-8 bytes (0 GC).
-    /// Replaces <c>'_'</c> with <c>'-'</c>, trims surrounding ASCII whitespace, and normalizes subtag casing.
+    /// Replaces <c>'_'</c> with <c>'-'</c>, trims surrounding ASCII whitespace and edge separators,
+    /// rejects any character outside <c>[A-Za-z0-9_-]</c> or tags exceeding <see cref="MaxBytes"/>,
+    /// and normalizes subtag casing.
     /// </summary>
     public static LocaleCode FromUtf8(ReadOnlySpan<byte> utf8)
     {
@@ -129,8 +179,6 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
             return default;
         }
 
-        byte* buf = stackalloc byte[MaxBytes];
-        int len = 0;
         int start = 0;
         int end = utf8.Length;
 
@@ -144,7 +192,39 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
             end--;
         }
 
-        for (int i = start; i < end && len < MaxBytes; i++)
+        if (start >= end)
+        {
+            return default;
+        }
+
+        for (int i = start; i < end; i++)
+        {
+            byte b = utf8[i];
+            if (!IsLocaleChar(b) && b != (byte)'_')
+            {
+                return default;
+            }
+        }
+
+        while (start < end && (utf8[start] == (byte)'-' || utf8[start] == (byte)'_'))
+        {
+            start++;
+        }
+
+        while (end > start && (utf8[end - 1] == (byte)'-' || utf8[end - 1] == (byte)'_'))
+        {
+            end--;
+        }
+
+        if (start >= end)
+        {
+            return default;
+        }
+
+        byte* buf = stackalloc byte[MaxBytes];
+        int len = 0;
+        bool prevDash = false;
+        for (int i = start; i < end; i++)
         {
             byte b = utf8[i];
             if (b == (byte)'_')
@@ -152,10 +232,26 @@ public unsafe struct LocaleCode : IEquatable<LocaleCode>
                 b = (byte)'-';
             }
 
-            if (IsLocaleChar(b))
+            if (b == (byte)'-')
             {
-                buf[len++] = b;
+                if (prevDash)
+                {
+                    continue;
+                }
+
+                prevDash = true;
             }
+            else
+            {
+                prevDash = false;
+            }
+
+            if (len >= MaxBytes)
+            {
+                return default;
+            }
+
+            buf[len++] = b;
         }
 
         return BuildCanonical(new ReadOnlySpan<byte>(buf, len));
@@ -830,16 +926,24 @@ public unsafe struct LocNativeHashMap
         }
 
         LocNativeHashMap next = AllocateBuffer((int)nextCapLong);
-        ulong* oldKeys = GetKeysPtr();
-        int* oldValues = GetValuesPtr();
-        byte* oldStates = GetStatesPtr();
-
-        for (int i = 0; i < Capacity; i++)
+        try
         {
-            if (oldStates[i] == 1)
+            ulong* oldKeys = GetKeysPtr();
+            int* oldValues = GetValuesPtr();
+            byte* oldStates = GetStatesPtr();
+
+            for (int i = 0; i < Capacity; i++)
             {
-                next.Set(oldKeys[i], oldValues[i]);
+                if (oldStates[i] == 1)
+                {
+                    next.Set(oldKeys[i], oldValues[i]);
+                }
             }
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
         }
 
         Dispose();

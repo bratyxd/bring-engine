@@ -27,6 +27,10 @@ public static unsafe class LocalizationTests
         Assert.Run("Localization_BpackRawBlob_And_BundleManager_RoundTrip", &TestBpackRawBlobRoundTrip);
         Assert.Run("Localization_PrewarmLocaleGlyphs_And_Logging", &TestPrewarmLocaleGlyphsAndLogging);
         Assert.Run("Localization_MissingKeyCoverageAudit", &TestMissingKeyCoverageAudit);
+        Assert.Run("Localization_FormatSpecifiers_Extremes_SelfRef_And_MissingKeyName", &TestFormatSpecifiersAndEdgeValues);
+        Assert.Run("Localization_TsvDelimiters_InvalidDelimiters_EmptyValues_And_Comments", &TestTsvDelimitersAndOptions);
+        Assert.Run("Localization_DirectoryLocaleInference_And_HeaderlessPerLocale", &TestDirectoryLocaleInferenceAndHeaderlessPerLocale);
+        Assert.Run("Localization_LocaleCodeValidation_And_UseAfterDisposeSafety", &TestLocaleCodeValidationAndUseAfterDispose);
         Assert.Run("Localization_ZeroGcHotPaths_And_ZeroNativeLeaks", &TestZeroGcAndZeroLeaks);
     }
 
@@ -607,6 +611,265 @@ public static unsafe class LocalizationTests
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after missing-key coverage audit test");
     }
 
+    private static void TestFormatSpecifiersAndEdgeValues()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        LocalizationTable loc = LocalizationSystem.Create(activeLocale: "en", fallbackLocale: "en", missingKeyPolicy: LocMissingKeyPolicy.KeyName);
+
+        try
+        {
+            byte[] csv = Encoding.UTF8.GetBytes(
+                "key,en\n" +
+                "int.mismatch,\"{0:F2}|{0:E2}|{0:G3}|{0:D4}|{0:X}\"\n" +
+                "uint.mismatch,\"{0:F2}|{0:E2}|{0:G3}|{0:G}\"\n" +
+                "flt.mismatch,\"{0:D4}|{0:X}|{0:N2}|{0:F1}\"\n" +
+                "extremes,\"{0}|{1}|{2}|{3}|{4}|{5:F2}\"\n" +
+                "self.ref,\"Loop={0}\"\n" +
+                "triple.brace,\"{{{0}}}\"\n");
+
+            Assert.True(LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, csv).IsSuccess, "Loaded specifier edge CSV");
+            Span<byte> dst = stackalloc byte[256];
+
+            // Int64 with float/precision-G specifiers must NEVER throw FormatException or NotSupportedException
+            ReadOnlySpan<LocArg> intArgs = stackalloc LocArg[] { LocArg.FromInt(-42) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "int.mismatch", dst, intArgs, out int len), "Int64 mismatched specs formatted cleanly");
+            AssertUtf8Equal("-42|-42|-42|-0042|FFFFFFFFFFFFFFD6", dst.Slice(0, len), "Int64 unsupported specs fell back to default while valid D4/X succeeded");
+
+            // UInt64 with float/precision-G specifiers
+            ReadOnlySpan<LocArg> uintArgs = stackalloc LocArg[] { LocArg.FromUInt(ulong.MaxValue) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "uint.mismatch", dst, uintArgs, out len), "UInt64 mismatched specs formatted cleanly");
+            AssertUtf8Equal("18446744073709551615|18446744073709551615|18446744073709551615|18446744073709551615", dst.Slice(0, len), "UInt64 unsupported specs fell back cleanly");
+
+            // Float/Double with D4/X fall back to arg.Precision (or default) without throwing; N2 and F1 succeed
+            ReadOnlySpan<LocArg> fltArgs = stackalloc LocArg[] { LocArg.FromFloat(1234.56f, decimals: 2) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "flt.mismatch", dst, fltArgs, out len), "Float mismatched specs formatted cleanly");
+            AssertUtf8Equal("1234.56|1234.56|1,234.56|1234.6", dst.Slice(0, len), "Float unsupported D4/X fell back to arg.Precision while N2/F1 succeeded");
+
+            ReadOnlySpan<LocArg> dblArgs = stackalloc LocArg[] { LocArg.FromDouble(-9876.543) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "flt.mismatch", dst, dblArgs, out len), "Double mismatched specs formatted cleanly");
+            AssertUtf8Equal("-9876.543|-9876.543|-9,876.54|-9876.5", dst.Slice(0, len), "Double unsupported D4/X fell back to default while N2/F1 succeeded");
+
+            // Extreme values: long.MinValue, ulong.MaxValue, NaN, +Inf, -Inf, double.MaxValue with F2 (>64B tempBuf fallback!)
+            ReadOnlySpan<LocArg> extremeArgs = stackalloc LocArg[]
+            {
+                LocArg.FromInt(long.MinValue),
+                LocArg.FromUInt(ulong.MaxValue),
+                LocArg.FromFloat(float.NaN),
+                LocArg.FromFloat(float.PositiveInfinity),
+                LocArg.FromFloat(float.NegativeInfinity),
+                LocArg.FromDouble(double.MaxValue),
+            };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "extremes", dst, extremeArgs, out len), "Extreme numeric values formatted cleanly");
+            string extremeStr = Encoding.UTF8.GetString(dst.Slice(0, len));
+            Assert.True(extremeStr.Contains("-9223372036854775808|18446744073709551615|NaN|Infinity|-Infinity|"), $"Extreme values exact prefix (got '{extremeStr}')");
+            Assert.True(extremeStr.Contains("E+308"), $"double.MaxValue with F2 fell back cleanly to scientific default (got '{extremeStr}')");
+
+            // Self-referential LocArg.FromLocKey must NOT recurse infinitely
+            StringId selfKey = StringId.Hash("self.ref");
+            ReadOnlySpan<LocArg> selfArgs = stackalloc LocArg[] { LocArg.FromLocKey(selfKey) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, selfKey, dst, selfArgs, out len), "Self-referential LocKey completed cleanly");
+            AssertUtf8Equal("Loop=Loop={0}", dst.Slice(0, len), "Self-referential LocKey emitted literal template without recursion");
+
+            // Triple braces {{{0}}} -> {42}
+            ReadOnlySpan<LocArg> braceArgs = stackalloc LocArg[] { LocArg.FromInt(42) };
+            Assert.True(LocalizationSystem.FormatUtf8(in loc, "triple.brace", dst, braceArgs, out len), "Triple braces formatted cleanly");
+            AssertUtf8Equal("{42}", dst.Slice(0, len), "Escaped braces around placeholder yield {42}");
+
+            // Missing unregistered UTF-16 key under LocMissingKeyPolicy.KeyName writes key text into dst
+            Assert.True(!LocalizationSystem.FormatUtf8(in loc, "unregistered.missing.key", dst, ReadOnlySpan<LocArg>.Empty, out len), "Missing key returns false");
+            AssertUtf8Equal("unregistered.missing.key", dst.Slice(0, len), "FormatUtf8(ReadOnlySpan<char>) writes key name under KeyName policy");
+
+            // UTF-8 safe truncation when dst is tiny under KeyName policy
+            Span<byte> tinyDst = stackalloc byte[4];
+            Assert.True(!LocalizationSystem.FormatUtf8(in loc, "日本語キー", tinyDst, ReadOnlySpan<LocArg>.Empty, out len), "Missing CJK key returns false");
+            Assert.True(len == 3 && Utf8.IsValid(tinyDst.Slice(0, len)), "Missing CJK key truncated safely at 3-byte rune boundary");
+            AssertUtf8Equal("日", tinyDst.Slice(0, len), "Exact first complete CJK rune written");
+        }
+        finally
+        {
+            loc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after FormatSpecifiers test");
+    }
+
+    private static void TestTsvDelimitersAndOptions()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        LocalizationTable loc = LocalizationSystem.Create(activeLocale: "ja", fallbackLocale: "en");
+
+        try
+        {
+            // Multi-column TSV with quoted fields, escaped quotes, embedded newline, and empty leading column
+            LocCsvOptions tsvOpts = new LocCsvOptions { Delimiter = (byte)'\t' };
+            byte[] tsvMulti = Encoding.UTF8.GetBytes(
+                "notes\tkey\ten\tja\n" +
+                "\t\"tsv.quoted\"\t\"Hello\t\"\"World\"\"\"\t\"一行目\n二行目\"\n" +
+                "note\ttsv.plain\tPlain\tプレーン\n");
+
+            LocLoadResult rMulti = LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, tsvMulti, in tsvOpts);
+            Assert.True(rMulti.IsSuccess, $"TSV multi-column load succeeded ({rMulti.ErrorMessage})");
+            AssertUtf8Equal("一行目\n二行目", LocalizationSystem.GetUtf8(in loc, "tsv.quoted"), "TSV quoted multiline ja loaded");
+            AssertUtf8Equal("プレーン", LocalizationSystem.GetUtf8(in loc, "tsv.plain"), "TSV plain ja loaded");
+            LocalizationSystem.SetLocale(ref loc, "en");
+            AssertUtf8Equal("Hello\t\"World\"", LocalizationSystem.GetUtf8(in loc, "tsv.quoted"), "TSV quoted embedded tab & escaped quotes preserved");
+
+            // Per-locale TSV with quoted fields
+            byte[] tsvPerLoc = Encoding.UTF8.GetBytes("\"key\"\t\"value\"\n\"tsv.per\"\t\"Per\tLocale\"\n");
+            LocLoadResult rPer = LocalizationSystem.LoadPerLocaleCsvUtf8(ref loc, "ja", tsvPerLoc, in tsvOpts);
+            Assert.True(rPer.IsSuccess, $"TSV per-locale load succeeded ({rPer.ErrorMessage})");
+            LocalizationSystem.SetLocale(ref loc, "ja");
+            AssertUtf8Equal("Per\tLocale", LocalizationSystem.GetUtf8(in loc, "tsv.per"), "TSV per-locale quoted tab value loaded");
+
+            // Invalid delimiters rejected cleanly at line 1
+            byte[] badDelims = new byte[] { (byte)'"', (byte)'\r', (byte)'\n' };
+            for (int i = 0; i < badDelims.Length; i++)
+            {
+                LocCsvOptions badOpt = new LocCsvOptions { Delimiter = badDelims[i] };
+                LocLoadResult badRes = LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, "key,en\na,b\n"u8, in badOpt);
+                Assert.True(!badRes.IsSuccess && badRes.ErrorLine == 1, $"Invalid delimiter 0x{badDelims[i]:X2} rejected at line 1");
+            }
+
+            // Unexpected trailing character after closing quote rejected cleanly
+            LocLoadResult trailErr = LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, "key,en\n\"abc\"def,val\n"u8);
+            Assert.True(!trailErr.IsSuccess && trailErr.ErrorLine == 2, "Trailing character after closing quote rejected at line 2");
+
+            // AllowEmptyValues = 1 stores explicit empty string and blocks fallback to 'en'
+            LocCsvOptions allowEmptyOpts = new LocCsvOptions { AllowEmptyValues = 1 };
+            byte[] emptyValCsv = Encoding.UTF8.GetBytes("key,en,ja\nempty.override,English Fallback,\n");
+            Assert.True(LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, emptyValCsv, in allowEmptyOpts).IsSuccess, "AllowEmptyValues CSV loaded");
+            Assert.True(LocalizationSystem.TryGetUtf8(in loc, "empty.override", out ReadOnlySpan<byte> jaEmpty) && jaEmpty.IsEmpty, "AllowEmptyValues=1 stores empty ja value and blocks en fallback");
+
+            // DisableCommentRows = 1 parses unquoted '#' row as data
+            LocCsvOptions noCommentOpts = new LocCsvOptions { DisableCommentRows = 1 };
+            byte[] hashCsv = Encoding.UTF8.GetBytes("key,en\n#not.a.comment,Kept Value\n");
+            Assert.True(LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, hashCsv, in noCommentOpts).IsSuccess, "DisableCommentRows CSV loaded");
+            LocalizationSystem.SetLocale(ref loc, "en");
+            AssertUtf8Equal("Kept Value", LocalizationSystem.GetUtf8(in loc, "#not.a.comment"), "DisableCommentRows=1 keeps unquoted '#' key");
+        }
+        finally
+        {
+            loc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after TSV & CSV options test");
+    }
+
+    private static void TestDirectoryLocaleInferenceAndHeaderlessPerLocale()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        LocalizationTable loc = LocalizationSystem.Create(activeLocale: "en", fallbackLocale: "en");
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bring_loc_infer_{Guid.NewGuid():N}");
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+
+            // Regression for Finding #3: <2-or-3-letter-prefix>_<locale>.csv and POSIX tags
+            File.WriteAllText(Path.Combine(tempDir, "dlc_ja.csv"), "key,value\ndlc.boss,ボス\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tempDir, "ui_ja.csv"), "key,value\nui.bag,バッグ\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tempDir, "ui_zh-CN.csv"), "key,value\nui.bag,背包\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tempDir, "dialogue_zh_CN.csv"), "key,value\ndlg.hi,你好\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tempDir, "zh_CN.csv"), "key,value\ndlc.boss,首领\n", Encoding.UTF8);
+
+            // Regression for Finding #4: headerless 2-column per-locale CSVs whose row 1 value is a 2-3 letter word ("Ja", "OK")
+            File.WriteAllText(Path.Combine(tempDir, "de.csv"), "btn.yes,Ja\nbtn.no,Nein\n", Encoding.UTF8);
+            File.WriteAllText(Path.Combine(tempDir, "en.csv"), "ui.ok,OK\nbtn.yes,Yes\n", Encoding.UTF8);
+
+            LocLoadResult res = LocalizationSystem.LoadDirectory(ref loc, tempDir);
+            Assert.True(res.IsSuccess, $"Directory inference load succeeded ({res.ErrorMessage})");
+            Assert.Equal(7, res.FilesLoaded, "Loaded all 7 files");
+            Assert.Equal(4, loc.LocaleCount, "Loaded exactly 4 real locales (en, de, ja, zh-CN) with zero bogus locales");
+
+            Assert.True(!LocalizationSystem.HasLocale(in loc, "dlc-JA"), "No bogus dlc-JA locale");
+            Assert.True(!LocalizationSystem.HasLocale(in loc, "ui-JA"), "No bogus ui-JA locale");
+            Assert.True(!LocalizationSystem.HasLocale(in loc, "ui-ZH-CN"), "No bogus ui-ZH-CN locale");
+            Assert.True(!LocalizationSystem.HasLocale(in loc, "ok"), "No bogus ok locale from headerless en.csv");
+
+            LocalizationSystem.SetLocale(ref loc, "ja");
+            AssertUtf8Equal("ボス", LocalizationSystem.GetUtf8(in loc, "dlc.boss"), "dlc_ja.csv merged into ja");
+            AssertUtf8Equal("バッグ", LocalizationSystem.GetUtf8(in loc, "ui.bag"), "ui_ja.csv merged into ja");
+
+            LocalizationSystem.SetLocale(ref loc, "zh-CN");
+            AssertUtf8Equal("背包", LocalizationSystem.GetUtf8(in loc, "ui.bag"), "ui_zh-CN.csv merged into zh-CN");
+            AssertUtf8Equal("你好", LocalizationSystem.GetUtf8(in loc, "dlg.hi"), "dialogue_zh_CN.csv merged into zh-CN");
+            AssertUtf8Equal("首领", LocalizationSystem.GetUtf8(in loc, "dlc.boss"), "zh_CN.csv merged into zh-CN");
+
+            LocalizationSystem.SetLocale(ref loc, "de");
+            AssertUtf8Equal("Ja", LocalizationSystem.GetUtf8(in loc, "btn.yes"), "Headerless de.csv preserved row 1 'btn.yes=Ja'");
+            AssertUtf8Equal("Nein", LocalizationSystem.GetUtf8(in loc, "btn.no"), "Headerless de.csv loaded row 2 'btn.no=Nein'");
+
+            LocalizationSystem.SetLocale(ref loc, "en");
+            AssertUtf8Equal("OK", LocalizationSystem.GetUtf8(in loc, "ui.ok"), "Headerless en.csv preserved row 1 'ui.ok=OK'");
+        }
+        finally
+        {
+            loc.Dispose();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after directory inference test");
+    }
+
+    private static void TestLocaleCodeValidationAndUseAfterDispose()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        // Regression for Finding #5: malformed LocaleCode rejection & leading separator trimming
+        Assert.True(LocaleCode.From("hello world").IsEmpty, "LocaleCode rejects spaces");
+        Assert.True(LocaleCode.From("en/us").IsEmpty, "LocaleCode rejects slashes");
+        Assert.True(LocaleCode.From("日本語").IsEmpty, "LocaleCode rejects non-ASCII");
+        Assert.True(LocaleCode.FromUtf8("Speaker (NPC)"u8).IsEmpty, "LocaleCode.FromUtf8 rejects parentheses/spaces");
+        Assert.True(LocaleCode.From("this-locale-tag-is-far-too-long").IsEmpty, "LocaleCode rejects >15-byte tags instead of truncating");
+        Assert.Equal("zh-Hans-CN", LocaleCode.From("---zh-Hans-CN---").ToString(), "Leading/trailing separators stripped before length cap");
+
+        // LocalizationSystem.Create falls back to "en" when given whitespace/malformed locale strings
+        LocalizationTable loc = LocalizationSystem.Create(activeLocale: "   ", fallbackLocale: "bad/locale");
+        Assert.Equal("en", loc.ActiveLocale.ToString(), "Whitespace activeLocale defaults to en");
+        Assert.Equal("en", loc.FallbackLocale.ToString(), "Invalid fallbackLocale defaults to en");
+
+        // Multi-column CSV ignores unknown prose/punctuated headers cleanly
+        byte[] csv = Encoding.UTF8.GetBytes("key,Max Chars,Speaker (NPC),en,ja\nline.1,40,Guard,Halt!,止まれ！\n");
+        LocLoadResult res = LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, csv);
+        Assert.True(res.IsSuccess, "CSV with prose metadata headers loaded cleanly");
+        Assert.Equal(2, loc.LocaleCount, "Only en and ja created; 'Max Chars' and 'Speaker (NPC)' ignored");
+        AssertUtf8Equal("Halt!", LocalizationSystem.GetUtf8(in loc, "line.1"), "en entry loaded");
+
+        // Dispose and verify use-after-Dispose safety across ALL APIs
+        loc.Dispose();
+        Assert.True(!loc.IsValid && loc.IsEmpty, "Disposed table reports invalid/empty");
+
+        Span<byte> buf = stackalloc byte[64];
+        Span<LocMissingKeyEntry> miss = stackalloc LocMissingKeyEntry[4];
+        var scratch = LinearArena.Create(4096);
+        try
+        {
+            Assert.True(!LocalizationSystem.TryGetUtf8(in loc, "line.1", out _), "TryGetUtf8 safe after Dispose");
+            Assert.True(LocalizationSystem.GetUtf8(in loc, "line.1").IsEmpty, "GetUtf8 safe after Dispose");
+            Assert.True(LocalizationSystem.ResolveTextUtf8(in loc, "Literal"u8, out ReadOnlySpan<byte> lit) && lit.SequenceEqual("Literal"u8), "ResolveTextUtf8 literal safe after Dispose");
+            Assert.True(!LocalizationSystem.ResolveTextUtf8(in loc, "@loc:line.1"u8, out _), "ResolveTextUtf8 @loc safe after Dispose");
+            Assert.True(!LocalizationSystem.FormatUtf8(in loc, "line.1", buf, ReadOnlySpan<LocArg>.Empty, out int w) && w == 0, "FormatUtf8 safe after Dispose");
+            Assert.True(!LocalizationSystem.SetLocale(ref loc, "ja"), "SetLocale safe after Dispose");
+            Assert.True(!LocalizationSystem.SetFallbackLocale(ref loc, "en"), "SetFallbackLocale safe after Dispose");
+            LocCoverageReport rep = LocalizationSystem.AuditLocaleCoverage(in loc, "en", miss, out int auditW);
+            Assert.Equal(0, rep.TotalKeys, "AuditLocaleCoverage safe after Dispose");
+            Assert.Equal(0, auditW, "AuditLocaleCoverage writes 0 entries after Dispose");
+            Assert.True(!LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, csv).IsSuccess, "LoadMultiColumnCsvUtf8 rejected after Dispose");
+            Assert.True(!LocalizationSystem.LoadMultiColumnCsvFile(ref loc, "nonexistent.csv").IsSuccess, "LoadMultiColumnCsvFile short-circuits after Dispose");
+            Assert.True(!LocalizationSystem.LoadMultiColumnCsvFromBpack(ref loc, "nonexistent.bpack", StringId.Hash("a"), ref scratch).IsSuccess, "LoadMultiColumnCsvFromBpack short-circuits after Dispose");
+            Assert.Equal((nuint)0, scratch.Offset, "ScratchArena untouched when table is uninitialized");
+        }
+        finally
+        {
+            scratch.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after LocaleCode validation & use-after-Dispose test");
+    }
+
     private static void TestZeroGcAndZeroLeaks()
     {
         NativeMemoryTracker.ResetStatsForTest();
@@ -619,13 +882,15 @@ public static unsafe class LocalizationTests
                 "hud.score,Score: {0},分数：{0},得分：{0},スコア：{0}\n" +
                 "hud.wave,Wave {wave} / {total},第 {wave}/{total} 波,,ウェーブ {wave}/{total}\n" +
                 "item.potion,Potion,药水,红药水,ポーション\n" +
-                "hud.pickup,Picked up {0}!,拾取了{0}！,获得了{0}！,{0}を手に入れた！\n");
+                "hud.pickup,Picked up {0}!,拾取了{0}！,获得了{0}！,{0}を手に入れた！\n" +
+                "hud.all,\"{0:F2}|{1:D4}|{2:F2}|{3}|{4}|{5}|{6}\",,,\n");
             Assert.True(LocalizationSystem.LoadMultiColumnCsvUtf8(ref loc, csv).IsSuccess, "Loaded zero-GC test CSV");
 
             StringId scoreKey = StringId.Hash("hud.score");
             StringId waveKey = StringId.Hash("hud.wave");
             StringId pickupKey = StringId.Hash("hud.pickup");
             StringId potionKey = StringId.Hash("item.potion");
+            StringId allArgsKey = StringId.Hash("hud.all");
             StringId waveName = StringId.Hash("wave");
             StringId totalName = StringId.Hash("total");
             LocaleCode zhCn = LocaleCode.From("zh-CN");
@@ -644,13 +909,18 @@ public static unsafe class LocalizationTests
             }
 
             Assert.True(loc.LocaleCount >= 10, "Locale table grew past initial bucket capacity");
-            Assert.True(loc.KeyCount >= 204, "Key table & hash maps grew past initial capacity");
+            Assert.True(loc.KeyCount >= 205, "Key table & hash maps grew past initial capacity");
             AssertUtf8Equal("Value 199", LocalizationSystem.GetUtf8(in loc, "gen.key.199"), "Lookup succeeds after hash map growth");
 
             Span<byte> fmtBuf = stackalloc byte[256];
             Span<LocMissingKeyEntry> auditBuf = stackalloc LocMissingKeyEntry[8];
             Span<LocArg> a1 = stackalloc LocArg[2];
             Span<LocArg> a2 = stackalloc LocArg[1];
+            Span<LocArg> aAll = stackalloc LocArg[7];
+            byte* rawNameBuf = stackalloc byte[8];
+            rawNameBuf[0] = (byte)'P';
+            rawNameBuf[1] = (byte)'T';
+            rawNameBuf[2] = (byte)'R';
 
             // Warmup JIT before measuring GC bytes
             _ = LocalizationSystem.TryGetUtf8(in loc, scoreKey, out _);
@@ -659,6 +929,14 @@ public static unsafe class LocalizationTests
             _ = LocalizationSystem.ResolveTextUtf8(in loc, "Literal HUD"u8, out _);
             a2[0] = LocArg.FromInt(123);
             _ = LocalizationSystem.FormatUtf8(in loc, scoreKey, fmtBuf, a2, out _);
+            aAll[0] = LocArg.FromInt(77);
+            aAll[1] = LocArg.FromFloat(1.5f);
+            aAll[2] = LocArg.FromDouble(2.75);
+            aAll[3] = LocArg.FromBool(true);
+            aAll[4] = LocArg.FromUtf8("U8"u8);
+            aAll[5] = LocArg.FromChars("CH");
+            aAll[6] = LocArg.FromUtf8Ptr(rawNameBuf, 3);
+            _ = LocalizationSystem.FormatUtf8(in loc, allArgsKey, fmtBuf, aAll, out _);
             _ = LocalizationSystem.AuditLocaleCoverage(in loc, in zhCn, auditBuf, out _);
             LocalizationSystem.SetLocale(ref loc, in ja);
             LocalizationSystem.SetLocale(ref loc, in zhCn);
@@ -687,6 +965,16 @@ public static unsafe class LocalizationTests
                 a2[0] = LocArg.FromLocKey(potionKey);
                 LocalizationSystem.FormatUtf8(in loc, pickupKey, fmtBuf, a2, out int w2);
                 accum += w2;
+
+                aAll[0] = LocArg.FromInt(i);
+                aAll[1] = LocArg.FromFloat(i * 0.25f);
+                aAll[2] = LocArg.FromDouble(i * 0.5);
+                aAll[3] = LocArg.FromBool((i & 1) == 0);
+                aAll[4] = LocArg.FromUtf8("U8"u8);
+                aAll[5] = LocArg.FromChars("CH");
+                aAll[6] = LocArg.FromUtf8Ptr(rawNameBuf, 3);
+                LocalizationSystem.FormatUtf8(in loc, allArgsKey, fmtBuf, aAll, out int w3);
+                accum += w3;
 
                 if ((i & 63) == 0)
                 {

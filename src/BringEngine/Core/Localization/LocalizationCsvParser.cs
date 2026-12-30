@@ -429,7 +429,7 @@ internal static unsafe class LocalizationCsvParser
     /// Inspects the first non-blank, non-comment header row of a CSV buffer to determine whether it is a
     /// per-locale (<c>key,value</c>) file vs a multi-column (<c>key,en,ja,...</c>) sheet.
     /// </summary>
-    public static bool DetectPerLocaleCsv(ReadOnlySpan<byte> csvUtf8, in LocCsvOptions options)
+    public static bool DetectPerLocaleCsv(ReadOnlySpan<byte> csvUtf8, in LocCsvOptions options, bool hasFilenameLocale = false)
     {
         if (options.HeaderMode == LocCsvHeaderMode.NoHeader)
         {
@@ -489,9 +489,20 @@ internal static unsafe class LocalizationCsvParser
                 return true;
             }
 
-            // Headerless 2-column data where column 0 is not "key"/"id" and column 1 is not a valid locale code
+            // Headerless 2-column data where column 0 is not an explicit "key"/"id" header
             if (!hasKeyHeader && header.CellCount == 2)
             {
+                if (hasFilenameLocale)
+                {
+                    return true;
+                }
+
+                ReadOnlySpan<byte> col0 = TrimAsciiWhitespace(GetCellSpan(in sheet, header.CellStart));
+                if (LooksLikeDataKeyToken(col0))
+                {
+                    return true;
+                }
+
                 ReadOnlySpan<byte> col1 = TrimAsciiWhitespace(GetCellSpan(in sheet, header.CellStart + 1));
                 if (!LooksLikeLocaleHeaderToken(col1))
                 {
@@ -518,6 +529,14 @@ internal static unsafe class LocalizationCsvParser
         errorLine = 0;
         errorMessage = default;
 
+        byte delimiter = options.EffectiveDelimiter;
+        if (delimiter == (byte)'"' || delimiter == (byte)'\r' || delimiter == (byte)'\n')
+        {
+            errorLine = 1;
+            errorMessage = FixedString256.From("Invalid CSV delimiter: cannot be '\"', CR, or LF.");
+            return false;
+        }
+
         int initialTextCap = data.Length < 4096 ? data.Length : 4096;
         if (initialTextCap < 64)
         {
@@ -528,7 +547,6 @@ internal static unsafe class LocalizationCsvParser
         sheet.Cells = NativeList<StagedCell>.CreateGrowable(64);
         sheet.Rows = NativeList<StagedRow>.CreateGrowable(16);
 
-        byte delimiter = options.EffectiveDelimiter;
         bool decodeEscapes = options.DecodeEscapeSequences != 0;
         bool preserveCrLf = options.PreserveCrLf != 0;
         bool skipComments = options.DisableCommentRows == 0;
@@ -539,9 +557,9 @@ internal static unsafe class LocalizationCsvParser
 
         while (pos < len && sheet.Rows.Count < maxRows)
         {
-            // Skip completely blank lines (empty or horizontal spaces/tabs followed by EOL/EOF)
+            // Skip completely blank lines (empty or horizontal spaces/tabs not matching delimiter followed by EOL/EOF)
             int scan = pos;
-            while (scan < len && (data[scan] == (byte)' ' || data[scan] == (byte)'\t'))
+            while (scan < len && data[scan] != delimiter && (data[scan] == (byte)' ' || data[scan] == (byte)'\t'))
             {
                 scan++;
             }
@@ -660,8 +678,8 @@ internal static unsafe class LocalizationCsvParser
                         return false;
                     }
 
-                    // Tolerate trailing spaces/tabs between closing quote and delimiter/EOL
-                    while (pos < len && (data[pos] == (byte)' ' || data[pos] == (byte)'\t'))
+                    // Tolerate trailing spaces/tabs between closing quote and delimiter/EOL (without swallowing delimiter)
+                    while (pos < len && data[pos] != delimiter && (data[pos] == (byte)' ' || data[pos] == (byte)'\t'))
                     {
                         pos++;
                     }
@@ -890,6 +908,20 @@ internal static unsafe class LocalizationCsvParser
             || EqualsAsciiIgnoreCase(header, "reference"u8)
             || EqualsAsciiIgnoreCase(header, "ref"u8)
             || EqualsAsciiIgnoreCase(header, "screenshot"u8);
+    }
+
+    private static bool LooksLikeDataKeyToken(ReadOnlySpan<byte> token)
+    {
+        for (int i = 0; i < token.Length; i++)
+        {
+            byte b = token[i];
+            if (b == (byte)'.' || b == (byte)':' || b == (byte)'/' || b == (byte)'#' || (b >= (byte)'0' && b <= (byte)'9'))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool LooksLikeLocaleHeaderToken(ReadOnlySpan<byte> token)
