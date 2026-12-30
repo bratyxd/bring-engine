@@ -785,8 +785,9 @@ public static unsafe partial class PlatformSystem
     public static bool SetCursorVisible(bool visible) => visible ? SDL.ShowCursor() : SDL.HideCursor();
 
     /// <summary>
-    /// Enables OS/IME Unicode text input events for the window (populates InputState.TextInputUtf8 each frame).
-    /// Call when a text field / chat box / lobby code input gains focus. Main Thread ONLY.
+    /// Enables OS/IME Unicode text input events for the window (populates InputState.TextInputUtf8 and
+    /// InputState.ImeCompositionUtf8 each frame). Call when a text field / chat box / lobby code input gains focus.
+    /// Main Thread ONLY.
     /// </summary>
     public static bool StartTextInput(ref PlatformWindow win)
     {
@@ -802,6 +803,154 @@ public static unsafe partial class PlatformSystem
         }
 
         return ok;
+    }
+
+    /// <summary>
+    /// Enables OS/IME Unicode text input with explicit multiline hint via SDL3 properties
+    /// (<c>SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN</c>). Main Thread ONLY.
+    /// </summary>
+    public static bool StartTextInput(ref PlatformWindow win, bool multiline)
+    {
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
+        uint props = SDL.CreateProperties();
+        if (props == 0u)
+        {
+            return StartTextInput(ref win);
+        }
+
+        try
+        {
+            SDL.SetBooleanProperty(props, SDL.Props.TextInputMultilineBoolean, multiline);
+            bool ok = SDL.StartTextInputWithProperties(win.Window, props);
+            if (ok)
+            {
+                win.TextInputActive = 1;
+            }
+
+            return ok;
+        }
+        finally
+        {
+            SDL.DestroyProperties(props);
+        }
+    }
+
+    /// <summary>
+    /// Positions the OS IME candidate / suggestion popup near the active text input box and caret
+    /// (in SDL logical top-left window coordinates). Main Thread ONLY.
+    /// </summary>
+    public static bool SetTextInputArea(
+        ref PlatformWindow win,
+        int logicalX,
+        int logicalY,
+        int logicalWidth,
+        int logicalHeight,
+        int cursorOffsetX = 0)
+    {
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
+        var rect = new SDL.Rect
+        {
+            X = logicalX,
+            Y = logicalY,
+            W = logicalWidth > 0 ? logicalWidth : 1,
+            H = logicalHeight > 0 ? logicalHeight : 1,
+        };
+        return SDL.SetTextInputArea(win.Window, in rect, cursorOffsetX);
+    }
+
+    /// <summary>
+    /// Clears any active OS IME text input area override. Main Thread ONLY.
+    /// </summary>
+    public static bool ClearTextInputArea(ref PlatformWindow win)
+    {
+        if (win.Window == nint.Zero)
+        {
+            return false;
+        }
+
+        return SDL.SetTextInputArea(win.Window, nint.Zero, 0);
+    }
+
+    /// <summary>
+    /// Converts a virtual UI Y-up rectangle (<c>x, y, width, height</c>) and caret X coordinate into
+    /// SDL3 logical top-left window coordinates suitable for <see cref="SetTextInputArea"/> (0 GC, headless-safe).
+    /// Matches <c>UiSystem.BeginFrame</c>'s orthographic aspect projection inversely.
+    /// </summary>
+    public static void ComputeLogicalImeAreaFromUiRect(
+        in Vec4 uiRect,
+        float uiCaretX,
+        float viewportWidth,
+        float viewportHeight,
+        int logicalWindowWidth,
+        int logicalWindowHeight,
+        out int logicalX,
+        out int logicalY,
+        out int logicalWidth,
+        out int logicalHeight,
+        out int cursorOffsetX)
+    {
+        float safeVpW = float.IsFinite(viewportWidth) && viewportWidth > 1f ? viewportWidth : 1280f;
+        float safeVpH = float.IsFinite(viewportHeight) && viewportHeight > 1f ? viewportHeight : 720f;
+        float safeLogW = logicalWindowWidth > 0 ? logicalWindowWidth : safeVpW;
+        float safeLogH = logicalWindowHeight > 0 ? logicalWindowHeight : safeVpH;
+
+        float visibleW = safeVpH * (safeLogW / safeLogH);
+        float xOrigin = (safeVpW - visibleW) * 0.5f;
+        float scaleX = safeLogW / visibleW;
+        float scaleY = safeLogH / safeVpH;
+
+        float rx = float.IsFinite(uiRect.X) ? uiRect.X : 0f;
+        float ry = float.IsFinite(uiRect.Y) ? uiRect.Y : 0f;
+        float rw = float.IsFinite(uiRect.Z) && uiRect.Z > 0f ? uiRect.Z : 1f;
+        float rh = float.IsFinite(uiRect.W) && uiRect.W > 0f ? uiRect.W : 1f;
+        float cx = float.IsFinite(uiCaretX) ? uiCaretX : rx;
+
+        logicalX = (int)MathF.Round((rx - xOrigin) * scaleX);
+        logicalY = (int)MathF.Round((safeVpH - (ry + rh)) * scaleY);
+        logicalWidth = Math.Max(1, (int)MathF.Round(rw * scaleX));
+        logicalHeight = Math.Max(1, (int)MathF.Round(rh * scaleY));
+        cursorOffsetX = Math.Clamp((int)MathF.Round((cx - rx) * scaleX), 0, logicalWidth);
+    }
+
+    /// <summary>
+    /// Convenience Main-Thread helper converting a focused <c>UiContext.FocusedTextInputRect</c> and
+    /// <c>UiContext.FocusedTextInputCaretPos.X</c> into SDL logical coordinates and calling <see cref="SetTextInputArea"/>.
+    /// </summary>
+    public static bool SetTextInputAreaFromUiRect(
+        ref PlatformWindow win,
+        in Vec4 uiRect,
+        float uiCaretX,
+        float viewportWidth,
+        float viewportHeight)
+    {
+        if (win.Window == nint.Zero || uiRect.Z <= 0f || uiRect.W <= 0f)
+        {
+            return false;
+        }
+
+        int logW = win.LogicalWidth > 0 ? win.LogicalWidth : win.Width;
+        int logH = win.LogicalHeight > 0 ? win.LogicalHeight : win.Height;
+        ComputeLogicalImeAreaFromUiRect(
+            in uiRect,
+            uiCaretX,
+            viewportWidth,
+            viewportHeight,
+            logW,
+            logH,
+            out int lx,
+            out int ly,
+            out int lw,
+            out int lh,
+            out int cursorOff);
+        return SetTextInputArea(ref win, lx, ly, lw, lh, cursorOff);
     }
 
     /// <summary>
@@ -1110,9 +1259,29 @@ public static unsafe partial class PlatformSystem
 
                 break;
 
+            case SDL.EventType.TextEditing:
+                if (mainWinId == 0u || ev.Edit.WindowID == 0u || ev.Edit.WindowID == mainWinId)
+                {
+                    if (ev.Edit.Text != nint.Zero)
+                    {
+                        input.SetImeCompositionUtf8((byte*)ev.Edit.Text, ev.Edit.Start, ev.Edit.Length);
+                    }
+                    else
+                    {
+                        input.ClearImeComposition();
+                    }
+                }
+
+                break;
+
             case SDL.EventType.TextInput:
                 if ((mainWinId == 0u || ev.Text.WindowID == 0u || ev.Text.WindowID == mainWinId) && ev.Text.Text != nint.Zero)
                 {
+                    if (input.ImeCompositionLength > 0)
+                    {
+                        input.ClearImeComposition();
+                    }
+
                     input.AppendTextInputUtf8((byte*)ev.Text.Text);
                 }
 

@@ -348,9 +348,17 @@ public unsafe struct InputState
     public byte QuitRequested;
 
     // Zero-GC per-frame UTF-8 text input buffer (populated when PlatformSystem.StartTextInput is active)
-    public const int MaxTextInputBytes = 64;
+    public const int MaxTextInputBytes = 128;
     public fixed byte TextInputUtf8[MaxTextInputBytes];
     public byte TextInputLength;
+
+    // Zero-GC IME pre-edit composition buffer (persists across frames until updated, committed, or cancelled)
+    public const int MaxImeCompositionBytes = 128;
+    public fixed byte ImeCompositionUtf8[MaxImeCompositionBytes];
+    public byte ImeCompositionLength;
+    public short ImeCursorChars;          // SDL_TextEditingEvent.start (in Unicode codepoints, -1 if unset)
+    public short ImeSelectionLengthChars; // SDL_TextEditingEvent.length (in Unicode codepoints, -1 if unset)
+    public byte ImeComposingPrev;         // 1 if IME was active at frame start or had a TextEditing event this frame
 
     // Window focus, minimize & cursor lock state (0-initialized defaults = focused, visible, unlocked — headless-test friendly)
     public byte WindowUnfocused;
@@ -375,6 +383,7 @@ public unsafe struct InputState
         MouseDeltaY = 0f;
         MouseWheelY = 0f;
         TextInputLength = 0;
+        ImeComposingPrev = (byte)(ImeCompositionLength > 0 ? 1 : 0);
         WindowUnfocusedPrev = WindowUnfocused;
         Gamepad0.BeginFrame();
         Gamepad1.BeginFrame();
@@ -480,6 +489,13 @@ public unsafe struct InputState
     public readonly bool IsWindowMinimized => WindowMinimized != 0;
     public readonly bool IsMouseLocked => MouseLocked != 0;
     public readonly bool HasTextInput => TextInputLength > 0;
+    public readonly bool IsImeComposing => ImeCompositionLength > 0;
+
+    /// <summary>
+    /// True while an IME composition is active OR on the exact frame a composition ended/committed/cancelled,
+    /// preventing raw Backspace/Delete/Enter/Escape/Arrow keys from mutating committed text or blurring the widget.
+    /// </summary>
+    public readonly bool SuppressEditingKeysForIme => ImeCompositionLength > 0 || ImeComposingPrev != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SetWindowFocused(bool focused) => WindowUnfocused = (byte)(focused ? 0 : 1);
@@ -513,6 +529,7 @@ public unsafe struct InputState
         ClearGamepadFocusState(ref Gamepad2);
         ClearGamepadFocusState(ref Gamepad3);
         CancelActiveTouches();
+        ClearImeComposition(clearPrevLatch: true);
     }
 
     /// <summary>
@@ -1011,6 +1028,162 @@ public unsafe struct InputState
         }
 
         fixed (byte* src = TextInputUtf8)
+        {
+            ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(src, len);
+            Utf8.ToUtf16(utf8, destination, out _, out int charsWritten, replaceInvalidSequences: true, isFinalBlock: true);
+            return charsWritten;
+        }
+    }
+
+    /// <summary>
+    /// Updates live IME composition state from a null-terminated UTF-8 string (SDL_EVENT_TEXT_EDITING, 0 GC).
+    /// Truncates safely at UTF-8 rune boundaries if the composition exceeds <see cref="MaxImeCompositionBytes"/>.
+    /// </summary>
+    public void SetImeCompositionUtf8(byte* utf8NullTerminated, int cursorChars = -1, int selectionLengthChars = -1)
+    {
+        ImeComposingPrev = 1;
+        if (utf8NullTerminated == null || utf8NullTerminated[0] == 0)
+        {
+            ImeCompositionLength = 0;
+            ImeCursorChars = -1;
+            ImeSelectionLengthChars = -1;
+            return;
+        }
+
+        int len = 0;
+        while (utf8NullTerminated[len] != 0 && len < MaxImeCompositionBytes)
+        {
+            ImeCompositionUtf8[len] = utf8NullTerminated[len];
+            len++;
+        }
+
+        if (len > 0)
+        {
+            fixed (byte* ptr = ImeCompositionUtf8)
+            {
+                len = TrimToUtf8RuneBoundary(ptr, 0, len);
+            }
+        }
+
+        ImeCompositionLength = (byte)len;
+        ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
+        ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
+    }
+
+    /// <summary>
+    /// Updates live IME composition state from raw UTF-8 bytes (0 GC; useful in headless tests).
+    /// Truncates safely at UTF-8 rune boundaries if longer than <see cref="MaxImeCompositionBytes"/>.
+    /// </summary>
+    public void SetImeCompositionUtf8(ReadOnlySpan<byte> utf8Bytes, int cursorChars = -1, int selectionLengthChars = -1)
+    {
+        ImeComposingPrev = 1;
+        if (utf8Bytes.IsEmpty)
+        {
+            ImeCompositionLength = 0;
+            ImeCursorChars = -1;
+            ImeSelectionLengthChars = -1;
+            return;
+        }
+
+        bool truncated = utf8Bytes.Length > MaxImeCompositionBytes;
+        int len = truncated ? MaxImeCompositionBytes : utf8Bytes.Length;
+        for (int i = 0; i < len; i++)
+        {
+            ImeCompositionUtf8[i] = utf8Bytes[i];
+        }
+
+        fixed (byte* ptr = ImeCompositionUtf8)
+        {
+            len = TrimToUtf8RuneBoundary(ptr, 0, len);
+        }
+
+        ImeCompositionLength = (byte)len;
+        ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
+        ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
+    }
+
+    /// <summary>
+    /// Encodes UTF-16 pre-edit composition text into the live IME composition buffer (0 GC; headless-test friendly).
+    /// </summary>
+    public void SetImeComposition(ReadOnlySpan<char> text, int cursorChars = -1, int selectionLengthChars = -1)
+    {
+        ImeComposingPrev = 1;
+        if (text.IsEmpty)
+        {
+            ImeCompositionLength = 0;
+            ImeCursorChars = -1;
+            ImeSelectionLengthChars = -1;
+            return;
+        }
+
+        fixed (byte* dstBase = ImeCompositionUtf8)
+        {
+            Span<byte> dst = new Span<byte>(dstBase, MaxImeCompositionBytes);
+            Utf8.FromUtf16(text, dst, out _, out int written, replaceInvalidSequences: true, isFinalBlock: true);
+            ImeCompositionLength = (byte)written;
+        }
+
+        ImeCursorChars = (short)Math.Clamp(cursorChars, -1, short.MaxValue);
+        ImeSelectionLengthChars = (short)Math.Clamp(selectionLengthChars, -1, short.MaxValue);
+    }
+
+    /// <summary>
+    /// Clears the live IME composition buffer. By default preserves <see cref="ImeComposingPrev"/> for the
+    /// remainder of the current frame if a composition was active so same-frame Enter/Backspace/Escape keys
+    /// are suppressed; pass <paramref name="clearPrevLatch"/> = true on focus loss or explicit hard reset.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ClearImeComposition(bool clearPrevLatch = false)
+    {
+        if (clearPrevLatch)
+        {
+            ImeComposingPrev = 0;
+        }
+        else if (ImeCompositionLength > 0)
+        {
+            ImeComposingPrev = 1;
+        }
+
+        ImeCompositionLength = 0;
+        ImeCursorChars = -1;
+        ImeSelectionLengthChars = -1;
+    }
+
+    /// <summary>
+    /// Copies the live IME composition UTF-8 bytes into <paramref name="destination"/> with 0 GC allocations.
+    /// </summary>
+    public readonly int CopyImeCompositionUtf8(Span<byte> destination)
+    {
+        int len = ImeCompositionLength;
+        if (len == 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        int copy = len < destination.Length ? len : destination.Length;
+        fixed (byte* src = ImeCompositionUtf8)
+        {
+            for (int i = 0; i < copy; i++)
+            {
+                destination[i] = src[i];
+            }
+        }
+
+        return copy;
+    }
+
+    /// <summary>
+    /// Decodes the live IME composition UTF-8 bytes into <paramref name="destination"/> with 0 GC allocations.
+    /// </summary>
+    public readonly int CopyImeCompositionChars(Span<char> destination)
+    {
+        int len = ImeCompositionLength;
+        if (len == 0 || destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        fixed (byte* src = ImeCompositionUtf8)
         {
             ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(src, len);
             Utf8.ToUtf16(utf8, destination, out _, out int charsWritten, replaceInvalidSequences: true, isFinalBlock: true);

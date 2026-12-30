@@ -157,6 +157,9 @@ public static unsafe class UiSystem
         ui.ConsumedMouse = 0;
         ui.ConsumedKeyboard = 0;
         ui.WantsOsTextInput = 0;
+        ui.WantsMultilineTextInput = 0;
+        ui.FocusedTextInputRect = default;
+        ui.FocusedTextInputCaretPos = default;
 
         ui.ViewportWidth = float.IsFinite(viewportWidth) && viewportWidth > 1f ? viewportWidth : 1280f;
         ui.ViewportHeight = float.IsFinite(viewportHeight) && viewportHeight > 1f ? viewportHeight : 720f;
@@ -593,9 +596,12 @@ public static unsafe class UiSystem
     }
 
     /// <summary>
-    /// Adds an interactive UTF-8 single-line text input box bound to a FixedString256 buffer (0 GC).
-    /// Sets ui.WantsOsTextInput = 1 when focused so the Main Thread enables PlatformSystem.StartTextInput.
-    /// Returns true whenever the text changes.
+    /// Adds an interactive UTF-8 single-line or multiline text input box bound to a FixedString256 buffer (0 GC).
+    /// Supports CJK / Unicode IME live composition (rendered inline with underline), UTF-8 rune-safe editing &amp;
+    /// truncation, and opt-in multiline editing (<see cref="UiStyle.Multiline"/> = 1).
+    /// Sets <c>ui.WantsOsTextInput = 1</c> and <c>ui.FocusedTextInputRect</c> when focused so the Main Thread
+    /// enables <c>PlatformSystem.StartTextInput</c> and <c>PlatformSystem.SetTextInputAreaFromUiRect</c>.
+    /// Returns true whenever the committed buffer text changes.
     /// </summary>
     public static bool TextInput(
         ref UiContext ui,
@@ -606,7 +612,15 @@ public static unsafe class UiSystem
         in AssetRegistry assets)
     {
         bool disabled = style.Disabled != 0;
-        int idx = PushNode(ref ui, id, UiNodeKind.TextInput, in style, focusable: !disabled, interactive: !disabled);
+        bool multiline = style.Multiline != 0;
+        UiStyle effectiveStyle = style;
+        effectiveStyle.RichTextEnabled = 0; // Keep editable TextInput literal so '<' never desyncs caret/IME positions
+        if (multiline)
+        {
+            effectiveStyle.WrapText = 1;
+        }
+
+        int idx = PushNode(ref ui, id, UiNodeKind.TextInput, in effectiveStyle, focusable: !disabled, interactive: !disabled);
         if (idx < 0)
         {
             return false;
@@ -619,6 +633,7 @@ public static unsafe class UiSystem
             caret = ClampAndSnapUtf8Caret(in buffer, existing.CaretBytePos);
         }
 
+        bool focused = false;
         if (!disabled)
         {
             bool hovered = ui.HoveredId == id;
@@ -629,8 +644,9 @@ public static unsafe class UiSystem
                 ui.CaretBlinkClock = 0f;
             }
 
-            bool focused = ui.FocusedId == id;
-            if (focused && ui.CancelPressed != 0)
+            focused = ui.FocusedId == id;
+            bool suppressKeysForIme = input.SuppressEditingKeysForIme;
+            if (focused && ui.CancelPressed != 0 && !suppressKeysForIme)
             {
                 ui.FocusedId = StringId.Empty;
                 focused = false;
@@ -643,52 +659,86 @@ public static unsafe class UiSystem
             if (focused)
             {
                 ui.WantsOsTextInput = 1;
+                if (multiline)
+                {
+                    ui.WantsMultilineTextInput = 1;
+                }
+
                 ui.ConsumedKeyboard = 1;
 
-                if (input.IsKeyPressed(KeyCode.Left) && caret > 0)
+                if (!suppressKeysForIme)
                 {
-                    caret = MovePrevUtf8Rune(in buffer, caret);
-                    ui.CaretBlinkClock = 0f;
-                }
-                else if (input.IsKeyPressed(KeyCode.Right) && caret < buffer.Length)
-                {
-                    caret = MoveNextUtf8Rune(in buffer, caret);
-                    ui.CaretBlinkClock = 0f;
-                }
-                else if (input.IsKeyPressed(KeyCode.Home))
-                {
-                    caret = 0;
-                    ui.CaretBlinkClock = 0f;
-                }
-                else if (input.IsKeyPressed(KeyCode.End))
-                {
-                    caret = buffer.Length;
-                    ui.CaretBlinkClock = 0f;
-                }
+                    if (input.IsKeyPressed(KeyCode.Left) && caret > 0)
+                    {
+                        caret = MovePrevUtf8Rune(in buffer, caret);
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (input.IsKeyPressed(KeyCode.Right) && caret < buffer.Length)
+                    {
+                        caret = MoveNextUtf8Rune(in buffer, caret);
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (input.IsKeyPressed(KeyCode.Home))
+                    {
+                        caret = multiline ? FindLineStart(in buffer, caret) : 0;
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (input.IsKeyPressed(KeyCode.End))
+                    {
+                        caret = multiline ? FindLineEnd(in buffer, caret) : buffer.Length;
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (multiline && input.IsKeyPressed(KeyCode.Up))
+                    {
+                        caret = MoveCaretVerticalLine(in buffer, caret, -1);
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (multiline && input.IsKeyPressed(KeyCode.Down))
+                    {
+                        caret = MoveCaretVerticalLine(in buffer, caret, 1);
+                        ui.CaretBlinkClock = 0f;
+                    }
 
-                if (input.IsKeyPressed(KeyCode.Backspace) && caret > 0)
-                {
-                    int prev = MovePrevUtf8Rune(in buffer, caret);
-                    DeleteUtf8Range(ref buffer, prev, caret - prev);
-                    caret = prev;
-                    changed = true;
-                    ui.CaretBlinkClock = 0f;
-                }
-                else if (input.IsKeyPressed(KeyCode.Delete) && caret < buffer.Length)
-                {
-                    int next = MoveNextUtf8Rune(in buffer, caret);
-                    DeleteUtf8Range(ref buffer, caret, next - caret);
-                    changed = true;
-                    ui.CaretBlinkClock = 0f;
+                    if (input.IsKeyPressed(KeyCode.Backspace) && caret > 0)
+                    {
+                        int prev = MovePrevUtf8Rune(in buffer, caret);
+                        DeleteUtf8Range(ref buffer, prev, caret - prev);
+                        caret = prev;
+                        changed = true;
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (input.IsKeyPressed(KeyCode.Delete) && caret < buffer.Length)
+                    {
+                        int next = MoveNextUtf8Rune(in buffer, caret);
+                        DeleteUtf8Range(ref buffer, caret, next - caret);
+                        changed = true;
+                        ui.CaretBlinkClock = 0f;
+                    }
+                    else if (multiline && (input.IsKeyPressed(KeyCode.Return) || input.IsKeyPressed(KeyCode.KpEnter)))
+                    {
+                        byte newline = (byte)'\n';
+                        int insertedNl = InsertUtf8At(ref buffer, caret, new ReadOnlySpan<byte>(&newline, 1));
+                        if (insertedNl > 0)
+                        {
+                            caret += insertedNl;
+                            changed = true;
+                            ui.CaretBlinkClock = 0f;
+                        }
+                    }
                 }
 
                 if (input.HasTextInput)
                 {
                     byte* typedBuf = stackalloc byte[InputState.MaxTextInputBytes];
+                    byte* filteredBuf = stackalloc byte[InputState.MaxTextInputBytes];
                     int typedLen = input.CopyTextInputUtf8(new Span<byte>(typedBuf, InputState.MaxTextInputBytes));
-                    if (typedLen > 0)
+                    int filteredLen = FilterTypedUtf8(
+                        new ReadOnlySpan<byte>(typedBuf, typedLen),
+                        new Span<byte>(filteredBuf, InputState.MaxTextInputBytes),
+                        allowNewlines: multiline);
+                    if (filteredLen > 0)
                     {
-                        int inserted = InsertUtf8At(ref buffer, caret, new ReadOnlySpan<byte>(typedBuf, typedLen));
+                        int inserted = InsertUtf8At(ref buffer, caret, new ReadOnlySpan<byte>(filteredBuf, filteredLen));
                         if (inserted > 0)
                         {
                             caret += inserted;
@@ -701,9 +751,54 @@ public static unsafe class UiSystem
         }
 
         ui.Nodes[idx].CaretBytePos = caret;
-        StageUtf8Bytes(ref ui, idx, buffer.AsUtf8Span());
+
+        if (focused && input.IsImeComposing)
+        {
+            byte* imeBuf = stackalloc byte[InputState.MaxImeCompositionBytes];
+            int imeLen = input.CopyImeCompositionUtf8(new Span<byte>(imeBuf, InputState.MaxImeCompositionBytes));
+            if (imeLen > 0)
+            {
+                ReadOnlySpan<byte> committed = buffer.AsUtf8Span();
+                int safeCaret = Math.Clamp(caret, 0, committed.Length);
+                StageUtf8WithImeComposition(
+                    ref ui,
+                    idx,
+                    committed.Slice(0, safeCaret),
+                    new ReadOnlySpan<byte>(imeBuf, imeLen),
+                    committed.Slice(safeCaret),
+                    input.ImeCursorChars,
+                    input.ImeSelectionLengthChars);
+            }
+            else
+            {
+                StageUtf8Bytes(ref ui, idx, buffer.AsUtf8Span());
+            }
+        }
+        else
+        {
+            StageUtf8Bytes(ref ui, idx, buffer.AsUtf8Span());
+        }
+
         MeasureNodeTextIntrinsic(ref ui, idx, in assets);
         return changed;
+    }
+
+    /// <summary>
+    /// Convenience helper for an interactive UTF-8 multiline text input box (enables <c>Multiline = 1</c> and
+    /// CJK-aware <c>WrapText = 1</c>, with Enter / Shift+Enter newline insertion and live IME composition).
+    /// </summary>
+    public static bool MultilineTextInput(
+        ref UiContext ui,
+        StringId id,
+        ref FixedString256 buffer,
+        in UiStyle style,
+        in InputState input,
+        in AssetRegistry assets)
+    {
+        UiStyle mlStyle = style;
+        mlStyle.Multiline = 1;
+        mlStyle.WrapText = 1;
+        return TextInput(ref ui, id, ref buffer, in mlStyle, in input, in assets);
     }
 
     /// <summary>
@@ -773,6 +868,13 @@ public static unsafe class UiSystem
             if (n.Kind == UiNodeKind.TextInput)
             {
                 st.CaretBytePos = n.CaretBytePos;
+                if (n.IsFocused != 0)
+                {
+                    ui.FocusedTextInputRect = n.ResolvedRect;
+                    ui.FocusedTextInputCaretPos = new Vec2(
+                        n.ResolvedRect.X + n.Style.Padding.Left,
+                        n.ResolvedRect.Y + n.ResolvedRect.W * 0.5f);
+                }
             }
 
             if (isScroll)
@@ -961,7 +1063,7 @@ public static unsafe class UiSystem
                     (short)(order + 1));
             }
 
-            if (n.TextByteLength > 0 && (n.Kind == UiNodeKind.Label || n.Kind == UiNodeKind.Button || n.Kind == UiNodeKind.Toggle || n.Kind == UiNodeKind.TextInput))
+            if (n.Kind == UiNodeKind.Label || n.Kind == UiNodeKind.Button || n.Kind == UiNodeKind.Toggle || n.Kind == UiNodeKind.TextInput)
             {
                 FontHandle font = n.Style.Font.IsValid ? n.Style.Font : ui.DefaultFont;
                 if (font.IsValid)
@@ -985,23 +1087,244 @@ public static unsafe class UiSystem
                         _ => innerY + innerH * 0.5f,
                     };
 
-                    ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(ui.FrameTextBytes + n.TextOffset, n.TextByteLength);
-                    ColorF txtCol = n.Style.Disabled != 0 ? n.Style.DisabledColor : n.Style.TextColor;
+                    bool wantsWrap = n.Style.WrapText != 0 || n.Style.Multiline != 0;
+                    bool wantsAutoFit = n.Style.TextAutoSize != TextAutoSizeMode.None;
+                    bool wantsEllipsis = n.Style.TextOverflow == TextOverflowMode.Ellipsis;
+                    float emitMaxWidth = (wantsWrap || wantsAutoFit || wantsEllipsis) ? innerW : 0f;
+                    float emitMaxHeight = (wantsAutoFit || wantsEllipsis) ? innerH : 0f;
+                    int emitMaxLines = n.Style.MaxLines > 0
+                        ? n.Style.MaxLines
+                        : ((wantsAutoFit || wantsEllipsis) && !wantsWrap ? 1 : 0);
 
-                    EmitPooledText(
-                        ref ui,
-                        ref world,
-                        uiScene,
-                        ref textUsed,
-                        new Vec3(textX, textY, 0f),
-                        font,
-                        utf8,
-                        in n.Style,
-                        txtCol,
-                        n.Style.WrapText != 0 ? innerW : 0f,
-                        n.HasResolvedClip,
-                        in n.ResolvedClip,
-                        (short)(order + 2));
+                    ReadOnlySpan<byte> utf8 = n.TextByteLength > 0
+                        ? new ReadOnlySpan<byte>(ui.FrameTextBytes + n.TextOffset, n.TextByteLength)
+                        : ReadOnlySpan<byte>.Empty;
+
+                    if (n.TextByteLength > 0)
+                    {
+                        ColorF txtCol = n.Style.Disabled != 0 ? n.Style.DisabledColor : n.Style.TextColor;
+
+                        EmitPooledText(
+                            ref ui,
+                            ref world,
+                            uiScene,
+                            ref textUsed,
+                            new Vec3(textX, textY, 0f),
+                            font,
+                            utf8,
+                            in n.Style,
+                            txtCol,
+                            emitMaxWidth,
+                            emitMaxHeight,
+                            emitMaxLines,
+                            n.HasResolvedClip,
+                            in n.ResolvedClip,
+                            (short)(order + 2));
+                    }
+
+                    // Focused TextInput: emit live IME composition underline, caret sprite, and OS IME anchor coordinates
+                    if (n.Kind == UiNodeKind.TextInput && n.IsFocused != 0)
+                    {
+                        FontAssetData* fontPtr = AssetSystem.TryGetFont(in world.Assets, font);
+                        if (fontPtr != null)
+                        {
+                            float baseScale = n.Style.FontScale > 1e-4f ? n.Style.FontScale : 0.45f;
+                            float lineSp = n.Style.LineSpacing > 0f ? n.Style.LineSpacing : 1.15f;
+                            float effScale = wantsAutoFit && !utf8.IsEmpty
+                                ? TextLayoutSystem.ComputeAutoFitScale(
+                                    utf8,
+                                    in *fontPtr,
+                                    baseScale,
+                                    n.Style.TextAutoSize,
+                                    emitMaxWidth,
+                                    emitMaxHeight,
+                                    n.Style.MinFontScale,
+                                    n.Style.MaxFontScale,
+                                    emitMaxLines,
+                                    letterSpacing: 0f,
+                                    lineSpacing: lineSp,
+                                    richTextEnabled: false,
+                                    allowWrap: wantsWrap)
+                                : baseScale;
+
+                            int displayCaretByte = n.CaretBytePos;
+                            int imeCursorByteInComp = 0;
+                            if (n.ImeByteLength > 0 && n.ImeStartByte >= 0 && n.ImeStartByte + n.ImeByteLength <= utf8.Length)
+                            {
+                                ReadOnlySpan<byte> compUtf8 = utf8.Slice(n.ImeStartByte, n.ImeByteLength);
+                                imeCursorByteInComp = n.ImeCursorChars >= 0
+                                    ? Utf8ByteOffsetForCodepointIndex(compUtf8, n.ImeCursorChars)
+                                    : n.ImeByteLength;
+                                displayCaretByte = n.ImeStartByte + imeCursorByteInComp;
+                            }
+
+                            TextCaretLayoutResult caretRes = TextLayoutSystem.MeasureCaretPositionUtf8(
+                                utf8,
+                                displayCaretByte,
+                                in *fontPtr,
+                                effScale,
+                                maxWidth: wantsWrap ? innerW : 0f,
+                                alignH: n.Style.TextAlignH,
+                                alignV: n.Style.TextAlignV,
+                                letterSpacing: 0f,
+                                lineSpacing: lineSp);
+
+                            ui.FocusedTextInputRect = n.ResolvedRect;
+                            ui.FocusedTextInputCaretPos = new Vec2(textX + caretRes.CaretX, textY + caretRes.CaretY);
+
+                            Vec4 boxClip = n.HasResolvedClip != 0
+                                ? IntersectRect(in n.ResolvedClip, in n.ResolvedRect)
+                                : n.ResolvedRect;
+                            SpriteRegionData solid = default;
+
+                            if (n.ImeByteLength > 0 && n.ImeStartByte >= 0 && n.ImeStartByte + n.ImeByteLength <= utf8.Length)
+                            {
+                                TextCaretLayoutResult imeStartRes = TextLayoutSystem.MeasureCaretPositionUtf8(
+                                    utf8,
+                                    n.ImeStartByte,
+                                    in *fontPtr,
+                                    effScale,
+                                    maxWidth: wantsWrap ? innerW : 0f,
+                                    alignH: n.Style.TextAlignH,
+                                    alignV: n.Style.TextAlignV,
+                                    letterSpacing: 0f,
+                                    lineSpacing: lineSp);
+                                TextCaretLayoutResult imeEndRes = TextLayoutSystem.MeasureCaretPositionUtf8(
+                                    utf8,
+                                    n.ImeStartByte + n.ImeByteLength,
+                                    in *fontPtr,
+                                    effScale,
+                                    maxWidth: wantsWrap ? innerW : 0f,
+                                    alignH: n.Style.TextAlignH,
+                                    alignV: n.Style.TextAlignV,
+                                    letterSpacing: 0f,
+                                    lineSpacing: lineSp);
+
+                                ColorF imeUnderlineCol = n.Style.AccentColor.A > 0.01f
+                                    ? n.Style.AccentColor
+                                    : new ColorF(0.35f, 0.85f, 1f, 1f);
+
+                                if (imeStartRes.LineIndex == imeEndRes.LineIndex)
+                                {
+                                    float ulW = DetMath.Max(4f, imeEndRes.CaretX - imeStartRes.CaretX);
+                                    Vec4 ulRect = new Vec4(textX + imeStartRes.CaretX, textY + imeStartRes.LineBottomY, ulW, 2f);
+                                    EmitPooledSprite(
+                                        ref ui,
+                                        ref world,
+                                        uiScene,
+                                        ref spriteUsed,
+                                        in ulRect,
+                                        1,
+                                        in boxClip,
+                                        in solid,
+                                        imeUnderlineCol,
+                                        (short)(order + 2));
+                                }
+                                else
+                                {
+                                    float firstLineW = DetMath.Max(4f, (innerX + innerW) - (textX + imeStartRes.CaretX));
+                                    Vec4 ulFirst = new Vec4(textX + imeStartRes.CaretX, textY + imeStartRes.LineBottomY, firstLineW, 2f);
+                                    EmitPooledSprite(
+                                        ref ui,
+                                        ref world,
+                                        uiScene,
+                                        ref spriteUsed,
+                                        in ulFirst,
+                                        1,
+                                        in boxClip,
+                                        in solid,
+                                        imeUnderlineCol,
+                                        (short)(order + 2));
+
+                                    float lastLineW = DetMath.Max(4f, (textX + imeEndRes.CaretX) - innerX);
+                                    Vec4 ulLast = new Vec4(innerX, textY + imeEndRes.LineBottomY, lastLineW, 2f);
+                                    EmitPooledSprite(
+                                        ref ui,
+                                        ref world,
+                                        uiScene,
+                                        ref spriteUsed,
+                                        in ulLast,
+                                        1,
+                                        in boxClip,
+                                        in solid,
+                                        imeUnderlineCol,
+                                        (short)(order + 2));
+                                }
+
+                                // Highlight active IME conversion clause when SDL reports selection length > 0
+                                if (n.ImeSelectionLengthChars > 0)
+                                {
+                                    ReadOnlySpan<byte> compUtf8 = utf8.Slice(n.ImeStartByte, n.ImeByteLength);
+                                    int selStartCp = n.ImeCursorChars >= 0 ? n.ImeCursorChars : 0;
+                                    int selStartByte = n.ImeStartByte + Utf8ByteOffsetForCodepointIndex(compUtf8, selStartCp);
+                                    int selEndByte = n.ImeStartByte + Utf8ByteOffsetForCodepointIndex(compUtf8, selStartCp + n.ImeSelectionLengthChars);
+                                    if (selEndByte > selStartByte)
+                                    {
+                                        TextCaretLayoutResult selStartRes = TextLayoutSystem.MeasureCaretPositionUtf8(
+                                            utf8,
+                                            selStartByte,
+                                            in *fontPtr,
+                                            effScale,
+                                            maxWidth: wantsWrap ? innerW : 0f,
+                                            alignH: n.Style.TextAlignH,
+                                            alignV: n.Style.TextAlignV,
+                                            letterSpacing: 0f,
+                                            lineSpacing: lineSp);
+                                        TextCaretLayoutResult selEndRes = TextLayoutSystem.MeasureCaretPositionUtf8(
+                                            utf8,
+                                            selEndByte,
+                                            in *fontPtr,
+                                            effScale,
+                                            maxWidth: wantsWrap ? innerW : 0f,
+                                            alignH: n.Style.TextAlignH,
+                                            alignV: n.Style.TextAlignV,
+                                            letterSpacing: 0f,
+                                            lineSpacing: lineSp);
+
+                                        if (selStartRes.LineIndex == selEndRes.LineIndex)
+                                        {
+                                            float selW = DetMath.Max(4f, selEndRes.CaretX - selStartRes.CaretX);
+                                            Vec4 selRect = new Vec4(textX + selStartRes.CaretX, textY + selStartRes.LineBottomY, selW, 3.5f);
+                                            EmitPooledSprite(
+                                                ref ui,
+                                                ref world,
+                                                uiScene,
+                                                ref spriteUsed,
+                                                in selRect,
+                                                1,
+                                                in boxClip,
+                                                in solid,
+                                                n.Style.FocusedBorderColor.A > 0.01f ? n.Style.FocusedBorderColor : ColorF.White,
+                                                (short)(order + 2));
+                                        }
+                                    }
+                                }
+                            }
+
+                            bool showCaret = ((int)(ui.CaretBlinkClock * 2f) & 1) == 0;
+                            if (showCaret)
+                            {
+                                float caretH = DetMath.Max(8f, caretRes.LineTopY - caretRes.LineBottomY);
+                                Vec4 caretRect = new Vec4(
+                                    textX + caretRes.CaretX,
+                                    textY + caretRes.LineBottomY,
+                                    2f,
+                                    caretH);
+                                ColorF caretCol = n.Style.TextColor.A > 0.01f ? n.Style.TextColor : ColorF.White;
+                                EmitPooledSprite(
+                                    ref ui,
+                                    ref world,
+                                    uiScene,
+                                    ref spriteUsed,
+                                    in caretRect,
+                                    1,
+                                    in boxClip,
+                                    in solid,
+                                    caretCol,
+                                    (short)(order + 2));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1027,6 +1350,13 @@ public static unsafe class UiSystem
                 td->Visible = 0;
                 td->CustomShader = ShaderHandle.Invalid;
                 td->CustomParams = default;
+                td->AutoSizeMode = TextAutoSizeMode.None;
+                td->OverflowMode = TextOverflowMode.Overflow;
+                td->MaxWidth = 0f;
+                td->MaxHeight = 0f;
+                td->MinFontScale = 0f;
+                td->MaxFontScale = 0f;
+                td->MaxLines = 0;
             }
         }
     }
@@ -1170,6 +1500,49 @@ public static unsafe class UiSystem
         ui.Nodes[nodeIdx].TextByteLength = utf8.Length;
     }
 
+    private static void StageUtf8WithImeComposition(
+        ref UiContext ui,
+        int nodeIdx,
+        ReadOnlySpan<byte> beforeCaret,
+        ReadOnlySpan<byte> imeComposition,
+        ReadOnlySpan<byte> afterCaret,
+        short imeCursorChars,
+        short imeSelectionLengthChars)
+    {
+        int totalLen = beforeCaret.Length + imeComposition.Length + afterCaret.Length;
+        if (totalLen <= 0 || ui.FrameTextUsed + totalLen > ui.FrameTextCapacity)
+        {
+            StageUtf8Bytes(ref ui, nodeIdx, beforeCaret);
+            return;
+        }
+
+        int offset = ui.FrameTextUsed;
+        byte* dst = ui.FrameTextBytes + offset;
+        if (!beforeCaret.IsEmpty)
+        {
+            beforeCaret.CopyTo(new Span<byte>(dst, beforeCaret.Length));
+        }
+
+        if (!imeComposition.IsEmpty)
+        {
+            imeComposition.CopyTo(new Span<byte>(dst + beforeCaret.Length, imeComposition.Length));
+        }
+
+        if (!afterCaret.IsEmpty)
+        {
+            afterCaret.CopyTo(new Span<byte>(dst + beforeCaret.Length + imeComposition.Length, afterCaret.Length));
+        }
+
+        ui.FrameTextUsed += totalLen;
+        ref UiNodeData node = ref ui.Nodes[nodeIdx];
+        node.TextOffset = offset;
+        node.TextByteLength = totalLen;
+        node.ImeStartByte = beforeCaret.Length;
+        node.ImeByteLength = imeComposition.Length;
+        node.ImeCursorChars = imeCursorChars;
+        node.ImeSelectionLengthChars = imeSelectionLengthChars;
+    }
+
     private static void MeasureNodeTextIntrinsic(ref UiContext ui, int nodeIdx, in AssetRegistry assets)
     {
         ref UiNodeData n = ref ui.Nodes[nodeIdx];
@@ -1186,20 +1559,43 @@ public static unsafe class UiSystem
         }
 
         float scale = n.Style.FontScale > 1e-4f ? n.Style.FontScale : 0.45f;
-        float maxW = 0f;
-        if (n.Style.WrapText != 0 && n.Style.Width.Mode == UiSizingMode.Fixed)
-        {
-            maxW = DetMath.Max(1f, n.Style.Width.Value - n.Style.Padding.Left - n.Style.Padding.Right);
-        }
+        float lineSp = n.Style.LineSpacing > 0f ? n.Style.LineSpacing : 1.15f;
+        bool wantsWrap = n.Style.WrapText != 0 || n.Style.Multiline != 0;
+        float fixedInnerW = n.Style.Width.Mode == UiSizingMode.Fixed
+            ? DetMath.Max(1f, n.Style.Width.Value - n.Style.Padding.Left - n.Style.Padding.Right)
+            : 0f;
+        float fixedInnerH = n.Style.Height.Mode == UiSizingMode.Fixed
+            ? DetMath.Max(1f, n.Style.Height.Value - n.Style.Padding.Bottom - n.Style.Padding.Top)
+            : 0f;
 
         ReadOnlySpan<byte> utf8 = new ReadOnlySpan<byte>(ui.FrameTextBytes + n.TextOffset, n.TextByteLength);
+        if (n.Style.TextAutoSize != TextAutoSizeMode.None && (fixedInnerW > 0f || fixedInnerH > 0f))
+        {
+            int maxL = n.Style.MaxLines > 0 ? n.Style.MaxLines : (!wantsWrap ? 1 : 0);
+            scale = TextLayoutSystem.ComputeAutoFitScale(
+                utf8,
+                in *font,
+                scale,
+                n.Style.TextAutoSize,
+                fixedInnerW,
+                fixedInnerH,
+                n.Style.MinFontScale,
+                n.Style.MaxFontScale,
+                maxL,
+                letterSpacing: 0f,
+                lineSpacing: lineSp,
+                richTextEnabled: n.Style.RichTextEnabled != 0,
+                allowWrap: wantsWrap);
+        }
+
+        float maxW = wantsWrap ? fixedInnerW : 0f;
         TextMeasureResult res = TextLayoutSystem.MeasureTextUtf8(
             utf8,
             in *font,
             scale,
             maxWidth: maxW,
             letterSpacing: 0f,
-            lineSpacing: n.Style.LineSpacing > 0f ? n.Style.LineSpacing : 1.15f,
+            lineSpacing: lineSp,
             richTextEnabled: n.Style.RichTextEnabled != 0);
 
         n.IntrinsicSize = new Vec2(
@@ -1573,9 +1969,15 @@ public static unsafe class UiSystem
         bool activeTextInput = focusedNode >= 0 && ui.Nodes[focusedNode].Kind == UiNodeKind.TextInput;
         bool activeSlider = focusedNode >= 0 && ui.Nodes[focusedNode].Kind == UiNodeKind.Slider;
 
-        // Tab / Shift+Tab linear cycling always works
+        // Tab / Shift+Tab linear cycling (suppressed while active TextInput has live IME composition so IME candidate Tab works)
         if (input.IsKeyPressed(KeyCode.Tab))
         {
+            if (activeTextInput && input.SuppressEditingKeysForIme)
+            {
+                ui.ConsumedKeyboard = 1;
+                return;
+            }
+
             bool reverse = input.IsKeyDown(KeyCode.LeftShift) || input.IsKeyDown(KeyCode.RightShift);
             int nextIdx = FindLinearFocusable(in ui, focusedNode, reverse ? -1 : 1);
             if (nextIdx >= 0)
@@ -1918,6 +2320,8 @@ public static unsafe class UiSystem
         in UiStyle style,
         ColorF color,
         float maxWidth,
+        float maxHeight,
+        int maxLines,
         byte hasClip,
         in Vec4 clipRect,
         short overlayOrder)
@@ -1983,6 +2387,16 @@ public static unsafe class UiSystem
         td->FontScale = style.FontScale > 1e-4f ? style.FontScale : 0.45f;
         td->LineSpacing = style.LineSpacing > 0f ? style.LineSpacing : 1.15f;
         td->MaxWidth = maxWidth;
+        td->MaxHeight = maxHeight;
+        td->MinFontScale = style.MinFontScale > 0f ? style.MinFontScale : 0f;
+        td->MaxFontScale = style.MaxFontScale > 0f ? style.MaxFontScale : 0f;
+        td->MaxLines = maxLines > 0 ? maxLines : 0;
+        td->AutoSizeMode = (byte)style.TextAutoSize <= (byte)TextAutoSizeMode.BestFit
+            ? style.TextAutoSize
+            : TextAutoSizeMode.None;
+        td->OverflowMode = (byte)style.TextOverflow <= (byte)TextOverflowMode.Ellipsis
+            ? style.TextOverflow
+            : TextOverflowMode.Overflow;
         td->AlignH = style.TextAlignH;
         td->AlignV = style.TextAlignV;
         td->Color = color;
@@ -2117,23 +2531,14 @@ public static unsafe class UiSystem
             return 0;
         }
 
-        int len = insert.Length;
-        if (len > avail)
-        {
-            len = avail;
-            int minLen = len > 3 ? len - 3 : 0;
-            while (len > minLen && (insert[len] & 0xC0) == 0x80)
-            {
-                len--;
-            }
-        }
-
+        int len = insert.Length > avail ? avail : insert.Length;
+        len = TrimUtf8SpanToCompleteRunes(insert, len);
         if (len <= 0)
         {
             return 0;
         }
 
-        int clampedPos = Math.Clamp(pos, 0, buf.Length);
+        int clampedPos = ClampAndSnapUtf8Caret(in buf, pos);
         int tail = buf.Length - clampedPos;
         for (int i = tail - 1; i >= 0; i--)
         {
@@ -2147,5 +2552,216 @@ public static unsafe class UiSystem
 
         buf.Length += len;
         return len;
+    }
+
+    private static int TrimUtf8SpanToCompleteRunes(ReadOnlySpan<byte> utf8, int maxLen)
+    {
+        int end = maxLen < utf8.Length ? maxLen : utf8.Length;
+        if (end <= 0)
+        {
+            return 0;
+        }
+
+        int minSearch = end > 4 ? end - 4 : 0;
+        int idx = end - 1;
+        while (idx >= minSearch && (utf8[idx] & 0xC0) == 0x80)
+        {
+            idx--;
+        }
+
+        if (idx < minSearch)
+        {
+            return minSearch;
+        }
+
+        byte lead = utf8[idx];
+        int expected;
+        if ((lead & 0x80) == 0)
+        {
+            expected = 1;
+        }
+        else if ((lead & 0xE0) == 0xC0)
+        {
+            expected = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expected = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expected = 4;
+        }
+        else
+        {
+            return idx;
+        }
+
+        int actual = end - idx;
+        if (actual < expected)
+        {
+            return idx;
+        }
+
+        if (actual > expected)
+        {
+            return idx + expected;
+        }
+
+        return end;
+    }
+
+    private static int FilterTypedUtf8(ReadOnlySpan<byte> src, Span<byte> dst, bool allowNewlines)
+    {
+        int outLen = 0;
+        int i = 0;
+        while (i < src.Length && outLen < dst.Length)
+        {
+            byte b = src[i];
+            if (b == (byte)'\r')
+            {
+                if (i + 1 < src.Length && src[i + 1] == (byte)'\n')
+                {
+                    i++;
+                }
+
+                if (allowNewlines)
+                {
+                    dst[outLen++] = (byte)'\n';
+                }
+
+                i++;
+                continue;
+            }
+
+            if (b == (byte)'\n')
+            {
+                if (allowNewlines)
+                {
+                    dst[outLen++] = (byte)'\n';
+                }
+
+                i++;
+                continue;
+            }
+
+            if (b < 0x20 || b == 0x7F)
+            {
+                i++;
+                continue;
+            }
+
+            dst[outLen++] = b;
+            i++;
+        }
+
+        return TrimUtf8SpanToCompleteRunes(dst, outLen);
+    }
+
+    private static int Utf8ByteOffsetForCodepointIndex(ReadOnlySpan<byte> utf8, int codepointIndex)
+    {
+        if (codepointIndex <= 0 || utf8.IsEmpty)
+        {
+            return 0;
+        }
+
+        int bytePos = 0;
+        int cpCount = 0;
+        while (bytePos < utf8.Length && cpCount < codepointIndex)
+        {
+            bytePos++;
+            while (bytePos < utf8.Length && (utf8[bytePos] & 0xC0) == 0x80)
+            {
+                bytePos++;
+            }
+
+            cpCount++;
+        }
+
+        return bytePos;
+    }
+
+    private static int FindLineStart(in FixedString256 buf, int bytePos)
+    {
+        ReadOnlySpan<byte> s = buf.AsUtf8Span();
+        int p = Math.Clamp(bytePos, 0, s.Length);
+        while (p > 0 && s[p - 1] != (byte)'\n')
+        {
+            p--;
+        }
+
+        return p;
+    }
+
+    private static int FindLineEnd(in FixedString256 buf, int bytePos)
+    {
+        ReadOnlySpan<byte> s = buf.AsUtf8Span();
+        int p = Math.Clamp(bytePos, 0, s.Length);
+        while (p < s.Length && s[p] != (byte)'\n')
+        {
+            p++;
+        }
+
+        return p;
+    }
+
+    private static int MoveCaretVerticalLine(in FixedString256 buf, int bytePos, int lineDelta)
+    {
+        ReadOnlySpan<byte> s = buf.AsUtf8Span();
+        int p = ClampAndSnapUtf8Caret(in buf, bytePos);
+        int curStart = FindLineStart(in buf, p);
+        int curEnd = FindLineEnd(in buf, p);
+
+        // Count Unicode codepoints (runes) from curStart to p so CJK & Latin columns align cleanly
+        int colRunes = 0;
+        int scan = curStart;
+        while (scan < p)
+        {
+            scan++;
+            while (scan < p && (s[scan] & 0xC0) == 0x80)
+            {
+                scan++;
+            }
+
+            colRunes++;
+        }
+
+        int targetStart;
+        int targetEnd;
+        if (lineDelta < 0)
+        {
+            if (curStart <= 0)
+            {
+                return 0;
+            }
+
+            targetEnd = curStart - 1;
+            targetStart = FindLineStart(in buf, targetEnd);
+        }
+        else
+        {
+            if (curEnd >= s.Length)
+            {
+                return s.Length;
+            }
+
+            targetStart = curEnd + 1;
+            targetEnd = FindLineEnd(in buf, targetStart);
+        }
+
+        int dst = targetStart;
+        int walked = 0;
+        while (dst < targetEnd && walked < colRunes)
+        {
+            dst++;
+            while (dst < targetEnd && (s[dst] & 0xC0) == 0x80)
+            {
+                dst++;
+            }
+
+            walked++;
+        }
+
+        return dst;
     }
 }

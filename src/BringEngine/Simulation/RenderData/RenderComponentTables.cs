@@ -96,6 +96,25 @@ public enum TextAlignmentV : byte
     Top = 0, Middle = 1, Bottom = 2
 }
 
+/// <summary>
+/// Opt-in localization text auto-resize / auto-fit mode (None = fixed FontScale, backwards compatible default).
+/// </summary>
+public enum TextAutoSizeMode : byte
+{
+    None = 0,         // Fixed FontScale (default)
+    ShrinkToFit = 1,  // Shrink FontScale (never larger than FontScale) until text fits MaxWidth / MaxHeight / MaxLines
+    BestFit = 2,      // Shrink or grow FontScale within [MinFontScale..MaxFontScale] to best fill MaxWidth / MaxHeight / MaxLines
+}
+
+/// <summary>
+/// Opt-in text overflow behavior when content exceeds MaxLines / MaxHeight / MaxWidth bounds.
+/// </summary>
+public enum TextOverflowMode : byte
+{
+    Overflow = 0,     // Allow overflow / rely on clip rect (default)
+    Ellipsis = 1,     // Truncate excess lines/characters cleanly with "..." at UTF-8 codepoint boundaries
+}
+
 [Flags]
 public enum TextAnimFlags : uint
 {
@@ -167,6 +186,14 @@ public struct TextData
     // Optional camera-space scissor clip rect (x, y, width, height) in UI Y-up pixels
     public Vec4 ClipRect;
     public byte HasClipRect;
+
+    // Optional opt-in localization auto-fit / auto-resize & overflow truncation (0 = disabled by default)
+    public float MaxHeight;         // > 0 constrains vertical size for AutoSizeMode & Ellipsis truncation
+    public float MinFontScale;      // Minimum scale for AutoSizeMode (<= 0 defaults to 10% of FontScale)
+    public float MaxFontScale;      // Maximum scale for BestFit (<= 0 auto-derives upper bound from box or FontScale)
+    public int MaxLines;            // > 0 limits maximum rendered lines and constrains AutoSizeMode
+    public TextAutoSizeMode AutoSizeMode;
+    public TextOverflowMode OverflowMode;
 }
 
 /// <summary>
@@ -1062,6 +1089,37 @@ public static unsafe class RenderComponentSystem
 
         txt->HasClipRect = (byte)(enabled ? 1 : 0);
         txt->ClipRect = enabled ? clipRect : default;
+        return true;
+    }
+
+    public static bool SetTextAutoSize(
+        ref RenderComponentTables t,
+        TextHandle h,
+        TextAutoSizeMode autoSizeMode,
+        float maxWidth = 0f,
+        float maxHeight = 0f,
+        float minFontScale = 0f,
+        float maxFontScale = 0f,
+        int maxLines = 0,
+        TextOverflowMode overflowMode = TextOverflowMode.Overflow)
+    {
+        TextData* txt = TryGetText(in t, h);
+        if (txt == null)
+        {
+            return false;
+        }
+
+        txt->AutoSizeMode = (byte)autoSizeMode <= (byte)TextAutoSizeMode.BestFit
+            ? autoSizeMode
+            : TextAutoSizeMode.None;
+        txt->OverflowMode = (byte)overflowMode <= (byte)TextOverflowMode.Ellipsis
+            ? overflowMode
+            : TextOverflowMode.Overflow;
+        txt->MaxWidth = float.IsFinite(maxWidth) && maxWidth > 0f ? maxWidth : 0f;
+        txt->MaxHeight = float.IsFinite(maxHeight) && maxHeight > 0f ? maxHeight : 0f;
+        txt->MinFontScale = float.IsFinite(minFontScale) && minFontScale > 0f ? minFontScale : 0f;
+        txt->MaxFontScale = float.IsFinite(maxFontScale) && maxFontScale > 0f ? maxFontScale : 0f;
+        txt->MaxLines = maxLines > 0 ? maxLines : 0;
         return true;
     }
 

@@ -145,6 +145,14 @@ public struct UiStyle
     public Vec4 ShaderParams;
     public SpriteBlendMode BlendMode;
 
+    // Optional opt-in localization text auto-fit, overflow truncation & multiline text input (0 = disabled by default)
+    public TextAutoSizeMode TextAutoSize;
+    public TextOverflowMode TextOverflow;
+    public float MinFontScale;
+    public float MaxFontScale;
+    public int MaxLines;
+    public byte Multiline; // 1 = multiline TextInput (Enter inserts newline, wraps CJK/Latin text)
+
     public static UiStyle DefaultContainer() => new UiStyle
     {
         Direction = UiLayoutDirection.Column,
@@ -286,6 +294,10 @@ public struct UiNodeData
     public byte IsPressed;
     public byte IsFocused;
     public int CaretBytePos;
+    public int ImeStartByte;              // Byte offset inside staged TextBytes where live IME composition starts
+    public int ImeByteLength;             // Byte length of live IME composition inside staged TextBytes (0 = none)
+    public short ImeCursorChars;          // IME composition cursor in Unicode codepoints (-1 if unset)
+    public short ImeSelectionLengthChars; // IME composition selected clause length in Unicode codepoints (-1 if unset)
     public SpriteRegionData ImageRegion;
     public ColorF ImageTint;
 }
@@ -344,7 +356,10 @@ public unsafe struct UiContext
     public byte ConsumedMouse;
     public byte ConsumedKeyboard;
     public byte WantsOsTextInput;
+    public byte WantsMultilineTextInput;  // 1 when focused TextInput has Style.Multiline != 0
     public byte FocusNavActive; // 1 once keyboard/gamepad focus navigation is used
+    public Vec4 FocusedTextInputRect;     // Resolved virtual UI Y-up rect (x, y, w, h) of focused TextInput (for OS IME)
+    public Vec2 FocusedTextInputCaretPos; // Resolved virtual UI Y-up caret position (x, y) inside focused TextInput
 
     // Reusable UI render pool in EngineWorld (0 entity churn per frame!)
     public TextureHandle WhiteTexture;

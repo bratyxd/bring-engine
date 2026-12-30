@@ -49,7 +49,8 @@ Bring Engine includes a **Zero-OOP, Zero-GC, immediate-mode Flexbox-lite UI layo
   - `UiStyle.DefaultProgressBar(float width = 200f, float height = 16f)` — Fixed-size bar with `2px` padding, dark track `BackgroundColor`, and cyan fill `AccentColor`.
 - **9-Slice Atlas Backgrounds & `SliceScale`**: Assign an atlas `SpriteRegionData` (with `SliceBorders`) to `UiStyle.BackgroundRegion` (or `UiSystem.Image`) — `SyncToWorld` automatically emits a single-draw-call `SpriteDrawMode.Sliced` sprite tinted by `BackgroundColor` / `HoverColor` / `PressedColor`. Set `UiStyle.SliceScale` (default `1f`, serialized as `"sliceScale"` in `.ui.json`) to scale 9-slice border thickness (e.g., `0.5f` for 2× HD sprites, or `widgetHeight / sourceHeight`).
 - **Custom UI Shaders, Parameters & Blend Modes**: `UiStyle` includes `CustomShader` (`ShaderHandle`), `TextCustomShader` (`ShaderHandle`), `ShaderParams` (`Vec4`), and `BlendMode` (`SpriteBlendMode`: `AlphaBlend` *(default)*, `AlphaCutout`, `Additive`). In declarative `.ui.json` layouts, author node-level `"shader"` / `"textShader"` (`UiLayoutNodeData.ShaderName` / `TextShaderName`) and style-level `"shaderParams": [x, y, z, w]` / `"blendMode"`. Register Bring Engine's 4 reusable built-in UI shaders (`BuiltInUiShaders`: `"builtin/ui_rounded_panel"`, `"builtin/ui_sheen"`, `"builtin/ui_radial_fill"`, `"builtin/ui_gradient"`) once at startup via `ShaderSystem.RegisterBuiltInUiShaders(in gpu, ref world.Assets)` (and any custom `InstancedQuad` shaders via `AssetSystem.RegisterShader`). `UiLayoutSystem.Render` resolves shader keys with **0 GC** via `AssetSystem.TryFindShader`, and `UiSystem.SyncToWorld` forwards them to `SpriteData`/`TextData` while explicitly resetting `CustomShader = ShaderHandle.Invalid`, `CustomParams = default`, and `BlendMode = SpriteBlendMode.AlphaBlend` on auxiliary widgets (focus bar, progress/slider fill/knob, toggle box) and recycled/unused pool slots so shaders never leak across frames. See [`31-html-ui-import-and-shaders.md`](31-html-ui-import-and-shaders.md) for shader parameter tables, custom HLSL templates, and HTML/CSS Flexbox UI importing.
-- **Flags (`byte`)**: `RichTextEnabled`, `WrapText`, `ClipChildren`, `BlockPointer`, `Disabled`.
+- **Localization Auto-Fit, Ellipsis & Multiline Input**: `UiStyle` exposes `TextAutoSize` (`TextAutoSizeMode`: `None` *(default)*, `ShrinkToFit`, `BestFit`), `TextOverflow` (`TextOverflowMode`: `Overflow` *(default)*, `Ellipsis`), `MinFontScale`, `MaxFontScale`, `MaxLines`, and `Multiline` (`byte`, `1` for multiline `TextInput`). In declarative `.ui.json` files (`UiLayoutAsset`), author these inside `"style"` as `"autoSize"`, `"overflow"`, `"minFontScale"`, `"maxFontScale"`, `"maxLines"`, and `"multiline"` (omitted fields default to disabled for full backwards compatibility). When `TextAutoSize != None` or `TextOverflow == Ellipsis` on a non-wrapping button/label (`WrapText == 0`, `MaxLines == 0`), `UiSystem.SyncToWorld` automatically keeps text on 1 line (`MaxLines = 1`) and fits/truncates cleanly inside the widget's padded inner box.
+- **Flags (`byte`)**: `RichTextEnabled`, `WrapText`, `ClipChildren`, `BlockPointer`, `Disabled`, `Multiline`.
 
 ---
 
@@ -188,18 +189,32 @@ bool blockGameplayMouse = ui->ConsumedMouse != 0;
 bool blockGameplayKeys = ui->ConsumedKeyboard != 0;
 ```
 
-### Main-Thread OS Text Input Sync
-When a `TextInput` widget is focused, `ui->WantsOsTextInput` is set to `1` (clicking outside or pressing `Escape` / `GamepadButton.East` blurs it and resets `WantsOsTextInput` to `0`). Toggle SDL text input on the **Main Thread**:
+### Main-Thread OS Text Input & CJK IME Positioning Sync
+When a `TextInput` or `MultilineTextInput` widget is focused, `ui->WantsOsTextInput` is set to `1` (plus `ui->WantsMultilineTextInput` when `Multiline != 0`), and `ui->FocusedTextInputRect` / `ui->FocusedTextInputCaretPos` hold the active widget's virtual UI rect and live caret position (clicking outside or pressing `Escape` / `GamepadButton.East` while not IME-composing blurs it and resets `WantsOsTextInput` to `0`). Toggle SDL text input and anchor the OS IME candidate popup on the **Main Thread**:
 ```csharp
-if (ui->WantsOsTextInput != 0 && !osTextInputActive)
+if (ui->WantsOsTextInput != 0)
 {
-    PlatformSystem.StartTextInput(ref window);
-    osTextInputActive = true;
+    bool multiline = ui->WantsMultilineTextInput != 0;
+    if (!osTextInputActive || osTextInputMultiline != multiline)
+    {
+        PlatformSystem.StartTextInput(ref window, multiline);
+        osTextInputActive = true;
+        osTextInputMultiline = multiline;
+    }
+
+    PlatformSystem.SetTextInputAreaFromUiRect(
+        ref window,
+        in ui->FocusedTextInputRect,
+        ui->FocusedTextInputCaretPos.X,
+        virtualW,
+        virtualH);
 }
-else if (ui->WantsOsTextInput == 0 && osTextInputActive)
+else if (osTextInputActive)
 {
+    PlatformSystem.ClearTextInputArea(ref window);
     PlatformSystem.StopTextInput(ref window);
     osTextInputActive = false;
+    osTextInputMultiline = false;
 }
 ```
 
@@ -220,7 +235,8 @@ else if (ui->WantsOsTextInput == 0 && osTextInputActive)
 | `Toggle` | `bool Toggle(ref UiContext ui, StringId id, ReadOnlySpan<char> label, ref bool isChecked, in UiStyle style, in AssetRegistry assets)` — Focusable checkbox; toggles `isChecked` and returns `true` when changed. |
 | `Slider` | `bool Slider(ref UiContext ui, StringId id, ref float value, float minValue, float maxValue, in UiStyle style, in InputState input, float keyboardStep = 0.05f)` — Horizontal slider supporting mouse drag and `Left`/`Right`/`DPadLeft`/`DPadRight` adjustment when focused; returns `true` when changed. |
 | `ProgressBar` | `int ProgressBar(ref UiContext ui, StringId id, float progress01, in UiStyle style)` — Non-interactive progress bar clamped to `[0..1]` filled with `Style.AccentColor`. |
-| `TextInput` | `bool TextInput(ref UiContext ui, StringId id, ref FixedString256 buffer, in UiStyle style, in InputState input, in AssetRegistry assets)` — Single-line UTF-8 text editor (Left/Right/Home/End, Backspace/Delete by full UTF-8 rune, OS text input, automatic caret snapping to valid UTF-8 leading byte); returns `true` when modified. |
+| `TextInput` | `bool TextInput(ref UiContext ui, StringId id, ref FixedString256 buffer, in UiStyle style, in InputState input, in AssetRegistry assets)` — Single-line or multiline (`style.Multiline = 1`) UTF-8 text editor (Left/Right/Home/End + Up/Down & Enter newline in multiline mode, Backspace/Delete by full UTF-8 rune, rune-boundary truncation safety, live inline CJK IME composition rendering with underline & clause highlight, blinking caret, `SuppressEditingKeysForIme` protection so Backspace/Enter/Escape never corrupt committed text during IME composition); returns `true` when committed text is modified. |
+| `MultilineTextInput` | `bool MultilineTextInput(ref UiContext ui, StringId id, ref FixedString256 buffer, in UiStyle style, in InputState input, in AssetRegistry assets)` — Convenience wrapper enabling `Multiline = 1` and CJK-aware `WrapText = 1` on `TextInput`. |
 | `EndFrameAndLayout` | `void EndFrameAndLayout(ref UiContext ui, in InputState input)` — Runs 2-pass layout, evicts stale `WidgetStates` when needed, persists hit-test state, and runs keyboard/gamepad focus navigation. |
 | `SyncToWorld` | `void SyncToWorld(ref UiContext ui, ref EngineWorld world, SceneId uiScene)` — Updates pooled `SpriteData`/`TextData` entities on `EngineWorld` and hides unused pool slots (`Visible = 0`). |
 | `ClearWorldPool` | `void ClearWorldPool(ref UiContext ui, ref EngineWorld world)` — Destroys all pooled UI entities on `EngineWorld` and resets pool counters. |

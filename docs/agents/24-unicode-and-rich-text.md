@@ -1,6 +1,6 @@
-# Agent Guide 24 — Unicode Dynamic SDF Fonts, Long Text, Rich Text & `MeasureText`
+# Agent Guide 24 — Unicode & CJK SDF Fonts, Auto-Resize, Kinsoku Wrapping, Long Text, Rich Text & `MeasureText`
 
-Bring Engine's SDF text system supports **full UTF-8 / Unicode dynamic glyph baking**, **arbitrary-length text (> 252 bytes)**, **zero-GC inline rich-text markup**, and **exact bounding-box measurement (`MeasureText` / `MeasureTextUtf8`)** — all while preserving 0 GC allocations in hot render loops and race-free 2-thread execution.
+Bring Engine's SDF text system supports **full UTF-8 / Unicode & CJK dynamic glyph baking**, **Japanese & Simplified Chinese multiline wrapping with Kinsoku Shori**, **opt-in localization text auto-resize / auto-fit (`ShrinkToFit` / `BestFit`) and UTF-8-safe ellipsis truncation**, **arbitrary-length text (> 252 bytes)**, **zero-GC inline rich-text markup**, and **exact bounding-box & caret measurement (`MeasureText` / `MeasureTextUtf8` / `MeasureCaretPositionUtf8`)** — all while preserving 0 GC allocations in hot render loops and race-free 2-thread execution.
 
 > See also [`07-text-fonts-and-text-effects.md`](07-text-fonts-and-text-effects.md) for base SDF font baking and static-by-default readability rules.
 
@@ -20,6 +20,29 @@ Bring Engine's SDF text system supports **full UTF-8 / Unicode dynamic glyph bak
 | `UnicodeRange.Greek` | `0x0370..0x03FF` |
 | `UnicodeRange.Cyrillic` | `0x0400..0x04FF` |
 | `UnicodeRange.GeneralPunctuation` | `0x2000..0x206F` |
+| `UnicodeRange.CjkSymbolsAndPunctuation` | `0x3000..0x303F` |
+| `UnicodeRange.Hiragana` | `0x3040..0x309F` |
+| `UnicodeRange.Katakana` | `0x30A0..0x30FF` |
+| `UnicodeRange.HalfwidthAndFullwidthForms` | `0xFF00..0xFFEF` |
+| `UnicodeRange.CjkUnifiedIdeographs` | `0x4E00..0x9FFF` |
+
+### CJK Font Baking Ergonomics (Japanese & Simplified Chinese)
+- **Recommended CJK atlas configuration**: Use `atlasSize: 2048` (`SdfFontLoader.RecommendedCjkAtlasSize`), `pixelSize: 32..40f`, `sdfPadding: 4..6`, and `maxUnicodeGlyphs: 2048..4096` (`SdfFontLoader.RecommendedCjkMaxUnicodeGlyphs`). A `2048×2048` R8 SDF atlas holds ~2,000 CJK glyphs at `36px` while using only 4 MB of VRAM.
+- **Avoid pre-baking all 20,992 codepoints of `CjkUnifiedIdeographs` upfront** unless using a very large atlas: instead, pre-bake compact `CjkSymbolsAndPunctuation`, `Hiragana`, and `Katakana` (~256 glyphs total) and let Kanji/Hanzi bake **dynamically on demand** (or pre-warm your active locale strings via `SdfFontLoader.EnsureTextGlyphs` / `EnsureUtf8Glyphs`).
+- **CJK helper & system fallback**: Use `SdfFontLoader.BakeCjkSdfFromSystemOrFile(...)` (which resolves a bundled CJK `.ttf`/`.ttc` or cross-platform system CJK font via `SdfFontLoader.ResolveCjkTtfPath`, pre-bakes Kana + CJK punctuation, and falls back gracefully if no CJK system font is installed):
+
+```csharp
+FontHandle cjkFont = SdfFontLoader.BakeCjkSdfFromSystemOrFile(
+    "Assets/NotoSansCJK-Regular.ttc", // or null to auto-resolve OS CJK font with safe fallback
+    ref *ctx.BundleArena,
+    ref ctx.World->Assets,
+    ctx.Bundle,
+    StringId.Hash("cjk_ui_font"),
+    pixelSize: 36f,
+    atlasSize: SdfFontLoader.RecommendedCjkAtlasSize, // 2048
+    sdfPadding: 4,
+    maxUnicodeGlyphs: SdfFontLoader.RecommendedCjkMaxUnicodeGlyphs); // 4096
+```
 
 ```csharp
 using BringEngine.Assets;
@@ -193,4 +216,57 @@ if (fontPtr != null)
 
 ### Headless / Custom Layout Entry Points
 - `TextLayoutSystem.LayoutTextIntoGlyphs(in TextData td, in FontAssetData font, in TransformTable transforms, in CameraData cam, ref LinearArena scratchArena, ref NativeList<GlyphGpuInstance> outGlyphs)` — read-only inline `TextData.Content` layout using cached glyphs.
-- `TextLayoutSystem.LayoutTextIntoGlyphs(in TextData td, ReadOnlySpan<byte> utf8, FontAssetData* font, AssetRegistry* assets, in TransformTable transforms, in CameraData cam, ref LinearArena scratchArena, ref NativeList<GlyphGpuInstance> outGlyphs, LogState* log = null)` — full UTF-8, long-text, rich-text, and on-demand dynamic Unicode SDF baking entry point (automatically bounds scratch usage to `scratchArena.Remaining` so very long text never triggers `OutOfMemoryException`).
+- `TextLayoutSystem.LayoutTextIntoGlyphs(in TextData td, ReadOnlySpan<byte> utf8, FontAssetData* font, AssetRegistry* assets, in TransformTable transforms, in CameraData cam, ref LinearArena scratchArena, ref NativeList<GlyphGpuInstance> outGlyphs, LogState* log = null)` — full UTF-8, long-text, rich-text, auto-fit, ellipsis, and on-demand dynamic Unicode SDF baking entry point (automatically bounds scratch usage to `scratchArena.Remaining` so very long text never triggers `OutOfMemoryException`).
+- `TextLayoutSystem.MeasureCaretPositionUtf8(ReadOnlySpan<byte> utf8, int caretByteOffset, in FontAssetData font, float fontScale, float maxWidth = 0f, TextAlignmentH alignH = TextAlignmentH.Left, TextAlignmentV alignV = TextAlignmentV.Middle, ...)` — zero-GC exact caret & IME underline layout position across single-line and CJK-wrapped multiline text.
+
+---
+
+## 5. Japanese & Simplified Chinese (CJK) Multiline Wrapping & Kinsoku Shori
+
+Both `TextLayoutSystem.MeasureTextUtf8`, `TextLayoutSystem.LayoutTextIntoGlyphs`, `TextLayoutSystem.MeasureCaretPositionUtf8`, and `UiSystem` share the same zero-GC CJK line-breaking engine:
+
+- **Natural CJK breaking without ASCII spaces (`TextLayoutSystem.IsCjkBreakable`)**: Recognizes CJK Unified Ideographs (`U+4E00..U+9FFF`), Extension A (`U+3400..U+4DBF`), Extension B (`U+20000..U+2A6DF`), Compatibility Ideographs (`U+F900..U+FAFF`), Hiragana (`U+3040..U+309F`), Katakana (`U+30A0..U+30FF` & `U+31F0..U+31FF`), CJK Symbols & Punctuation (`U+3000..U+303F`), Halfwidth/Fullwidth Forms (`U+FF00..U+FFEF`), Bopomofo, and Hangul.
+- **Kinsoku Shori (`IsKinsokuLineStartProhibited` / `IsKinsokuLineEndProhibited` / `CanBreakBetween`)**:
+  - **Prohibited at line start (行頭禁則)**: `。`, `、`, `，`, `．`, `！`, `？`, `）`, `」`, `』`, `】`, `・`, `ー`, `〜`, `…`, small kana (`っ`, `ゃ`, `ゅ`, `ょ`, `ッ`, `ャ`, `ュ`, `ョ`, etc.), and closing ASCII punctuation attached to CJK — pulls the preceding character onto the next line with the punctuation instead of stranding punctuation at column 0.
+  - **Prohibited at line end (行末禁則)**: `（`, `「`, `『`, `【`, `〈`, `《`, `“`, `‘`, `(`, `[`, `{` — moves the opening bracket onto the next line together with the character following it.
+- **Mixed CJK + ASCII preservation**: Words and numbers like `"HPを 120 回復する！"` or `"敵に250ダメージを与えた。"` break cleanly at CJK↔ASCII boundaries while keeping Latin words (`HP`, `PlayStation`) and numbers (`120`, `250`) intact.
+- **Newlines & Rich Text**: `\r\n`, `\n`, and inline `<color=...>` / `<scale=...>` tags carry cleanly across CJK wraps and Kinsoku rollbacks.
+
+---
+
+## 6. Text Auto-Resize / Auto-Fit for Localization & Ellipsis Overflow (0 GC)
+
+Opt in on `TextData` (all fields default to `0` / disabled for 100% backwards compatibility) or via `UiStyle` / `.ui.json`:
+
+| Field / Enum | Values & Meaning |
+|---|---|
+| `TextAutoSizeMode` | `None = 0` *(default)*, `ShrinkToFit = 1` *(shrinks down from `FontScale`, never grows)*, `BestFit = 2` *(shrinks or grows within `[MinFontScale..MaxFontScale]`)* |
+| `TextOverflowMode` | `Overflow = 0` *(default)*, `Ellipsis = 1` *(truncates overflowing text with `"..."` strictly on decoded UTF-8 codepoint boundaries)* |
+| `TextData.MaxWidth` / `MaxHeight` | Target box bounds in scaled world or virtual UI pixel units (`> 0` active) |
+| `TextData.MinFontScale` / `MaxFontScale` | Scale clamp bounds (`MinFontScale <= 0` defaults to 10% of `FontScale`; `MaxFontScale <= 0` auto-derives an upper bound in `BestFit`) |
+| `TextData.MaxLines` | Optional maximum line count (`> 0` limits rendered lines and constrains auto-fit) |
+
+```csharp
+// Handle-safe auto-fit setup on a HUD TextData (0 GC):
+RenderComponentSystem.SetTextAutoSize(
+    ref world.RenderComponents,
+    labelHandle,
+    autoSizeMode: TextAutoSizeMode.ShrinkToFit,
+    maxWidth: 220f,
+    maxHeight: 44f,
+    minFontScale: 0.25f,
+    maxFontScale: 0.65f,
+    maxLines: 2,
+    overflowMode: TextOverflowMode.Ellipsis);
+
+// Direct zero-GC scale calculation (bounded binary search, < 0.5% convergence):
+float fittedScale = TextLayoutSystem.ComputeAutoFitScale(
+    localizedUtf8,
+    in *fontPtr,
+    baseFontScale: 0.55f,
+    mode: TextAutoSizeMode.ShrinkToFit,
+    maxWidth: 220f,
+    maxHeight: 44f,
+    minFontScale: 0.25f,
+    maxLines: 2);
+```
