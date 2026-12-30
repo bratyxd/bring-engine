@@ -42,6 +42,7 @@ public static class Program
         UiLayoutShaderTests.RunAll();
         HtmlUiImportTests.RunAll();
         SafeHandlesAndContentTests.RunAll();
+        LocalizationTests.RunAll();
         AudioStreamingPbrPostFxTests.RunAll(headlessOnly);
         AuthoringDataTests.RunAll(headlessOnly);
         EditorNumericInputTests.RunAll();
