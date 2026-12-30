@@ -154,6 +154,50 @@ LocalizationSystem.FormatUtf8(in loc, StringId.Hash("hud.status"), fmtBuf, named
 - **Escaped braces**: `{{` and `}}` render literal `{` and `}`.
 - **UTF-8-safe truncation**: If `dst` is too small, `FormatUtf8` returns `false` and strictly truncates on a complete UTF-8 codepoint boundary so 3-byte Japanese/Chinese characters are never corrupted.
 
+### Automatic `UiSystem` & `.ui.json` `@loc:<key>` Integration (0 GC)
+
+Bind a persistent `LocalizationTable*` to `UiContext` once via `UiSystem.SetLocalization(ref *ui, locPtr)` (persists across `UiSystem.BeginFrame` calls; call `UiSystem.ClearLocalization(ref *ui)` before disposing or moving the table). Both immediate-mode `UiSystem.Label`/`Button`/`Toggle` widgets and declarative `.ui.json` layouts rendered via `UiLayoutSystem.Render` resolve `"@loc:<key>"` automatically before auto-fit measurement and world sync:
+
+```json
+{
+  "id": "btn_play",
+  "kind": "Button",
+  "text": "@loc:menu.play",
+  "style": {
+    "width": { "mode": "Fixed", "value": 184 },
+    "height": { "mode": "Fixed", "value": 52 },
+    "padding": [12, 6],
+    "fontScale": 0.9,
+    "autoSize": "shrink",
+    "overflow": "ellipsis",
+    "minFontScale": 0.25,
+    "maxLines": 1
+  }
+}
+```
+
+```csharp
+// Startup (allocate LocalizationTable in Persistent arena for a stable pointer):
+LocalizationTable* loc = alloc.Persistent.Alloc<LocalizationTable>(1, 64);
+*loc = LocalizationSystem.Create(activeLocale: "en", fallbackLocale: "en");
+LocalizationSystem.LoadDirectory(ref *loc, "assets/loc", log: log);
+UiSystem.SetLocalization(ref *ui, loc);
+
+// Frame loop (zero extra code — switching locale immediately updates all @loc: widgets & auto-fit scales with 0 GC!):
+UiSystem.BeginFrame(ref *ui, in input, virtualW, virtualH, dt, windowW, windowH);
+UiLayoutSystem.Render(ref *ui, in menuLayout, ref menuState, in input, in world.Assets);
+UiSystem.EndFrameAndLayout(ref *ui, in input);
+UiSystem.SyncToWorld(ref *ui, ref world, uiScene);
+
+// Shutdown (clear binding before disposing table):
+UiSystem.ClearLocalization(ref *ui);
+loc->Dispose();
+```
+
+- **Editable `TextInput` safety**: Live editable `TextInput` user buffers are **never** resolved or mutated even if the user types `"@loc:..."`.
+- **Backwards-compatible & disposed-table safety**: When `ActiveLocalization == null` or points to a disposed table (`IsValid == false`), strings pass through literally without error.
+- **Long localized strings**: Short `"@loc:<key>"` keys in `.ui.json` (`FixedString256`) resolve directly into `UiContext.FrameTextBytes` and `RenderComponentTables.LongTextPool`, supporting localized CJK/Unicode paragraphs larger than 252 UTF-8 bytes with 0 GC.
+
 ---
 
 ## 6. CJK & Unicode SDF Font Glyph Pre-Warming

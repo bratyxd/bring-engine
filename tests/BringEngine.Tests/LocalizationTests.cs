@@ -7,10 +7,18 @@ using BringEngine.Assets.Bundles;
 using BringEngine.Assets.Compression;
 using BringEngine.Assets.Fonts;
 using BringEngine.Assets.Packing;
+using BringEngine.Assets.Textures;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Localization;
 using BringEngine.Core.Logging;
+using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
+using BringEngine.Rendering;
+using BringEngine.Simulation.Camera;
+using BringEngine.Simulation.Input;
+using BringEngine.Simulation.RenderData;
+using BringEngine.Simulation.Ui;
+using BringEngine.Simulation.World;
 
 namespace BringEngine.Tests;
 
@@ -32,6 +40,7 @@ public static unsafe class LocalizationTests
         Assert.Run("Localization_DirectoryLocaleInference_And_HeaderlessPerLocale", &TestDirectoryLocaleInferenceAndHeaderlessPerLocale);
         Assert.Run("Localization_LocaleCodeValidation_And_UseAfterDisposeSafety", &TestLocaleCodeValidationAndUseAfterDispose);
         Assert.Run("Localization_ZeroGcHotPaths_And_ZeroNativeLeaks", &TestZeroGcAndZeroLeaks);
+        Assert.Run("Localization_UiSystem_UiLayoutJson_AutoFit_Cjk_ZeroGc_And_Safety", &TestUiAndUiLayoutLocIntegration);
     }
 
     private static void TestMultiColumnCsvAndRfc4180()
@@ -1003,6 +1012,525 @@ public static unsafe class LocalizationTests
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after zero-GC test");
         Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after zero-GC test");
+    }
+
+    private static void TestUiAndUiLayoutLocIntegration()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+        var alloc = EngineAllocators.Create(6 * 1024 * 1024, 512 * 1024, 512 * 1024, 256 * 1024);
+        var bundleArena = LinearArena.Create(2 * 1024 * 1024);
+        var layoutArena = LinearArena.Create(512 * 1024);
+        var world = EngineWorld.Create(ref alloc.Persistent, 512, 64);
+
+        LocalizationTable* locPtr = alloc.Persistent.Alloc<LocalizationTable>(1, 64);
+        *locPtr = LocalizationSystem.Create(
+            activeLocale: "en",
+            fallbackLocale: "en",
+            missingKeyPolicy: LocMissingKeyPolicy.KeyName);
+
+        BundleId bundle = BundleId.Create(1, 1);
+        SceneId uiScene = SceneId.Create(1, 1);
+
+        try
+        {
+            const string EnStart = "PLAY";
+            const string JaStart = "今すぐゲームを開始する！";
+            const string ZhStart = "立即开始全新的冒险之旅吧！";
+            const string EnLabel = "Options";
+            const string JaLabel = "オプション設定";
+            const string ZhLabel = "系统设置";
+            const string EnToggle = "Subtitles";
+            const string JaToggle = "字幕を表示";
+            const string ZhToggle = "显示字幕";
+
+            // > 252 UTF-8 bytes localized CJK paragraph to prove @loc: resolution spills cleanly to LongTextPool
+            string jaLongLore =
+                "古の勇者は暗黒の竜に立ち向かうため、伝説の剣を携えて果てしない旅へと出発した。" +
+                "幾多の試練と強敵を乗り越え、仲間たちと絆を深めながら、ついに世界の命運を懸けた最終決戦の地へと辿り着いたのだった。";
+            Assert.True(Encoding.UTF8.GetByteCount(jaLongLore) > FixedString256.MaxBytes, "Long lore exceeds FixedString256 inline capacity");
+
+            string allCjkChars = JaStart + ZhStart + JaLabel + ZhLabel + JaToggle + ZhToggle + jaLongLore + "超长键解析成功";
+            TextureHandle white = TextureLoader.CreateSolidColor(Color32.White, ref bundleArena, ref world.Assets, bundle, StringId.Hash("loc_ui_white"));
+            FontHandle fontHandle = CreateDeterministicCjkMockFontForLoc(ref bundleArena, ref world.Assets, bundle, StringId.Hash("loc_ui_font"), allCjkChars);
+            FontAssetData* fontPtr = AssetSystem.TryGetFont(in world.Assets, fontHandle);
+            Assert.True(fontPtr != null, "Deterministic CJK mock font valid");
+
+            CameraHandle camHandle = CameraSystem.CreateOrthographicUI(ref world.Cameras, 1280f, 720f, ownerScene: uiScene, depthOrder: 100, layerMask: 1u << 31);
+            CameraSystem.UpdateAll(ref world.Cameras, in world.Transforms, 1f / 60f, 1280f, 720f);
+            CameraData* camPtr = CameraSystem.TryGetPtr(in world.Cameras, camHandle);
+            Assert.True(camPtr != null, "UI camera valid");
+
+            string csv =
+                "key,en,ja,zh-CN\n" +
+                $"ui.start,{EnStart},{JaStart},{ZhStart}\n" +
+                $"ui.label,{EnLabel},{JaLabel},{ZhLabel}\n" +
+                $"ui.toggle,{EnToggle},{JaToggle},{ZhToggle}\n" +
+                $"ui.long_lore,Short Lore,\"{jaLongLore}\",长篇传说简介\n";
+            Assert.True(LocalizationSystem.LoadMultiColumnCsvUtf8(ref *locPtr, Encoding.UTF8.GetBytes(csv)).IsSuccess, "Loaded UI localization CSV");
+
+            ReadOnlySpan<byte> uiJson = """
+            {
+              "schemaVersion": 1,
+              "name": "localized_menu",
+              "referenceWidth": 1280,
+              "referenceHeight": 720,
+              "nodes": [
+                {
+                  "id": "root_panel",
+                  "name": "RootPanel",
+                  "parentIndex": -1,
+                  "kind": "Container",
+                  "style": {
+                    "direction": "Column",
+                    "width": { "mode": "Fixed", "value": 420 },
+                    "height": { "mode": "Fit" },
+                    "padding": [16, 16],
+                    "gap": 8
+                  }
+                },
+                {
+                  "id": "btn_start",
+                  "name": "StartButton",
+                  "parentIndex": 0,
+                  "kind": "Button",
+                  "text": "@loc:ui.start",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fixed", "value": 184 },
+                    "height": { "mode": "Fixed", "value": 60 },
+                    "padding": [12, 6],
+                    "fontScale": 1.0,
+                    "autoSize": "shrink",
+                    "overflow": "ellipsis",
+                    "minFontScale": 0.2,
+                    "maxLines": 1
+                  }
+                },
+                {
+                  "id": "lbl_header",
+                  "name": "HeaderLabel",
+                  "parentIndex": 0,
+                  "kind": "Label",
+                  "text": "@loc:ui.label",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fit" },
+                    "height": { "mode": "Fit" },
+                    "fontScale": 0.5
+                  }
+                },
+                {
+                  "id": "chk_sub",
+                  "name": "SubtitlesToggle",
+                  "parentIndex": 0,
+                  "kind": "Toggle",
+                  "text": "@loc:ui.toggle",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fit" },
+                    "height": { "mode": "Fixed", "value": 36 },
+                    "padding": [8, 4],
+                    "fontScale": 0.5
+                  }
+                },
+                {
+                  "id": "lbl_literal",
+                  "name": "LiteralLabel",
+                  "parentIndex": 0,
+                  "kind": "Label",
+                  "text": "v1.0 Literal",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fit" },
+                    "height": { "mode": "Fit" },
+                    "fontScale": 0.5
+                  }
+                },
+                {
+                  "id": "lbl_missing",
+                  "name": "MissingLocLabel",
+                  "parentIndex": 0,
+                  "kind": "Label",
+                  "text": "@loc:ui.missing_key",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fit" },
+                    "height": { "mode": "Fit" },
+                    "fontScale": 0.5
+                  }
+                },
+                {
+                  "id": "lbl_long",
+                  "name": "LongLoreLabel",
+                  "parentIndex": 0,
+                  "kind": "Label",
+                  "text": "@loc:ui.long_lore",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fixed", "value": 240 },
+                    "height": { "mode": "Fit" },
+                    "fontScale": 0.4,
+                    "wrapText": true
+                  }
+                },
+                {
+                  "id": "txt_user",
+                  "name": "UserTextInput",
+                  "parentIndex": 0,
+                  "kind": "TextInput",
+                  "text": "@loc:ui.start",
+                  "font": "loc_ui_font",
+                  "style": {
+                    "width": { "mode": "Fixed", "value": 220 },
+                    "height": { "mode": "Fixed", "value": 40 },
+                    "padding": [8, 4],
+                    "fontScale": 0.5
+                  }
+                }
+              ]
+            }
+            """u8;
+
+            Assert.True(UiLayoutSystem.TryLoadFromBytes(uiJson, ref layoutArena, out UiLayoutAsset layout, out string err), $"Loaded localized .ui.json ({err})");
+            UiContext ui = UiContext.Create(ref alloc.Persistent, white, fontHandle);
+            UiLayoutState layoutState = UiLayoutSystem.CreateState(ref alloc.Persistent, in layout);
+            InputState input = default;
+            var glyphs = NativeList<GlyphGpuInstance>.CreateInArena(ref alloc.Persistent, 512, 16);
+
+            // 1. Backwards compatibility: ActiveLocalization == null passes "@loc:..." through literally
+            Assert.True(ui.ActiveLocalization == null, "UiContext.ActiveLocalization defaults to null");
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "ActiveLocalization == null preserves literal @loc:ui.start");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.label", out _), "ActiveLocalization == null preserves literal @loc:ui.label");
+
+            // 2. Bind ActiveLocalization and verify it persists across BeginFrame calls
+            UiSystem.SetLocalization(ref ui, locPtr);
+            Assert.True(ui.ActiveLocalization == locPtr, "SetLocalization bound table");
+
+            // --- EN ---
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            Assert.True(ui.ActiveLocalization == locPtr, "BeginFrame preserves ActiveLocalization");
+            UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+
+            Assert.True(FindVisibleUiText(in world, EnStart, out int enBtnIdx), "EN button resolved @loc:ui.start -> PLAY");
+            Assert.True(FindVisibleUiText(in world, EnLabel, out _), "EN label resolved @loc:ui.label -> Options");
+            Assert.True(FindVisibleUiText(in world, EnToggle, out _), "EN toggle resolved @loc:ui.toggle -> Subtitles");
+            Assert.True(FindVisibleUiText(in world, "v1.0 Literal", out _), "Literal label passed through unchanged");
+            Assert.True(FindVisibleUiText(in world, "ui.missing_key", out _), "Missing @loc key applied KeyName policy");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "Editable TextInput kept literal @loc:ui.start without resolving");
+            Assert.True(UiLayoutSystem.TryGetTextInput(in layoutState, StringId.Hash("txt_user"), out FixedString256 userInputEn), "Fetched TextInput state");
+            AssertUtf8Equal("@loc:ui.start", userInputEn.AsUtf8Span(), "Editable TextInput buffer was NEVER mutated");
+
+            float enScale = ComputeSyncedAutoFitScale(in world, enBtnIdx, in *fontPtr);
+            Assert.Near(1.0f, enScale, 1e-3f, "EN short button fits at full base scale 1.0");
+            Assert.True(UiSystem.TryGetNodeRect(in ui, StringId.Hash("lbl_header"), out Vec4 enHeaderRect), "Got EN Fit header rect");
+
+            // --- JA ---
+            Assert.True(LocalizationSystem.SetLocale(ref *locPtr, "ja"), "Switched locale to ja");
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+
+            Assert.True(FindVisibleUiText(in world, JaStart, out int jaBtnIdx), "JA button resolved @loc:ui.start -> Japanese CJK");
+            Assert.True(FindVisibleUiText(in world, JaLabel, out _), "JA label resolved @loc:ui.label -> Japanese CJK");
+            Assert.True(FindVisibleUiText(in world, JaToggle, out _), "JA toggle resolved @loc:ui.toggle -> Japanese CJK");
+            Assert.True(FindVisibleUiText(in world, jaLongLore, out int jaLongIdx), "JA >252B @loc:ui.long_lore resolved via LongTextPool");
+            Assert.True(world.RenderComponents.Texts[jaLongIdx].LongTextOffset >= 0, "Long localized text stored in LongTextPool");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "TextInput stayed literal in JA");
+
+            float jaScale = ComputeSyncedAutoFitScale(in world, jaBtnIdx, in *fontPtr);
+            Assert.True(jaScale < enScale && jaScale >= 0.2f, $"JA longer CJK button shrank auto-fit scale cleanly (en={enScale:F3}, ja={jaScale:F3})");
+            ref readonly TextData jaBtnTd = ref world.RenderComponents.Texts[jaBtnIdx];
+            ReadOnlySpan<byte> jaBtnUtf8 = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in jaBtnTd);
+            TextMeasureResult jaBtnMeasured = TextLayoutSystem.MeasureTextUtf8(jaBtnUtf8, in *fontPtr, jaScale);
+            Assert.True(jaBtnMeasured.Size.X <= jaBtnTd.MaxWidth + 0.05f, $"JA auto-fit width {jaBtnMeasured.Size.X:F2} <= MaxWidth {jaBtnTd.MaxWidth:F2}");
+
+            glyphs.Clear();
+            alloc.Scratch.Reset();
+            TextLayoutSystem.LayoutTextIntoGlyphs(in jaBtnTd, jaBtnUtf8, fontPtr, &world.Assets, in world.Transforms, in *camPtr, ref alloc.Scratch, ref glyphs);
+            Assert.Equal(JaStart.Length, glyphs.Count, "LayoutTextIntoGlyphs emitted all localized Japanese glyphs");
+
+            Assert.True(UiSystem.TryGetNodeRect(in ui, StringId.Hash("lbl_header"), out Vec4 jaHeaderRect), "Got JA Fit header rect");
+            Assert.True(jaHeaderRect.Z > enHeaderRect.Z, $"Fit-sized label expanded cleanly for wider Japanese label ({enHeaderRect.Z:F1} -> {jaHeaderRect.Z:F1})");
+
+            // --- zh-CN ---
+            Assert.True(LocalizationSystem.SetLocale(ref *locPtr, "zh-CN"), "Switched locale to zh-CN");
+            LocalizationSystem.SetMissingKeyPolicy(ref *locPtr, LocMissingKeyPolicy.MissingIndicator);
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            TransformSystem.PropagateHierarchy(ref world.Transforms);
+
+            Assert.True(FindVisibleUiText(in world, ZhStart, out int zhBtnIdx), "zh-CN button resolved @loc:ui.start -> Simplified Chinese");
+            Assert.True(FindVisibleUiText(in world, ZhLabel, out _), "zh-CN label resolved @loc:ui.label -> Simplified Chinese");
+            Assert.True(FindVisibleUiText(in world, ZhToggle, out _), "zh-CN toggle resolved @loc:ui.toggle -> Simplified Chinese");
+            Assert.True(FindVisibleUiText(in world, "[MISSING]", out _), "Missing @loc key honored MissingIndicator policy");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "TextInput stayed literal in zh-CN");
+
+            float zhScale = ComputeSyncedAutoFitScale(in world, zhBtnIdx, in *fontPtr);
+            Assert.True(zhScale < jaScale && zhScale >= 0.2f, $"zh-CN longer CJK button shrank tighter than JA (ja={jaScale:F3}, zh={zhScale:F3})");
+            ref readonly TextData zhBtnTd = ref world.RenderComponents.Texts[zhBtnIdx];
+            ReadOnlySpan<byte> zhBtnUtf8 = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in zhBtnTd);
+            TextMeasureResult zhBtnMeasured = TextLayoutSystem.MeasureTextUtf8(zhBtnUtf8, in *fontPtr, zhScale);
+            Assert.True(zhBtnMeasured.Size.X <= zhBtnTd.MaxWidth + 0.05f, $"zh-CN auto-fit width {zhBtnMeasured.Size.X:F2} <= MaxWidth {zhBtnTd.MaxWidth:F2}");
+
+            glyphs.Clear();
+            alloc.Scratch.Reset();
+            TextLayoutSystem.LayoutTextIntoGlyphs(in zhBtnTd, zhBtnUtf8, fontPtr, &world.Assets, in world.Transforms, in *camPtr, ref alloc.Scratch, ref glyphs);
+            Assert.Equal(ZhStart.Length, glyphs.Count, "LayoutTextIntoGlyphs emitted all localized Simplified Chinese glyphs");
+
+            // 3. Direct immediate-mode UiSystem Label/Button/Toggle + TextInput verification (incl. >512B @loc: key fallback path)
+            bool directChecked = false;
+            FixedString256 directUserBuf = FixedString256.From("@loc:ui.start");
+            string hugeLocKey = "@loc:" + new string('k', 600);
+            LocalizationSystem.SetEntry(ref *locPtr, "zh-CN", hugeLocKey.AsSpan(5), "超长键解析成功");
+            UiStyle directLblStyle = UiStyle.DefaultLabel(fontHandle, 0.5f);
+            UiStyle directBtnStyle = UiStyle.DefaultButton(fontHandle);
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiSystem.Label(ref ui, StringId.Hash("dir_lbl"), "@loc:ui.label", in directLblStyle, in world.Assets);
+            UiSystem.Button(ref ui, StringId.Hash("dir_btn"), "@loc:ui.start", in directBtnStyle, in world.Assets);
+            UiSystem.Toggle(ref ui, StringId.Hash("dir_tog"), "@loc:ui.toggle", ref directChecked, in directBtnStyle, in world.Assets);
+            UiSystem.Label(ref ui, StringId.Hash("dir_huge"), hugeLocKey, in directLblStyle, in world.Assets);
+            UiSystem.TextInput(ref ui, StringId.Hash("dir_inp"), ref directUserBuf, in directBtnStyle, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            Assert.True(FindVisibleUiText(in world, ZhLabel, out _), "Direct UiSystem.Label resolved @loc:");
+            Assert.True(FindVisibleUiText(in world, ZhStart, out _), "Direct UiSystem.Button resolved @loc:");
+            Assert.True(FindVisibleUiText(in world, ZhToggle, out _), "Direct UiSystem.Toggle resolved @loc:");
+            Assert.True(FindVisibleUiText(in world, "超长键解析成功", out _), "Direct UiSystem.Label resolved >512B @loc: key via native fallback");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "Direct UiSystem.TextInput kept literal @loc: buffer");
+            AssertUtf8Equal("@loc:ui.start", directUserBuf.AsUtf8Span(), "Direct UiSystem.TextInput buffer unmutated");
+
+            // 4. Hot UI frame loop: 0 GC allocations across locale switches + layout + SyncToWorld + TextLayoutSystem
+            LocaleCode enCode = LocaleCode.From("en");
+            LocaleCode jaCode = LocaleCode.From("ja");
+            LocaleCode zhCode = LocaleCode.From("zh-CN");
+            LocalizationSystem.SetMissingKeyPolicy(ref *locPtr, LocMissingKeyPolicy.Empty);
+
+            // Warmup JIT and verify LocMissingKeyPolicy.Empty suppresses missing text cleanly
+            for (int w = 0; w < 3; w++)
+            {
+                LocaleCode lc = w == 0 ? enCode : (w == 1 ? jaCode : zhCode);
+                LocalizationSystem.SetLocale(ref *locPtr, in lc);
+                UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+                UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+                UiSystem.EndFrameAndLayout(ref ui, in input);
+                UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+                TransformSystem.PropagateHierarchy(ref world.Transforms);
+                glyphs.Clear();
+                alloc.Scratch.Reset();
+                TextData* warmBtnTd = RenderComponentSystem.TryGetText(in world.RenderComponents, ui.PoolTextHandles[0]);
+                Assert.True(warmBtnTd != null && warmBtnTd->AutoSizeMode == TextAutoSizeMode.ShrinkToFit, "Pool slot 0 is auto-fit StartButton");
+                ReadOnlySpan<byte> btnUtf8 = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in *warmBtnTd);
+                TextLayoutSystem.LayoutTextIntoGlyphs(in *warmBtnTd, btnUtf8, fontPtr, &world.Assets, in world.Transforms, in *camPtr, ref alloc.Scratch, ref glyphs);
+            }
+
+            Assert.True(!FindVisibleUiText(in world, "ui.missing_key", out _) && !FindVisibleUiText(in world, "[MISSING]", out _), "LocMissingKeyPolicy.Empty emits no text for missing @loc: key");
+
+            long glyphSum = 0;
+            long gcBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int frame = 0; frame < 60; frame++)
+            {
+                int phase = frame % 3;
+                LocaleCode lc = phase == 0 ? enCode : (phase == 1 ? jaCode : zhCode);
+                LocalizationSystem.SetLocale(ref *locPtr, in lc);
+                UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+                UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+                UiSystem.EndFrameAndLayout(ref ui, in input);
+                UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+                TransformSystem.PropagateHierarchy(ref world.Transforms);
+                glyphs.Clear();
+                alloc.Scratch.Reset();
+                TextData* hotBtnTd = RenderComponentSystem.TryGetText(in world.RenderComponents, ui.PoolTextHandles[0]);
+                ReadOnlySpan<byte> btnUtf8 = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in *hotBtnTd);
+                TextLayoutSystem.LayoutTextIntoGlyphs(in *hotBtnTd, btnUtf8, fontPtr, &world.Assets, in world.Transforms, in *camPtr, ref alloc.Scratch, ref glyphs);
+                glyphSum += glyphs.Count;
+            }
+
+            long gcAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.True(glyphSum > 0, "Hot UI localization loop produced glyphs");
+            Assert.Equal(0L, gcAfter - gcBefore, "Hot UI + .ui.json @loc: + CJK auto-fit loop allocates 0 GC bytes");
+
+            // 5. Disposed ActiveLocalization (IsValid == false) -> graceful literal pass-through + ClearLocalization
+            locPtr->Dispose();
+            Assert.True(!locPtr->IsValid, "Disposed LocalizationTable reports IsValid == false");
+            UiSystem.BeginFrame(ref ui, in input, 1280f, 720f, 1f / 60f);
+            UiLayoutSystem.Render(ref ui, in layout, ref layoutState, in input, in world.Assets);
+            UiSystem.EndFrameAndLayout(ref ui, in input);
+            UiSystem.SyncToWorld(ref ui, ref world, uiScene);
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.start", out _), "Disposed ActiveLocalization degrades to literal pass-through");
+            Assert.True(FindVisibleUiText(in world, "@loc:ui.label", out _), "Disposed ActiveLocalization leaves @loc:ui.label literal");
+
+            UiSystem.ClearLocalization(ref ui);
+            Assert.True(ui.ActiveLocalization == null, "ClearLocalization resets ActiveLocalization to null");
+
+            UiSystem.ClearWorldPool(ref ui, ref world);
+            AssetSystem.UnloadByBundle(ref world.Assets, bundle);
+        }
+        finally
+        {
+            locPtr->Dispose();
+            layoutArena.Dispose();
+            bundleArena.Dispose();
+            alloc.Dispose();
+        }
+
+        Assert.Equal(0L, NativeMemoryTracker.LiveBytes, "Zero native leaks after UI/UiLayout @loc integration test");
+        Assert.Equal(0L, NativeMemoryTracker.LiveBlocks, "Zero live native blocks after UI/UiLayout @loc integration test");
+    }
+
+    private static bool FindVisibleUiText(in EngineWorld world, string expectedText, out int textIndex)
+    {
+        byte[] expectedBytes = Encoding.UTF8.GetBytes(expectedText);
+        for (int i = 0; i < world.RenderComponents.TextCount; i++)
+        {
+            ref readonly TextData td = ref world.RenderComponents.Texts[i];
+            if (td.Visible == 0)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<byte> actual = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in td);
+            if (actual.SequenceEqual(expectedBytes))
+            {
+                textIndex = i;
+                return true;
+            }
+        }
+
+        textIndex = -1;
+        return false;
+    }
+
+    private static float ComputeSyncedAutoFitScale(in EngineWorld world, int textIndex, in FontAssetData font)
+    {
+        ref readonly TextData td = ref world.RenderComponents.Texts[textIndex];
+        ReadOnlySpan<byte> utf8 = RenderComponentSystem.GetTextUtf8Span(in world.RenderComponents, in td);
+        return TextLayoutSystem.ComputeAutoFitScale(
+            utf8,
+            in font,
+            td.FontScale,
+            td.AutoSizeMode,
+            td.MaxWidth,
+            td.MaxHeight,
+            td.MinFontScale,
+            td.MaxFontScale,
+            td.MaxLines,
+            td.LetterSpacing,
+            td.LineSpacing,
+            td.RichTextEnabled != 0,
+            allowWrap: false);
+    }
+
+    private static FontHandle CreateDeterministicCjkMockFontForLoc(
+        ref LinearArena arena,
+        ref AssetRegistry assets,
+        BundleId bundle,
+        StringId name,
+        ReadOnlySpan<char> extraChars)
+    {
+        const float PixelSize = 40f;
+        const float AsciiAdv = 16f;
+        const float CjkAdv = 32f;
+
+        GlyphMetrics* ascii = arena.Alloc<GlyphMetrics>(SdfFontLoader.AsciiCount, 64);
+        float* kern = arena.Alloc<float>(SdfFontLoader.AsciiCount * SdfFontLoader.AsciiCount, 64);
+
+        for (int i = 0; i < SdfFontLoader.AsciiCount; i++)
+        {
+            int cp = SdfFontLoader.FirstAscii + i;
+            ascii[i] = new GlyphMetrics
+            {
+                Codepoint = cp,
+                Advance = cp == ' ' ? 10f : AsciiAdv,
+                BearingX = 1f,
+                BearingY = 30f,
+                Width = cp == ' ' ? 0f : 14f,
+                Height = cp == ' ' ? 0f : 28f,
+                UvRect = new Vec4(cp / 65536f, 0f, 0.01f, 0.01f),
+                HasBitmap = (byte)(cp == ' ' ? 0 : 1),
+            };
+        }
+
+        const int UnicodeCap = 512;
+        GlyphMetrics* unicodeGlyphs = arena.Alloc<GlyphMetrics>(UnicodeCap, 64);
+        NativeHashMap<int> cpMap = NativeHashMap<int>.Create(ref arena, UnicodeCap);
+        int unicodeCount = 0;
+
+        int idx = 0;
+        while (idx < extraChars.Length)
+        {
+            Rune.DecodeFromUtf16(extraChars.Slice(idx), out Rune rune, out int consumed);
+            idx += consumed > 0 ? consumed : 1;
+            int cp = rune.Value;
+            if (cp >= SdfFontLoader.FirstAscii && cp < SdfFontLoader.FirstAscii + SdfFontLoader.AsciiCount)
+            {
+                continue;
+            }
+
+            ulong key = (ulong)(uint)cp;
+            if (cpMap.TryGet(key, out _))
+            {
+                continue;
+            }
+
+            if (unicodeCount >= UnicodeCap)
+            {
+                break;
+            }
+
+            bool isSpace = cp == 0x3000;
+            unicodeGlyphs[unicodeCount] = new GlyphMetrics
+            {
+                Codepoint = cp,
+                Advance = CjkAdv,
+                BearingX = 1f,
+                BearingY = 32f,
+                Width = isSpace ? 0f : 30f,
+                Height = isSpace ? 0f : 30f,
+                UvRect = new Vec4(cp / 65536f, 0f, 0.01f, 0.01f),
+                HasBitmap = (byte)(isSpace ? 0 : 1),
+            };
+            cpMap.Set(key, unicodeCount);
+            unicodeCount++;
+        }
+
+        TextureHandle tex = TextureLoader.CreateSolidColor(Color32.White, ref arena, ref assets, bundle, StringId.Hash("loc_ui_font_tex"));
+        return AssetSystem.RegisterFont(ref assets, new FontAssetData
+        {
+            OwnerBundle = bundle,
+            Name = name,
+            AtlasTexture = tex,
+            PixelSize = PixelSize,
+            Ascent = 32f,
+            Descent = -8f,
+            LineGap = 4f,
+            LineHeight = 44f,
+            SdfPadding = 4,
+            SdfOnEdgeValue = 128,
+            SdfPixelDistScale = 32f,
+            AsciiGlyphs = ascii,
+            AsciiKerning = kern,
+            AtlasWidth = 512,
+            AtlasHeight = 512,
+            FontScale = 1f,
+            FontInfoSlot = -1,
+            FontInfoGen = 0u,
+            UnicodeGlyphs = unicodeGlyphs,
+            UnicodeGlyphCount = unicodeCount,
+            UnicodeGlyphCapacity = UnicodeCap,
+            CodepointToGlyph = cpMap,
+            AtlasVersion = 1u,
+        });
     }
 
     private static void AssertUtf8Equal(string expected, ReadOnlySpan<byte> actualUtf8, string message)

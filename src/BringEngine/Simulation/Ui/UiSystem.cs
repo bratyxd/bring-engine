@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using BringEngine.Assets;
 using BringEngine.Core.Handles;
+using BringEngine.Core.Localization;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
@@ -22,6 +23,29 @@ public static unsafe class UiSystem
     private const float ScrollWheelPixelsPerNotch = 42f;
     private const float GamepadStickScrollSpeed = 280f;
     private const float FocusNavDeadzone = 0.45f;
+
+    /// <summary>
+    /// Binds an optional <see cref="LocalizationTable"/> pointer to <paramref name="ui"/> so non-editable UI strings
+    /// (<see cref="Label"/>, <see cref="Button"/>, <see cref="Toggle"/>, and declarative <c>.ui.json</c> widgets)
+    /// prefixed with <c>"@loc:"</c> resolve automatically via <see cref="LocalizationSystem.ResolveTextUtf8"/> with 0 GC.
+    /// Persists across <see cref="BeginFrame"/> calls until replaced or cleared via <see cref="ClearLocalization"/>.
+    /// Call <see cref="ClearLocalization"/> before disposing or relocating the target <see cref="LocalizationTable"/>;
+    /// if the bound table is disposed (<see cref="LocalizationTable.IsValid"/> is <c>false</c>), strings pass through literally.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void SetLocalization(ref UiContext ui, LocalizationTable* loc)
+    {
+        ui.ActiveLocalization = loc;
+    }
+
+    /// <summary>
+    /// Unbinds any active <see cref="LocalizationTable"/> from <paramref name="ui"/>, restoring literal pass-through.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ClearLocalization(ref UiContext ui)
+    {
+        ui.ActiveLocalization = null;
+    }
 
     /// <summary>
     /// Computes the scaled virtual UI canvas dimensions (<paramref name="virtualWidth"/> × <paramref name="virtualHeight"/>)
@@ -1486,6 +1510,42 @@ public static unsafe class UiSystem
             return;
         }
 
+        LocalizationTable* loc = ui.ActiveLocalization;
+        if (loc != null && loc->IsValid && IsLocRefChars(text))
+        {
+            int rawBytesNeeded = Encoding.UTF8.GetByteCount(text);
+            if (rawBytesNeeded <= 0)
+            {
+                return;
+            }
+
+            const int StackLocKeyBytes = 512;
+            if (rawBytesNeeded <= StackLocKeyBytes)
+            {
+                byte* keyScratch = stackalloc byte[StackLocKeyBytes];
+                int written = Encoding.UTF8.GetBytes(text, new Span<byte>(keyScratch, rawBytesNeeded));
+                LocalizationSystem.ResolveTextUtf8(in *loc, new ReadOnlySpan<byte>(keyScratch, written), out ReadOnlySpan<byte> resolved);
+                StageUtf8Bytes(ref ui, nodeIdx, resolved);
+            }
+            else
+            {
+                nuint allocSize = (nuint)rawBytesNeeded;
+                byte* keyScratch = (byte*)NativeMemoryTracker.AlignedAlloc(allocSize, 64);
+                try
+                {
+                    int written = Encoding.UTF8.GetBytes(text, new Span<byte>(keyScratch, rawBytesNeeded));
+                    LocalizationSystem.ResolveTextUtf8(in *loc, new ReadOnlySpan<byte>(keyScratch, written), out ReadOnlySpan<byte> resolved);
+                    StageUtf8Bytes(ref ui, nodeIdx, resolved);
+                }
+                finally
+                {
+                    NativeMemoryTracker.AlignedFree(keyScratch, allocSize);
+                }
+            }
+
+            return;
+        }
+
         int bytesNeeded = Encoding.UTF8.GetByteCount(text);
         if (bytesNeeded <= 0 || ui.FrameTextUsed + bytesNeeded > ui.FrameTextCapacity)
         {
@@ -1493,10 +1553,21 @@ public static unsafe class UiSystem
         }
 
         int offset = ui.FrameTextUsed;
-        int written = Encoding.UTF8.GetBytes(text, new Span<byte>(ui.FrameTextBytes + offset, bytesNeeded));
-        ui.FrameTextUsed += written;
+        int encoded = Encoding.UTF8.GetBytes(text, new Span<byte>(ui.FrameTextBytes + offset, bytesNeeded));
+        ui.FrameTextUsed += encoded;
         ui.Nodes[nodeIdx].TextOffset = offset;
-        ui.Nodes[nodeIdx].TextByteLength = written;
+        ui.Nodes[nodeIdx].TextByteLength = encoded;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLocRefChars(ReadOnlySpan<char> text)
+    {
+        return text.Length >= 5 &&
+            text[0] == '@' &&
+            text[1] == 'l' &&
+            text[2] == 'o' &&
+            text[3] == 'c' &&
+            text[4] == ':';
     }
 
     private static void StageUtf8Bytes(ref UiContext ui, int nodeIdx, ReadOnlySpan<byte> utf8)

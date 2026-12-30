@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using BringEngine.Assets;
 using BringEngine.Core.Handles;
+using BringEngine.Core.Localization;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Simulation.RenderData;
@@ -364,6 +365,7 @@ public unsafe struct UiContext
     // Reusable UI render pool in EngineWorld (0 entity churn per frame!)
     public TextureHandle WhiteTexture;
     public FontHandle DefaultFont;
+    public LocalizationTable* ActiveLocalization;
     public uint UiLayerMask;
     public short BaseOverlayOrder;
 
@@ -429,6 +431,7 @@ public unsafe struct UiContext
 
                 WhiteTexture = whiteTexture,
                 DefaultFont = defaultFont,
+                ActiveLocalization = null,
                 UiLayerMask = uiLayerMask,
                 BaseOverlayOrder = baseOverlayOrder,
 
